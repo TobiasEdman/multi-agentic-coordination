@@ -45,14 +45,14 @@ Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catch
 
 ## Multi-agent collaboration
 
-The full vendor-neutral spec lives in [`docs/conventions.md`](docs/conventions.md) — currently a stub, body forthcoming.
+The full vendor-neutral spec lives in [`docs/conventions.md`](docs/conventions.md). Quick pointers:
 
-Topics covered there:
-- Writer/reviewer pattern (Track 1 #5)
-- Branch-per-agent worktree convention (Track 1 #3)
-- File-lock convention via `.agents/<agent-id>.json` (Track 1 #4)
-- Multi-vendor `Co-Authored-By:` attribution (Track 1 #8)
-- Agent-as-CI-bot for fresh-context review (Track 1 #6)
+- **Task lock protocol** — `.agents/tasks/*.json`, one file per task, git push as atomic lock (plan §A). Reference impl: the `agentic-task` CLI in this repo.
+- **Branch-per-agent** — `agent/<initials>/<runtime>/<area>-<slug>` so `git branch --list 'agent/te/codex/*'` filters per runtime.
+- **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
+- **Multi-vendor attribution** — [`hooks/co-authored-by-dual.sh`](hooks/co-authored-by-dual.sh) accepts `Co-Authored-By: <Claude|Codex|Mistral>`, `Assisted-by:`, or `Codex-Generated:`.
+- **Worktree lifecycle** — Claude-track hooks live in `~/.claude/hooks/` and [`hooks/worktree-{create,remove}.sh`](hooks/) (stubs today, Track 1 #3).
+- **Agent-as-CI-bot** — risk-tier × lens × model matrix in `.github/workflows/agent-review.yml` (Track 1 #6, separate session).
 
 ## Tracks
 
