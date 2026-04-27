@@ -202,3 +202,34 @@ def test_list_missing_agents_dir_exits_1(tmp_path: Path) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     result = runner.invoke(app, ["list", str(tmp_path)])
     assert result.exit_code == 1
+
+
+# --- complete ---------------------------------------------------------------
+
+
+def test_complete_marks_claimed_task_done(repo: Path) -> None:
+    _add_pending(
+        repo,
+        "0001",
+        status="claimed",
+        claimed_by="te-claude",
+        runtime="claude",
+        claimed_at="2026-04-27T13:01:00Z",
+    )
+    result = runner.invoke(app, ["complete", str(repo), "0001"])
+    assert result.exit_code == 0, result.output
+    assert "0001" in result.output
+
+    task = _read_task(repo, "0001")
+    assert task["status"] == "completed"
+    assert task["completed_at"].endswith("Z")
+    # Earlier claim metadata preserved
+    assert task["claimed_by"] == "te-claude"
+    assert task["runtime"] == "claude"
+    assert "task 0001: completed" in _git_log(repo)
+
+
+def test_complete_unknown_id_exits_1(repo: Path) -> None:
+    result = runner.invoke(app, ["complete", str(repo), "9999"])
+    assert result.exit_code == 1
+    assert "9999" in result.output

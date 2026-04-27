@@ -171,7 +171,24 @@ def complete(
     task_id: str = typer.Argument(..., help="4-digit task id, e.g. 0001."),
 ) -> None:
     """Mark <task_id> as completed in <repo>/.agents/tasks/."""
-    raise NotImplementedError("complete — implemented in commit 4")
+    tasks_dir = repo / ".agents" / "tasks"
+    task_file = tasks_dir / f"{task_id}.json"
+    if not task_file.is_file():
+        typer.echo(f"task {task_id} not found at {task_file}", err=True)
+        raise typer.Exit(1)
+
+    task = json.loads(task_file.read_text())
+    now = _utcnow_iso()
+    task["status"] = "completed"
+    task["completed_at"] = now
+    task["updated_at"] = now
+    validate_task(task)
+    _write_task(task_file, task)
+
+    _git(repo, "add", str(task_file))
+    _git(repo, "commit", "-m", f"task {task_id}: completed")
+    _try_push(repo)
+    typer.echo(task_id)
 
 
 def main() -> None:
