@@ -12,6 +12,8 @@ authors = [
 # breaking minor bumps (e.g. llama-index, pydantic). See lessons-repo
 # rollout W1.3 for the rationale.
 dependencies = [
+    "typer>=0.12,<1",
+    "jsonschema>=4.0,<5",
 ]
 
 [project.optional-dependencies]
