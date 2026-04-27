@@ -146,3 +146,59 @@ def test_claim_missing_agents_dir_exits_1(
     result = runner.invoke(app, ["claim", str(tmp_path)])
     assert result.exit_code == 1
     assert ".agents/tasks" in result.output
+
+
+# --- list -------------------------------------------------------------------
+
+
+def test_list_empty_repo_no_output(repo: Path) -> None:
+    result = runner.invoke(app, ["list", str(repo)])
+    assert result.exit_code == 0
+    assert result.output.strip() == ""
+
+
+def test_list_shows_all_tasks_with_header(repo: Path) -> None:
+    _add_pending(repo, "0001")
+    _add_pending(
+        repo,
+        "0002",
+        status="claimed",
+        claimed_by="te-claude",
+        runtime="claude",
+        claimed_at="2026-04-27T13:01:00Z",
+    )
+    result = runner.invoke(app, ["list", str(repo)])
+    assert result.exit_code == 0
+    lines = result.output.strip().splitlines()
+    assert lines[0].startswith("id")
+    assert "status" in lines[0]
+    assert any("0001" in line and "pending" in line for line in lines[1:])
+    assert any(
+        "0002" in line and "claimed" in line and "te-claude" in line
+        for line in lines[1:]
+    )
+
+
+def test_list_status_filter(repo: Path) -> None:
+    _add_pending(repo, "0001")
+    _add_pending(repo, "0002", status="claimed", claimed_by="x", runtime="claude")
+    _add_pending(
+        repo,
+        "0003",
+        status="completed",
+        claimed_by="x",
+        runtime="claude",
+        claimed_at="2026-04-27T13:01:00Z",
+        completed_at="2026-04-27T13:02:00Z",
+    )
+    result = runner.invoke(app, ["list", str(repo), "--status", "claimed"])
+    assert result.exit_code == 0
+    assert "0002" in result.output
+    assert "0001" not in result.output
+    assert "0003" not in result.output
+
+
+def test_list_missing_agents_dir_exits_1(tmp_path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    result = runner.invoke(app, ["list", str(tmp_path)])
+    assert result.exit_code == 1

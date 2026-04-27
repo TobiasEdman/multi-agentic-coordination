@@ -122,7 +122,40 @@ def list_tasks(
     ),
 ) -> None:
     """List tasks in <repo>/.agents/tasks/ as a plain table."""
-    raise NotImplementedError("list — implemented in commit 3")
+    tasks_dir = repo / ".agents" / "tasks"
+    if not tasks_dir.is_dir():
+        typer.echo(f"{tasks_dir} not found", err=True)
+        raise typer.Exit(1)
+
+    rows: list[tuple[str, str, str, str, str]] = []
+    for f in sorted(tasks_dir.glob("*.json")):
+        try:
+            t = json.loads(f.read_text())
+        except json.JSONDecodeError:
+            continue
+        if status is not None and t.get("status") != status:
+            continue
+        rows.append(
+            (
+                str(t.get("id", "?")),
+                str(t.get("status", "?")),
+                str(t.get("claimed_by") or "-"),
+                str(t.get("runtime") or "-"),
+                str(t.get("subject", "")),
+            )
+        )
+
+    if not rows:
+        return
+
+    headers = ("id", "status", "claimed_by", "runtime", "subject")
+    widths = [
+        max(len(headers[i]), max(len(r[i]) for r in rows)) for i in range(len(headers))
+    ]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    typer.echo(fmt.format(*headers))
+    for r in rows:
+        typer.echo(fmt.format(*r))
 
 
 @app.command()
