@@ -1,14 +1,70 @@
 # AGENTS.md — {{NAME}}
 
-<!--
-STUB. The vendor-neutral AGENTS.md template that `agentic-task init` will
-materialise into a target repo.
+> **Read this first.** This is the primary agent-facing document for the repo.
+> `CLAUDE.md` is a Claude Code addendum that points back here for the bulk of the rules.
 
-Plan: docs/specs/tier2_multi_agent.md (v2, Track 1 #1)
+## Repo identity
 
-Until the CLI exists, this file is a placeholder. Body to be written in a
-separate session — it should mirror the structure dogfooded in the
-multi-agentic repo's own AGENTS.md.
--->
+- **Name:** `{{NAME}}`
+- **Purpose:** {{PURPOSE}}
+- **Source spec:** [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2, multi-vendor; commit `ed8d780`).
+- **Status:** {{STATUS}}
 
-> Stub — not yet authored. See plan §Track 1 #1.
+## Build & test
+
+```bash
+{{BUILD_CMD}}
+```
+
+{{SMOKE_NOTE}}
+
+## Paths
+
+| Path | Role |
+|---|---|
+{{PATHS_TABLE}}
+
+## Conventions
+
+- **Per-task commits.** Each scaffolding step, each feature, each fix is its own commit. No "init everything" or "WIP" commits.
+- **Verify-artefakt before declaring done.** Per global rule §6: every non-trivial change ships with a passing test, a confirming command output, or an explicit "I cannot verify in this environment" note.
+- **Co-Authored-By trailer on every agent-authored commit** (global rule §7). The trailer identifies the agent vendor; the human stays as `author`.
+<!--IF multi-agent-->
+- **Multi-vendor trailers.** This repo coordinates more than one runtime; see `hooks/co-authored-by-dual.sh` for the validation hook that accepts Claude / Codex / Mistral trailer forms.
+<!--/IF multi-agent-->
+
+## Convention spec
+<!--IF multi-agent-->
+
+Two layers: [`docs/conventions-base.md`](docs/conventions-base.md) is the universal agent-collab spec (per-task commits, verify-artefakt, worktree lifecycle, writer/reviewer, CI-bot). [`docs/conventions-multi-agent.md`](docs/conventions-multi-agent.md) extends it for repos coordinating across runtimes (file locks, branch-per-runtime, multi-vendor trailers). This repo uses both.
+
+Quick pointers:
+
+- **Task lock protocol** — `.agents/tasks/*.json`, one file per task, git push as atomic lock (plan §A). Reference impl: the `agentic-task` CLI.
+- **Branch-per-agent** — `agent/<initials>/<runtime>/<area>-<slug>` so `git branch --list 'agent/te/codex/*'` filters per runtime.
+- **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
+- **Multi-vendor attribution** — `hooks/co-authored-by-dual.sh` accepts `Co-Authored-By: <Claude|Codex|Mistral>`, `Assisted-by:`, or `Codex-Generated:`.
+- **Worktree lifecycle** — `~/.claude/hooks/worktree-{create,remove}.sh` (global-canonical) + per-repo override in `~/.claude/worktree-config/{{NAME}}.env`.
+- **Agent-as-CI-bot** — risk-tier × lens × model matrix in `.github/workflows/agent-review.yml`.
+<!--/IF multi-agent-->
+<!--IF single-agent-->
+
+[`docs/conventions-base.md`](docs/conventions-base.md) is the universal agent-collab spec (per-task commits, verify-artefakt, single-trailer attribution, single-runtime branch naming, worktree lifecycle, writer/reviewer, CI-bot). This repo is single-agent; the multi-agent extension (`conventions-multi-agent.md`) is not used here.
+
+Quick pointers:
+
+- **Branch-per-agent** — `agent/<initials>/<area>-<slug>`. Reserved `claude/<slug>` for fully autonomous PRs.
+- **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
+- **Worktree lifecycle** — `~/.claude/hooks/worktree-{create,remove}.sh` (global-canonical) + per-repo override in `~/.claude/worktree-config/{{NAME}}.env`.
+- **Agent-as-CI-bot** — risk-tier × lens matrix in `.github/workflows/agent-review.yml`.
+<!--/IF single-agent-->
+<!--IF multi-agent-->
+
+## Tracks
+
+The plan splits work into three vendor tracks. Status is tracked in [`docs/tracks.md`](docs/tracks.md).
+<!--/IF multi-agent-->
+
+## Global rules
+
+This repo follows `~/.claude/CLAUDE.md` §1–§7 (diagnosis vs directive, echo-back, running code is read-only, mid-session re-anchor, front-load turn 0, verify_work, attribution). If you don't have the continuity layer installed, see [`bootstrap-template/docs/continuity-layer.md`](https://github.com/TobiasEdman/bootstrap-template/blob/main/docs/continuity-layer.md).

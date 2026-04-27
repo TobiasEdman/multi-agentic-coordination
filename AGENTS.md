@@ -43,7 +43,7 @@ Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catch
 - **Co-Authored-By trailer on every agent-authored commit** (global rule §7). The trailer identifies the agent vendor; the human stays as `author`. See `hooks/co-authored-by-dual.sh` for the multi-vendor extension.
 - **Dogfooding.** This repo's own `AGENTS.md` (this file) is the canonical example of what the toolkit produces. If the template in `templates/AGENTS.md.tmpl` drifts from this file, fix the template.
 
-## Multi-agent collaboration
+## Convention spec
 
 Two layers: [`docs/conventions-base.md`](docs/conventions-base.md) is the universal agent-collab spec (per-task commits, verify-artefakt, worktree lifecycle, writer/reviewer, CI-bot). [`docs/conventions-multi-agent.md`](docs/conventions-multi-agent.md) extends it for repos coordinating across runtimes (file locks, branch-per-runtime, multi-vendor trailers). This repo uses both.
 
