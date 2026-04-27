@@ -32,6 +32,27 @@ pip install -e ".[dev]"
 pytest
 ```
 
+## Usage — `agentic-task` CLI
+
+Vendor-neutral command for the `.agents/tasks/` lock protocol (plan §A.1). All three runtimes (Claude / Codex / Mistral) call the same binary; coordination is via git push collisions.
+
+```bash
+# Claim the lowest-id pending task. Sets status=claimed + claimed_by +
+# runtime + claimed_at, commits, pushes. On non-fast-forward push:
+# pull --rebase + retry against another pending task. Prints the
+# claimed task id on success.
+AGENT_ID=te-claude AGENT_RUNTIME=claude  agentic-task claim  <repo-path>
+
+# List tasks as a plain table. --status filters by lifecycle state.
+agentic-task list  <repo-path> [--status pending|claimed|in_progress|completed|blocked|abandoned]
+
+# Mark a task completed. Sets status=completed + completed_at, commits,
+# pushes. Preserves claimed_by/runtime/claimed_at.
+agentic-task complete  <repo-path> <task-id>
+```
+
+`AGENT_RUNTIME` must be one of `claude | codex | mistral`. The schema for `.agents/tasks/*.json` is `agentic_task.schema.TASK_SCHEMA` — same shape as the on-disk `.agents/schema.json` per repo (Track 1 #1 ships that file).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

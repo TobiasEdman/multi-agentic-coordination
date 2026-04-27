@@ -1,12 +1,9 @@
-"""agentic_task — CLI skeleton for the multi-agentic toolkit.
+"""agentic_task — vendor-neutral CLI for the .agents/tasks/ task-claim protocol.
 
-STUB. No logic yet. See:
-    docs/specs/tier2_multi_agent.md (v2, Track 1 #2)
-
-Implementation lives in a separate session. This file exists so the
-package is importable from commit 2 onward.
+See docs/specs/tier2_multi_agent.md §A and
+README.md for the lock protocol, schema, and command reference.
 """
 
 from __future__ import annotations
 
-__version__ = "0.0.0"
+__version__ = "0.1.0"
