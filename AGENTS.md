@@ -1,0 +1,63 @@
+# AGENTS.md — multi-agentic
+
+> **Read this first.** This is the primary agent-facing document for the repo.
+> `CLAUDE.md` is a Claude Code addendum that points back here for the bulk of the rules.
+
+## Repo identity
+
+- **Name:** `multi-agentic`
+- **Purpose:** Vendor-neutral toolkit for multi-agent collaborative coding — implementation home for the Tier 2 plan.
+- **Source spec:** [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2, multi-vendor; commit `ed8d780`).
+- **Status:** alpha, private. No public release. No external consumers.
+
+## Build & test
+
+```bash
+uv sync && uv run pytest
+```
+
+Falls back to plain pip if you don't have `uv`:
+
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest
+```
+
+Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catches import-time failures before they reach CI).
+
+## Paths
+
+| Path | Role |
+|---|---|
+| `src/agentic_task/` | CLI package (`agentic-task` entrypoint, when wired). Stub today. |
+| `templates/` | Vendor-neutral templates the CLI materialises into target repos (AGENTS.md, `.agents/`, `.github/workflows/agent-review.yml`, `.claude/agents/*-reviewer.md`). |
+| `hooks/` | Optional `~/.claude/hooks/` extensions (worktree-create, worktree-remove, co-authored-by-dual). |
+| `docs/` | `installation.md`, `conventions.md` (the canonical spec), `tracks.md` (per-vendor status). |
+| `tests/` | pytest tests. Smoke today; real tests as pieces land. |
+
+## Conventions
+
+- **Per-task commits.** Each scaffolding step, each feature, each fix is its own commit. No "init everything" or "WIP" commits.
+- **Verify-artefakt before declaring done.** Per global rule §6: every non-trivial change ships with a passing test, a confirming command output, or an explicit "I cannot verify in this environment" note.
+- **Co-Authored-By trailer on every agent-authored commit** (global rule §7). The trailer identifies the agent vendor; the human stays as `author`. See `hooks/co-authored-by-dual.sh` for the multi-vendor extension.
+- **Dogfooding.** This repo's own `AGENTS.md` (this file) is the canonical example of what the toolkit produces. If the template in `templates/AGENTS.md.tmpl` drifts from this file, fix the template.
+
+## Multi-agent collaboration
+
+The full vendor-neutral spec lives in [`docs/conventions.md`](docs/conventions.md) — currently a stub, body forthcoming.
+
+Topics covered there:
+- Writer/reviewer pattern (Track 1 #5)
+- Branch-per-agent worktree convention (Track 1 #3)
+- File-lock convention via `.agents/<agent-id>.json` (Track 1 #4)
+- Multi-vendor `Co-Authored-By:` attribution (Track 1 #8)
+- Agent-as-CI-bot for fresh-context review (Track 1 #6)
+
+## Tracks
+
+The plan splits work into three vendor tracks. Status is tracked in [`docs/tracks.md`](docs/tracks.md).
+
+## Global rules
+
+This repo follows `~/.claude/CLAUDE.md` §1–§7 (diagnosis vs directive, echo-back, running code is read-only, mid-session re-anchor, front-load turn 0, verify_work, attribution). If you don't have the continuity layer installed, see [`bootstrap-template/docs/continuity-layer.md`](https://github.com/TobiasEdman/bootstrap-template/blob/main/docs/continuity-layer.md).

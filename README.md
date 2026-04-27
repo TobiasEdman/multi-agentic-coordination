@@ -1,35 +1,37 @@
 # multi-agentic
 
-Vendor-neutral toolkit for multi-agent collaborative coding (writer/reviewer pattern, branch-per-agent, file-locks)
+Vendor-neutral toolkit for multi-agent collaborative coding — writer/reviewer pattern, branch-per-agent, file-locks, multi-vendor attribution. Implementation home for the Tier 2 plan in [`lessons-repo`](https://github.com/TobiasEdman/lessons-repo).
 
 ## Status
 
-Bootstrapped 2026-04-27 from [`bootstrap-template`](https://github.com/TobiasEdman/bootstrap-template). Edit this README to describe the actual project.
+**Alpha. Private.** Scaffolded 2026-04-27 from [`bootstrap-template`](https://github.com/TobiasEdman/bootstrap-template). No public release. No external consumers. The directory shape is in place; bodies are stubs pointing at the plan.
+
+## Source spec
+
+The canonical spec for the toolkit lives in `lessons-repo`:
+
+- [`docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2, multi-vendor; commit `ed8d780`)
+
+The vendor-neutral convention spec — once authored — will live here in [`docs/conventions.md`](docs/conventions.md).
+
+## For agents
+
+If you are a Claude Code / Codex / Mistral session opened in this repo, read [`AGENTS.md`](AGENTS.md) first. Claude-specific quirks are in [`CLAUDE.md`](CLAUDE.md) as an addendum.
 
 ## Setup
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+uv sync && uv run pytest
 ```
 
-## Usage
-
-TBD.
-
-## Verification
-
-This repo follows the verification convention in [`CLAUDE.md`](CLAUDE.md). Before declaring a non-trivial change done, run:
+Or with plain pip:
 
 ```bash
-pytest tests/
+python -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest
 ```
 
 ## License
 
 MIT. See [LICENSE](LICENSE).
-
-## Notes for Claude Code users
-
-This repo follows the rules in `~/.claude/CLAUDE.md` (continuity-layer §1–§7) and has a repo-specific verification convention in [`CLAUDE.md`](CLAUDE.md). If you don't have the continuity layer installed, see [`bootstrap-template/docs/continuity-layer.md`](https://github.com/TobiasEdman/bootstrap-template/blob/main/docs/continuity-layer.md).
