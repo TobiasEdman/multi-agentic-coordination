@@ -29,13 +29,21 @@ observability = [
     "opentelemetry-exporter-otlp-proto-grpc>=1.25,<2",
 ]
 
+[project.scripts]
+# Stub — CLI entrypoint will be wired when the implementation lands.
+# See docs/specs/tier2_multi_agent.md (Track 1 #2).
+# agentic-task = "agentic_task.cli:main"
+
 [build-system]
 requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
+[tool.setuptools.package-dir]
+"" = "src"
+
 [tool.setuptools.packages.find]
-# Replace with actual package directories when they exist.
-include = []
+where = ["src"]
+include = ["agentic_task*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
