@@ -81,5 +81,5 @@ After the PR merges and the agent runs `agentic-task complete`:
 ## What this is *not*
 
 - **Not a queue** with priorities, dependencies, or ordering beyond lowest-id-first. `blocked_by`/`blocks` arrays exist in the schema but the CLI doesn't read them yet.
-- **Not authoritative for in-flight work.** Once a task is `claimed`, the actual work happens on a branch (per branch-naming convention in `docs/conventions.md`) and the PR is the source of truth.
+- **Not authoritative for in-flight work.** Once a task is `claimed`, the actual work happens on a branch (per branch-naming convention in `docs/conventions-multi-agent.md` §3) and the PR is the source of truth.
 - **Not a replacement for an issue tracker.** Tasks here are short-lived coordination tickets between agents. Long-running roadmap items belong on whatever issue tracker the team uses.

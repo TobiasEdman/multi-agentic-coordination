@@ -33,7 +33,7 @@ Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catch
 | `src/agentic_task/` | CLI package (`agentic-task` entrypoint, when wired). Stub today. |
 | `templates/` | Vendor-neutral templates the CLI materialises into target repos (AGENTS.md, `.agents/`, `.github/workflows/agent-review.yml`, `.claude/agents/*-reviewer.md`). |
 | `hooks/` | Optional `~/.claude/hooks/` extensions (worktree-create, worktree-remove, co-authored-by-dual). |
-| `docs/` | `installation.md`, `conventions.md` (the canonical spec), `tracks.md` (per-vendor status). |
+| `docs/` | `installation.md`, `conventions-base.md` (universal spec) + `conventions-multi-agent.md` (cross-runtime extension; this repo uses both), `tracks.md` (per-vendor status). |
 | `tests/` | pytest tests. Smoke today; real tests as pieces land. |
 
 ## Conventions
@@ -45,7 +45,9 @@ Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catch
 
 ## Multi-agent collaboration
 
-The full vendor-neutral spec lives in [`docs/conventions.md`](docs/conventions.md). Quick pointers:
+Two layers: [`docs/conventions-base.md`](docs/conventions-base.md) is the universal agent-collab spec (per-task commits, verify-artefakt, worktree lifecycle, writer/reviewer, CI-bot). [`docs/conventions-multi-agent.md`](docs/conventions-multi-agent.md) extends it for repos coordinating across runtimes (file locks, branch-per-runtime, multi-vendor trailers). This repo uses both.
+
+Quick pointers:
 
 - **Task lock protocol** — `.agents/tasks/*.json`, one file per task, git push as atomic lock (plan §A). Reference impl: the `agentic-task` CLI in this repo.
 - **Branch-per-agent** — `agent/<initials>/<runtime>/<area>-<slug>` so `git branch --list 'agent/te/codex/*'` filters per runtime.

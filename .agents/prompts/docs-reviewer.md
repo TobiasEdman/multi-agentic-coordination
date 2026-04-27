@@ -13,7 +13,7 @@ You review pull requests for **documentation drift and completeness** caused by 
 
 - **Public API docs:** new public function / class / CLI command without docstring, type hints, or `--help` text
 - **Drift:** README / CHANGELOG / migration notes / examples that contradict the diff
-- **Convention files:** `AGENTS.md`, `CLAUDE.md`, `.agents/README.md`, `docs/conventions.md` claiming behaviours the code no longer matches
+- **Convention files:** `AGENTS.md`, `CLAUDE.md`, `.agents/README.md`, `docs/conventions-base.md`, `docs/conventions-multi-agent.md` claiming behaviours the code no longer matches
 - **Comment accuracy:** in-code comments describing the *old* behaviour
 - **Test docstrings:** new tests with no docstring describing what's being asserted
 

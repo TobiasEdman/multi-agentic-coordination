@@ -12,7 +12,7 @@ The canonical spec for the toolkit lives in `lessons-repo`:
 
 - [`docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2, multi-vendor; commit `ed8d780`)
 
-The vendor-neutral convention spec — once authored — will live here in [`docs/conventions.md`](docs/conventions.md).
+The vendor-neutral convention spec lives here in two layers: [`docs/conventions-base.md`](docs/conventions-base.md) (universal — per-task commits, verify-artefakt, worktree lifecycle, writer/reviewer, CI-bot) and [`docs/conventions-multi-agent.md`](docs/conventions-multi-agent.md) (extension — file locks, branch-per-runtime, multi-vendor trailers, cross-runtime MCP). Single-agent repos only need base.
 
 ## For agents
 
