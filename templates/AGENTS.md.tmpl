@@ -44,7 +44,7 @@ Quick pointers:
 - **Branch-per-agent** — `agent/<initials>/<runtime>/<area>-<slug>` so `git branch --list 'agent/te/codex/*'` filters per runtime.
 - **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
 - **Multi-vendor attribution** — `hooks/co-authored-by-dual.sh` accepts `Co-Authored-By: <Claude|Codex|Mistral>`, `Assisted-by:`, or `Codex-Generated:`.
-- **Worktree lifecycle** — `~/.claude/hooks/worktree-{create,remove}.sh` (global-canonical) + per-repo override in `~/.claude/worktree-config/{{NAME}}.env`.
+- **Worktree lifecycle** — repo-canonical `hooks/worktree-{create,remove}.sh`, registered via project-scoped `.claude/settings.json` (these `WorktreeCreate`/`WorktreeRemove` events are not valid at user-global scope). Per-user behaviour override at `~/.claude/worktree-config/{{NAME}}.env`. The hook does **not** install dependencies — agents must run the build & test commands themselves on first entry into a fresh worktree.
 - **Agent-as-CI-bot** — risk-tier × lens × model matrix in `.github/workflows/agent-review.yml`.
 <!--/IF multi-agent-->
 <!--IF single-agent-->
@@ -55,7 +55,7 @@ Quick pointers:
 
 - **Branch-per-agent** — `agent/<initials>/<area>-<slug>`. Reserved `claude/<slug>` for fully autonomous PRs.
 - **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
-- **Worktree lifecycle** — `~/.claude/hooks/worktree-{create,remove}.sh` (global-canonical) + per-repo override in `~/.claude/worktree-config/{{NAME}}.env`.
+- **Worktree lifecycle** — repo-canonical `hooks/worktree-{create,remove}.sh`, registered via project-scoped `.claude/settings.json` (these `WorktreeCreate`/`WorktreeRemove` events are not valid at user-global scope). Per-user behaviour override at `~/.claude/worktree-config/{{NAME}}.env`. The hook does **not** install dependencies — agents must run the build & test commands themselves on first entry into a fresh worktree.
 - **Agent-as-CI-bot** — risk-tier × lens matrix in `.github/workflows/agent-review.yml`.
 <!--/IF single-agent-->
 <!--IF multi-agent-->

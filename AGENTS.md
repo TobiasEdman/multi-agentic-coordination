@@ -26,6 +26,10 @@ pytest
 
 Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catches import-time failures before they reach CI).
 
+### Worktree bootstrap
+
+When you start in a fresh `.claude/worktrees/<slug>/` (created by `claude -w "<slug>"`), the `WorktreeCreate` hook intentionally does **not** install dependencies — `uv` is not on the system `$PATH` of the non-interactive shell the hook runs in. Run the build & test commands above yourself as the first action in a new worktree session, then proceed with the task. The hook does set up `.env.local` with a deterministic `DEV_PORT` and copies any `.env*` files from the parent.
+
 ## Paths
 
 | Path | Role |
