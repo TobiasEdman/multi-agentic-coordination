@@ -67,3 +67,7 @@ desktop.ini
 # Logs
 *.log
 logs/
+
+# Claude Code per-user / per-session state
+.claude/settings.local.json
+.claude/worktrees/
