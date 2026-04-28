@@ -75,6 +75,8 @@ A possible split:
 - `CLAUDE.md` § Files that must match other files should add: `.github/workflows/agent-review.yml` ↔ `.agents/prompts/{pragmatic,security,docs}-reviewer.md` (workflow assumes the prompts exist at that path).
 - The reviewer prompts themselves are vendor-neutral content; they don't need parameterisation, but they *do* need to ship with the workflow.
 
+**Status: resolved 2026-04-28.** `CLAUDE.md` § Files that must match other files now declares the workflow ↔ prompts pairing. The workflow file itself carries a `REQUIRED COMPANION FILES` header comment so local readers see the dependency without chasing CLAUDE.md. Producing `.agents/prompts/` from the installer remains a future `agentic-task init` concern — not a blocker for replicating Track 1 #5 manually.
+
 ---
 
 ## Recommended order before replicating to a second repo

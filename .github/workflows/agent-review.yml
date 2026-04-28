@@ -8,6 +8,12 @@
 #
 # Reviewer prompts live at .agents/prompts/{pragmatic,security,docs}-reviewer.md
 # (vendor-neutral; per-runtime tool wiring lives here in the workflow).
+#
+# REQUIRED COMPANION FILES — this workflow fails on a missing-path error
+# if .agents/prompts/{pragmatic,security,docs}-reviewer.md are not present
+# in the repo. When porting this workflow to another repo, copy
+# .agents/prompts/ along with it. See multi-agentic/CLAUDE.md
+# § Files that must match other files for the formal pairing.
 name: Agent PR Review
 
 on:
