@@ -23,10 +23,11 @@
 7. [Cross-cutting E — Vendor-track separation](#e-vendor)
 8. [Cross-cutting F — AGENTS.md primary + per-vendor addenda](#f-agents)
 9. [Cross-cutting G — Trailer dual-mode + per-vendor attribution](#g-trailer)
-10. [End-to-end smoke test](#smoke)
-11. [Sequencing across sessions](#sequencing)
-12. [Open questions](#open)
-13. [Sources](#sources)
+10. [Cross-cutting H — Orchestrator candidates (deferred)](#h-orchestrator)
+11. [End-to-end smoke test](#smoke)
+12. [Sequencing across sessions](#sequencing)
+13. [Open questions](#open)
+14. [Sources](#sources)
 
 ---
 
@@ -499,7 +500,25 @@ The whiteboard architecture shows that **Shared Context (Repo + Docs + KG/RAG) i
 
 1. Codex CLI's MCP support — verify version + functionality
 2. Mistral runtime — which of OpenCode / LiteLLM / other has the best MCP support?
-3. KG (knowledge graph) in the diagram — what is it concretely? Neo4j? Other? Needs an MCP bridge.
+3. ~~KG (knowledge graph) in the diagram — what is it concretely?~~ **Resolved 2026-04-29: defer.** See §D.5.
+
+### D.5 Knowledge Graph — deferred (resolved 2026-04-29)
+
+The original v2 plan put a KG box in the architecture diagram without specifying what it concretely is (Neo4j? tree-sitter+SCIP symbol graph? owners-and-modules table?). The ChatGPT "Collaborative Coding Agents" reference architecture made the gap visible — that diagram's Layer 3 names a Knowledge Graph as a distinct artefact alongside the RAG.
+
+**Decision: defer the KG. Instrument a trigger metric instead.**
+
+Rationale:
+
+- The current RAG (rag-repo, semantic search over docs/checkpoints/sessions) covers most "where is X?" questions. The case for a structural graph is "RAG can't find the caller of a known symbol" — that's a *symbol/AST* graph, not the conceptual KG the diagram implied.
+- Building Neo4j prematurely is weeks of schema design, ingestion, and maintenance for a problem that has not yet bitten in practice.
+- A `tree-sitter` + `sourcegraph/scip` symbol graph would be cheap and repo-local, but only worth it once we observe RAG failing at known-symbol queries.
+
+**Trigger metric** (instrumented in `~/.claude/checkpoints/`): log a line tagged `[kg-trigger]` whenever a session takes more than 3 tool calls to discover a caller of a function whose name was known at the start. If the count exceeds 3 logged events per month, revisit the KG decision and evaluate `tree-sitter` + SCIP first; Neo4j only if SCIP can't model the relationships the trigger surfaced.
+
+**What we do not promise:** the diagram's "Knowledge Graph" box represents a *deferred* artefact, not a planned one. If we never observe the trigger metric firing, we never build it — and the conceptual gap is documented rather than papered over.
+
+(Implementation, when triggered, lives in `rag-repo` per the repo division-of-labor — index/search infrastructure belongs there.)
 
 ---
 
@@ -601,6 +620,42 @@ For Codex + Mistral: no Claude Code hook helps (they have their own runtimes). T
 1. Codex's actual trailer format as of 2026-04 (Wave 4)
 2. Is the `Co-Authored-By:` vs. `Assisted-by:` question relevant for Codex/Mistral?
 3. OSS publication of the co-authored-by hook → expand to multi-runtime (separate session)
+
+---
+
+## <a id="h-orchestrator"></a>Cross-cutting H — Orchestrator candidates (deferred)
+
+Added 2026-04-29 in response to the ChatGPT "Collaborative Coding Agents" reference architecture, which places an explicit **Orchestrator** (decompose, assign, track) above the Human+Agent execution layer. The current toolkit has `.agents/tasks/*.json` as a static queue with manual claim — no decomposition, no dynamic assignment. That is fine while no agent pair has ever pulled from the queue; it stops being fine when ≥1 of the trigger conditions below holds.
+
+### H.1 Candidates
+
+| Candidate | Shape | Strengths | Mismatch |
+|---|---|---|---|
+| **ColonyOS** | Meta-orchestrator for distributed compute. Function specs → executors pull, ECDSA-signed. Already used by Tobias in consumer-g. | Pull-based across machines; signature-grade attribution; vendor-neutral function specs; user already operates one. | Designed for stateless compute, not stateful coding sessions; no decomposer; non-trivial operational weight (server + Postgres + ETCD). |
+| **Temporal** | Workflow engine with durable execution. | Mature; great for "long-running task with retries and human gates"; many language SDKs. | Heavyweight; brings workflow-orchestration semantics that overlap with git PR workflow already used. |
+| **`cron` + `agentic-task` script** | Filesystem queue + scheduled poller. | Zero new infra; fits the current `.agents/tasks/` model directly. | No cross-machine pull; no signature-grade attribution; scales poorly past ~20 active tasks. |
+
+### H.2 Adoption triggers
+
+Do **not** start design or implementation until at least **two** of the following are observed:
+
+1. **Multi-machine executors.** ≥1 contributor running agent sessions on hardware other than their primary laptop, with a real need to share the queue across hosts.
+2. **In-flight queue pressure.** ≥5 tasks simultaneously in `claimed` / `in_progress` state across runtimes for ≥7 consecutive days.
+3. **Attribution-grade need.** ≥1 attribution dispute (audit, compliance, governance) that signature-level orchestrator metadata would have prevented and the `Co-Authored-By:` trailer did not.
+
+### H.3 What this section is *not*
+
+- Not a recommendation to install ColonyOS now. The current `.agents/tasks/*.json` model has not been load-tested even once.
+- Not a comparison of orchestrator products in the abstract — only of their fit for *this* toolkit's gap.
+- Not the implementation plan. When triggered, the implementation lives in `multi-agentic` (or `rag-repo` if the dispatcher is treated as an index/queue infra concern), not in this spec.
+
+### H.4 What we will do today
+
+- Document this section (done with this commit).
+- When writing checkpoints (`/checkpoint`), note any of the trigger conditions if observed, tagged `[orchestrator-trigger]`.
+- Re-evaluate at the next monthly retrospective. If two triggers have fired, open a design session.
+
+(See also the comparison-driven implementation plan that produced this section: `~/.claude/checkpoints/multi-agentic/2026-04-29_*.md` if it exists, or the session log around that date.)
 
 ---
 
