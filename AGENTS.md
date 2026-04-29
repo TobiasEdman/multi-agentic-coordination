@@ -7,7 +7,7 @@
 
 - **Name:** `multi-agentic`
 - **Purpose:** Vendor-neutral toolkit for multi-agent collaborative coding — implementation home for the Tier 2 plan.
-- **Source spec:** [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2, multi-vendor; commit `ed8d780`).
+- **Source spec:** [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md) (v2, multi-vendor). Translated from `lessons-repo/docs/plans/tier2_multi_agent.md` commit `2563a7ec`; that path is now a redirect stub.
 - **Status:** alpha, private. No public release. No external consumers.
 
 ## Build & test

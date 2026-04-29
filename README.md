@@ -1,6 +1,6 @@
 # multi-agentic
 
-Vendor-neutral toolkit for multi-agent collaborative coding — writer/reviewer pattern, branch-per-agent, file-locks, multi-vendor attribution. Implementation home for the Tier 2 plan in [`lessons-repo`](https://github.com/TobiasEdman/lessons-repo).
+Vendor-neutral toolkit for multi-agent collaborative coding — writer/reviewer pattern, branch-per-agent, file-locks, multi-vendor attribution. Implementation home for the Tier 2 plan; the spec lives at [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md).
 
 ## Status
 
@@ -8,11 +8,11 @@ Vendor-neutral toolkit for multi-agent collaborative coding — writer/reviewer 
 
 ## Source spec
 
-The canonical spec for the toolkit lives in `lessons-repo`:
+The canonical spec for the toolkit lives here:
 
-- [`docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2, multi-vendor; commit `ed8d780`)
+- [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md) (v2, multi-vendor). Translated from `lessons-repo/docs/plans/tier2_multi_agent.md` commit `2563a7ec`; that path is now a redirect stub.
 
-The vendor-neutral convention spec lives here in two layers: [`docs/conventions-base.md`](docs/conventions-base.md) (universal — per-task commits, verify-artefakt, worktree lifecycle, writer/reviewer, CI-bot) and [`docs/conventions-multi-agent.md`](docs/conventions-multi-agent.md) (extension — file locks, branch-per-runtime, multi-vendor trailers, cross-runtime MCP). Single-agent repos only need base.
+The vendor-neutral convention spec lives in two layers: [`docs/conventions-base.md`](docs/conventions-base.md) (universal — per-task commits, verify-artefakt, worktree lifecycle, writer/reviewer, CI-bot) and [`docs/conventions-multi-agent.md`](docs/conventions-multi-agent.md) (extension — file locks, branch-per-runtime, multi-vendor trailers, cross-runtime MCP). Single-agent repos only need base.
 
 ## For agents
 
