@@ -4,7 +4,7 @@ Extends [`conventions-base.md`](conventions-base.md). **Read base first**; this 
 
 If your repo has only one runtime, you don't need this file — the base spec is sufficient.
 
-Source plan: [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2; commit `ed8d780`).
+Source spec: [`docs/specs/tier2_multi_agent.md`](specs/tier2_multi_agent.md) (v2, multi-vendor).
 
 ## Contents
 
@@ -36,7 +36,7 @@ When in doubt: would this convention still make sense if the only runtime were C
 
 Replaces base §4. The base form (`Co-Authored-By: Claude Opus 4.6 …`) is the single-runtime case. With multiple runtimes, every commit ends with one of the trailers below — the human stays as `author`, the agent identity goes in the trailer.
 
-Per [plan §G](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md#g-trailer):
+Per [spec §G](specs/tier2_multi_agent.md#g-trailer):
 
 | Runtime | Trailer |
 |---|---|
@@ -93,6 +93,8 @@ Extends base §8. Base specifies the lens dimension (gated by risk-tier classifi
 - Token-budget routing per tier (trivial → 1 model; full → all 3) is a v3 concern.
 
 Workflow file: [`.github/workflows/agent-review.yml`](../.github/workflows/agent-review.yml). When new model rows land, the review step needs to load reviewer prompts from `.agents/prompts/` (vendor-neutral path), not `.claude/agents/` as the plan §C.2 draft YAML suggests.
+
+**Complementary mechanism — contract tests.** Reviewer agents catch human-style problems (quality, security, docs); they don't catch API drift between agent-pair branches. When pair A ships `agent/te/claude/api-...` and pair B ships `agent/te/codex/ui-...` consuming the same OpenAPI spec, a contract-test workflow runs schemathesis against the live API and flags any deviation from the published spec as a red CI check. See [`contract-tests.md`](contract-tests.md) and the template at [`templates/_github/workflows/contract-tests.yml.tmpl`](../templates/_github/workflows/contract-tests.yml.tmpl). Enable in target repos that ship a machine-readable contract; skip otherwise.
 
 ## <a id="shared-context-extended"></a>7. Shared context (cross-runtime)
 
