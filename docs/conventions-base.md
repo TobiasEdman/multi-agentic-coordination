@@ -4,7 +4,7 @@ Universal practices for any repo where a code agent (Claude, Codex, Mistral, Cop
 
 If your repo coordinates multiple agent runtimes against the same codebase, also adopt [`conventions-multi-agent.md`](conventions-multi-agent.md) — it extends this file with the cross-runtime layer (file locks, branch-per-runtime, multi-vendor trailers, cross-runtime MCP).
 
-Source plan (rationale, sequencing, open questions): [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2; commit `ed8d780`).
+Source plan (rationale, sequencing, open questions): [the lessons repo (`docs/specs/tier2_multi_agent.md` here is the canonical, English-translated version) (v2; commit `ed8d780`).
 
 ## Contents
 

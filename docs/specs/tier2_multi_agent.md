@@ -631,7 +631,7 @@ Added 2026-04-29 in response to the ChatGPT "Collaborative Coding Agents" refere
 
 | Candidate | Shape | Strengths | Mismatch |
 |---|---|---|---|
-| **ColonyOS** | Meta-orchestrator for distributed compute. Function specs → executors pull, ECDSA-signed. Already used by Tobias in consumer-g. | Pull-based across machines; signature-grade attribution; vendor-neutral function specs; user already operates one. | Designed for stateless compute, not stateful coding sessions; no decomposer; non-trivial operational weight (server + Postgres + ETCD). |
+| **ColonyOS** | Meta-orchestrator for distributed compute. Function specs → executors pull, ECDSA-signed. Author has prior operational experience with it. | Pull-based across machines; signature-grade attribution; vendor-neutral function specs; user already operates one. | Designed for stateless compute, not stateful coding sessions; no decomposer; non-trivial operational weight (server + Postgres + ETCD). |
 | **Temporal** | Workflow engine with durable execution. | Mature; great for "long-running task with retries and human gates"; many language SDKs. | Heavyweight; brings workflow-orchestration semantics that overlap with git PR workflow already used. |
 | **`cron` + `agentic-task` script** | Filesystem queue + scheduled poller. | Zero new infra; fits the current `.agents/tasks/` model directly. | No cross-machine pull; no signature-grade attribution; scales poorly past ~20 active tasks. |
 

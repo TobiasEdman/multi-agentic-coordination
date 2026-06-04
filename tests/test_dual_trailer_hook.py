@@ -77,7 +77,7 @@ def test_no_trailer_fails(tmp_path: Path) -> None:
 def test_human_only_co_authored_by_fails(tmp_path: Path) -> None:
     """A Co-Authored-By: trailer pointing at a human (no vendor signal)
     is not agent attribution. Must fail."""
-    msg = "feat: x\n\nCo-Authored-By: Tobias Edman <tobias@example.com>\n"
+    msg = "feat: x\n\nCo-Authored-By: Test User <test@example.com>\n"
     assert _run(msg, tmp_path) == 1
 
 
@@ -104,7 +104,7 @@ def test_no_arg_exits_nonzero(tmp_path: Path) -> None:
 def test_human_and_agent_trailers_pass(tmp_path: Path) -> None:
     msg = (
         "feat: x\n\n"
-        "Co-Authored-By: Tobias Edman <tobias@example.com>\n"
+        "Co-Authored-By: Test User <test@example.com>\n"
         "Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>\n"
     )
     assert _run(msg, tmp_path) == 0

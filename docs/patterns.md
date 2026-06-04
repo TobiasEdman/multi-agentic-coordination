@@ -120,7 +120,7 @@ Multi-user agentic coding in 2026 is snapshot-based, not streaming. This is the 
 
 ## Citations
 
-The full four-lens raw returns and the source synthesis are in [`lessons-repo/docs/lessons/multi_user_multi_agent.md`](https://github.com/TobiasEdman/lessons-repo/blob/main/docs/lessons/multi_user_multi_agent.md). Primary sources:
+The full four-lens raw returns and the source synthesis are in [the lessons repo's `multi_user_multi_agent.md`](https://github.com/TobiasEdman/lessons-archive/blob/main/docs/lessons/multi_user_multi_agent.md). Primary sources:
 
 Anthropic — [agent-teams](https://code.claude.com/docs/en/agent-teams) · [C-compiler](https://www.anthropic.com/engineering/building-c-compiler) · [multi-agent research system](https://www.anthropic.com/engineering/built-multi-agent-research-system)
 

@@ -4,13 +4,17 @@ Vendor-neutral toolkit for multi-agent collaborative coding — writer/reviewer 
 
 ## Status
 
-**Alpha. Private.** Scaffolded 2026-04-27 from [`bootstrap-template`](https://github.com/TobiasEdman/bootstrap-template). No public release. No external consumers. The directory shape is in place; bodies are stubs pointing at the plan.
+**Alpha.** Scaffolded 2026-04-27. Public mirror as of 2026-06. Vendor-neutral spec + reference implementation for Claude Code; Codex and Mistral track adapters are placeholders pending runtime availability.
+
+## Companion: lessons repo
+
+The observation layer behind these conventions lives at [**`lessons-archive`**](https://github.com/TobiasEdman/lessons-archive) — a 2026 retrospective on long-running Claude Code sessions + post-rework follow-up + drop-in `~/.claude/` starter pack. If you arrived here cold, read the lessons-repo's [`docs/lessons/multi_user_multi_agent.md`](https://github.com/TobiasEdman/lessons-archive/blob/main/docs/lessons/multi_user_multi_agent.md) first — it's the four-lens research synthesis that the conventions here distill.
 
 ## Source spec
 
 The canonical spec for the toolkit lives here:
 
-- [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md) (v2, multi-vendor). Translated from `lessons-repo/docs/plans/tier2_multi_agent.md` commit `2563a7ec`; that path is now a redirect stub.
+- [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md) (v2, multi-vendor).
 
 The vendor-neutral convention spec lives in two layers: [`docs/conventions-base.md`](docs/conventions-base.md) (universal — per-task commits, verify-artefakt, worktree lifecycle, writer/reviewer, CI-bot) and [`docs/conventions-multi-agent.md`](docs/conventions-multi-agent.md) (extension — file locks, branch-per-runtime, multi-vendor trailers, cross-runtime MCP). Single-agent repos only need base.
 
