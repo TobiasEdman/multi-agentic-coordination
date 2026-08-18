@@ -5,6 +5,7 @@ pass/fail of a proposed change against the verification command, and it is
 fully isolated — the real working tree is never modified and no sandbox
 worktree is left behind.
 """
+import json
 import subprocess
 from pathlib import Path
 
@@ -57,6 +58,28 @@ def test_dryrun_reports_pass_and_fail_and_stays_isolated(tmp_path):
         ["git", "-C", str(repo), "worktree", "list"], capture_output=True, text=True
     ).stdout
     assert wl.strip().count("\n") == 0  # single line == main worktree only
+
+
+def test_dryrun_logs_change_outcome_dataset(tmp_path):
+    repo = _make_repo(tmp_path)
+    test_cmd = 'python3 -c "import val; assert val.VALUE == 2"'
+    log = tmp_path / "dataset.jsonl"
+
+    dry_run(repo, _patch_setting(repo, 2), test_cmd, log_path=log)  # passes
+    dry_run(repo, _patch_setting(repo, 3), test_cmd, log_path=log)  # fails
+
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    assert len(rows) == 2
+    passed_row, failed_row = rows
+    assert passed_row["passed"] is True and passed_row["applied"] is True
+    assert failed_row["passed"] is False and failed_row["applied"] is True
+    # every row is a self-contained (features -> label) training example
+    for r in rows:
+        assert r["schema_version"] == 1
+        assert "val.py" in r["files_changed"]
+        assert r["lines_added"] >= 1
+        assert r["patch"].strip()
+        assert len(r["patch_sha256"]) == 64
 
 
 def test_dryrun_reports_apply_failure(tmp_path):

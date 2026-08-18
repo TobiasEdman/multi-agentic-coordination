@@ -213,6 +213,11 @@ def dryrun(
     base: str = typer.Option(
         "HEAD", "--base", help="Base ref for the sandbox worktree."
     ),
+    log: Optional[Path] = typer.Option(
+        None,
+        "--log",
+        help="Append a (change -> outcome) row to this JSONL dataset (surrogate-model training data).",
+    ),
 ) -> None:
     """Apply a proposed patch in a throwaway worktree, run --test there, report
     pass/fail, and discard the sandbox. The real tree is never modified.
@@ -234,7 +239,7 @@ def dryrun(
             typer.echo(f"patch not found: {patch_path}", err=True)
             raise typer.Exit(2)
 
-    result = dry_run(repo, patch_path, test_cmd, base)
+    result = dry_run(repo, patch_path, test_cmd, base, log_path=log)
     status = "PASS" if result.passed else ("APPLY-FAIL" if not result.applied else "FAIL")
     typer.echo(f"[dryrun] {status} — {result.detail}")
     if result.output_tail:
