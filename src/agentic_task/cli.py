@@ -17,12 +17,15 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
 
 import typer
 
+from agentic_task.dryrun import dry_run
 from agentic_task.schema import validate_task
 
 _VALID_RUNTIMES = {"claude", "codex", "mistral"}
@@ -189,6 +192,55 @@ def complete(
     _git(repo, "commit", "-m", f"task {task_id}: completed")
     _try_push(repo)
     typer.echo(task_id)
+
+
+@app.command()
+def dryrun(
+    repo: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        resolve_path=True,
+        help="Path to the git repo to dry-run against.",
+    ),
+    test_cmd: str = typer.Option(
+        ..., "--test", help="Verification command to run in the sandbox (shell)."
+    ),
+    patch: str = typer.Option(
+        "-", "--patch", help="Unified-diff patch file, or '-' to read from stdin."
+    ),
+    base: str = typer.Option(
+        "HEAD", "--base", help="Base ref for the sandbox worktree."
+    ),
+) -> None:
+    """Apply a proposed patch in a throwaway worktree, run --test there, report
+    pass/fail, and discard the sandbox. The real tree is never modified.
+
+    Exit 0 if verification passes, 1 if it fails (or the patch didn't apply).
+    """
+    if patch == "-":
+        data = sys.stdin.read()
+        if not data.strip():
+            typer.echo("empty patch on stdin", err=True)
+            raise typer.Exit(2)
+        tf = tempfile.NamedTemporaryFile("w", suffix=".patch", delete=False)
+        tf.write(data)
+        tf.close()
+        patch_path = Path(tf.name)
+    else:
+        patch_path = Path(patch)
+        if not patch_path.is_file():
+            typer.echo(f"patch not found: {patch_path}", err=True)
+            raise typer.Exit(2)
+
+    result = dry_run(repo, patch_path, test_cmd, base)
+    status = "PASS" if result.passed else ("APPLY-FAIL" if not result.applied else "FAIL")
+    typer.echo(f"[dryrun] {status} — {result.detail}")
+    if result.output_tail:
+        typer.echo("--- output tail ---")
+        typer.echo(result.output_tail)
+    raise typer.Exit(0 if result.passed else 1)
 
 
 def main() -> None:
