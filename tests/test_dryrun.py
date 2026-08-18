@@ -1,0 +1,70 @@
+"""Tests for the pre-write dry-run substrate.
+
+Proves the two properties that make it useful: it correctly reports
+pass/fail of a proposed change against the verification command, and it is
+fully isolated — the real working tree is never modified and no sandbox
+worktree is left behind.
+"""
+import subprocess
+from pathlib import Path
+
+from agentic_task.dryrun import dry_run
+
+
+def _run(cwd: Path, *args: str) -> None:
+    subprocess.run(args, cwd=cwd, check=True, capture_output=True, text=True)
+
+
+def _make_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _run(repo, "git", "init", "-q")
+    _run(repo, "git", "config", "user.email", "t@example.com")
+    _run(repo, "git", "config", "user.name", "t")
+    (repo / "val.py").write_text("VALUE = 1\n")
+    _run(repo, "git", "add", "val.py")
+    _run(repo, "git", "commit", "-qm", "init")
+    return repo
+
+
+def _patch_setting(repo: Path, value: int) -> Path:
+    """A patch that sets VALUE = <value>, produced without leaving repo dirty."""
+    (repo / "val.py").write_text(f"VALUE = {value}\n")
+    diff = subprocess.run(
+        ["git", "-C", str(repo), "diff"], capture_output=True, text=True
+    ).stdout
+    _run(repo, "git", "checkout", "--", "val.py")
+    p = repo.parent / f"patch_{value}.patch"
+    p.write_text(diff)
+    return p
+
+
+def test_dryrun_reports_pass_and_fail_and_stays_isolated(tmp_path):
+    repo = _make_repo(tmp_path)
+    test_cmd = 'python3 -c "import val; assert val.VALUE == 2"'
+
+    # patch -> VALUE=2 makes the test pass; patch -> VALUE=3 makes it fail.
+    r_pass = dry_run(repo, _patch_setting(repo, 2), test_cmd)
+    assert r_pass.applied and r_pass.passed
+
+    r_fail = dry_run(repo, _patch_setting(repo, 3), test_cmd)
+    assert r_fail.applied and not r_fail.passed and r_fail.exit_code != 0
+
+    # Isolation: the real tree is untouched by either dry-run.
+    assert (repo / "val.py").read_text() == "VALUE = 1\n"
+    # And no sandbox worktree leaked (only the main worktree remains).
+    wl = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list"], capture_output=True, text=True
+    ).stdout
+    assert wl.strip().count("\n") == 0  # single line == main worktree only
+
+
+def test_dryrun_reports_apply_failure(tmp_path):
+    repo = _make_repo(tmp_path)
+    bad = repo.parent / "bad.patch"
+    bad.write_text(
+        "diff --git a/nope.py b/nope.py\n"
+        "--- a/nope.py\n+++ b/nope.py\n@@ -1 +1 @@\n-x\n+y\n"
+    )
+    r = dry_run(repo, bad, 'python3 -c "pass"')
+    assert not r.applied and not r.passed
