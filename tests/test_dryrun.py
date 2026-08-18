@@ -82,6 +82,30 @@ def test_dryrun_logs_change_outcome_dataset(tmp_path):
         assert len(r["patch_sha256"]) == 64
 
 
+def test_dryrun_working_tree_mode(tmp_path):
+    # patch=None -> dry-run the repo's own uncommitted change, no patch file.
+    repo = _make_repo(tmp_path)
+    (repo / "val.py").write_text("VALUE = 2\n")  # uncommitted change vs HEAD
+    r = dry_run(repo, None, 'python3 -c "import val; assert val.VALUE == 2"')
+    assert r.applied and r.passed
+    # the real working tree keeps the user's change (dry-run doesn't revert it)
+    assert (repo / "val.py").read_text() == "VALUE = 2\n"
+
+
+def test_dryrun_timeout_is_a_fail(tmp_path):
+    repo = _make_repo(tmp_path)
+    r = dry_run(repo, _patch_setting(repo, 2), "sleep 5", timeout=1)
+    assert not r.passed and r.applied and r.exit_code != 0
+    assert "TIMED OUT" in r.detail
+
+
+def test_dryrun_skips_trivial_change(tmp_path):
+    repo = _make_repo(tmp_path)
+    # 2 changed lines; threshold 10 -> skipped, treated as pass, test never runs
+    r = dry_run(repo, _patch_setting(repo, 2), 'python3 -c "assert False"', min_changed_lines=10)
+    assert r.skipped and r.passed and not r.applied
+
+
 def test_dryrun_reports_apply_failure(tmp_path):
     repo = _make_repo(tmp_path)
     bad = repo.parent / "bad.patch"

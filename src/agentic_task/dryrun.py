@@ -12,11 +12,17 @@ world-model-trigger baseline (2026-08-18): the dominant averted-mistake
 class was edit -> failing test -> re-edit, exactly what a pre-write test run
 catches.
 
-``--log`` records each run as a ``(change -> outcome)`` row. The executable
+Daily-use hardening:
+  * ``timeout`` kills a hung verification command instead of hanging the run;
+  * ``patch=None`` uses the repo's working-tree diff vs ``base`` directly, so
+    no patch file has to be generated first;
+  * ``min_changed_lines`` skips trivial diffs (a risk-tier gate) so the suite
+    doesn't run on one-line changes.
+
+``log_path`` records each run as a ``(change -> outcome)`` row. The executable
 dry-run is the *oracle* that produces ground-truth labels; that dataset is
-the prerequisite for later training a cheap surrogate model that predicts
-the outcome without running the suite (the "train a world model of the code"
-step), with the real dry-run as its fallback when the surrogate is unsure.
+the prerequisite for later training a cheap surrogate model that predicts the
+outcome without running the suite, with the real dry-run as its fallback.
 
 Vendor-neutral: any runtime can shell out to ``agentic-task dryrun``.
 """
@@ -38,13 +44,15 @@ DATASET_SCHEMA_VERSION = 1
 @dataclass
 class DryRunResult:
     """Outcome of a dry-run. ``passed`` is True only if the patch applied
-    cleanly AND the verification command exited 0."""
+    cleanly AND the verification command exited 0 (or the change was skipped
+    as trivial)."""
 
     passed: bool
     applied: bool
     exit_code: int
     output_tail: str
     detail: str
+    skipped: bool = False
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -106,29 +114,49 @@ def _append_record(
 
 def dry_run(
     repo: Path,
-    patch: Path,
+    patch: Optional[Path],
     test_cmd: str,
     base: str = "HEAD",
     log_path: Optional[Path] = None,
+    timeout: Optional[int] = None,
+    min_changed_lines: int = 0,
 ) -> DryRunResult:
-    """Apply ``patch`` at ``base`` in an ephemeral worktree of ``repo``, run
-    ``test_cmd`` there, and return the result. The worktree is always removed,
-    including on failure; ``repo``'s working tree is never modified. When
-    ``log_path`` is given, append a ``(change -> outcome)`` row to that JSONL.
+    """Apply a proposed change at ``base`` in an ephemeral worktree of ``repo``,
+    run ``test_cmd`` there, and return the result. The worktree is always
+    removed; ``repo``'s working tree is never modified.
+
+    The change is ``patch`` (a unified-diff file) or, when ``patch`` is None,
+    the repo's working-tree diff vs ``base``. ``timeout`` (seconds) kills a hung
+    command. ``min_changed_lines`` skips (treats as pass) diffs smaller than the
+    threshold. When ``log_path`` is given, append a ``(change -> outcome)`` row.
     """
     repo = Path(repo).resolve()
-    patch = Path(patch).resolve()
-    patch_text = patch.read_text(encoding="utf-8") if patch.is_file() else ""
-
-    # Pin the base to a concrete sha so the sandbox is deterministic even if
-    # the branch moves under us.
     sha = _git(repo, "rev-parse", base).stdout.strip()
+
+    if patch is None:
+        patch_text = _git(repo, "diff", sha).stdout
+    else:
+        patch = Path(patch).resolve()
+        patch_text = patch.read_text(encoding="utf-8") if patch.is_file() else ""
+
+    # Nothing to verify, or a change too trivial to be worth a full run.
+    added, removed, _ = _diff_stats(patch_text)
+    if not patch_text.strip():
+        return DryRunResult(True, False, 0, "", "skipped: empty diff (nothing to verify)", skipped=True)
+    if min_changed_lines and (added + removed) < min_changed_lines:
+        return DryRunResult(
+            True, False, 0, "",
+            f"skipped: {added + removed} changed line(s) < --min-changed-lines {min_changed_lines}",
+            skipped=True,
+        )
 
     with tempfile.TemporaryDirectory(prefix="agentic-dryrun-") as tmp:
         wt = Path(tmp) / "wt"
+        patch_file = Path(tmp) / "change.patch"
+        patch_file.write_text(patch_text, encoding="utf-8")
         _git(repo, "worktree", "add", "--detach", str(wt), sha)
         try:
-            applied = _git(wt, "apply", "--3way", str(patch), check=False)
+            applied = _git(wt, "apply", "--3way", str(patch_file), check=False)
             if applied.returncode != 0:
                 result = DryRunResult(
                     passed=False,
@@ -138,31 +166,46 @@ def dry_run(
                     detail=f"patch did not apply at {base} ({sha[:8]})",
                 )
             else:
-                proc = subprocess.run(
-                    test_cmd,
-                    cwd=wt,
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                )
-                passed = proc.returncode == 0
-                combined = (proc.stdout or "") + (proc.stderr or "")
-                result = DryRunResult(
-                    passed=passed,
-                    applied=True,
-                    exit_code=proc.returncode,
-                    output_tail=_tail(combined),
-                    detail=(
-                        "verification PASSED against the proposed change"
-                        if passed
-                        else f"verification FAILED (exit {proc.returncode}) — "
-                        "the change would break the tree; do not write it as-is"
-                    ),
-                )
+                try:
+                    proc = subprocess.run(
+                        test_cmd,
+                        cwd=wt,
+                        shell=True,
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    partial = ""
+                    if isinstance(exc.stdout, str):
+                        partial += exc.stdout
+                    if isinstance(exc.stderr, str):
+                        partial += exc.stderr
+                    result = DryRunResult(
+                        passed=False,
+                        applied=True,
+                        exit_code=-1,
+                        output_tail=_tail(partial),
+                        detail=f"verification TIMED OUT after {timeout}s — treat as fail",
+                    )
+                else:
+                    passed = proc.returncode == 0
+                    combined = (proc.stdout or "") + (proc.stderr or "")
+                    result = DryRunResult(
+                        passed=passed,
+                        applied=True,
+                        exit_code=proc.returncode,
+                        output_tail=_tail(combined),
+                        detail=(
+                            "verification PASSED against the proposed change"
+                            if passed
+                            else f"verification FAILED (exit {proc.returncode}) — "
+                            "the change would break the tree; do not write it as-is"
+                        ),
+                    )
         finally:
-            # Remove the sandbox worktree; the TemporaryDirectory cleans the rest.
             _git(repo, "worktree", "remove", "--force", str(wt), check=False)
 
-    if log_path is not None and patch_text:
+    if log_path is not None:
         _append_record(Path(log_path), patch_text, sha, test_cmd, result)
     return result

@@ -207,11 +207,21 @@ def dryrun(
     test_cmd: str = typer.Option(
         ..., "--test", help="Verification command to run in the sandbox (shell)."
     ),
-    patch: str = typer.Option(
-        "-", "--patch", help="Unified-diff patch file, or '-' to read from stdin."
+    patch: Optional[str] = typer.Option(
+        None,
+        "--patch",
+        help="Patch file, '-' for stdin, or omit to use the repo's working-tree diff vs --base.",
     ),
     base: str = typer.Option(
         "HEAD", "--base", help="Base ref for the sandbox worktree."
+    ),
+    timeout: int = typer.Option(
+        600, "--timeout", help="Kill the verification command after N seconds (0 = no limit)."
+    ),
+    min_changed_lines: int = typer.Option(
+        0,
+        "--min-changed-lines",
+        help="Skip (treat as pass) when the diff changes fewer than N lines.",
     ),
     log: Optional[Path] = typer.Option(
         None,
@@ -219,12 +229,16 @@ def dryrun(
         help="Append a (change -> outcome) row to this JSONL dataset (surrogate-model training data).",
     ),
 ) -> None:
-    """Apply a proposed patch in a throwaway worktree, run --test there, report
-    pass/fail, and discard the sandbox. The real tree is never modified.
+    """Apply a proposed change in a throwaway worktree, run --test there, report
+    the outcome, and discard the sandbox. The real tree is never modified. The
+    change is --patch (file or '-' stdin) or, by default, the working-tree diff.
 
-    Exit 0 if verification passes, 1 if it fails (or the patch didn't apply).
+    Exit 0 if verification passes or the change is skipped as trivial; 1 if it
+    fails, times out, or the patch didn't apply.
     """
-    if patch == "-":
+    if patch is None:
+        patch_path: Optional[Path] = None  # dry_run uses the working-tree diff
+    elif patch == "-":
         data = sys.stdin.read()
         if not data.strip():
             typer.echo("empty patch on stdin", err=True)
@@ -239,8 +253,23 @@ def dryrun(
             typer.echo(f"patch not found: {patch_path}", err=True)
             raise typer.Exit(2)
 
-    result = dry_run(repo, patch_path, test_cmd, base, log_path=log)
-    status = "PASS" if result.passed else ("APPLY-FAIL" if not result.applied else "FAIL")
+    result = dry_run(
+        repo,
+        patch_path,
+        test_cmd,
+        base,
+        log_path=log,
+        timeout=None if timeout <= 0 else timeout,
+        min_changed_lines=min_changed_lines,
+    )
+    if result.skipped:
+        status = "SKIP"
+    elif result.passed:
+        status = "PASS"
+    elif not result.applied:
+        status = "APPLY-FAIL"
+    else:
+        status = "FAIL"
     typer.echo(f"[dryrun] {status} — {result.detail}")
     if result.output_tail:
         typer.echo("--- output tail ---")
