@@ -228,6 +228,14 @@ def dryrun(
         "--log",
         help="Append a (change -> outcome) row to this JSONL dataset (surrogate-model training data).",
     ),
+    surrogate: Optional[Path] = typer.Option(
+        None,
+        "--surrogate",
+        help="Trained surrogate model (JSON). A confident prediction skips the real run.",
+    ),
+    confidence: float = typer.Option(
+        0.85, "--confidence", help="Surrogate confidence threshold to trust it (0.5-1.0)."
+    ),
 ) -> None:
     """Apply a proposed change in a throwaway worktree, run --test there, report
     the outcome, and discard the sandbox. The real tree is never modified. The
@@ -261,6 +269,8 @@ def dryrun(
         log_path=log,
         timeout=None if timeout <= 0 else timeout,
         min_changed_lines=min_changed_lines,
+        surrogate=surrogate,
+        confidence=confidence,
     )
     if result.skipped:
         status = "SKIP"
@@ -270,7 +280,8 @@ def dryrun(
         status = "APPLY-FAIL"
     else:
         status = "FAIL"
-    typer.echo(f"[dryrun] {status} — {result.detail}")
+    via = "" if result.source == "executable" else f" via {result.source}"
+    typer.echo(f"[dryrun] {status}{via} — {result.detail}")
     if result.output_tail:
         typer.echo("--- output tail ---")
         typer.echo(result.output_tail)

@@ -35,7 +35,9 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
+
+from agentic_task.surrogate import Surrogate
 
 TAIL_LINES = 40
 DATASET_SCHEMA_VERSION = 1
@@ -53,6 +55,7 @@ class DryRunResult:
     output_tail: str
     detail: str
     skipped: bool = False
+    source: str = "executable"  # "executable" (ran the suite) or "surrogate" (predicted)
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -120,6 +123,8 @@ def dry_run(
     log_path: Optional[Path] = None,
     timeout: Optional[int] = None,
     min_changed_lines: int = 0,
+    surrogate: Optional[Union[Path, Surrogate]] = None,
+    confidence: float = 0.85,
 ) -> DryRunResult:
     """Apply a proposed change at ``base`` in an ephemeral worktree of ``repo``,
     run ``test_cmd`` there, and return the result. The worktree is always
@@ -149,6 +154,27 @@ def dry_run(
             f"skipped: {added + removed} changed line(s) < --min-changed-lines {min_changed_lines}",
             skipped=True,
         )
+
+    # Surrogate pre-filter: consult the trained model first. When it is
+    # confident (p far from 0.5) trust its prediction and skip the expensive
+    # suite run; when unsure, fall through to the real dry-run. Surrogate
+    # predictions are NOT ground truth, so they are never logged to the dataset.
+    if surrogate is not None:
+        model = Surrogate.load(surrogate) if isinstance(surrogate, (str, Path)) else surrogate
+        p = model.predict_proba(patch_text)
+        if p >= confidence or p <= 1 - confidence:
+            passed = p >= 0.5
+            return DryRunResult(
+                passed=passed,
+                applied=True,
+                exit_code=0 if passed else 1,
+                output_tail="",
+                detail=(
+                    f"surrogate predicts {'PASS' if passed else 'FAIL'} "
+                    f"(p(pass)={p:.2f}, |p-0.5|>={confidence - 0.5:.2f}) — real dry-run skipped"
+                ),
+                source="surrogate",
+            )
 
     with tempfile.TemporaryDirectory(prefix="agentic-dryrun-") as tmp:
         wt = Path(tmp) / "wt"

@@ -3,7 +3,14 @@
 Kept oracle-free (no dry_run) so the unit tests are fast; the end-to-end
 bootstrap+train+evaluate path is exercised by scripts/train_surrogate.py.
 """
+import json
+import os
+import sys
+
 from agentic_task.surrogate import FEATURE_NAMES, Surrogate, featurize
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+import train_surrogate  # noqa: E402
 
 
 def test_featurize_shape_and_values():
@@ -51,3 +58,19 @@ def test_save_load_roundtrip(tmp_path):
     # identical prediction on the same diff
     diff = "+++ b/x.py\n+# ok\n"
     assert m2.predict_proba(diff) == m.predict_proba(diff)
+
+
+def test_load_dataset_from_jsonl(tmp_path):
+    p = tmp_path / "ds.jsonl"
+    p.write_text(
+        "\n".join(
+            [
+                json.dumps({"patch": "+++ b/x.py\n+# c\n", "passed": True}),
+                json.dumps({"patch": "+++ b/x.py\n-A = 1\n+A = 2\n", "passed": False}),
+                json.dumps({"patch": "", "passed": True}),  # empty -> skipped
+            ]
+        )
+    )
+    X, y = train_surrogate.load_dataset(p)
+    assert len(X) == 2 and y == [1, 0]
+    assert len(X[0]) == len(FEATURE_NAMES)

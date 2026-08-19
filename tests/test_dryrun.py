@@ -10,6 +10,7 @@ import subprocess
 from pathlib import Path
 
 from agentic_task.dryrun import dry_run
+from agentic_task.surrogate import FEATURE_NAMES, Surrogate
 
 
 def _run(cwd: Path, *args: str) -> None:
@@ -115,3 +116,42 @@ def test_dryrun_reports_apply_failure(tmp_path):
     )
     r = dry_run(repo, bad, 'python3 -c "pass"')
     assert not r.applied and not r.passed
+
+
+def _patch_comment(repo: Path) -> Path:
+    (repo / "val.py").write_text((repo / "val.py").read_text() + "# harmless comment\n")
+    diff = subprocess.run(
+        ["git", "-C", str(repo), "diff"], capture_output=True, text=True
+    ).stdout
+    _run(repo, "git", "checkout", "--", "val.py")
+    p = repo.parent / "comment.patch"
+    p.write_text(diff)
+    return p
+
+
+def _comment_favoring_model() -> Surrogate:
+    m = Surrogate()
+    d = len(FEATURE_NAMES)
+    m.mean = [0.0] * d
+    m.std = [1.0] * d
+    m.weights = [0.0] * d
+    m.weights[FEATURE_NAMES.index("added_comment_lines")] = 5.0
+    return m
+
+
+def test_dryrun_surrogate_skips_when_confident(tmp_path):
+    # A confident surrogate PASS returns without running the (failing) command.
+    repo = _make_repo(tmp_path)
+    r = dry_run(repo, _patch_comment(repo), "exit 1",
+                surrogate=_comment_favoring_model(), confidence=0.85)
+    assert r.source == "surrogate" and r.passed  # 'exit 1' was never run
+
+
+def test_dryrun_surrogate_falls_back_when_unsure(tmp_path):
+    # A 50/50 surrogate falls through to the real dry-run (which runs 'exit 1').
+    repo = _make_repo(tmp_path)
+    m = Surrogate()
+    d = len(FEATURE_NAMES)
+    m.mean, m.std, m.weights, m.bias = [0.0] * d, [1.0] * d, [0.0] * d, 0.0
+    r = dry_run(repo, _patch_comment(repo), "exit 1", surrogate=m, confidence=0.85)
+    assert r.source == "executable" and not r.passed
