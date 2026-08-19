@@ -13,7 +13,7 @@
 ## Build & test
 
 ```bash
-uv sync && uv run pytest
+uv sync --extra dev && uv run python -m pytest
 ```
 
 Falls back to plain pip if you don't have `uv`:
@@ -21,7 +21,7 @@ Falls back to plain pip if you don't have `uv`:
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
-pytest
+python -m pytest
 ```
 
 Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catches import-time failures before they reach CI).
