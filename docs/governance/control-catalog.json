@@ -1,0 +1,257 @@
+{
+  "schema_version": 1,
+  "catalog_version": "2026-08-19",
+  "promotion_direction": "lessons-repo -> multi-agentic",
+  "principles": {
+    "observation_is_not_enforcement": true,
+    "holdout_required_for_new_hard_gates": true,
+    "vendor_neutral_policy": true,
+    "runtime_adapters_may_not_redefine_policy": true
+  },
+  "controls": [
+    {
+      "id": "intent-before-action",
+      "status": "graduated",
+      "mechanism": "policy",
+      "policy": "Treat questions, diagnoses, preferences and curiosity as requests for explanation or clarification, not authorization to mutate state. Act when the active request contains an explicit directive.",
+      "evidence": [
+        "misunderstandings",
+        "post-rework-evidence"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "context-echo",
+      "status": "graduated",
+      "mechanism": "policy",
+      "policy": "Echo user-stated rules, multi-step plans and source or scope changes before acting. Persist only provenance-tagged rules; never promote an agent inference to a user rule.",
+      "evidence": [
+        "misunderstandings",
+        "self-propagating-rule"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "running-code-read-only",
+      "status": "graduated",
+      "mechanism": "policy+hook",
+      "policy": "Treat code used by a running job, server or fetch as read-only until the user explicitly directs a change. Questions about running code receive answers, not edits.",
+      "evidence": [
+        "pitfalls"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "goal-anchor",
+      "status": "graduated",
+      "mechanism": "skill",
+      "policy": "Maintain one explicit top-level session goal and re-anchor it before an unplanned topic shift. A task list tracks steps; it does not replace the goal.",
+      "skills": [
+        "goal"
+      ],
+      "evidence": [
+        "sessions-2026-07-03"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "checkpoint-resume",
+      "status": "graduated",
+      "mechanism": "skill+hook",
+      "policy": "Checkpoint long sessions and milestones, recall existing history without asking permission, and fold context before destructive compaction. Include active goal, next steps and provenance-tagged rules.",
+      "skills": [
+        "checkpoint",
+        "recall",
+        "fold"
+      ],
+      "evidence": [
+        "post-rework-evidence",
+        "sessions-2026-07-03"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "front-load-context",
+      "status": "graduated",
+      "mechanism": "skill",
+      "policy": "Before non-trivial work, establish repository path, environment, key files, prior attempts, non-goals and the concrete ask. Use a specification handoff when requirements remain ambiguous.",
+      "skills": [
+        "brief",
+        "spec"
+      ],
+      "evidence": [
+        "what-worked"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "verify-before-done",
+      "status": "graduated",
+      "mechanism": "policy+hook",
+      "policy": "Do not declare non-trivial work complete without an observable verification artifact. Validate intermediate computational output as well as final changes, and use a fresh-context review when risk warrants it.",
+      "skills": [
+        "review"
+      ],
+      "evidence": [
+        "post-rework-evidence",
+        "continuous-analysis"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "agent-attribution",
+      "status": "graduated",
+      "mechanism": "policy+hook",
+      "policy": "Keep the human as commit author and identify the actual assisting runtime or model in a trailer. Never use a stale pinned identity.",
+      "evidence": [
+        "post-rework-evidence"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "save-expensive-artifacts",
+      "status": "graduated",
+      "mechanism": "policy",
+      "policy": "Persist expensive research, simulations, fetched data and other hard-to-reproduce artifacts when they are produced; checkpoints preserve narrative, not artifacts.",
+      "evidence": [
+        "sessions-2026-07-03"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "invariants-as-checks",
+      "status": "graduated",
+      "mechanism": "policy",
+      "policy": "Translate physical, geometric, schema and numeric invariants into executable assertions or validation commands before presenting results. Prose restatement alone is insufficient.",
+      "evidence": [
+        "sessions-2026-07-03"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "concurrent-session-isolation",
+      "status": "graduated",
+      "mechanism": "skill+hook",
+      "policy": "Do not let concurrent writing sessions share one branch and working tree. Isolate work with a worktree and communicate short-lived collision warnings through the session inbox.",
+      "skills": [
+        "worktree",
+        "tell"
+      ],
+      "evidence": [
+        "concurrent-sessions"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    },
+    {
+      "id": "phased-product-orchestration",
+      "status": "graduated",
+      "mechanism": "skill",
+      "policy": "Use the named-role product cascade only when discovery inputs and a real product phase exist. Preserve user approval gates between stories, architecture and implementation.",
+      "skills": [
+        "team-loop"
+      ],
+      "evidence": [
+        "sessions-2026-07-03"
+      ],
+      "runtimes": [
+        "claude",
+        "codex"
+      ]
+    }
+  ],
+  "skills": [
+    {
+      "name": "goal",
+      "tier": "core",
+      "default_install": true
+    },
+    {
+      "name": "checkpoint",
+      "tier": "core",
+      "default_install": true
+    },
+    {
+      "name": "recall",
+      "tier": "core",
+      "default_install": true
+    },
+    {
+      "name": "fold",
+      "tier": "core",
+      "default_install": true
+    },
+    {
+      "name": "brief",
+      "tier": "core",
+      "default_install": true
+    },
+    {
+      "name": "spec",
+      "tier": "core",
+      "default_install": true
+    },
+    {
+      "name": "review",
+      "tier": "core",
+      "default_install": true
+    },
+    {
+      "name": "worktree",
+      "tier": "coordination",
+      "default_install": true
+    },
+    {
+      "name": "tell",
+      "tier": "coordination",
+      "default_install": true
+    },
+    {
+      "name": "team-loop",
+      "tier": "conditional",
+      "default_install": true
+    },
+    {
+      "name": "automode",
+      "tier": "optional",
+      "default_install": false
+    },
+    {
+      "name": "fan-out",
+      "tier": "experimental",
+      "default_install": false
+    }
+  ]
+}

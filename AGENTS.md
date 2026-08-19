@@ -1,7 +1,7 @@
 # AGENTS.md — multi-agentic
 
 > **Read this first.** This is the primary agent-facing document for the repo.
-> `CLAUDE.md` is a Claude Code addendum that points back here for the bulk of the rules.
+> `CLAUDE.md` and `CODEX.md` are runtime addenda; neither may redefine policy.
 
 ## Repo identity
 
@@ -66,22 +66,10 @@ The plan splits work into three vendor tracks. Status is tracked in [`docs/track
 
 ## Session conduct
 
-These rules apply to any agent runtime opening a session in this repo (Claude / Codex / Mistral / other). They are stated here vendor-neutrally so the toolkit does not require a specific runtime's continuity layer to be installed. Per-runtime addenda (`CLAUDE.md`, future `CODEX.md`, `MISTRAL.md`) may add hook-level enforcement; the rules themselves are policy regardless.
+Read [`docs/governance/session-governance.md`](docs/governance/session-governance.md)
+before non-trivial work. It is the generated, vendor-neutral policy snapshot
+promoted from session evidence in `lessons-repo`.
 
-1. **Diagnosis vs. directive.** If the user's turn is a diagnosis, observation, or question, ask before acting. Only act on turns containing an explicit imperative verb (`fix`, `change`, `edit`, `replace`, `restart`, `run`, `write`, `add`, `remove`). When in doubt, restate your reading of the turn and ask.
-
-2. **Echo-back discipline.** When the user states a session-wide rule or tool preference, repeat it verbatim and flag it as registered. Carry it as a precondition across subsequent turns, not a one-shot instruction.
-
-3. **Running code is read-only.** Code that is currently executing — on a remote cluster, inside a running server, inside an active training job, inside a live fetch — is read-only. Do not edit, refactor, or propose structural changes to it until the user uses an explicit imperative verb. If the user asks a question about running code, answer the question; do not preemptively edit.
-
-4. **Mid-session re-anchor.** In long sessions, restate the top-level goal before starting a new sub-topic. If the conversation has shifted topic without explicit user direction, ask whether to return to the original.
-
-5. **Front-load the first turn.** For non-trivial work (more than ~3 tool calls or more than 2 files), if the user's opening turn doesn't include paths + env + prior attempts + non-goals, ask for them before diving in.
-
-6. **Verify work before declaring done.** See *Conventions* above (verify-artefakt rule). Every commit ends with a `Verified-by: <how>` trailer recording the verification method (`pytest tests/ — 78 passed`, `smoke — import succeeded`, `trivial — typo fix`, or `cannot-verify — user to verify out-of-band`).
-
-7. **Attribute agent-authored commits.** See *Conventions* above (Co-Authored-By trailer rule).
-
-Per-runtime enforcement (where available):
-- Claude Code sessions: rules §3, §6, and §7 are enforced by hooks at `~/.claude/hooks/active-jobs-guard.sh`, `~/.claude/hooks/verify-artefakt.sh`, and `~/.claude/hooks/co-authored-by.sh` respectively. See [`CLAUDE.md`](CLAUDE.md) for details.
-- Codex / Mistral: hook-level enforcement is per-runtime; see the corresponding addendum file when those tracks activate. The rules above are policy regardless of enforcement mechanism.
+Runtime addenda may map controls to runtime-specific paths, hooks and tools.
+They may not weaken, duplicate or reinterpret the controls. When an addendum
+appears to conflict with the generated policy, the generated policy wins.

@@ -20,7 +20,16 @@ The vendor-neutral convention spec lives in two layers: [`docs/conventions-base.
 
 ## For agents
 
-If you are a Claude Code / Codex / Mistral session opened in this repo, read [`AGENTS.md`](AGENTS.md) first. Claude-specific quirks are in [`CLAUDE.md`](CLAUDE.md) as an addendum.
+If you are a Claude Code or Codex session opened in this repo, read
+[`AGENTS.md`](AGENTS.md) first and then the generated
+[`session-governance.md`](docs/governance/session-governance.md). Runtime
+mechanics live in thin [`CLAUDE.md`](CLAUDE.md) and [`CODEX.md`](CODEX.md)
+addenda; they do not carry separate policy.
+
+The default skill set is listed in
+[`docs/governance/skills.md`](docs/governance/skills.md) and implemented under
+[`skills/`](skills/). Governance is promoted one-way from session evidence in
+`lessons-repo`; this repo never consumes private session data at runtime.
 
 ## Setup
 
