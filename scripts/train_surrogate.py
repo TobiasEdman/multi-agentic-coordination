@@ -15,6 +15,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import json
 import random
 import subprocess
 import tempfile
@@ -91,6 +92,25 @@ MUTATORS = [
 ]
 
 
+MIN_REAL = 20
+
+
+def load_dataset(path: Path) -> tuple[list, list]:
+    """Load (X, y) from a real dryrun --log dataset JSONL (each row has the
+    diff text under 'patch' and the ground-truth label under 'passed')."""
+    X, y = [], []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        patch = r.get("patch", "")
+        if not patch.strip():
+            continue
+        X.append(featurize(patch))
+        y.append(1 if r.get("passed") else 0)
+    return X, y
+
+
 def bootstrap(repo: Path, n: int, rng: random.Random) -> tuple[list, list]:
     """Generate n changes, label each via the dry-run oracle. Returns (X, y)."""
     X, y = [], []
@@ -126,18 +146,48 @@ def evaluate(model: Surrogate, X: list, y: list, patches=None):
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=80, help="number of bootstrap examples")
+    ap.add_argument(
+        "--dataset",
+        type=str,
+        default=None,
+        help="Train from a real dryrun --log JSONL instead of (or with) bootstrapping.",
+    )
+    ap.add_argument(
+        "--augment",
+        action="store_true",
+        help="With --dataset: also add --n bootstrapped examples.",
+    )
     ap.add_argument("--out", type=str, default="surrogate_model.json")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     rng = random.Random(args.seed)
 
-    with tempfile.TemporaryDirectory(prefix="surrogate-boot-") as tmp:
-        repo = _make_repo(Path(tmp))
-        print(f"Bootstrapping {args.n} labelled changes via the dry-run oracle...")
-        X, y = bootstrap(repo, args.n, rng)
+    X, y = [], []
+    if args.dataset:
+        X, y = load_dataset(Path(args.dataset))
+        print(f"Loaded {len(y)} rows from real dataset {args.dataset}")
+        if len(y) < MIN_REAL:
+            print(
+                f"WARNING: only {len(y)} real rows (< {MIN_REAL}) — the model will be "
+                "weak; accumulate more via the auto-hook, or add --augment."
+            )
+    if (not args.dataset) or args.augment:
+        with tempfile.TemporaryDirectory(prefix="surrogate-boot-") as tmp:
+            repo = _make_repo(Path(tmp))
+            print(f"Bootstrapping {args.n} labelled changes via the dry-run oracle...")
+            Xb, yb = bootstrap(repo, args.n, rng)
+        X += Xb
+        y += yb
+
+    if len(y) < 4 or len(set(y)) < 2:
+        print(
+            f"Not enough labelled data to train/evaluate ({len(y)} rows, "
+            f"{len(set(y))} class(es)). Accumulate more and retry."
+        )
+        return 1
 
     pos = sum(y)
-    print(f"Labelled {len(y)} changes: {pos} pass, {len(y) - pos} fail")
+    print(f"Training on {len(y)} changes: {pos} pass, {len(y) - pos} fail")
 
     # Deterministic shuffle + 70/30 split.
     idx = list(range(len(y)))
