@@ -1,7 +1,7 @@
 # Session governance
 
 > Generated from `lessons-repo/docs/governance/control-catalog.json`.
-> Catalog `2026-08-21`, SHA-256 `29eca6643ed72ab2`. Do not hand-edit.
+> Catalog `2026-08-21.1`, SHA-256 `ddb9210f9fea4da7`. Do not hand-edit.
 
 These controls apply equally to Claude and Codex. Runtime addenda explain
 mechanics only; `AGENTS.md` and this document carry the policy.
@@ -78,10 +78,10 @@ Evidence: sessions-2026-07-03.
 
 ## 11. Concurrent session isolation
 
-Register writing sessions in the shared runtime-neutral registry, isolate live branch or worktree collisions, and acquire exclusive repository-relative write claims before mutation. Use expiring leases, audited stale takeover, durable handoffs and the shared local inbox through the canonical CLI.
+Do not let concurrent writing sessions share one branch and working tree. Isolate work with a worktree and communicate short-lived collision warnings through the session inbox.
 
-Mechanism: **policy+skill+hook+cli**. Supporting skills: `worktree`, `tell`, `coordination`.
-Evidence: concurrent-sessions, cross-runtime-contract-2026-08-20.
+Mechanism: **policy+skill**. Supporting skills: `worktree`, `tell`.
+Evidence: concurrent-sessions.
 
 ## 12. Phased product orchestration
 
@@ -89,10 +89,3 @@ Use the named-role product cascade only when discovery inputs and a real product
 
 Mechanism: **skill**. Supporting skills: `team-loop`.
 Evidence: sessions-2026-07-03.
-
-## 13. Evidence based implementation level
-
-Use the highest-level implementation that meets measured requirements. Keep Python for orchestration, ingestion and analysis when it remains adequate; profile before optimizing, and move only verified hotspots behind a small stable interface when lower-level implementation is justified. Broad language migrations require an explicit user directive and before-and-after verification.
-
-Mechanism: **policy**. Supporting skills: none.
-Evidence: language-level-selection.

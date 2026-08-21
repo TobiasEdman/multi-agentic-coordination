@@ -1,6 +1,7 @@
 {
-  "schema_version": 1,
-  "catalog_version": "2026-08-21",
+  "schema_version": 2,
+  "catalog_kind": "operational-snapshot",
+  "catalog_version": "2026-08-21.1",
   "promotion_direction": "lessons-repo -> multi-agentic",
   "principles": {
     "observation_is_not_enforcement": true,
@@ -8,6 +9,48 @@
     "vendor_neutral_policy": true,
     "runtime_adapters_may_not_redefine_policy": true
   },
+  "evidence_artifacts": [
+    {
+      "id": "concurrent-sessions",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/lessons/concurrent_sessions_diagnosis.md"
+    },
+    {
+      "id": "continuous-analysis",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/lessons/continuous_analysis.md"
+    },
+    {
+      "id": "misunderstandings",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/lessons/misunderstandings.md"
+    },
+    {
+      "id": "pitfalls",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/lessons/pitfalls.md"
+    },
+    {
+      "id": "post-rework-evidence",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/lessons/post_rework_evidence.md"
+    },
+    {
+      "id": "self-propagating-rule",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/lessons/self_propagating_rule_diagnosis.md"
+    },
+    {
+      "id": "sessions-2026-07-03",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/lessons/sessions_2026-07-03.md"
+    },
+    {
+      "id": "what-worked",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/lessons/what_worked.md"
+    }
+  ],
   "controls": [
     {
       "id": "intent-before-action",
@@ -161,16 +204,14 @@
     {
       "id": "concurrent-session-isolation",
       "status": "graduated",
-      "mechanism": "policy+skill+hook+cli",
-      "policy": "Register writing sessions in the shared runtime-neutral registry, isolate live branch or worktree collisions, and acquire exclusive repository-relative write claims before mutation. Use expiring leases, audited stale takeover, durable handoffs and the shared local inbox through the canonical CLI.",
+      "mechanism": "policy+skill",
+      "policy": "Do not let concurrent writing sessions share one branch and working tree. Isolate work with a worktree and communicate short-lived collision warnings through the session inbox.",
       "skills": [
         "worktree",
-        "tell",
-        "coordination"
+        "tell"
       ],
       "evidence": [
-        "concurrent-sessions",
-        "cross-runtime-contract-2026-08-20"
+        "concurrent-sessions"
       ],
       "runtimes": [
         "claude",
@@ -187,19 +228,6 @@
       ],
       "evidence": [
         "sessions-2026-07-03"
-      ],
-      "runtimes": [
-        "claude",
-        "codex"
-      ]
-    },
-    {
-      "id": "evidence-based-implementation-level",
-      "status": "graduated",
-      "mechanism": "policy",
-      "policy": "Use the highest-level implementation that meets measured requirements. Keep Python for orchestration, ingestion and analysis when it remains adequate; profile before optimizing, and move only verified hotspots behind a small stable interface when lower-level implementation is justified. Broad language migrations require an explicit user directive and before-and-after verification.",
-      "evidence": [
-        "language-level-selection"
       ],
       "runtimes": [
         "claude",
@@ -254,11 +282,6 @@
       "default_install": true
     },
     {
-      "name": "coordination",
-      "tier": "coordination",
-      "default_install": true
-    },
-    {
       "name": "team-loop",
       "tier": "conditional",
       "default_install": true
@@ -273,5 +296,7 @@
       "tier": "experimental",
       "default_install": false
     }
-  ]
+  ],
+  "source_repository": "lessons-repo",
+  "source_catalog_version": "2026-08-21.1"
 }

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 
@@ -24,3 +25,33 @@ def test_agents_template_uses_same_governance_route():
     assert "docs/governance/session-governance.md" in template
     assert "may not" in template
 
+
+def test_default_installed_skills_exist_in_operational_snapshot():
+    catalog = json.loads(
+        (ROOT / "docs/governance/control-catalog.json").read_text()
+    )
+
+    defaults = {
+        skill["name"] for skill in catalog["skills"] if skill["default_install"]
+    }
+    assert defaults == {
+        "goal",
+        "checkpoint",
+        "recall",
+        "fold",
+        "brief",
+        "spec",
+        "review",
+        "worktree",
+        "tell",
+        "team-loop",
+    }
+
+    missing = [
+        skill["name"]
+        for skill in catalog["skills"]
+        if skill["default_install"]
+        and not (ROOT / "skills" / skill["name"] / "SKILL.md").is_file()
+    ]
+
+    assert missing == []
