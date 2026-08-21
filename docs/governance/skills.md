@@ -1,6 +1,6 @@
 # Skill catalog
 
-> Generated from governance catalog `2026-08-19` (`d15409b2564dd150`).
+> Generated from governance catalog `2026-08-21` (`29eca6643ed72ab2`).
 
 | Skill | Tier | Default install |
 |---|---|---|
@@ -13,6 +13,7 @@
 | `review` | core | yes |
 | `worktree` | coordination | yes |
 | `tell` | coordination | yes |
+| `coordination` | coordination | yes |
 | `team-loop` | conditional | yes |
 | `automode` | optional | no |
 | `fan-out` | experimental | no |
