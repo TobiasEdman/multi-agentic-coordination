@@ -1,0 +1,599 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+from typing import Any, Mapping
+
+import pytest
+
+from agentic_task.github_app import (
+    GITHUB_API_ORIGIN,
+    GITHUB_API_VERSION,
+    INSTALLATION_PERMISSIONS,
+    GitHubAppTransport,
+    HTTPResponse,
+)
+from agentic_task.github_integration import GitHubError
+
+
+SHA = "a" * 40
+MERGE_SHA = "b" * 40
+REPOSITORY_NODE_ID = "R_kgDOExampleConsumer"
+NOW = 1_787_270_400.0
+
+
+class MutableClock:
+    def __init__(self, value: float = NOW) -> None:
+        self.value = value
+
+    def __call__(self) -> float:
+        return self.value
+
+
+class RecordingSender:
+    def __init__(self, clock: MutableClock | None = None) -> None:
+        self.calls: list[dict[str, Any]] = []
+        self.token_number = 0
+        self.clock = clock or MutableClock()
+        self.public_response = HTTPResponse(
+            status=200,
+            headers={},
+            body=b"{}",
+            url=f"{GITHUB_API_ORIGIN}/repos/TobiasEdman/example-consumer/git/ref/heads/main",
+        )
+
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        timeout: float,
+        max_response_bytes: int,
+    ) -> HTTPResponse:
+        self.calls.append(
+            {
+                "method": method,
+                "url": url,
+                "headers": dict(headers),
+                "body": body,
+                "timeout": timeout,
+                "max_response_bytes": max_response_bytes,
+            }
+        )
+        if url.endswith("/app/installations/23/access_tokens"):
+            self.token_number += 1
+            response = token_response(
+                f"installation-{self.token_number}", expires_at=self.clock.value + 3600
+            )
+            return HTTPResponse(201, {}, json.dumps(response).encode(), url)
+        response = self.public_response
+        return HTTPResponse(response.status, response.headers, response.body, url)
+
+
+def token_response(
+    token: str = "installation-token",
+    *,
+    repository_id: int = 1_000_000_001,
+    permissions: Mapping[str, str] = INSTALLATION_PERMISSIONS,
+    expires_at: float = NOW + 3600,
+) -> dict[str, Any]:
+    expiry = datetime.fromtimestamp(expires_at, timezone.utc).isoformat().replace("+00:00", "Z")
+    return {
+        "token": token,
+        "expires_at": expiry,
+        "permissions": dict(permissions),
+        "repositories": [
+            {
+                "id": repository_id,
+                "node_id": REPOSITORY_NODE_ID,
+                "name": "example-consumer",
+            }
+        ],
+        "repository_selection": "selected",
+    }
+
+
+def make_transport(
+    sender: RecordingSender | Any,
+    *,
+    clock: MutableClock | None = None,
+    jwt_encoder: Any = None,
+    api_url: str = GITHUB_API_ORIGIN,
+    max_response_bytes: int = 1024 * 1024,
+    isolated_verification_check: str | None = None,
+) -> GitHubAppTransport:
+    return GitHubAppTransport(
+        owner="TobiasEdman",
+        repository="example-consumer",
+        repository_id=1_000_000_001,
+        protected_branch="main",
+        app_id=17,
+        installation_id=23,
+        private_key_pem="private-key-value",
+        isolated_verification_check=isolated_verification_check,
+        sender=sender,
+        jwt_encoder=jwt_encoder or (lambda payload, key, algorithm: "app-jwt-value"),
+        clock=clock or MutableClock(),
+        api_url=api_url,
+        max_response_bytes=max_response_bytes,
+    )
+
+
+def test_token_exchange_is_repository_and_permission_narrowed() -> None:
+    sender = RecordingSender()
+    captured_jwt: dict[str, Any] = {}
+
+    def encode(payload: Mapping[str, Any], key: str | bytes, algorithm: str) -> str:
+        captured_jwt.update(payload)
+        captured_jwt["key"] = key
+        captured_jwt["algorithm"] = algorithm
+        return "app-jwt-value"
+
+    transport = make_transport(sender, jwt_encoder=encode)
+    result = transport.request("GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main")
+
+    assert result == {}
+    exchange = sender.calls[0]
+    assert exchange["method"] == "POST"
+    assert exchange["url"] == f"{GITHUB_API_ORIGIN}/app/installations/23/access_tokens"
+    assert json.loads(exchange["body"]) == {
+        "repository_ids": [1_000_000_001],
+        "permissions": {
+            "checks": "write",
+            "contents": "write",
+            "metadata": "read",
+            "statuses": "write",
+        },
+    }
+    assert exchange["headers"]["Authorization"] == "Bearer app-jwt-value"
+    assert exchange["headers"]["X-GitHub-Api-Version"] == GITHUB_API_VERSION
+    assert captured_jwt == {
+        "iat": int(NOW) - 60,
+        "exp": int(NOW) + 540,
+        "iss": "17",
+        "key": "private-key-value",
+        "algorithm": "RS256",
+    }
+    assert captured_jwt["exp"] - captured_jwt["iat"] <= 600
+    assert sender.calls[1]["headers"]["Authorization"] == "Bearer installation-1"
+
+
+@pytest.mark.parametrize(
+    ("repository_id", "permissions", "expected_code"),
+    [
+        (999, INSTALLATION_PERMISSIONS, "installation_token_repository_mismatch"),
+        (
+            1_000_000_001,
+            {**INSTALLATION_PERMISSIONS, "administration": "write"},
+            "installation_token_permission_mismatch",
+        ),
+        (
+            1_000_000_001,
+            {**INSTALLATION_PERMISSIONS, "contents": "read"},
+            "installation_token_permission_mismatch",
+        ),
+    ],
+)
+def test_token_response_must_match_repo_and_exact_permissions(
+    repository_id: int,
+    permissions: Mapping[str, str],
+    expected_code: str,
+) -> None:
+    class Sender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            if self.calls[-1]["url"].endswith("/access_tokens"):
+                payload = token_response(repository_id=repository_id, permissions=permissions)
+                return HTTPResponse(201, {}, json.dumps(payload).encode(), self.calls[-1]["url"])
+            return response
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(Sender()).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert raised.value.code == expected_code
+
+
+def test_installation_token_is_cached_then_rotated_before_expiry() -> None:
+    clock = MutableClock()
+    sender = RecordingSender(clock)
+    transport = make_transport(sender, clock=clock)
+    path = "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+
+    transport.request("GET", path)
+    clock.value = NOW + 3299
+    transport.request("GET", path)
+    assert sender.token_number == 1
+    assert sender.calls[-1]["headers"]["Authorization"] == "Bearer installation-1"
+
+    clock.value = NOW + 3300
+    transport.request("GET", path)
+    assert sender.token_number == 2
+    assert sender.calls[-1]["headers"]["Authorization"] == "Bearer installation-2"
+
+
+def test_non_hour_installation_token_is_rejected() -> None:
+    class Sender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            if self.calls[-1]["url"].endswith("/access_tokens"):
+                payload = token_response(expires_at=NOW + 600)
+                return HTTPResponse(201, {}, json.dumps(payload).encode(), self.calls[-1]["url"])
+            return response
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(Sender()).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert raised.value.code == "invalid_installation_token_expiry"
+
+
+def test_all_repository_selection_is_rejected() -> None:
+    class Sender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            if self.calls[-1]["url"].endswith("/access_tokens"):
+                payload = token_response()
+                payload["repository_selection"] = "all"
+                return HTTPResponse(201, {}, json.dumps(payload).encode(), self.calls[-1]["url"])
+            return response
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(Sender()).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert raised.value.code == "installation_token_repository_mismatch"
+
+
+def test_missing_repository_node_id_is_rejected() -> None:
+    class Sender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            if self.calls[-1]["url"].endswith("/access_tokens"):
+                payload = token_response()
+                del payload["repositories"][0]["node_id"]
+                return HTTPResponse(201, {}, json.dumps(payload).encode(), self.calls[-1]["url"])
+            return response
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(Sender()).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert raised.value.code == "invalid_installation_token_response"
+
+
+def test_protected_ref_update_uses_fixed_exact_before_oid_mutation() -> None:
+    class CASSender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            call = self.calls[-1]
+            if call["url"].endswith("/graphql"):
+                payload = json.loads(call["body"])
+                client_id = payload["variables"]["input"]["clientMutationId"]
+                result = {"data": {"updateRefs": {"clientMutationId": client_id}}}
+                return HTTPResponse(200, {}, json.dumps(result).encode(), call["url"])
+            if call["url"].endswith("/git/ref/heads/main"):
+                return HTTPResponse(
+                    200,
+                    {},
+                    json.dumps({"object": {"sha": MERGE_SHA}}).encode(),
+                    call["url"],
+                )
+            return response
+
+    sender = CASSender()
+    assert (
+        make_transport(sender).compare_and_swap_protected_ref(before_sha=SHA, after_sha=MERGE_SHA)
+        == MERGE_SHA
+    )
+    graph_call = next(call for call in sender.calls if call["url"].endswith("/graphql"))
+    assert graph_call["headers"]["Authorization"] == "Bearer installation-1"
+    assert json.loads(graph_call["body"]) == {
+        "query": (
+            "mutation AgenticUpdateRef($input:UpdateRefsInput!){"
+            "updateRefs(input:$input){clientMutationId}}"
+        ),
+        "variables": {
+            "input": {
+                "clientMutationId": f"agentic-cas-{SHA[:12]}-{MERGE_SHA[:12]}",
+                "refUpdates": [
+                    {
+                        "afterOid": MERGE_SHA,
+                        "beforeOid": SHA,
+                        "force": False,
+                        "name": "refs/heads/main",
+                    }
+                ],
+                "repositoryId": REPOSITORY_NODE_ID,
+            }
+        },
+    }
+
+
+def test_cas_errors_are_redacted_and_never_report_success() -> None:
+    class FailedCASSender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            call = self.calls[-1]
+            if call["url"].endswith("/graphql"):
+                return HTTPResponse(
+                    200,
+                    {},
+                    b'{"errors":[{"message":"installation-1 private-key-value"}]}',
+                    call["url"],
+                )
+            return response
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(FailedCASSender()).compare_and_swap_protected_ref(
+            before_sha=SHA, after_sha=MERGE_SHA
+        )
+    assert raised.value.code == "github_compare_and_swap_failed"
+    rendered = f"{raised.value!s} {raised.value.details!r}"
+    assert "installation-1" not in rendered
+    assert "private-key-value" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main", None),
+        (
+            "GET",
+            "/repos/TobiasEdman/example-consumer/git/ref/heads/agentic-integration%2Fauth-1",
+            None,
+        ),
+        ("GET", f"/repos/TobiasEdman/example-consumer/git/commits/{SHA}", None),
+        (
+            "GET",
+            f"/repos/TobiasEdman/example-consumer/commits/{SHA}"
+            "/check-runs?filter=latest&per_page=100",
+            None,
+        ),
+        (
+            "GET",
+            f"/repos/TobiasEdman/example-consumer/compare/{SHA}...{MERGE_SHA}?per_page=100&page=1",
+            None,
+        ),
+        (
+            "POST",
+            "/repos/TobiasEdman/example-consumer/git/refs",
+            {"ref": "refs/heads/agentic-integration/auth-1", "sha": MERGE_SHA},
+        ),
+        (
+            "POST",
+            "/repos/TobiasEdman/example-consumer/merges",
+            {
+                "base": "agentic-integration/auth-1",
+                "head": SHA,
+                "commit_message": "Agentic governance candidate: auth-1",
+            },
+        ),
+        (
+            "POST",
+            f"/repos/TobiasEdman/example-consumer/statuses/{SHA}",
+            {
+                "state": "success",
+                "context": "agent-governance/quorum",
+                "description": "Exact-SHA autonomous quorum satisfied",
+            },
+        ),
+        (
+            "POST",
+            "/repos/TobiasEdman/example-consumer/check-runs",
+            {
+                "name": "agent-governance/isolated-verification",
+                "head_sha": SHA,
+                "status": "completed",
+                "conclusion": "success",
+                "external_id": f"agentic-isolated:auth-1:{'a' * 64}",
+                "output": {
+                    "title": "Isolated governance verification passed",
+                    "summary": f"producer=pilot-runner-v1;output_sha256={'a' * 64}",
+                },
+            },
+        ),
+        (
+            "DELETE",
+            "/repos/TobiasEdman/example-consumer/git/refs/heads/agentic-integration%2Fauth-1",
+            None,
+        ),
+    ],
+)
+def test_only_integration_endpoints_and_methods_are_allowed(
+    method: str, path: str, body: Mapping[str, Any] | None
+) -> None:
+    sender = RecordingSender()
+    transport = make_transport(
+        sender,
+        isolated_verification_check="agent-governance/isolated-verification",
+    )
+    transport.request(method, path, body=body)
+    assert sender.calls[-1]["url"] == f"{GITHUB_API_ORIGIN}{path}"
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/repos/other/example-consumer/git/ref/heads/main", None),
+        ("GET", "/repos/TobiasEdman/other/git/ref/heads/main", None),
+        ("GET", "/user", None),
+        ("PUT", "/repos/TobiasEdman/example-consumer/git/refs/heads/main", {}),
+        (
+            "GET",
+            f"/repos/TobiasEdman/example-consumer/commits/{SHA}/check-runs",
+            None,
+        ),
+        (
+            "GET",
+            f"/repos/TobiasEdman/example-consumer/commits/{SHA}/check-runs?filter=all&per_page=100",
+            None,
+        ),
+        (
+            "PATCH",
+            "/repos/TobiasEdman/example-consumer/git/refs/heads/other",
+            {"sha": SHA, "force": False},
+        ),
+        (
+            "PATCH",
+            "/repos/TobiasEdman/example-consumer/git/refs/heads/main",
+            {"sha": SHA, "force": True},
+        ),
+        (
+            "POST",
+            "/repos/TobiasEdman/example-consumer/git/refs",
+            {"ref": "refs/heads/main", "sha": SHA},
+        ),
+        (
+            "POST",
+            "/repos/TobiasEdman/example-consumer/merges",
+            {
+                "base": "main",
+                "head": SHA,
+                "commit_message": "Agentic governance candidate: auth-1",
+            },
+        ),
+        (
+            "POST",
+            "/repos/TobiasEdman/example-consumer/merges",
+            {
+                "base": "agentic-integration/auth-1",
+                "head": "refs/heads/attacker",
+                "commit_message": "Agentic governance candidate: auth-1",
+            },
+        ),
+        (
+            "POST",
+            "/repos/TobiasEdman/example-consumer/merges",
+            {
+                "base": "agentic-integration/auth-1",
+                "head": SHA,
+                "commit_message": "Agentic governance candidate: other",
+            },
+        ),
+        ("POST", "/graphql", {"query": "query { viewer { login } }"}),
+        ("GET", "https://api.github.com/repos/TobiasEdman/example-consumer", None),
+        ("GET", "//evil.example/repos/TobiasEdman/example-consumer", None),
+    ],
+)
+def test_path_method_and_body_denials_happen_before_token_minting(
+    method: str, path: str, body: Mapping[str, Any] | None
+) -> None:
+    sender = RecordingSender()
+    with pytest.raises(GitHubError) as raised:
+        make_transport(sender).request(method, path, body=body)
+    assert raised.value.code == "github_request_not_allowed"
+    assert sender.calls == []
+
+
+@pytest.mark.parametrize(
+    "api_url",
+    [
+        "http://api.github.com",
+        "https://github.com",
+        "https://api.github.com.evil.example",
+        "https://api.github.com:443",
+        "https://user@api.github.com",
+        "https://api.github.com/v3",
+    ],
+)
+def test_only_exact_github_https_origin_is_accepted(api_url: str) -> None:
+    with pytest.raises(ValueError, match="api.github.com"):
+        make_transport(RecordingSender(), api_url=api_url)
+
+
+def test_redirect_status_and_effective_url_are_denied() -> None:
+    class RedirectSender(RecordingSender):
+        def __init__(self, *, effective_url: str | None = None) -> None:
+            super().__init__()
+            self.effective_url = effective_url
+
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            method, url, headers, body, timeout, max_response_bytes = args
+            self.calls.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "headers": dict(headers),
+                    "body": body,
+                    "timeout": timeout,
+                    "max_response_bytes": max_response_bytes,
+                }
+            )
+            return HTTPResponse(
+                302 if self.effective_url is None else 200,
+                {"Location": "https://evil.example"},
+                b"{}",
+                self.effective_url or url,
+            )
+
+    with pytest.raises(GitHubError) as status_error:
+        make_transport(RedirectSender()).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert status_error.value.code == "github_redirect_denied"
+
+    with pytest.raises(GitHubError) as url_error:
+        make_transport(RedirectSender(effective_url="https://evil.example/redirected")).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert url_error.value.code == "github_redirect_denied"
+
+
+def test_response_size_is_capped_even_for_injected_sender() -> None:
+    class LargeSender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            method, url, headers, body, timeout, max_response_bytes = args
+            self.calls.append(
+                {
+                    "method": method,
+                    "url": url,
+                    "headers": dict(headers),
+                    "body": body,
+                    "timeout": timeout,
+                    "max_response_bytes": max_response_bytes,
+                }
+            )
+            return HTTPResponse(200, {}, b"x" * 1025, url)
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(LargeSender(), max_response_bytes=1024).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert raised.value.code == "github_response_too_large"
+
+
+def test_404_mapping_and_errors_never_expose_tokens_or_response_bodies() -> None:
+    secret_body = "server leaked installation-token and private-key-value"
+
+    class NotFoundSender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            if not self.calls[-1]["url"].endswith("/access_tokens"):
+                return HTTPResponse(404, {}, secret_body.encode(), self.calls[-1]["url"])
+            return response
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(NotFoundSender()).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert raised.value.code == "not_found"
+    rendered = f"{raised.value!s} {raised.value.details!r}"
+    assert "installation-token" not in rendered
+    assert "private-key-value" not in rendered
+    assert secret_body not in rendered
+
+
+def test_sender_exception_is_redacted() -> None:
+    def failing_sender(*args: Any, **kwargs: Any) -> HTTPResponse:
+        raise RuntimeError("app-jwt-value private-key-value")
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(failing_sender).request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
+    assert raised.value.code == "github_transport_failed"
+    rendered = f"{raised.value!s} {raised.value.details!r}"
+    assert "app-jwt-value" not in rendered
+    assert "private-key-value" not in rendered

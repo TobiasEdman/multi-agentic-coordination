@@ -26,6 +26,7 @@ from typing import Optional
 import typer
 
 from agentic_task.dryrun import dry_run
+from agentic_task.governance_cli import register_governance_cli
 from agentic_task.schema import validate_task
 
 _VALID_RUNTIMES = {"claude", "codex", "mistral"}
@@ -40,6 +41,7 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+register_governance_cli(app)
 
 
 @app.command()

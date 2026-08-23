@@ -1,0 +1,1866 @@
+#!/usr/bin/env python3
+"""Fail-closed entrypoint for the repository-scoped governance pilot.
+
+The entrypoint deliberately owns no implicit defaults that can grant authority.
+Its one-shot migration mode owns schema changes and the checked-in disabled
+identity binding. Its long-running service mode uses a separate restricted
+database role, derives activation evidence from PostgreSQL plus a protected-
+policy bundle, and constructs the project-bound ASGI application explicitly.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from typing import Any
+from urllib.parse import quote, urlsplit
+import uuid
+
+from agentic_task.approval import (
+    AgentIdentity,
+    ApprovalEngine,
+    ConstitutionalIdentity,
+    Role,
+    WorkerRegistration,
+)
+from agentic_task.auth import CredentialIssuer, CredentialVerifier
+from agentic_task.coordination import InMemoryCoordinationBackend
+from agentic_task.governance_policy import validate_policy
+from agentic_task.postgres import PostgresStore
+from agentic_task.remote import OPERATION_PATHS
+from agentic_task.service import POLICY_BINDING_FIELDS, create_app
+
+
+ROOT = Path(__file__).resolve().parents[1]
+EXPECTED_PROJECT_ID = "example-consumer-pilot"
+EXPECTED_ORGANIZATION_ID = "example-consumer-pilot-org"
+BOOTSTRAP_CANONICAL_REMOTE = "https://github.com/TobiasEdman/example-consumer.git"
+EXPECTED_GIT_HOST_REPOSITORY_ID = "1000000001"
+EXPECTED_SERVICE_IDENTITY = "github-app:example-consumer-governance"
+EXPECTED_TARGET_BRANCH = "main"
+EXPECTED_GITHUB_OWNER = "TobiasEdman"
+EXPECTED_GITHUB_REPOSITORY = "example-consumer"
+GOVERNANCE_CHECK = "agent-governance/quorum"
+ISOLATED_VERIFICATION_CHECK = "agent-governance/isolated-verification"
+REQUIRED_GITHUB_CHECKS = ("lint", "project-build", "project-check")
+REQUIRED_GITHUB_CHECK_APPS = {name: 15368 for name in REQUIRED_GITHUB_CHECKS}
+REQUIRED_PROTECTION_ASSERTIONS = frozenset(
+    {
+        "strict_app_bound_status_checks",
+        "pull_request_review_gate_absent",
+        "integration_app_only",
+        "admins_enforced",
+        "force_pushes_blocked",
+        "deletions_blocked",
+    }
+)
+MAX_POLICY_EVIDENCE_TTL_SECONDS = 300
+INACTIVE_POLICY_COMMIT = "0" * 40
+INACTIVE_POLICY_HASH = "0" * 64
+INACTIVE_POLICY_VERSION = "inactive"
+_SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
+_HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
+_DB_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}\Z")
+_GITHUB_OWNER_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
+
+
+class ConfigurationError(RuntimeError):
+    """Safe startup failure whose message never includes a secret value."""
+
+
+@dataclass(frozen=True)
+class PilotCatalog:
+    raw_hash: str
+    clones: tuple[Mapping[str, str], ...]
+    coordination_identities: tuple[Mapping[str, Any], ...]
+    human_principals: Mapping[str, str]
+    principals: Mapping[str, ConstitutionalIdentity]
+    workers: tuple[WorkerRegistration, ...]
+    allowed_model_families: frozenset[str]
+    principal_records: tuple[Mapping[str, Any], ...] = ()
+
+
+def _canonical_hash(value: object) -> str:
+    return hashlib.sha256(_canonical_bytes(value)).hexdigest()
+
+
+def _canonical_bytes(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def pilot_remote_identity(remote: object) -> tuple[str, str, str]:
+    """Return the one repo-ID-bound pilot remote without following redirects."""
+
+    if not isinstance(remote, str) or not remote or remote != remote.strip():
+        raise ConfigurationError("pilot canonical remote is invalid")
+    try:
+        parsed = urlsplit(remote)
+        port = parsed.port
+    except ValueError as exc:
+        raise ConfigurationError("pilot canonical remote is invalid") from exc
+    parts = parsed.path.split("/")
+    owner = parts[1] if len(parts) == 3 else ""
+    repository = parts[2] if len(parts) == 3 else ""
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "github.com"
+        or port not in {None, 443}
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or _GITHUB_OWNER_RE.fullmatch(owner) is None
+        or repository != f"{EXPECTED_GITHUB_REPOSITORY}.git"
+    ):
+        raise ConfigurationError("pilot canonical remote is invalid")
+    canonical = f"https://github.com/{owner}/{EXPECTED_GITHUB_REPOSITORY}.git"
+    if remote != canonical:
+        raise ConfigurationError("pilot canonical remote must use its exact HTTPS form")
+    return canonical, owner, EXPECTED_GITHUB_REPOSITORY
+
+
+def _valid_policy_evidence_signature(bundle: Mapping[str, Any], key: bytes) -> bool:
+    signature = bundle.get("signature")
+    if not isinstance(signature, str) or not signature.startswith("hmac-sha256:"):
+        return False
+    payload = {name: value for name, value in bundle.items() if name != "signature"}
+    expected = hmac.new(
+        key,
+        b"multi-agentic-policy-evidence-v1\0" + _canonical_bytes(payload),
+        hashlib.sha256,
+    ).hexdigest()
+    return hmac.compare_digest(signature.removeprefix("hmac-sha256:"), expected)
+
+
+def _load_json_object(path: Path, label: str) -> dict[str, Any]:
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ConfigurationError(f"{label} is unavailable or invalid JSON") from exc
+    if not isinstance(value, dict):
+        raise ConfigurationError(f"{label} must be a JSON object")
+    return value
+
+
+def _required_path(environment: Mapping[str, str], name: str) -> Path:
+    raw = environment.get(name, "")
+    if not raw or raw != raw.strip():
+        raise ConfigurationError(f"{name} must name a readable file")
+    return Path(raw)
+
+
+def _read_secret(environment: Mapping[str, str], name: str, *, minimum_bytes: int) -> bytes:
+    path = _required_path(environment, name)
+    try:
+        value = path.read_bytes().rstrip(b"\r\n")
+    except OSError as exc:
+        raise ConfigurationError(f"{name} does not name a readable secret file") from exc
+    if len(value) < minimum_bytes or b"\x00" in value:
+        raise ConfigurationError(f"{name} contains invalid secret material")
+    return value
+
+
+def database_dsn(environment: Mapping[str, str]) -> str:
+    password = _read_secret(environment, "AGENTIC_DB_PASSWORD_FILE", minimum_bytes=16)
+    try:
+        decoded_password = password.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError("AGENTIC_DB_PASSWORD_FILE must contain UTF-8 text") from exc
+
+    host = environment.get("AGENTIC_DB_HOST", "127.0.0.1")
+    user = environment.get("AGENTIC_DB_USER", "agentic_runtime")
+    name = environment.get("AGENTIC_DB_NAME", "agentic_governance")
+    sslmode = environment.get("AGENTIC_DB_SSLMODE", "require")
+    try:
+        port = int(environment.get("AGENTIC_DB_PORT", "5432"))
+    except ValueError as exc:
+        raise ConfigurationError("AGENTIC_DB_PORT must be an integer") from exc
+    if not host or any(character in host for character in "/?#@"):
+        raise ConfigurationError("AGENTIC_DB_HOST is invalid")
+    if not _DB_IDENTIFIER_RE.fullmatch(user) or not _DB_IDENTIFIER_RE.fullmatch(name):
+        raise ConfigurationError("database user and name must be normalized identifiers")
+    if not 1 <= port <= 65535:
+        raise ConfigurationError("AGENTIC_DB_PORT is outside the valid range")
+    if sslmode not in {"disable", "prefer", "require", "verify-ca", "verify-full"}:
+        raise ConfigurationError("AGENTIC_DB_SSLMODE is invalid")
+    encoded_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    return (
+        f"postgresql://{quote(user, safe='')}:{quote(decoded_password, safe='')}"
+        f"@{encoded_host}:{port}/{quote(name, safe='')}?sslmode={sslmode}"
+    )
+
+
+def load_registration(path: Path) -> dict[str, Any]:
+    registration = _load_json_object(path, "pilot registration")
+    required = {
+        "schema_version",
+        "organization_id",
+        "organization_name",
+        "project_id",
+        "canonical_remote",
+        "git_host_repository_id",
+        "service_identity",
+        "target_branch",
+        "enabled",
+        "active_policy_commit",
+        "active_policy_hash",
+        "policy_version",
+    }
+    if set(registration) != required:
+        raise ConfigurationError("pilot registration has unexpected fields")
+    expected = {
+        "schema_version": "1.0",
+        "organization_id": EXPECTED_ORGANIZATION_ID,
+        "project_id": EXPECTED_PROJECT_ID,
+        "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+        "service_identity": EXPECTED_SERVICE_IDENTITY,
+        "target_branch": EXPECTED_TARGET_BRANCH,
+        "enabled": False,
+        "active_policy_commit": None,
+        "active_policy_hash": None,
+        "policy_version": None,
+    }
+    if any(registration.get(key) != value for key, value in expected.items()):
+        raise ConfigurationError("pilot registration is not the disabled example-consumer binding")
+    if pilot_remote_identity(registration["canonical_remote"])[0] != BOOTSTRAP_CANONICAL_REMOTE:
+        raise ConfigurationError(
+            "pilot registration canonical remote does not match example-consumer"
+        )
+    organization_name = registration.get("organization_name")
+    if not isinstance(organization_name, str) or not organization_name.strip():
+        raise ConfigurationError("pilot registration organization name is invalid")
+    return registration
+
+
+def ensure_disabled_registration(
+    store: PostgresStore, template: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Insert only the disabled pilot binding; never mutate an existing row."""
+
+    with store.transaction() as cursor:
+        cursor.execute(
+            "INSERT INTO organizations(id, name) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
+            (template["organization_id"], template["organization_name"]),
+        )
+        cursor.execute(
+            "INSERT INTO repositories("
+            "project_id, organization_id, canonical_remote, git_host_repository_id, "
+            "service_identity, target_branch, enabled"
+            ") VALUES (%s, %s, %s, %s, %s, %s, false) "
+            "ON CONFLICT (project_id) DO NOTHING",
+            (
+                template["project_id"],
+                template["organization_id"],
+                template["canonical_remote"],
+                template["git_host_repository_id"],
+                template["service_identity"],
+                template["target_branch"],
+            ),
+        )
+        cursor.execute(
+            "SELECT project_id, organization_id, canonical_remote, git_host_repository_id, "
+            "service_identity, target_branch, enabled, active_policy_commit, "
+            "active_policy_hash, policy_version, emergency_stopped_at "
+            "FROM repositories WHERE project_id = %s",
+            (EXPECTED_PROJECT_ID,),
+        )
+        row = cursor.fetchone()
+    if row is None:
+        raise ConfigurationError("pilot registration could not be provisioned")
+    fields = (
+        "project_id",
+        "organization_id",
+        "canonical_remote",
+        "git_host_repository_id",
+        "service_identity",
+        "target_branch",
+        "enabled",
+        "active_policy_commit",
+        "active_policy_hash",
+        "policy_version",
+        "emergency_stopped_at",
+    )
+    registration = dict(zip(fields, row, strict=True))
+    _require_database_registration_scope(registration)
+    return registration
+
+
+def require_existing_registration(
+    store: PostgresStore, template: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Read and verify the provisioned pilot binding without mutating PostgreSQL."""
+
+    registration = store.registered_repository(EXPECTED_PROJECT_ID)
+    if registration is None:
+        raise ConfigurationError("pilot registration has not been migrated")
+    _require_database_registration_scope(registration)
+    if registration["organization_id"] != template["organization_id"]:
+        raise ConfigurationError("database registration organization conflicts with the pilot")
+    return registration
+
+
+def derive_policy_evidence(
+    bundle_path: Path,
+    registration: Mapping[str, Any],
+    policy_evidence_key: bytes,
+    *,
+    clock: Callable[[], int] = lambda: int(datetime.now(timezone.utc).timestamp()),
+    expected_integration_app_id: int | None = None,
+) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
+    _require_database_registration_scope(registration)
+    expected_remote, expected_owner, expected_repository = pilot_remote_identity(
+        registration.get("canonical_remote")
+    )
+    expected_repository_full_name = f"{expected_owner}/{expected_repository}"
+    now = clock()
+    if isinstance(now, bool) or not isinstance(now, int) or now < 0:
+        raise ConfigurationError("policy evidence clock must return a non-negative epoch")
+    bundle = _load_json_object(bundle_path, "protected policy bundle")
+    required = {
+        "schema_version",
+        "organization_id",
+        "project_id",
+        "canonical_remote",
+        "git_host_repository_id",
+        "target_branch",
+        "policy_commit",
+        "policy",
+        "verified_at",
+        "expires_at",
+        "verification",
+        "signature",
+    }
+    if set(bundle) != required or bundle.get("schema_version") != "1.0":
+        raise ConfigurationError("protected policy bundle has unexpected fields")
+    static_expected = {
+        "organization_id": EXPECTED_ORGANIZATION_ID,
+        "project_id": EXPECTED_PROJECT_ID,
+        "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+        "target_branch": EXPECTED_TARGET_BRANCH,
+    }
+    if any(str(bundle.get(key)) != value for key, value in static_expected.items()):
+        raise ConfigurationError("protected policy bundle is bound to another repository")
+    try:
+        bundle_remote = pilot_remote_identity(bundle.get("canonical_remote"))[0]
+    except ConfigurationError as exc:
+        raise ConfigurationError("protected policy bundle canonical remote is invalid") from exc
+    if bundle_remote != expected_remote:
+        raise ConfigurationError("protected policy bundle canonical remote is invalid")
+
+    policy = bundle.get("policy")
+    commit = bundle.get("policy_commit")
+    verification = bundle.get("verification")
+    signature = bundle.get("signature")
+    verified_at = bundle.get("verified_at")
+    expires_at = bundle.get("expires_at")
+    enabled = registration.get("enabled") is True
+    emergency_stopped = registration.get("emergency_stopped_at") is not None
+    if (
+        policy is None
+        and commit is None
+        and verification is None
+        and signature is None
+        and verified_at is None
+        and expires_at is None
+    ):
+        if enabled and not emergency_stopped:
+            raise ConfigurationError("enabled registration lacks protected-branch policy evidence")
+        return (
+            {
+                "organization_id": EXPECTED_ORGANIZATION_ID,
+                "project_id": EXPECTED_PROJECT_ID,
+                "canonical_remote": expected_remote,
+                "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+                "service_identity": EXPECTED_SERVICE_IDENTITY,
+                "target_branch": EXPECTED_TARGET_BRANCH,
+                "policy_version": INACTIVE_POLICY_VERSION,
+                "policy_commit": INACTIVE_POLICY_COMMIT,
+                "policy_hash": INACTIVE_POLICY_HASH,
+                "active": False,
+                "protected_branch_verified": False,
+                "registration_matches": False,
+                "verified_at": now,
+                "expires_at": now + MAX_POLICY_EVIDENCE_TTL_SECONDS,
+            },
+            None,
+        )
+    if not _valid_policy_evidence_signature(bundle, policy_evidence_key):
+        raise ConfigurationError("protected policy bundle signature is invalid")
+    if not isinstance(policy, dict) or not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
+        raise ConfigurationError("protected policy bundle commit or policy is invalid")
+    verification_fields = {
+        "source",
+        "repository_full_name",
+        "repository_private",
+        "repository_owner_type",
+        "organization_owned",
+        "default_branch",
+        "branch_protected",
+        "branch_protection_hash",
+        "protection",
+        "policy_blob_sha",
+        "required_check_apps",
+        "integration_app_id",
+        "integration_app_slug",
+    }
+    if not isinstance(verification, dict) or set(verification) != verification_fields:
+        raise ConfigurationError("protected policy verification metadata is invalid")
+    protection = verification.get("protection")
+    if not all(
+        (
+            verification.get("source") == "authenticated-github-api",
+            verification.get("repository_full_name") == expected_repository_full_name,
+            verification.get("repository_private") is True,
+            verification.get("repository_owner_type") == "Organization",
+            verification.get("organization_owned") is True,
+            verification.get("default_branch") == EXPECTED_TARGET_BRANCH,
+            verification.get("branch_protected") is True,
+            isinstance(verification.get("branch_protection_hash"), str)
+            and bool(re.fullmatch(r"[0-9a-f]{64}", verification["branch_protection_hash"])),
+            isinstance(verification.get("policy_blob_sha"), str)
+            and bool(_SHA_RE.fullmatch(verification["policy_blob_sha"])),
+            verification.get("required_check_apps") == REQUIRED_GITHUB_CHECK_APPS,
+            isinstance(verification.get("integration_app_id"), int)
+            and not isinstance(verification.get("integration_app_id"), bool)
+            and verification["integration_app_id"] > 0,
+            verification.get("integration_app_slug") == "example-consumer-governance",
+            isinstance(protection, dict)
+            and set(protection) == REQUIRED_PROTECTION_ASSERTIONS
+            and all(protection[name] is True for name in REQUIRED_PROTECTION_ASSERTIONS),
+        )
+    ):
+        raise ConfigurationError("protected policy verification did not satisfy the baseline")
+    if expected_integration_app_id is not None and (
+        isinstance(expected_integration_app_id, bool)
+        or expected_integration_app_id <= 0
+        or verification["integration_app_id"] != expected_integration_app_id
+    ):
+        raise ConfigurationError("protected policy evidence names another integration GitHub App")
+    if (
+        isinstance(verified_at, bool)
+        or not isinstance(verified_at, int)
+        or isinstance(expires_at, bool)
+        or not isinstance(expires_at, int)
+        or verified_at > now
+        or expires_at <= now
+        or expires_at <= verified_at
+        or expires_at - verified_at > MAX_POLICY_EVIDENCE_TTL_SECONDS
+        or now - verified_at > MAX_POLICY_EVIDENCE_TTL_SECONDS
+    ):
+        raise ConfigurationError("protected policy evidence is stale or expired")
+    try:
+        validate_policy(policy)
+    except Exception as exc:
+        raise ConfigurationError(
+            "protected policy bundle does not satisfy the policy schema"
+        ) from exc
+
+    policy_hash = _canonical_hash(policy)
+    repository = policy.get("repository")
+    assert isinstance(repository, Mapping)
+    policy_binding_matches = all(
+        (
+            policy.get("project_id") == EXPECTED_PROJECT_ID,
+            policy.get("service_identity") == EXPECTED_SERVICE_IDENTITY,
+            EXPECTED_TARGET_BRANCH in policy.get("target_branches", []),
+            pilot_remote_identity(repository.get("canonical_remote"))[0] == expected_remote,
+            str(repository.get("git_host_repository_id")) == EXPECTED_GIT_HOST_REPOSITORY_ID,
+        )
+    )
+    registration_matches = all(
+        (
+            policy_binding_matches,
+            registration.get("active_policy_commit") == commit,
+            registration.get("active_policy_hash") == policy_hash,
+            registration.get("policy_version") == policy.get("policy_version"),
+        )
+    )
+    protected_branch_verified = policy_binding_matches and bool(commit)
+    active = (
+        enabled and not emergency_stopped and protected_branch_verified and registration_matches
+    )
+    if enabled and not emergency_stopped and not active:
+        raise ConfigurationError(
+            "enabled registration does not match protected-branch policy evidence"
+        )
+    return (
+        {
+            "organization_id": EXPECTED_ORGANIZATION_ID,
+            "project_id": EXPECTED_PROJECT_ID,
+            "canonical_remote": expected_remote,
+            "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+            "service_identity": EXPECTED_SERVICE_IDENTITY,
+            "target_branch": EXPECTED_TARGET_BRANCH,
+            "policy_version": policy.get("policy_version"),
+            "policy_commit": commit,
+            "policy_hash": policy_hash,
+            "active": active,
+            "protected_branch_verified": protected_branch_verified,
+            "registration_matches": registration_matches,
+            "verified_at": verified_at,
+            "expires_at": expires_at,
+        },
+        policy,
+    )
+
+
+def _require_database_registration_scope(registration: Mapping[str, Any]) -> None:
+    exact = {
+        "organization_id": EXPECTED_ORGANIZATION_ID,
+        "project_id": EXPECTED_PROJECT_ID,
+        "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+        "service_identity": EXPECTED_SERVICE_IDENTITY,
+        "target_branch": EXPECTED_TARGET_BRANCH,
+    }
+    if any(str(registration.get(key)) != value for key, value in exact.items()):
+        raise ConfigurationError("database registration is outside the example-consumer pilot")
+    pilot_remote_identity(registration.get("canonical_remote"))
+    if not isinstance(registration.get("enabled"), bool):
+        raise ConfigurationError("database registration enabled flag is invalid")
+
+
+def policy_evidence_resolver(
+    store: PostgresStore,
+    bundle_path: Path,
+    policy_evidence_key: bytes,
+    *,
+    clock: Callable[[], int] = lambda: int(datetime.now(timezone.utc).timestamp()),
+    expected_integration_app_id: int | None = None,
+    allow_active: bool,
+) -> Callable[[], Mapping[str, Any]]:
+    """Resolve current DB registration plus current signed bundle for every request."""
+
+    def resolve() -> Mapping[str, Any]:
+        registration = store.registered_repository(EXPECTED_PROJECT_ID)
+        if registration is None:
+            raise ConfigurationError("pilot registration disappeared from PostgreSQL")
+        evidence, _ = derive_policy_evidence(
+            bundle_path,
+            registration,
+            policy_evidence_key,
+            clock=clock,
+            expected_integration_app_id=expected_integration_app_id,
+        )
+        if evidence.get("active") is True and not allow_active:
+            raise ConfigurationError(
+                "pilot activation requires a restart with the Git-host authority configured"
+            )
+        return evidence
+
+    return resolve
+
+
+def _require_string(record: Mapping[str, Any], key: str, label: str) -> str:
+    value = record.get(key)
+    if not isinstance(value, str) or not value or value != value.strip():
+        raise ConfigurationError(f"{label} {key} must be a normalized string")
+    return value
+
+
+def load_worker_catalog(
+    path: Path,
+    *,
+    canonical_remote: str,
+) -> PilotCatalog:
+    expected_remote = pilot_remote_identity(canonical_remote)[0]
+    raw = _load_json_object(path, "worker catalog")
+    if set(raw) != {"schema_version", "project_id", "clones", "principals"}:
+        raise ConfigurationError("worker catalog has unexpected fields")
+    if raw.get("schema_version") != "1.0" or raw.get("project_id") != EXPECTED_PROJECT_ID:
+        raise ConfigurationError("worker catalog is not scoped to example-consumer-pilot")
+    if not isinstance(raw.get("clones"), list) or not isinstance(raw.get("principals"), list):
+        raise ConfigurationError("worker catalog clones and principals must be lists")
+
+    clones: list[Mapping[str, str]] = []
+    clone_keys: set[tuple[str, str]] = set()
+    for index, item in enumerate(raw["clones"]):
+        label = f"worker catalog clone {index}"
+        if not isinstance(item, dict) or set(item) != {
+            "clone_id",
+            "worktree_id",
+            "device_id",
+            "canonical_remote",
+        }:
+            raise ConfigurationError(f"{label} has unexpected fields")
+        clone = {key: _require_string(item, key, label) for key in item}
+        if pilot_remote_identity(clone["canonical_remote"])[0] != expected_remote:
+            raise ConfigurationError(f"{label} is bound to another repository")
+        key = (clone["clone_id"], clone["worktree_id"])
+        if key in clone_keys:
+            raise ConfigurationError("worker catalog contains duplicate clone/worktree IDs")
+        clone_keys.add(key)
+        clones.append(clone)
+
+    principals: dict[str, ConstitutionalIdentity] = {}
+    human_principals: dict[str, str] = {}
+    identities: list[Mapping[str, Any]] = []
+    workers: list[WorkerRegistration] = []
+    worker_ids: set[str] = set()
+    canonical_roles = {
+        "proposer",
+        "correctness",
+        "security",
+        "adjudicator",
+        "integration",
+        "monitor",
+        "rollback",
+    }
+    expected_fields = {
+        "human_principal_id",
+        "agent_principal_id",
+        "delegation_root_id",
+        "delegation_lineage",
+        "device_id",
+        "clone_id",
+        "runtime",
+        "model",
+        "model_family",
+        "roles",
+        "worker_id",
+        "worker_roles",
+        "model_family_verified",
+        "available",
+    }
+    for index, item in enumerate(raw["principals"]):
+        label = f"worker catalog principal {index}"
+        if not isinstance(item, dict) or set(item) != expected_fields:
+            raise ConfigurationError(f"{label} has unexpected fields")
+        strings = {
+            key: _require_string(item, key, label)
+            for key in (
+                "human_principal_id",
+                "agent_principal_id",
+                "delegation_root_id",
+                "device_id",
+                "clone_id",
+                "runtime",
+                "model",
+                "model_family",
+            )
+        }
+        lineage = item["delegation_lineage"]
+        roles = item["roles"]
+        worker_roles = item["worker_roles"]
+        if not isinstance(lineage, list) or not all(
+            isinstance(value, str) and value and value == value.strip() for value in lineage
+        ):
+            raise ConfigurationError(f"{label} delegation_lineage is invalid")
+        if (
+            not isinstance(roles, list)
+            or not roles
+            or not all(isinstance(value, str) and value in canonical_roles for value in roles)
+        ):
+            raise ConfigurationError(f"{label} roles are invalid")
+        if not isinstance(worker_roles, list) or not all(
+            isinstance(value, str) and value in {role.value for role in Role}
+            for value in worker_roles
+        ):
+            raise ConfigurationError(f"{label} worker_roles are invalid")
+        if not set(worker_roles) <= set(roles):
+            raise ConfigurationError(f"{label} worker roles exceed credential roles")
+        if len(set(roles)) != len(roles) or len(set(worker_roles)) != len(worker_roles):
+            raise ConfigurationError(f"{label} roles must be unique")
+        if not isinstance(item["model_family_verified"], bool) or not isinstance(
+            item["available"], bool
+        ):
+            raise ConfigurationError(f"{label} worker flags must be booleans")
+        principal_id = strings["agent_principal_id"]
+        if principal_id in principals:
+            raise ConfigurationError("worker catalog contains duplicate agent principals")
+        constitutional = ConstitutionalIdentity(
+            principal_id=principal_id,
+            delegation_root_id=strings["delegation_root_id"],
+            delegation_lineage=tuple(lineage),
+            device_id=strings["device_id"],
+            runtime=strings["runtime"],
+            model=strings["model"],
+            model_family=strings["model_family"],
+            roles=frozenset(roles),
+        )
+        principals[principal_id] = constitutional
+        human_principals[principal_id] = strings["human_principal_id"]
+        identity = constitutional.bind(
+            session_id=f"constitutional:{principal_id}",
+            credential_id=f"constitutional:{principal_id}",
+        )
+        worker_id = item["worker_id"]
+        if worker_roles:
+            if not isinstance(worker_id, str) or not worker_id or worker_id in worker_ids:
+                raise ConfigurationError(f"{label} worker_id is missing or duplicated")
+            worker_ids.add(worker_id)
+            workers.append(
+                WorkerRegistration(
+                    worker_id=worker_id,
+                    identity=identity,
+                    roles=frozenset(Role(role) for role in worker_roles),
+                    repository_ids=frozenset({EXPECTED_PROJECT_ID}),
+                    model_family_verified=item["model_family_verified"],
+                    available=item["available"],
+                )
+            )
+        elif worker_id is not None:
+            raise ConfigurationError(f"{label} worker_id must be null without worker_roles")
+    allowed_families = frozenset(
+        worker.identity.model_family for worker in workers if worker.model_family_verified
+    )
+    return PilotCatalog(
+        raw_hash=_canonical_hash(raw),
+        clones=tuple(clones),
+        coordination_identities=tuple(identities),
+        human_principals=human_principals,
+        principals=principals,
+        workers=tuple(workers),
+        allowed_model_families=allowed_families,
+        principal_records=tuple(dict(item) for item in raw["principals"]),
+    )
+
+
+def require_provisioned_catalog(store: PostgresStore, catalog: PilotCatalog) -> PilotCatalog:
+    """Bind stable catalog identities to the unique current PostgreSQL credential."""
+
+    coordination_identities: list[Mapping[str, Any]] = []
+    with store.transaction() as cursor:
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+            (f"provision:{EXPECTED_PROJECT_ID}",),
+        )
+        cursor.execute(
+            "SELECT organization_id,data FROM audit_events WHERE project_id=%s "
+            "AND event_type IN ('pilot.identity_provisioned','pilot.repository_rebound') "
+            "ORDER BY sequence DESC LIMIT 1",
+            (EXPECTED_PROJECT_ID,),
+        )
+        row = cursor.fetchone()
+        data = row[1] if row is not None else None
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except json.JSONDecodeError as exc:
+                raise ConfigurationError(
+                    "provisioning audit contains invalid catalog evidence"
+                ) from exc
+        if (
+            row is None
+            or row[0] != EXPECTED_ORGANIZATION_ID
+            or not isinstance(data, Mapping)
+            or data.get("worker_catalog_hash") != catalog.raw_hash
+        ):
+            raise ConfigurationError(
+                "worker catalog lacks an exact constitutional provisioning audit"
+            )
+        for clone in catalog.clones:
+            cursor.execute(
+                "SELECT project_id,device_id,worktree_id FROM repository_clones WHERE id=%s",
+                (clone["clone_id"],),
+            )
+            if cursor.fetchone() != (
+                EXPECTED_PROJECT_ID,
+                clone["device_id"],
+                clone["worktree_id"],
+            ):
+                raise ConfigurationError("worker catalog clone differs from PostgreSQL")
+        for principal in catalog.principal_records:
+            coordination_identities.append(_require_catalog_principal_row(cursor, principal))
+    return PilotCatalog(
+        raw_hash=catalog.raw_hash,
+        clones=catalog.clones,
+        coordination_identities=tuple(coordination_identities),
+        human_principals=catalog.human_principals,
+        principals=catalog.principals,
+        workers=catalog.workers,
+        allowed_model_families=catalog.allowed_model_families,
+        principal_records=catalog.principal_records,
+    )
+
+
+def _require_catalog_principal_row(
+    cursor: Any, principal: Mapping[str, Any]
+) -> Mapping[str, Any]:
+    principal_id = str(principal["agent_principal_id"])
+    cursor.execute(
+        "SELECT a.organization_id,a.human_principal_id,a.device_id,a.delegation_root_id,"
+        "a.parent_agent_principal_id,a.registered_runtime,a.registered_model_family,a.enabled,"
+        "h.disabled_at,d.revoked_at,c.id,c.human_principal_id,c.project_id,"
+        "c.delegation_root_id,c.token_session_id,c.roles,c.scope_hash,c.revoked_at,"
+        "c.expires_at > clock_timestamp(),s.project_id,s.clone_id,s.agent_principal_id,"
+        "s.credential_id,s.runtime,s.model,s.roles,s.stopped_at FROM agent_principals a "
+        "JOIN human_principals h ON h.id=a.human_principal_id "
+        "JOIN devices d ON d.id=a.device_id "
+        "JOIN credentials c ON c.agent_principal_id=a.id "
+        "JOIN sessions s ON s.id=c.token_session_id "
+        "WHERE a.id=%s AND c.revoked_at IS NULL ORDER BY c.id",
+        (principal_id,),
+    )
+    rows = cursor.fetchall()
+    if len(rows) != 1:
+        raise ConfigurationError("worker catalog principal is absent from PostgreSQL")
+    row = rows[0]
+    credential_roles = row[15]
+    session_roles = row[25]
+    if isinstance(credential_roles, str):
+        credential_roles = json.loads(credential_roles)
+    if isinstance(session_roles, str):
+        session_roles = json.loads(session_roles)
+    lineage = principal["delegation_lineage"]
+    expected_parent = lineage[-1] if lineage else None
+    scope = {
+        "organization_id": EXPECTED_ORGANIZATION_ID,
+        "project_id": EXPECTED_PROJECT_ID,
+        "human_principal_id": principal["human_principal_id"],
+        "agent_principal_id": principal_id,
+        "delegation_root_id": principal["delegation_root_id"],
+        "session_id": row[14],
+        "credential_id": row[10],
+        "roles": principal["roles"],
+    }
+    expected = (
+        EXPECTED_ORGANIZATION_ID,
+        principal["human_principal_id"],
+        principal["device_id"],
+        principal["delegation_root_id"],
+        expected_parent,
+        principal["runtime"],
+        principal["model_family"],
+        True,
+        None,
+        None,
+        row[10],
+        principal["human_principal_id"],
+        EXPECTED_PROJECT_ID,
+        principal["delegation_root_id"],
+        row[14],
+        principal["roles"],
+        _canonical_hash(scope),
+        None,
+        True,
+        EXPECTED_PROJECT_ID,
+        principal["clone_id"],
+        principal_id,
+        row[10],
+        principal["runtime"],
+        principal["model"],
+        principal["roles"],
+        None,
+    )
+    observed = tuple((*row[:15], credential_roles, *row[16:25], session_roles, row[26]))
+    if observed != expected:
+        raise ConfigurationError("worker catalog principal differs from PostgreSQL")
+    worker_id = principal["worker_id"]
+    if worker_id is None:
+        if principal["worker_roles"]:
+            raise ConfigurationError("worker catalog principal lacks a worker registration")
+    else:
+        cursor.execute(
+            "SELECT project_id,agent_principal_id,device_id,runtime,model,model_family,roles,"
+            "model_family_verified,available FROM worker_registrations WHERE id=%s",
+            (worker_id,),
+        )
+        worker = cursor.fetchone()
+        if worker is not None and isinstance(worker[6], str):
+            worker = (*worker[:6], json.loads(worker[6]), *worker[7:])
+        if worker != (
+            EXPECTED_PROJECT_ID,
+            principal_id,
+            principal["device_id"],
+            principal["runtime"],
+            principal["model"],
+            principal["model_family"],
+            principal["worker_roles"],
+            principal["model_family_verified"],
+            principal["available"],
+        ):
+            raise ConfigurationError("worker catalog registration differs from PostgreSQL")
+    return {
+        "agent_principal_id": principal_id,
+        "human_principal_id": principal["human_principal_id"],
+        "delegation_root_id": principal["delegation_root_id"],
+        "device_id": principal["device_id"],
+        "credential_id": row[10],
+        "roles": principal["roles"],
+        "project_ids": [EXPECTED_PROJECT_ID],
+    }
+
+
+class GovernanceBackendFactory:
+    def __init__(
+        self,
+        catalog: PilotCatalog,
+        selection_secret: bytes,
+        *,
+        high_risk_patterns: tuple[str, ...] | None = None,
+        assignment_credential_issuer: Callable[[Any, AgentIdentity, datetime], Any] | None = None,
+        git_host_gateway: Any | None = None,
+        monitor_signal_gateway: Any | None = None,
+        worker_attestation_verifier: Any | None = None,
+        canonical_remote: str,
+    ) -> None:
+        self.catalog = catalog
+        self.selection_secret = selection_secret
+        self.high_risk_patterns = high_risk_patterns
+        self.assignment_credential_issuer = assignment_credential_issuer
+        self.git_host_gateway = git_host_gateway
+        self.monitor_signal_gateway = monitor_signal_gateway
+        self.worker_attestation_verifier = worker_attestation_verifier
+        self.canonical_remote = pilot_remote_identity(canonical_remote)[0]
+        self.repository_binding_hash = _canonical_hash(
+            {
+                "project_id": EXPECTED_PROJECT_ID,
+                "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+                "canonical_remote": self.canonical_remote,
+                "target_branch": EXPECTED_TARGET_BRANCH,
+            }
+        )
+
+    def create(self) -> Any:
+        from agentic_task.governance_backend import GovernanceCoordinationBackend
+
+        coordination = InMemoryCoordinationBackend()
+        result = coordination.register_repository(
+            {
+                "request_id": "bootstrap:repository",
+                "project_id": EXPECTED_PROJECT_ID,
+                "canonical_remote": self.canonical_remote,
+                "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+                "enabled": True,
+            }
+        )
+        if result.get("ok") is not True:
+            raise ConfigurationError("could not bootstrap the project-bound backend")
+        for index, clone in enumerate(self.catalog.clones):
+            request = {
+                **clone,
+                "request_id": f"bootstrap:clone:{index}",
+                "project_id": EXPECTED_PROJECT_ID,
+            }
+            if coordination.register_clone(request).get("ok") is not True:
+                raise ConfigurationError("could not bootstrap a registered clone")
+        for index, identity in enumerate(self.catalog.coordination_identities):
+            request = {**identity, "request_id": f"bootstrap:identity:{index}"}
+            if coordination.register_identity(request).get("ok") is not True:
+                raise ConfigurationError("could not bootstrap a registered identity")
+        approval_kwargs: dict[str, Any] = {
+            "selection_secret": self.selection_secret,
+            "allowed_model_families": self.catalog.allowed_model_families,
+        }
+        if self.high_risk_patterns is not None:
+            approval_kwargs["high_risk_patterns"] = self.high_risk_patterns
+        approval = ApprovalEngine(self.catalog.workers, **approval_kwargs)
+        return GovernanceCoordinationBackend(
+            coordination,
+            approval,
+            principal_catalog=self.catalog.principals,
+            assignment_credential_issuer=self.assignment_credential_issuer,
+            submission_verification_gateway=self.git_host_gateway,
+            merge_gateway=self.git_host_gateway,
+            monitor_signal_gateway=self.monitor_signal_gateway,
+            worker_attestation_verifier=self.worker_attestation_verifier,
+        )
+
+    def restore(self, state: Mapping[str, Any]) -> Any:
+        from agentic_task.governance_backend import GovernanceCoordinationBackend
+
+        return GovernanceCoordinationBackend.from_state(
+            state,
+            selection_secret=self.selection_secret,
+            principal_catalog=self.catalog.principals,
+            assignment_credential_issuer=self.assignment_credential_issuer,
+            submission_verification_gateway=self.git_host_gateway,
+            merge_gateway=self.git_host_gateway,
+            monitor_signal_gateway=self.monitor_signal_gateway,
+            worker_attestation_verifier=self.worker_attestation_verifier,
+        )
+
+
+class PilotGitHubMergeGateway:
+    """Bind trusted Git evidence and exact-CAS merge to one pilot domain."""
+
+    def __init__(
+        self,
+        integration: Any,
+        *,
+        project_id: str,
+        git_host_repository_id: str,
+        repository: str,
+        target_branch: str,
+        required_checks: tuple[str, ...],
+        policy_version: str,
+        policy_commit: str,
+        policy_hash: str,
+        integration_app_id: int,
+        isolated_verification_check: str,
+    ) -> None:
+        try:
+            _, repository_owner, repository_name = pilot_remote_identity(
+                f"https://github.com/{repository}.git"
+            )
+        except ConfigurationError as exc:
+            raise ConfigurationError("GitHub gateway configuration exceeds the pilot scope") from exc
+        if (
+            project_id != EXPECTED_PROJECT_ID
+            or git_host_repository_id != EXPECTED_GIT_HOST_REPOSITORY_ID
+            or repository != f"{repository_owner}/{repository_name}"
+            or target_branch != EXPECTED_TARGET_BRANCH
+            or tuple(sorted(required_checks)) != tuple(sorted(REQUIRED_GITHUB_CHECKS))
+            or not policy_version
+            or not _SHA_RE.fullmatch(policy_commit)
+            or not re.fullmatch(r"[0-9a-f]{64}", policy_hash)
+            or not isinstance(integration_app_id, int)
+            or isinstance(integration_app_id, bool)
+            or integration_app_id <= 0
+            or isolated_verification_check != ISOLATED_VERIFICATION_CHECK
+        ):
+            raise ConfigurationError("GitHub gateway configuration exceeds the pilot scope")
+        self._integration = integration
+        self._project_id = project_id
+        self._git_host_repository_id = git_host_repository_id
+        self._repository = repository
+        self._target_branch = target_branch
+        self._required_checks = tuple(sorted(required_checks))
+        self._policy_binding = (policy_version, policy_commit, policy_hash)
+        self._integration_app_id = integration_app_id
+        self._isolated_verification_check = isolated_verification_check
+
+    def _require_scope(self, repository_id: str, target_branch: str) -> None:
+        if repository_id != self._project_id or target_branch != self._target_branch:
+            raise ConfigurationError("GitHub merge request is outside the pilot scope")
+
+    def _require_policy(self, policy_version: str, policy_commit: str, policy_hash: str) -> None:
+        if (policy_version, policy_commit, policy_hash) != self._policy_binding:
+            raise ConfigurationError("GitHub request uses another protected policy")
+
+    def verify_submission(self, request: Any) -> Any:
+        from agentic_task.github_integration import SubmissionVerificationSpec
+        from agentic_task.governance_backend import VerifiedSubmissionEvidence
+
+        self._require_scope(request.repository_id, request.target_branch)
+        if request.organization_id != EXPECTED_ORGANIZATION_ID:
+            raise ConfigurationError("GitHub submission uses another organization")
+        self._require_policy(request.policy_version, request.policy_commit, request.policy_hash)
+        verified = self._integration.verify_submission(
+            SubmissionVerificationSpec(
+                repository=self._repository,
+                target_branch=self._target_branch,
+                base_sha=request.base_sha,
+                head_sha=request.head_sha,
+                target_sha=request.target_sha,
+                required_checks=self._required_checks,
+            )
+        )
+        verified_checks = set(verified.checks)
+        allowed_checks = {*self._required_checks, self._isolated_verification_check}
+        return VerifiedSubmissionEvidence(
+            organization_id=EXPECTED_ORGANIZATION_ID,
+            repository_id=self._project_id,
+            task_id=request.task_id,
+            target_branch=self._target_branch,
+            head_sha=verified.head_sha,
+            base_sha=verified.base_sha,
+            target_sha=verified.target_sha,
+            policy_version=request.policy_version,
+            changed_paths=verified.paths,
+            deterministic_checks_passed=set(self._required_checks) <= verified_checks
+            and verified_checks <= allowed_checks,
+            verification_evidence={
+                "source": "github-app",
+                "required_checks": list(verified.checks),
+                "evidence": list(verified.evidence),
+            },
+        )
+
+    @staticmethod
+    def _full_staging_ref(value: str) -> str:
+        return value if value.startswith("refs/heads/") else f"refs/heads/{value}"
+
+    @staticmethod
+    def _integration_staging_ref(value: str) -> str:
+        return value if value.startswith("refs/heads/") else f"refs/heads/{value}"
+
+    def construct_candidate(self, request: Any) -> Any:
+        from agentic_task.github_integration import MergeCandidateSpec
+        from agentic_task.governance_backend import VerifiedMergeCandidate
+
+        self._require_scope(request.repository_id, request.target_branch)
+        self._require_policy(request.policy_version, request.policy_commit, request.policy_hash)
+        candidate = self._integration.construct_candidate(
+            MergeCandidateSpec(
+                candidate_id=request.candidate_id,
+                repository=self._repository,
+                target_branch=self._target_branch,
+                target_sha=request.target_sha,
+                head_sha=request.head_sha,
+                required_checks=self._required_checks,
+            )
+        )
+        return VerifiedMergeCandidate(
+            candidate_id=candidate.candidate_id,
+            repository_id=self._project_id,
+            target_branch=candidate.target_branch,
+            head_sha=candidate.head_sha,
+            target_sha=candidate.target_sha,
+            prospective_merge_sha=candidate.prospective_merge_sha,
+            prospective_tree_sha=candidate.prospective_tree_sha,
+            staging_ref=self._full_staging_ref(candidate.staging_ref),
+            checks=self._required_checks,
+            evidence=(),
+        )
+
+    def _staged_candidate(self, candidate: Any) -> Any:
+        from agentic_task.github_integration import StagedMergeCandidate
+
+        self._require_scope(candidate.repository_id, candidate.target_branch)
+        candidate_checks = getattr(candidate, "checks", None)
+        if candidate_checks is None:
+            candidate_checks = getattr(candidate, "required_checks", None)
+        if tuple(candidate_checks or ()) != self._required_checks:
+            raise ConfigurationError("GitHub candidate checks do not match pilot policy")
+        return StagedMergeCandidate(
+            candidate_id=candidate.candidate_id,
+            repository=self._repository,
+            target_branch=self._target_branch,
+            target_sha=candidate.target_sha,
+            head_sha=candidate.head_sha,
+            prospective_merge_sha=candidate.prospective_merge_sha,
+            prospective_tree_sha=candidate.prospective_tree_sha,
+            staging_ref=self._integration_staging_ref(candidate.staging_ref),
+            required_checks=self._required_checks,
+        )
+
+    def verify_candidate(self, candidate: Any) -> Any:
+        from agentic_task.governance_backend import VerifiedMergeCandidate
+
+        staged = self._staged_candidate(candidate)
+        checks = self._integration.verify_candidate(staged)
+        expected_checks = {name: "success" for name in self._required_checks}
+        allowed_checks = {
+            **expected_checks,
+            self._isolated_verification_check: "success",
+        }
+        if not isinstance(checks, Mapping) or dict(checks) not in (
+            expected_checks,
+            allowed_checks,
+        ):
+            raise ConfigurationError("GitHub candidate verification returned incomplete evidence")
+        check_app_ids = {
+            **REQUIRED_GITHUB_CHECK_APPS,
+            self._isolated_verification_check: self._integration_app_id,
+        }
+        return VerifiedMergeCandidate(
+            candidate_id=candidate.candidate_id,
+            repository_id=self._project_id,
+            target_branch=candidate.target_branch,
+            head_sha=candidate.head_sha,
+            target_sha=candidate.target_sha,
+            prospective_merge_sha=candidate.prospective_merge_sha,
+            prospective_tree_sha=candidate.prospective_tree_sha,
+            staging_ref=self._full_staging_ref(candidate.staging_ref),
+            checks=self._required_checks,
+            evidence=(
+                f"github-staging-ref:{self._full_staging_ref(candidate.staging_ref)}",
+                *(f"github-check:{name}:app:{check_app_ids[name]}:success" for name in checks),
+            ),
+        )
+
+    def publish_worker_verification(self, candidate: Any, verification: Any) -> bool:
+        staged = self._staged_candidate(candidate)
+        return bool(
+            self._integration.publish_isolated_verification(
+                staged,
+                producer_id=verification.producer_id,
+                output_sha256=verification.output_sha256,
+                signature=verification.signature,
+            )
+        )
+
+    def verify_monitor_signal(self, request: Any) -> Any:
+        from agentic_task.github_integration import PostMergeSignalSpec
+        from agentic_task.governance_backend import VerifiedMonitorSignal
+
+        self._require_scope(request.project_id, request.target_branch)
+        if request.organization_id != EXPECTED_ORGANIZATION_ID:
+            raise ConfigurationError("GitHub monitor request uses another organization")
+        self._require_policy(
+            request.policy_version,
+            request.policy_commit,
+            request.policy_hash,
+        )
+        claimed_signal = getattr(request.claimed_signal, "value", None)
+        verified = self._integration.verify_post_merge_signal(
+            PostMergeSignalSpec(
+                merge_id=request.merge_id,
+                repository=self._repository,
+                target_branch=self._target_branch,
+                previous_target_sha=request.previous_target_sha,
+                merge_commit_sha=request.merge_commit_sha,
+                required_checks=self._required_checks,
+                claimed_signal=claimed_signal,
+            )
+        )
+        if (
+            verified.merge_id != request.merge_id
+            or verified.repository != self._repository
+            or verified.target_branch != self._target_branch
+            or verified.previous_target_sha != request.previous_target_sha
+            or verified.merge_commit_sha != request.merge_commit_sha
+            or verified.signal != claimed_signal
+        ):
+            raise ConfigurationError("GitHub monitor evidence changed the service-owned subject")
+        return VerifiedMonitorSignal(
+            organization_id=EXPECTED_ORGANIZATION_ID,
+            project_id=self._project_id,
+            submission_id=request.submission_id,
+            merge_id=request.merge_id,
+            target_branch=self._target_branch,
+            previous_target_sha=request.previous_target_sha,
+            head_sha=request.head_sha,
+            merge_commit_sha=request.merge_commit_sha,
+            policy_version=request.policy_version,
+            policy_commit=request.policy_commit,
+            policy_hash=request.policy_hash,
+            signal=request.claimed_signal,
+            evidence=tuple(verified.evidence),
+        )
+
+    def merge(self, request: Any) -> Any:
+        from agentic_task.governance_backend import MergeExecutionResult
+
+        self._require_scope(request.repository_id, request.target_branch)
+        if tuple(request.required_checks) != self._required_checks:
+            raise ConfigurationError("GitHub merge checks do not match verified pilot checks")
+        candidate = self._staged_candidate(request)
+        merge_commit = self._integration.merge(candidate)
+        if merge_commit != request.prospective_merge_sha:
+            raise ConfigurationError("GitHub returned a merge outside the authorized SHA")
+        return MergeExecutionResult(
+            observed_head_sha=request.head_sha,
+            observed_target_sha=request.target_sha,
+            merge_commit_sha=merge_commit,
+        )
+
+
+def _positive_integer(environment: Mapping[str, str], name: str) -> int:
+    try:
+        value = int(environment.get(name, ""))
+    except ValueError as exc:
+        raise ConfigurationError(f"{name} must be a positive integer") from exc
+    if value <= 0:
+        raise ConfigurationError(f"{name} must be a positive integer")
+    return value
+
+
+def build_github_merge_gateway(
+    environment: Mapping[str, str], policy_evidence: Mapping[str, Any]
+) -> PilotGitHubMergeGateway:
+    """Construct Git-host authority only from the active pilot's explicit config."""
+
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
+
+    from agentic_task.github_app import GitHubAppTransport
+    from agentic_task.github_integration import GitHubIntegration
+
+    private_key = _read_secret(
+        environment, "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE", minimum_bytes=256
+    )
+    integration_app_id = _positive_integer(environment, "AGENTIC_GITHUB_APP_ID")
+    _, repository_owner, repository_name = pilot_remote_identity(
+        policy_evidence.get("canonical_remote")
+    )
+    repository_full_name = f"{repository_owner}/{repository_name}"
+    try:
+        parsed_key = serialization.load_pem_private_key(private_key, password=None)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError("GitHub App private-key file is not a valid PEM key") from exc
+    if not isinstance(parsed_key, RSAPrivateKey):
+        raise ConfigurationError("GitHub App private-key file must contain an RSA key")
+    transport = GitHubAppTransport(
+        owner=repository_owner,
+        repository=repository_name,
+        repository_id=int(EXPECTED_GIT_HOST_REPOSITORY_ID),
+        protected_branch=EXPECTED_TARGET_BRANCH,
+        app_id=integration_app_id,
+        installation_id=_positive_integer(environment, "AGENTIC_GITHUB_INSTALLATION_ID"),
+        private_key_pem=private_key,
+        governance_check=GOVERNANCE_CHECK,
+        isolated_verification_check=ISOLATED_VERIFICATION_CHECK,
+    )
+    return PilotGitHubMergeGateway(
+        GitHubIntegration(
+            transport,
+            required_check_apps=REQUIRED_GITHUB_CHECK_APPS,
+            integration_app_id=integration_app_id,
+            governance_check=GOVERNANCE_CHECK,
+            isolated_verification_check=ISOLATED_VERIFICATION_CHECK,
+        ),
+        project_id=EXPECTED_PROJECT_ID,
+        git_host_repository_id=EXPECTED_GIT_HOST_REPOSITORY_ID,
+        repository=repository_full_name,
+        target_branch=EXPECTED_TARGET_BRANCH,
+        required_checks=REQUIRED_GITHUB_CHECKS,
+        policy_version=str(policy_evidence.get("policy_version", "")),
+        policy_commit=str(policy_evidence.get("policy_commit", "")),
+        policy_hash=str(policy_evidence.get("policy_hash", "")),
+        integration_app_id=integration_app_id,
+        isolated_verification_check=ISOLATED_VERIFICATION_CHECK,
+    )
+
+
+def build_worker_attestation_verifier(
+    environment: Mapping[str, str],
+    policy: Mapping[str, Any],
+    key: bytes,
+) -> Any:
+    """Bind the service verifier to one protected runner artifact and command."""
+
+    from agentic_task.attestation import HMACWorkerAttestor
+
+    attestation = policy.get("worker_attestation")
+    if not isinstance(attestation, Mapping) or set(attestation) != {
+        "producer_id",
+        "image_digest",
+        "command_sha256",
+    }:
+        raise ConfigurationError("protected policy lacks exact worker attestation binding")
+    producer_id = environment.get("AGENTIC_WORKER_ATTESTATION_PRODUCER_ID", "")
+    image_reference = environment.get("AGENTIC_WORKER_VERIFICATION_IMAGE", "")
+    command_json = environment.get("AGENTIC_WORKER_VERIFICATION_COMMAND_JSON", "")
+    image_name, separator, image_hash = image_reference.rpartition("@sha256:")
+    if (
+        not producer_id
+        or producer_id != producer_id.strip()
+        or len(producer_id) > 128
+        or any(ord(character) < 0x21 or ord(character) > 0x7E for character in producer_id)
+        or not separator
+        or not image_name
+        or len(image_reference) > 512
+        or any(ord(character) < 0x21 or ord(character) > 0x7E for character in image_reference)
+        or _HASH_RE.fullmatch(image_hash) is None
+    ):
+        raise ConfigurationError("worker attestation producer or image configuration is invalid")
+    try:
+        command = json.loads(command_json)
+    except json.JSONDecodeError as exc:
+        raise ConfigurationError("worker verification command must be a JSON array") from exc
+    if (
+        not isinstance(command, list)
+        or not 1 <= len(command) <= 64
+        or not all(
+            isinstance(argument, str)
+            and argument
+            and len(argument) <= 1024
+            and argument == argument.strip()
+            and all(ord(character) >= 0x20 and ord(character) != 0x7F for character in argument)
+            for argument in command
+        )
+    ):
+        raise ConfigurationError("worker verification command is invalid")
+    configured_image_digest = f"sha256:{image_hash}"
+    configured_command_hash = _canonical_hash(command)
+    if (
+        attestation.get("image_digest") == "sha256:" + "0" * 64
+        or attestation.get("command_sha256") == "0" * 64
+    ):
+        raise ConfigurationError("protected worker attestation policy still contains placeholders")
+    if (
+        attestation.get("producer_id") != producer_id
+        or attestation.get("image_digest") != configured_image_digest
+        or attestation.get("command_sha256") != configured_command_hash
+    ):
+        raise ConfigurationError("worker attestation configuration differs from protected policy")
+    try:
+        return HMACWorkerAttestor(
+            key,
+            producer_id=producer_id,
+            image_digest=configured_image_digest,
+            command_sha256=configured_command_hash,
+        )
+    except ValueError as exc:
+        raise ConfigurationError("worker attestation verifier configuration is invalid") from exc
+
+
+def assignment_credential_issuer(
+    signing_key: bytes,
+    catalog: PilotCatalog,
+) -> Callable[[Any, AgentIdentity, datetime], Any]:
+    """Create the canonical short-lived issuer without persisting raw tokens."""
+
+    def issue(assignment: Any, actor: AgentIdentity, now: datetime) -> Any:
+        from agentic_task.governance_backend import IssuedAssignmentCredential
+
+        human_principal_id = catalog.human_principals.get(actor.principal_id)
+        if human_principal_id is None:
+            raise ConfigurationError("assignment actor has no provisioned human principal")
+        now_epoch = int(now.timestamp())
+        expiry_epoch = int(assignment.expires_at.timestamp())
+        ttl_seconds = min(3600, expiry_epoch - now_epoch)
+        if ttl_seconds <= 0:
+            raise ConfigurationError("assignment expires before a scoped credential can be issued")
+        credential_id = str(uuid.uuid4())
+        token = CredentialIssuer(signing_key, clock=lambda: float(now_epoch)).issue(
+            organization_id=EXPECTED_ORGANIZATION_ID,
+            project_id=EXPECTED_PROJECT_ID,
+            human_principal_id=human_principal_id,
+            agent_principal_id=actor.principal_id,
+            delegation_root_id=actor.delegation_root_id,
+            session_id=actor.session_id,
+            roles=[assignment.role.value],
+            ttl_seconds=ttl_seconds,
+            credential_id=credential_id,
+            submission_id=assignment.submission_id,
+            assignment_id=assignment.assignment_id,
+        )
+        return IssuedAssignmentCredential(
+            token=token,
+            credential_id=credential_id,
+            expires_at=datetime.fromtimestamp(now_epoch + ttl_seconds, timezone.utc),
+        )
+
+    return issue
+
+
+def assignment_aware_revocation_check(
+    store: PostgresStore,
+    *,
+    clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+) -> Callable[[str], bool]:
+    """Fail closed while accepting atomically snapshotted assignment credentials."""
+
+    def is_revoked(credential_id: str) -> bool:
+        try:
+            with store.transaction() as cursor:
+                cursor.execute(
+                    "SELECT revoked_at IS NOT NULL, expires_at <= clock_timestamp() "
+                    "FROM credentials WHERE id = %s",
+                    (credential_id,),
+                )
+                row = cursor.fetchone()
+            if row is not None:
+                return bool(row[0]) or bool(row[1])
+            snapshot = store.latest_snapshot(EXPECTED_PROJECT_ID)
+            if not isinstance(snapshot, Mapping):
+                return True
+            backend_state = snapshot.get("backend")
+            if not isinstance(backend_state, Mapping):
+                return True
+            credentials = backend_state.get("assignment_credentials")
+            if not isinstance(credentials, Mapping):
+                return True
+            record = credentials.get(credential_id)
+            if not isinstance(record, Mapping) or record.get("revoked_at") is not None:
+                return True
+            parent_credential_id = record.get("parent_credential_id")
+            if not isinstance(parent_credential_id, str) or not parent_credential_id:
+                return True
+            with store.transaction() as cursor:
+                cursor.execute(
+                    "SELECT c.agent_principal_id,c.delegation_root_id,c.token_session_id,"
+                    "(c.revoked_at IS NOT NULL OR c.expires_at <= clock_timestamp()),"
+                    "a.enabled,h.disabled_at,d.revoked_at,s.stopped_at,s.credential_id "
+                    "FROM credentials c JOIN agent_principals a ON a.id=c.agent_principal_id "
+                    "JOIN human_principals h ON h.id=c.human_principal_id "
+                    "JOIN devices d ON d.id=a.device_id "
+                    "JOIN sessions s ON s.id=c.token_session_id WHERE c.id=%s",
+                    (parent_credential_id,),
+                )
+                parent = cursor.fetchone()
+            if parent is None or (
+                parent[0] != record.get("agent_principal_id")
+                or parent[1] != record.get("delegation_root_id")
+                or parent[2] != record.get("session_id")
+                or parent[3] is True
+                or parent[4] is not True
+                or parent[5] is not None
+                or parent[6] is not None
+                or parent[7] is not None
+                or parent[8] != parent_credential_id
+            ):
+                return True
+            expires_at = record.get("expires_at")
+            if not isinstance(expires_at, str):
+                return True
+            expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            now = clock()
+            if now.tzinfo is None or now.utcoffset() is None:
+                return True
+            return expiry <= now.astimezone(timezone.utc)
+        except Exception:
+            return True
+
+    return is_revoked
+
+
+class PostgresSnapshotBackend:
+    """Serialize every authoritative operation in one PostgreSQL transaction."""
+
+    STATE_VERSION = "2"
+
+    def __init__(
+        self,
+        store: PostgresStore,
+        project_id: str,
+        factory: GovernanceBackendFactory,
+    ) -> None:
+        self._store = store
+        self._project_id = project_id
+        self._factory = factory
+
+    def _load(self, snapshot: Mapping[str, Any] | None) -> Any:
+        if snapshot is None:
+            return self._factory.create()
+        if (
+            snapshot.get("state_version") != self.STATE_VERSION
+            or snapshot.get("worker_catalog_hash") != self._factory.catalog.raw_hash
+            or snapshot.get("repository_binding_hash")
+            != self._factory.repository_binding_hash
+            or not isinstance(snapshot.get("backend"), Mapping)
+        ):
+            raise ConfigurationError("persistent backend state is incompatible with provisioning")
+        return self._factory.restore(snapshot["backend"])
+
+    def _dump(self, backend: Any) -> dict[str, Any]:
+        return {
+            "state_version": self.STATE_VERSION,
+            "worker_catalog_hash": self._factory.catalog.raw_hash,
+            "repository_binding_hash": self._factory.repository_binding_hash,
+            "backend": backend.export_state(),
+        }
+
+    def capabilities(self) -> Mapping[str, Any]:
+        backend = self._load(self._store.latest_snapshot(self._project_id))
+        return backend.capabilities()
+
+    def _invoke(self, operation: str, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        def mutation(snapshot: Mapping[str, Any] | None) -> tuple[Mapping[str, Any], Any]:
+            backend = self._load(snapshot)
+            result = getattr(backend, operation)(request)
+            return self._dump(backend), result
+
+        return self._store.mutate_snapshot(self._project_id, mutation)
+
+    def __getattr__(self, name: str) -> Callable[[Mapping[str, Any]], Mapping[str, Any]]:
+        if name not in OPERATION_PATHS:
+            raise AttributeError(name)
+        return lambda request: self._invoke(name, request)
+
+
+class HealthcheckApp:
+    """Minimal unauthenticated readiness probe around authenticated ASGI routes."""
+
+    def __init__(self, app: Any, store: PostgresStore) -> None:
+        self._app = app
+        self._store = store
+
+    async def __call__(self, scope: Mapping[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("path") != "/healthz":
+            await self._app(scope, receive, send)
+            return
+        if scope.get("method") != "GET":
+            await self._respond(send, 405, b'{"status":"method_not_allowed"}')
+            return
+        try:
+            with self._store.transaction() as cursor:
+                cursor.execute("SELECT 1")
+                row = cursor.fetchone()
+            healthy = row is not None and int(row[0]) == 1
+        except Exception:
+            healthy = False
+        if healthy:
+            await self._respond(send, 200, b'{"status":"ok"}')
+        else:
+            await self._respond(send, 503, b'{"status":"unavailable"}')
+
+    @staticmethod
+    async def _respond(send: Any, status: int, body: bytes) -> None:
+        await send(
+            {
+                "type": "http.response.start",
+                "status": status,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                    (b"cache-control", b"no-store"),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
+def _listen_configuration(environment: Mapping[str, str]) -> tuple[str, int, str]:
+    host = environment.get("AGENTIC_BIND_HOST", "127.0.0.1")
+    try:
+        if host != "localhost":
+            ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise ConfigurationError("AGENTIC_BIND_HOST must be localhost or an explicit IP") from exc
+    try:
+        port = int(environment.get("AGENTIC_BIND_PORT", "8080"))
+    except ValueError as exc:
+        raise ConfigurationError("AGENTIC_BIND_PORT must be an integer") from exc
+    if not 1 <= port <= 65535:
+        raise ConfigurationError("AGENTIC_BIND_PORT is outside the valid range")
+    log_level = environment.get("AGENTIC_LOG_LEVEL", "info")
+    if log_level not in {"critical", "error", "warning", "info", "debug"}:
+        raise ConfigurationError("AGENTIC_LOG_LEVEL is invalid")
+    return host, port, log_level
+
+
+def build_application(environment: Mapping[str, str] = os.environ) -> HealthcheckApp:
+    if environment.get("AGENTIC_DB_USER") != "agentic_runtime":
+        raise ConfigurationError("governance service requires the restricted database role")
+    store = PostgresStore(database_dsn(environment))
+    with store.transaction() as cursor:
+        cursor.execute(
+            "SELECT rolname,rolsuper,rolcreaterole,rolcreatedb,rolreplication,rolbypassrls,"
+            "rolcanlogin,rolinherit FROM pg_roles WHERE rolname=current_user"
+        )
+        runtime_role = cursor.fetchone()
+    if runtime_role != (
+        "agentic_runtime",
+        False,
+        False,
+        False,
+        False,
+        False,
+        True,
+        False,
+    ):
+        raise ConfigurationError("governance database role is not restricted exactly")
+    require_runtime_database_privileges(store)
+    template = load_registration(_required_path(environment, "AGENTIC_REGISTRATION_FILE"))
+    registration = require_existing_registration(store, template)
+    policy_evidence_key = _read_secret(
+        environment, "AGENTIC_POLICY_EVIDENCE_KEY_FILE", minimum_bytes=32
+    )
+    bundle_path = _required_path(environment, "AGENTIC_POLICY_BUNDLE_FILE")
+    configured_integration_app_id = (
+        _positive_integer(environment, "AGENTIC_GITHUB_APP_ID")
+        if registration.get("enabled") is True
+        else None
+    )
+    evidence, policy = derive_policy_evidence(
+        bundle_path,
+        registration,
+        policy_evidence_key,
+        expected_integration_app_id=configured_integration_app_id,
+    )
+    resolve_policy_evidence = policy_evidence_resolver(
+        store,
+        bundle_path,
+        policy_evidence_key,
+        expected_integration_app_id=configured_integration_app_id,
+        allow_active=evidence.get("active") is True,
+    )
+    catalog = load_worker_catalog(
+        _required_path(environment, "AGENTIC_WORKER_CATALOG_FILE"),
+        canonical_remote=str(registration["canonical_remote"]),
+    )
+    if evidence.get("active") is True:
+        catalog = require_provisioned_catalog(store, catalog)
+    signing_key = _read_secret(environment, "AGENTIC_SIGNING_KEY_FILE", minimum_bytes=32)
+    selection_secret = _read_secret(environment, "AGENTIC_SELECTION_SECRET_FILE", minimum_bytes=32)
+    worker_attestation_key = (
+        _read_secret(environment, "AGENTIC_WORKER_ATTESTATION_KEY_FILE", minimum_bytes=32)
+        if evidence.get("active") is True
+        else None
+    )
+    authority_secrets = {signing_key, selection_secret, policy_evidence_key}
+    if worker_attestation_key is not None:
+        authority_secrets.add(worker_attestation_key)
+    if len(authority_secrets) != (4 if worker_attestation_key is not None else 3):
+        raise ConfigurationError("service authority secrets must be pairwise distinct")
+    high_risk_patterns: tuple[str, ...] | None = None
+    if policy is not None:
+        risk_tiers = policy.get("risk_tiers", {})
+        if isinstance(risk_tiers, Mapping):
+            high_risk = risk_tiers.get("security_governance", {})
+            if isinstance(high_risk, Mapping) and isinstance(high_risk.get("paths"), list):
+                high_risk_patterns = tuple(str(path) for path in high_risk["paths"])
+    git_host_gateway = (
+        build_github_merge_gateway(environment, evidence)
+        if evidence.get("active") is True
+        else None
+    )
+    worker_attestation_verifier = (
+        build_worker_attestation_verifier(environment, policy, worker_attestation_key)
+        if evidence.get("active") is True
+        and policy is not None
+        and worker_attestation_key is not None
+        else None
+    )
+    backend = PostgresSnapshotBackend(
+        store,
+        EXPECTED_PROJECT_ID,
+        GovernanceBackendFactory(
+            catalog,
+            selection_secret,
+            high_risk_patterns=high_risk_patterns,
+            assignment_credential_issuer=assignment_credential_issuer(signing_key, catalog),
+            git_host_gateway=git_host_gateway,
+            monitor_signal_gateway=git_host_gateway,
+            worker_attestation_verifier=worker_attestation_verifier,
+            canonical_remote=str(registration["canonical_remote"]),
+        ),
+    )
+    verifier = CredentialVerifier(
+        signing_key,
+        is_revoked=assignment_aware_revocation_check(store),
+    )
+    app = create_app(
+        backend,
+        verifier,
+        organization_id=EXPECTED_ORGANIZATION_ID,
+        project_id=EXPECTED_PROJECT_ID,
+        policy_binding={field: evidence[field] for field in POLICY_BINDING_FIELDS},
+        policy_evidence_resolver=resolve_policy_evidence,
+    )
+    return HealthcheckApp(app, store)
+
+
+def migrate_database(environment: Mapping[str, str] = os.environ) -> None:
+    """Apply schema changes and seed only the disabled repository binding."""
+
+    if environment.get("AGENTIC_DB_USER") != "agentic_migrator":
+        raise ConfigurationError("migration mode requires the migration-owner database role")
+    store = PostgresStore(database_dsn(environment))
+    runtime_password = _read_secret(
+        environment, "AGENTIC_RUNTIME_DB_PASSWORD_FILE", minimum_bytes=32
+    )
+    try:
+        decoded_runtime_password = runtime_password.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError(
+            "AGENTIC_RUNTIME_DB_PASSWORD_FILE must contain UTF-8 text"
+        ) from exc
+    with store.transaction() as cursor:
+        cursor.execute(
+            "SELECT rolname,rolsuper,rolcreaterole,rolcreatedb,rolreplication,"
+            "rolbypassrls,rolcanlogin,rolinherit FROM pg_roles "
+            "WHERE rolname='agentic_runtime'"
+        )
+        role = cursor.fetchone()
+        expected = (
+            "agentic_runtime",
+            False,
+            False,
+            False,
+            False,
+            False,
+            True,
+            False,
+        )
+        if role is None:
+            cursor.execute(
+                "CREATE ROLE agentic_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                "NOREPLICATION NOINHERIT PASSWORD %s",
+                (decoded_runtime_password,),
+            )
+        elif tuple(role[:6]) != expected[:6] or role[7] is not False:
+            raise ConfigurationError("existing runtime database role is not restricted exactly")
+        else:
+            cursor.execute(
+                "ALTER ROLE agentic_runtime LOGIN NOINHERIT PASSWORD %s",
+                (decoded_runtime_password,),
+            )
+    store.apply_migrations(ROOT / "migrations")
+    require_runtime_database_privileges(store)
+    template = load_registration(_required_path(environment, "AGENTIC_REGISTRATION_FILE"))
+    ensure_disabled_registration(store, template)
+
+
+def require_runtime_database_privileges(store: PostgresStore) -> None:
+    expected_table_grants = {
+        (table, "SELECT")
+        for table in (
+            "repositories",
+            "repository_clones",
+            "agent_principals",
+            "credentials",
+            "worker_registrations",
+            "human_principals",
+            "devices",
+            "sessions",
+            "audit_events",
+            "coordination_snapshots",
+        )
+    } | {("coordination_snapshots", "INSERT")}
+    with store.transaction() as cursor:
+        cursor.execute(
+            "SELECT table_name,privilege_type FROM information_schema.role_table_grants "
+            "WHERE grantee='agentic_runtime' AND table_schema='public'"
+        )
+        table_grants = {tuple(row) for row in cursor.fetchall()}
+        cursor.execute(
+            "SELECT has_database_privilege('agentic_runtime',current_database(),'CONNECT'),"
+            "has_schema_privilege('agentic_runtime','public','USAGE'),"
+            "has_schema_privilege('agentic_runtime','public','CREATE'),"
+            "has_sequence_privilege('agentic_runtime',"
+            "'coordination_snapshots_sequence_seq','USAGE'),"
+            "has_sequence_privilege('agentic_runtime',"
+            "'coordination_snapshots_sequence_seq','SELECT'),"
+            "has_table_privilege('agentic_runtime','repositories','UPDATE'),"
+            "(has_table_privilege('agentic_runtime','audit_events','INSERT') OR "
+            "has_table_privilege('agentic_runtime','audit_events','UPDATE') OR "
+            "has_table_privilege('agentic_runtime','audit_events','DELETE')),"
+            "(has_table_privilege('agentic_runtime','coordination_snapshots','UPDATE') OR "
+            "has_table_privilege('agentic_runtime','coordination_snapshots','DELETE')),"
+            "(SELECT count(*)=0 FROM pg_auth_members WHERE member=(SELECT oid FROM pg_roles "
+            "WHERE rolname='agentic_runtime'))"
+        )
+        privilege_flags = cursor.fetchone()
+    if table_grants != expected_table_grants or privilege_flags != (
+        True,
+        True,
+        False,
+        True,
+        True,
+        False,
+        False,
+        False,
+        True,
+    ):
+        raise ConfigurationError("runtime database privileges are not restricted exactly")
+
+
+def main() -> int:
+    try:
+        process_mode = os.environ.get("AGENTIC_PROCESS_MODE", "service")
+        if process_mode == "migrate":
+            migrate_database(os.environ)
+            return 0
+        if process_mode != "service":
+            raise ConfigurationError("AGENTIC_PROCESS_MODE must be service or migrate")
+        host, port, log_level = _listen_configuration(os.environ)
+        app = build_application(os.environ)
+        import uvicorn
+
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            log_level=log_level,
+            access_log=False,
+            proxy_headers=False,
+            server_header=False,
+            workers=1,
+        )
+        return 0
+    except ConfigurationError as exc:
+        print(f"pilot service configuration error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        # Database drivers can include DSNs in exception messages, so only the
+        # exception type is safe at this boundary.
+        print(f"pilot service startup failed: {type(exc).__name__}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

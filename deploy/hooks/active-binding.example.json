@@ -1,0 +1,21 @@
+{
+  "schema_version": "1.0",
+  "repository_root": "/absolute/path/to/example-consumer",
+  "project_id": "example-consumer-pilot",
+  "canonical_remote": "https://github.com/REPLACE_WITH_APPROVED_ORG/example-consumer.git",
+  "git_host_repository_id": "1000000001",
+  "target_branch": "main",
+  "policy_version": "REPLACE_WITH_PROTECTED_POLICY_VERSION",
+  "policy_commit": "REPLACE_WITH_40_LOWERCASE_HEX",
+  "policy_hash": "REPLACE_WITH_64_LOWERCASE_HEX",
+  "adapter_sha256": "REPLACE_WITH_INSTALLED_PREWRITE_PY_SHA256",
+  "agentic_task_executable": "/opt/multi-agentic-governance/sha256-REPLACE_WITH_REVIEWED_WHEEL_SHA256/bin/agentic-task",
+  "read_only_executables": {},
+  "allowed_read_tools": [
+    "Read",
+    "Glob",
+    "Grep",
+    "view_image",
+    "update_plan"
+  ]
+}

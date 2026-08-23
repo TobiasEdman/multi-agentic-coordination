@@ -1,0 +1,17 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/opt/multi-agentic-governance/sha256-REPLACE_WITH_REVIEWED_WHEEL_SHA256/bin/agentic-prewrite-adapter",
+            "timeout": 25,
+            "statusMessage": "Checking canonical governance write authority"
+          }
+        ]
+      }
+    ]
+  }
+}

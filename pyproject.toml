@@ -31,6 +31,13 @@ observability = [
     "opentelemetry-exporter-otlp-proto-grpc>=1.25,<2",
 ]
 
+# Remote multi-user service. Local-only CLI users do not install these.
+service = [
+    "PyJWT[crypto]>=2.10,<3",
+    "psycopg[binary]>=3.2,<4",
+    "uvicorn>=0.35,<1",
+]
+
 [project.scripts]
 agentic-task = "agentic_task.cli:main"
 
