@@ -368,6 +368,42 @@ def test_generic_read_only_shell_is_denied_in_governed_sessions(command: str) ->
     assert _decision(result) == "deny"
 
 
+def test_pinned_broker_commands_are_recognized_and_allowed() -> None:
+    broker = Path(sys.executable).resolve()
+    base = str(broker)
+    for command in (
+        f"{base} governance workspace-status",
+        f"{base} governance workspace-claim --task-id t1 --path src/x.py",
+        f"{base} governance workspace-publish --subject done --summary ok",
+    ):
+        assert is_provably_read_only_shell(command, agentic_task_executable=broker) is True
+    # The governed evaluation path lets the exact pinned broker through.
+    result = _bound_evaluate(
+        _payload("Bash", {"command": f"{base} governance workspace-status"}),
+        environ=_environment(),
+        activator=_active(FakeBackend()),
+    )
+    assert result is None
+
+
+@pytest.mark.parametrize(
+    "command_suffix",
+    [
+        "governance submit",
+        "governance workspace-claim --task-id a --task-id b",
+        "governance workspace-claim --task-id a --unknown x",
+        "governance workspace-claim --task-id",
+        "governance workspace-publish --summary only",
+    ],
+)
+def test_non_broker_or_malformed_broker_invocations_are_rejected(command_suffix: str) -> None:
+    broker = Path(sys.executable).resolve()
+    command = f"{broker} {command_suffix}"
+    assert is_provably_read_only_shell(command, agentic_task_executable=broker) is False
+    # Without the pinned executable, even a well-formed broker command fails.
+    assert is_provably_read_only_shell(f"{broker} governance workspace-status") is False
+
+
 def test_invalid_hook_json_emits_supported_deny_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     stdout = io.StringIO()
     monkeypatch.setattr("sys.stdin", io.StringIO("not-json"))

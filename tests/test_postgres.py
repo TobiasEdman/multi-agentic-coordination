@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -40,6 +42,113 @@ class FakeConnection:
 
     def close(self) -> None:
         self.closed = True
+
+
+class RoutingCursor:
+    """Query-aware fake modelling the authority rows mutate_snapshot reads."""
+
+    def __init__(
+        self,
+        registration: tuple[object, ...] | None,
+        snapshot: tuple[object, ...] | None = None,
+    ) -> None:
+        self.registration = registration
+        self.snapshot = snapshot
+        self.executed: list[tuple[str, tuple[object, ...]]] = []
+        self.inserted: list[tuple[object, ...]] = []
+        self._pending: tuple[object, ...] | None = None
+
+    def execute(self, query: str, params: tuple[object, ...] = ()) -> None:
+        self.executed.append((query, params))
+        if "FROM repositories" in query:
+            self._pending = self.registration
+        elif "FROM coordination_snapshots" in query:
+            self._pending = self.snapshot
+        else:
+            if "INSERT INTO coordination_snapshots" in query:
+                self.inserted.append(params)
+            self._pending = None
+
+    def fetchone(self) -> tuple[object, ...] | None:
+        row, self._pending = self._pending, None
+        return row
+
+
+def _snapshot_store(cursor: RoutingCursor) -> tuple[PostgresStore, FakeConnection]:
+    connection = FakeConnection(cursor)  # type: ignore[arg-type]
+    return PostgresStore("postgresql://test", connect=lambda _: connection), connection
+
+
+def test_mutate_snapshot_rejects_unregistered_repository() -> None:
+    cursor = RoutingCursor(registration=None)
+    store, connection = _snapshot_store(cursor)
+    mutations = 0
+
+    def mutate(old: dict[str, object] | None) -> tuple[dict[str, object], str]:
+        nonlocal mutations
+        mutations += 1
+        return {}, "never"
+
+    with pytest.raises(RuntimeError, match="repository_not_registered"):
+        store.mutate_snapshot("ghost-project", mutate)
+    assert mutations == 0
+    assert cursor.inserted == []
+    assert connection.rollbacks == 1
+
+
+@pytest.mark.parametrize(
+    "registration",
+    [
+        (False, None),  # registration disabled
+        (True, "2026-08-23T00:00:00Z"),  # emergency stop engaged
+        (False, "2026-08-23T00:00:00Z"),
+    ],
+)
+def test_mutate_snapshot_enforces_emergency_stop_and_enablement(
+    registration: tuple[object, ...],
+) -> None:
+    cursor = RoutingCursor(registration=registration)
+    store, connection = _snapshot_store(cursor)
+    mutations = 0
+
+    def mutate(old: dict[str, object] | None) -> tuple[dict[str, object], str]:
+        nonlocal mutations
+        mutations += 1
+        return {}, "never"
+
+    with pytest.raises(RuntimeError, match="repository_authority_inactive"):
+        store.mutate_snapshot("example-consumer-pilot", mutate)
+    assert mutations == 0
+    assert cursor.inserted == []
+    assert connection.rollbacks == 1
+
+
+def test_mutate_snapshot_serializes_then_appends_active_snapshot() -> None:
+    cursor = RoutingCursor(registration=(True, None), snapshot=None)
+    store, connection = _snapshot_store(cursor)
+
+    result = store.mutate_snapshot(
+        "example-consumer-pilot", lambda old: ({"sessions": [], "was": old}, "granted")
+    )
+
+    assert result == "granted"
+    assert "pg_advisory_xact_lock" in cursor.executed[0][0]
+    assert "FROM repositories" in cursor.executed[1][0]
+    assert len(cursor.inserted) == 1
+    assert connection.commits == 1
+
+
+def test_mutate_snapshot_skips_append_when_state_hash_is_unchanged() -> None:
+    state = {"sessions": []}
+    encoded = json.dumps(state, sort_keys=True, separators=(",", ":"))
+    state_hash = hashlib.sha256(encoded.encode()).hexdigest()
+    cursor = RoutingCursor(registration=(True, None), snapshot=(encoded, state_hash))
+    store, _ = _snapshot_store(cursor)
+
+    result = store.mutate_snapshot("example-consumer-pilot", lambda old: (dict(old or {}), "noop"))
+
+    assert result == "noop"
+    assert cursor.inserted == []
 
 
 def test_dsn_must_be_postgresql() -> None:

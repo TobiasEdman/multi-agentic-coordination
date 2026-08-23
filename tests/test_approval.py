@@ -779,6 +779,68 @@ def test_target_movement_invalidates_merge_authorization_and_repeats_integration
     assert stale.value.code == "authorization_invalid"
 
 
+def test_divergent_merge_commit_reissues_integration_after_merge_race() -> None:
+    proposer = identity("proposer")
+    engine = ApprovalEngine(
+        (
+            worker("correct", Role.CORRECTNESS),
+            worker("integrate", Role.INTEGRATION),
+            worker("monitor", Role.MONITOR),
+        ),
+        nonce_source=Nonces(),
+    )
+    submitted = engine.submit(request(proposer))
+    integration, authorization = reach_merge_authorization(engine, submitted.submission_id)
+    divergent = "3" * 40
+    with pytest.raises(ApprovalError) as race:
+        engine.record_merge(
+            submitted.submission_id,
+            authorization.authorization_id,
+            integration.assignment_id,
+            acting=integration.identity,
+            observed_head_sha=SHA["head"],
+            observed_target_sha=SHA["target"],
+            merge_commit_sha=divergent,
+        )
+    assert race.value.code == "merge_race"
+    assert engine.state(submitted.submission_id) is SubmissionState.INTEGRATION_PENDING
+    reissued = assignment(engine, submitted.submission_id, AssignmentPurpose.INTEGRATION)
+    assert reissued.assignment_id != integration.assignment_id
+    assert reissued.identity.principal_id == integration.identity.principal_id
+    engine.record_integration(
+        submitted.submission_id,
+        reissued.assignment_id,
+        acting=reissued.identity,
+        head_sha=SHA["head"],
+        target_sha=SHA["target"],
+        prospective_merge_sha=divergent,
+        approved=True,
+        checks=("merge tests",),
+        evidence=("isolated result",),
+        worker_verification=worker_verification(divergent),
+        request_id="integrate-2",
+    )
+    renewed = engine.authorize_merge(
+        submitted.submission_id,
+        reissued.assignment_id,
+        acting=reissued.identity,
+        head_sha=SHA["head"],
+        target_sha=SHA["target"],
+        prospective_merge_sha=divergent,
+    )
+    merge = engine.record_merge(
+        submitted.submission_id,
+        renewed.authorization_id,
+        reissued.assignment_id,
+        acting=reissued.identity,
+        observed_head_sha=SHA["head"],
+        observed_target_sha=SHA["target"],
+        merge_commit_sha=divergent,
+    )
+    assert merge.merge_commit_sha == divergent
+    assert engine.state(submitted.submission_id) is SubmissionState.MONITORING
+
+
 def test_merge_authorization_is_exact_short_lived_and_single_use() -> None:
     proposer = identity("proposer")
     clock = Clock()

@@ -1712,8 +1712,12 @@ class ApprovalEngine:
     def _evaluate_review_quorum(self, record: _SubmissionRecord) -> None:
         roles = self._review_roles(record.submission.risk_tier)
         if not all(role in record.effective_reviews for role in roles):
-            record.state = SubmissionState.REPLACEMENT_REVIEWING
-            return
+            # Every caller guarantees a complete effective-review set; entering
+            # REPLACEMENT_REVIEWING here would wedge because no replacement
+            # assignment is issued on this path.
+            raise ApprovalError(
+                "invalid_state", "review quorum evaluated without a complete review set"
+            )
         reviews = self._effective_review_objects(record)
         if any(review.head_sha != record.submission.head_sha for review in reviews):
             raise ApprovalError("stale_approval", "quorum contains an approval for another SHA")
@@ -2379,9 +2383,23 @@ class ApprovalEngine:
             authorization.prospective_merge_sha,
         ):
             record.authorization = None
+            record.authorization_used = False
             record.integration_attestation = None
+            # Re-arm the sticky integration slot exactly as target_moved does;
+            # clearing state without a fresh assignment would wedge the
+            # submission because the prior assignment is already terminal.
+            if record.integration_worker_id is None:
+                raise ApprovalError("integration_missing", "no sticky integration role slot exists")
+            worker = self._workers[record.integration_worker_id]
+            replacement = self._new_assignment(
+                record, worker, Role.INTEGRATION, AssignmentPurpose.INTEGRATION
+            )
+            record.integration_assignment_id = replacement.assignment_id
             record.state = SubmissionState.INTEGRATION_PENDING
-            raise ApprovalError("merge_race", "head, target, or prospective merge moved")
+            raise ApprovalError(
+                "merge_race",
+                "head, target, or prospective merge moved; integration authority was reissued",
+            )
         merge = MergeRecord(
             merge_id=self._next_id("merge"),
             submission_id=submission_id,
