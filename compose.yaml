@@ -1,0 +1,235 @@
+name: multi-agentic-pilot
+
+services:
+  postgres:
+    image: postgres:17.10-bookworm@sha256:9b18b78397054fce88a9552e9d5a3ad5bb7fd258c5b3cc1c5028e46373d6ea8f
+    user: postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: agentic_governance
+      POSTGRES_USER: agentic_migrator
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_migration_password
+    secrets:
+      - postgres_migration_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - database
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentic_migrator -d agentic_governance"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  migrate:
+    image: multi-agentic-governance-pilot:0.6.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AGENTIC_PROCESS_MODE: migrate
+      AGENTIC_DB_HOST: postgres
+      AGENTIC_DB_PORT: "5432"
+      AGENTIC_DB_NAME: agentic_governance
+      AGENTIC_DB_USER: agentic_migrator
+      AGENTIC_DB_SSLMODE: disable
+      AGENTIC_DB_PASSWORD_FILE: /run/secrets/postgres_migration_password
+      AGENTIC_RUNTIME_DB_PASSWORD_FILE: /run/secrets/postgres_runtime_password
+      AGENTIC_REGISTRATION_FILE: /app/deploy/registrations/example-consumer-pilot.json
+    secrets:
+      - postgres_migration_password
+      - postgres_runtime_password
+    networks:
+      - database
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  operator:
+    profiles: ["operator"]
+    image: multi-agentic-governance-pilot:0.6.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: "no"
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    entrypoint: ["python", "/app/scripts/provision_pilot_identity.py"]
+    secrets:
+      - postgres_migration_password
+      - service_signing_key
+      - policy_evidence_key
+    volumes:
+      - type: bind
+        source: ${AGENTIC_PROVISIONING_MANIFEST_FILE:-./deploy/provisioning.example.json}
+        target: /run/config/provisioning.json
+        read_only: true
+      - type: bind
+        source: ${AGENTIC_POLICY_BUNDLE_DIR:-./deploy}
+        target: /run/policy
+        read_only: true
+    networks:
+      - database
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+  governance:
+    image: multi-agentic-governance-pilot:0.6.0
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+        restart: true
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      AGENTIC_DB_HOST: postgres
+      AGENTIC_DB_PORT: "5432"
+      AGENTIC_DB_NAME: agentic_governance
+      AGENTIC_DB_USER: agentic_runtime
+      AGENTIC_DB_SSLMODE: disable
+      AGENTIC_DB_PASSWORD_FILE: /run/secrets/postgres_runtime_password
+      AGENTIC_SIGNING_KEY_FILE: /run/secrets/service_signing_key
+      AGENTIC_SELECTION_SECRET_FILE: /run/secrets/selection_secret
+      AGENTIC_POLICY_EVIDENCE_KEY_FILE: /run/secrets/policy_evidence_key
+      AGENTIC_WORKER_ATTESTATION_KEY_FILE: /run/secrets/worker_attestation_key
+      AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE: /run/secrets/github_app_private_key
+      AGENTIC_WORKER_ATTESTATION_PRODUCER_ID: ${AGENTIC_WORKER_ATTESTATION_PRODUCER_ID:-pilot-isolated-runner-v1}
+      AGENTIC_WORKER_VERIFICATION_IMAGE: ${AGENTIC_WORKER_VERIFICATION_IMAGE:-invalid.local/pilot@sha256:0000000000000000000000000000000000000000000000000000000000000000}
+      AGENTIC_WORKER_VERIFICATION_COMMAND_JSON: '${AGENTIC_WORKER_VERIFICATION_COMMAND_JSON:-["false"]}'
+      AGENTIC_GITHUB_APP_ID: ${AGENTIC_GITHUB_APP_ID:-0}
+      AGENTIC_GITHUB_INSTALLATION_ID: ${AGENTIC_GITHUB_INSTALLATION_ID:-0}
+      AGENTIC_REGISTRATION_FILE: /app/deploy/registrations/example-consumer-pilot.json
+      AGENTIC_WORKER_CATALOG_FILE: /run/config/worker-catalog.json
+      AGENTIC_POLICY_BUNDLE_FILE: /run/policy/${AGENTIC_POLICY_BUNDLE_NAME:-protected-policy-bundle.inactive.json}
+      AGENTIC_BIND_HOST: 0.0.0.0
+      AGENTIC_BIND_PORT: "8080"
+      AGENTIC_LOG_LEVEL: ${AGENTIC_LOG_LEVEL:-info}
+    secrets:
+      - postgres_runtime_password
+      - service_signing_key
+      - selection_secret
+      - policy_evidence_key
+      - worker_attestation_key
+      - github_app_private_key
+    volumes:
+      - type: bind
+        source: ${AGENTIC_WORKER_CATALOG_FILE:-./deploy/worker-catalog.empty.json}
+        target: /run/config/worker-catalog.json
+        read_only: true
+      - type: bind
+        source: ${AGENTIC_POLICY_BUNDLE_DIR:-./deploy}
+        target: /run/policy
+        read_only: true
+      - type: bind
+        source: ${AGENTIC_PROVISIONING_MANIFEST_FILE:-./deploy/provisioning.example.json}
+        target: /run/config/provisioning.json
+        read_only: true
+    ports:
+      - name: coordination-api
+        target: 8080
+        published: "${AGENTIC_SERVICE_PORT:-8443}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+    networks:
+      - database
+      - edge
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import urllib.request;
+          urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).read()
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 15s
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    pids_limit: 256
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+secrets:
+  postgres_migration_password:
+    file: ${AGENTIC_POSTGRES_MIGRATION_PASSWORD_FILE:?Set AGENTIC_POSTGRES_MIGRATION_PASSWORD_FILE}
+  postgres_runtime_password:
+    file: ${AGENTIC_POSTGRES_RUNTIME_PASSWORD_FILE:?Set AGENTIC_POSTGRES_RUNTIME_PASSWORD_FILE}
+  service_signing_key:
+    file: ${AGENTIC_SIGNING_KEY_FILE:?Set AGENTIC_SIGNING_KEY_FILE}
+  selection_secret:
+    file: ${AGENTIC_SELECTION_SECRET_FILE:?Set AGENTIC_SELECTION_SECRET_FILE}
+  policy_evidence_key:
+    file: ${AGENTIC_POLICY_EVIDENCE_KEY_FILE:?Set AGENTIC_POLICY_EVIDENCE_KEY_FILE}
+  worker_attestation_key:
+    file: ${AGENTIC_WORKER_ATTESTATION_KEY_FILE:?Set AGENTIC_WORKER_ATTESTATION_KEY_FILE}
+  github_app_private_key:
+    file: ${AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE:?Set AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE}
+
+volumes:
+  postgres_data:
+
+networks:
+  database:
+    internal: true
+  edge:

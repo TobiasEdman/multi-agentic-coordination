@@ -1,0 +1,43 @@
+[Unit]
+Description=Multi-agentic example-consumer worker (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentic-%i
+Group=agentic-%i
+WorkingDirectory=/opt/multi-agentic
+EnvironmentFile=/etc/multi-agentic/workers/%i.env
+Environment=TMPDIR=/var/lib/multi-agentic/%i/tmp
+ExecStart=/opt/multi-agentic/.venv/bin/python /opt/multi-agentic/scripts/run_pilot_worker.py
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+
+# The trusted controller needs outbound HTTPS, its exact Git checkout, and the
+# local Docker API used solely to launch the policy-pinned networkless runner.
+# It receives no database or GitHub App private key.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/multi-agentic/%i
+TasksMax=512
+MemoryMax=4G
+
+[Install]
+WantedBy=multi-user.target

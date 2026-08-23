@@ -13,15 +13,15 @@
 ## Build & test
 
 ```bash
-uv sync --extra dev && uv run python -m pytest
+uv sync --extra dev --extra service && PYTHONPATH=.:src uv run python -m pytest
 ```
 
 Falls back to plain pip if you don't have `uv`:
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-python -m pytest
+pip install -e ".[dev,service]"
+PYTHONPATH=.:src python -m pytest
 ```
 
 Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catches import-time failures before they reach CI).

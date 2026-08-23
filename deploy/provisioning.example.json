@@ -1,0 +1,240 @@
+{
+  "schema_version": "1.0",
+  "organization": {
+    "id": "example-consumer-pilot-org",
+    "name": "Example consumer pilot"
+  },
+  "repository": {
+    "project_id": "example-consumer-pilot",
+    "canonical_remote": "https://github.com/TobiasEdman/example-consumer.git",
+    "git_host_repository_id": "1000000001",
+    "service_identity": "github-app:example-consumer-governance",
+    "target_branch": "main"
+  },
+  "humans": [
+    {
+      "human_principal_id": "human:tobias",
+      "external_subject": "github:TobiasEdman",
+      "display_name": "Tobias Edman",
+      "constitutional_admin": true
+    },
+    {
+      "human_principal_id": "human:colleague_b",
+      "external_subject": "github:colleague-b",
+      "display_name": "Colleague B",
+      "constitutional_admin": false
+    }
+  ],
+  "devices": [
+    {
+      "device_id": "replace-tobias-device-id",
+      "human_principal_id": "human:tobias",
+      "ed25519_public_key": "replace-tobias-ed25519-public-key",
+      "public_key_fingerprint": "replace-tobias-device-public-key-fingerprint",
+      "label": "Tobias pilot workstation"
+    },
+    {
+      "device_id": "replace-colleague_b-device-id",
+      "human_principal_id": "human:colleague_b",
+      "ed25519_public_key": "replace-colleague_b-ed25519-public-key",
+      "public_key_fingerprint": "replace-colleague_b-device-public-key-fingerprint",
+      "label": "Colleague B pilot workstation"
+    }
+  ],
+  "clones": [
+    {
+      "clone_id": "replace-tobias-clone-id",
+      "worktree_id": "replace-tobias-worktree-id",
+      "device_id": "replace-tobias-device-id",
+      "workspace_fingerprint": "replace-tobias-workspace-fingerprint"
+    },
+    {
+      "clone_id": "replace-colleague_b-clone-id",
+      "worktree_id": "replace-colleague_b-worktree-id",
+      "device_id": "replace-colleague_b-device-id",
+      "workspace_fingerprint": "replace-colleague_b-workspace-fingerprint"
+    }
+  ],
+  "principals": [
+    {
+      "human_principal_id": "human:tobias",
+      "agent_principal_id": "replace-tobias-proposer-principal-id",
+      "delegation_root_id": "replace-tobias-proposer-root-id",
+      "delegation_lineage": [],
+      "parent_agent_principal_id": null,
+      "device_id": "replace-tobias-device-id",
+      "clone_id": "replace-tobias-clone-id",
+      "runtime": "codex",
+      "model": "gpt-5",
+      "model_family": "openai-gpt-5",
+      "model_family_verified": true,
+      "session_id": "replace-tobias-proposer-session-id",
+      "credential_id": "replace-tobias-proposer-credential-id",
+      "roles": [
+        "proposer"
+      ],
+      "worker_id": null,
+      "worker_roles": [],
+      "available": true
+    },
+    {
+      "human_principal_id": "human:colleague_b",
+      "agent_principal_id": "replace-colleague_b-proposer-principal-id",
+      "delegation_root_id": "replace-colleague_b-proposer-root-id",
+      "delegation_lineage": [],
+      "parent_agent_principal_id": null,
+      "device_id": "replace-colleague_b-device-id",
+      "clone_id": "replace-colleague_b-clone-id",
+      "runtime": "codex",
+      "model": "gpt-5",
+      "model_family": "openai-gpt-5",
+      "model_family_verified": true,
+      "session_id": "replace-colleague_b-proposer-session-id",
+      "credential_id": "replace-colleague_b-proposer-credential-id",
+      "roles": [
+        "proposer"
+      ],
+      "worker_id": null,
+      "worker_roles": [],
+      "available": true
+    },
+    {
+      "human_principal_id": "human:tobias",
+      "agent_principal_id": "replace-tobias-reviewer-principal-id",
+      "delegation_root_id": "replace-tobias-reviewer-root-id",
+      "delegation_lineage": [],
+      "parent_agent_principal_id": null,
+      "device_id": "replace-tobias-device-id",
+      "clone_id": "replace-tobias-clone-id",
+      "runtime": "codex",
+      "model": "gpt-5",
+      "model_family": "openai-gpt-5",
+      "model_family_verified": true,
+      "session_id": "replace-tobias-reviewer-session-id",
+      "credential_id": "replace-tobias-reviewer-credential-id",
+      "roles": [
+        "correctness"
+      ],
+      "worker_id": "replace-tobias-reviewer-worker-id",
+      "worker_roles": [
+        "correctness"
+      ],
+      "available": true
+    },
+    {
+      "human_principal_id": "human:colleague_b",
+      "agent_principal_id": "replace-colleague_b-reviewer-principal-id",
+      "delegation_root_id": "replace-colleague_b-reviewer-root-id",
+      "delegation_lineage": [],
+      "parent_agent_principal_id": null,
+      "device_id": "replace-colleague_b-device-id",
+      "clone_id": "replace-colleague_b-clone-id",
+      "runtime": "claude",
+      "model": "claude-opus",
+      "model_family": "anthropic-claude",
+      "model_family_verified": true,
+      "session_id": "replace-colleague_b-reviewer-session-id",
+      "credential_id": "replace-colleague_b-reviewer-credential-id",
+      "roles": [
+        "security"
+      ],
+      "worker_id": "replace-colleague_b-reviewer-worker-id",
+      "worker_roles": [
+        "security"
+      ],
+      "available": true
+    },
+    {
+      "human_principal_id": "human:tobias",
+      "agent_principal_id": "replace-tobias-adjudicator-principal-id",
+      "delegation_root_id": "replace-tobias-adjudicator-root-id",
+      "delegation_lineage": [],
+      "parent_agent_principal_id": null,
+      "device_id": "replace-tobias-device-id",
+      "clone_id": "replace-tobias-clone-id",
+      "runtime": "claude",
+      "model": "claude-opus",
+      "model_family": "anthropic-claude",
+      "model_family_verified": true,
+      "session_id": "replace-tobias-adjudicator-session-id",
+      "credential_id": "replace-tobias-adjudicator-credential-id",
+      "roles": [
+        "adjudicator"
+      ],
+      "worker_id": "replace-tobias-adjudicator-worker-id",
+      "worker_roles": [
+        "adjudicator"
+      ],
+      "available": true
+    },
+    {
+      "human_principal_id": "human:colleague_b",
+      "agent_principal_id": "replace-colleague_b-integration-principal-id",
+      "delegation_root_id": "replace-colleague_b-integration-root-id",
+      "delegation_lineage": [],
+      "parent_agent_principal_id": null,
+      "device_id": "replace-colleague_b-device-id",
+      "clone_id": "replace-colleague_b-clone-id",
+      "runtime": "codex",
+      "model": "gpt-5",
+      "model_family": "openai-gpt-5",
+      "model_family_verified": true,
+      "session_id": "replace-colleague_b-integration-session-id",
+      "credential_id": "replace-colleague_b-integration-credential-id",
+      "roles": [
+        "integration"
+      ],
+      "worker_id": "replace-colleague_b-integration-worker-id",
+      "worker_roles": [
+        "integration"
+      ],
+      "available": true
+    },
+    {
+      "human_principal_id": "human:tobias",
+      "agent_principal_id": "replace-tobias-monitor-principal-id",
+      "delegation_root_id": "replace-tobias-monitor-root-id",
+      "delegation_lineage": [],
+      "parent_agent_principal_id": null,
+      "device_id": "replace-tobias-device-id",
+      "clone_id": "replace-tobias-clone-id",
+      "runtime": "claude",
+      "model": "claude-opus",
+      "model_family": "anthropic-claude",
+      "model_family_verified": true,
+      "session_id": "replace-tobias-monitor-session-id",
+      "credential_id": "replace-tobias-monitor-credential-id",
+      "roles": [
+        "monitor"
+      ],
+      "worker_id": "replace-tobias-monitor-worker-id",
+      "worker_roles": [
+        "monitor"
+      ],
+      "available": true
+    },
+    {
+      "human_principal_id": "human:colleague_b",
+      "agent_principal_id": "replace-colleague_b-rollback-principal-id",
+      "delegation_root_id": "replace-colleague_b-rollback-root-id",
+      "delegation_lineage": [],
+      "parent_agent_principal_id": null,
+      "device_id": "replace-colleague_b-device-id",
+      "clone_id": "replace-colleague_b-clone-id",
+      "runtime": "codex",
+      "model": "gpt-5",
+      "model_family": "openai-gpt-5",
+      "model_family_verified": true,
+      "session_id": "replace-colleague_b-rollback-session-id",
+      "credential_id": "replace-colleague_b-rollback-credential-id",
+      "roles": [
+        "rollback"
+      ],
+      "worker_id": "replace-colleague_b-rollback-worker-id",
+      "worker_roles": [
+        "rollback"
+      ],
+      "available": true
+    }
+  ]
+}

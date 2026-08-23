@@ -46,6 +46,10 @@ yarn-error.log*
 .env.*
 !.env.example
 secrets/
+!deploy/secrets/
+deploy/secrets/*
+!deploy/secrets/README.md
+!deploy/secrets/.gitignore
 credentials/
 *.pem
 *.key

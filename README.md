@@ -34,15 +34,16 @@ The default skill set is listed in
 ## Setup
 
 ```bash
-uv sync && uv run pytest
+uv sync --extra dev --extra service
+PYTHONPATH=.:src uv run python -m pytest
 ```
 
 Or with plain pip:
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-pytest
+pip install -e ".[dev,service]"
+PYTHONPATH=.:src python -m pytest
 ```
 
 ## Usage — `agentic-task` CLI

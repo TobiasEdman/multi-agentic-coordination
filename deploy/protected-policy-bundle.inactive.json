@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "organization_id": "example-consumer-pilot-org",
+  "project_id": "example-consumer-pilot",
+  "canonical_remote": "https://github.com/TobiasEdman/example-consumer.git",
+  "git_host_repository_id": "1000000001",
+  "target_branch": "main",
+  "policy_commit": null,
+  "policy": null,
+  "verified_at": null,
+  "expires_at": null,
+  "verification": null,
+  "signature": null
+}
