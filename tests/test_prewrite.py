@@ -4,7 +4,6 @@ import io
 import hashlib
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from typing import Any, Mapping
@@ -74,24 +73,6 @@ def _opted_in(repo: Path, branch: str | None) -> tuple[bool, str | None]:
 
 
 def _binding(repo: Path = ROOT) -> ActiveBinding:
-    commands = {}
-    for name in (
-        "cat",
-        "file",
-        "grep",
-        "head",
-        "ls",
-        "pwd",
-        "rg",
-        "stat",
-        "tail",
-        "wc",
-        "git",
-        "ruff",
-    ):
-        resolved = shutil.which(name)
-        if resolved is not None:
-            commands[name] = Path(resolved).resolve()
     return ActiveBinding(
         repository_root=repo,
         project_id="example-consumer-pilot",
@@ -103,7 +84,6 @@ def _binding(repo: Path = ROOT) -> ActiveBinding:
         policy_hash="b" * 64,
         adapter_sha256="c" * 64,
         agentic_task_executable=Path(sys.executable).resolve(),
-        read_only_executables=commands,
         allowed_read_tools=frozenset({"Read", "Glob", "Grep", "view_image", "update_plan"}),
     )
 
@@ -364,22 +344,6 @@ def test_shell_default_denies_mutation_and_ambiguity(command: str) -> None:
     assert _decision(result) == "deny"
 
 
-def test_shell_rejects_unpinned_executable_with_allowed_basename(tmp_path: Path) -> None:
-    fake = tmp_path / "rg"
-    fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    fake.chmod(0o700)
-    real = shutil.which("rg")
-    assert real is not None
-
-    assert (
-        is_provably_read_only_shell(
-            f"{fake} needle .",
-            allowed_executables={"rg": Path(real).resolve()},
-        )
-        is False
-    )
-
-
 @pytest.mark.parametrize(
     "command",
     [
@@ -391,22 +355,17 @@ def test_shell_rejects_unpinned_executable_with_allowed_basename(tmp_path: Path)
         "git rev-parse --show-toplevel",
     ],
 )
-def test_provably_read_only_shell_is_allowed_without_service(command: str) -> None:
-    assert is_provably_read_only_shell(command) is True
-    calls = 0
-
-    def activate(repo: Path, branch: str | None) -> ActivatedRemote:
-        nonlocal calls
-        calls += 1
-        raise AssertionError
-
+def test_generic_read_only_shell_is_denied_in_governed_sessions(command: str) -> None:
+    # Git, file and rg can spawn helper processes or write through their
+    # configuration, so no generic command is provably read-only; only the
+    # exact pinned governance broker passes.
+    assert is_provably_read_only_shell(command) is False
     result = _bound_evaluate(
         _payload("Bash", {"cmd": command}),
         environ=_environment(),
-        activator=activate,
+        activator=_active(FakeBackend()),
     )
-    assert result is None
-    assert calls == 0
+    assert _decision(result) == "deny"
 
 
 def test_invalid_hook_json_emits_supported_deny_shape(monkeypatch: pytest.MonkeyPatch) -> None:

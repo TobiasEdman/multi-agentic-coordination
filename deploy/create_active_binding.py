@@ -322,8 +322,6 @@ def create_active_binding(
         "policy_hash": str(evidence["policy_hash"]),
         "adapter_sha256": adapter_sha256,
         "agentic_task_executable": str(agentic_task_executable),
-        # Generic shell commands are deliberately absent from the active profile.
-        "read_only_executables": {},
         "allowed_read_tools": list(allowed_read_tools),
     }
 

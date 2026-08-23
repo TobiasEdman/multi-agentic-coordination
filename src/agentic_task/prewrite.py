@@ -66,7 +66,6 @@ _ACTIVE_BINDING_FIELDS = frozenset(
         "policy_hash",
         "adapter_sha256",
         "agentic_task_executable",
-        "read_only_executables",
         "allowed_read_tools",
     }
 )
@@ -96,7 +95,6 @@ class ActiveBinding:
     policy_hash: str
     adapter_sha256: str
     agentic_task_executable: Path
-    read_only_executables: Mapping[str, Path]
     allowed_read_tools: frozenset[str]
 
 
@@ -208,7 +206,6 @@ def _trusted_broker_command(arguments: list[str]) -> bool:
 def is_provably_read_only_shell(
     command: object,
     *,
-    allowed_executables: Mapping[str, Path] | None = None,
     agentic_task_executable: Path | None = None,
 ) -> bool:
     """Recognize only the exact, operator-pinned governance broker."""
@@ -293,16 +290,6 @@ def _load_active_binding(repo: Path, environ: Mapping[str, str]) -> ActiveBindin
     )
     if not executable.is_absolute() or not executable.is_file():
         raise PreWriteError("active binding agentic_task_executable is unavailable")
-    raw_executables = decoded.get("read_only_executables")
-    if not isinstance(raw_executables, Mapping):
-        raise PreWriteError("active binding read_only_executables is malformed")
-    read_only_executables: dict[str, Path] = {}
-    for raw_name, raw_executable in raw_executables.items():
-        name = _normalized_binding_string(raw_name, "read_only_executables.name")
-        path = Path(_normalized_binding_string(raw_executable, f"read_only_executables.{name}"))
-        if Path(name).name != name or not path.is_absolute() or not path.is_file():
-            raise PreWriteError("active binding read-only executable is invalid")
-        read_only_executables[name] = path.resolve()
     raw_tools = decoded.get("allowed_read_tools")
     if not isinstance(raw_tools, list) or not all(
         isinstance(item, str) and item in _INTRINSIC_READ_TOOLS for item in raw_tools
@@ -328,7 +315,6 @@ def _load_active_binding(repo: Path, environ: Mapping[str, str]) -> ActiveBindin
         policy_hash=policy_hash,
         adapter_sha256=adapter_sha256,
         agentic_task_executable=executable.resolve(),
-        read_only_executables=read_only_executables,
         allowed_read_tools=frozenset(raw_tools),
     )
 
@@ -422,7 +408,6 @@ def _tool_paths(
         command = tool_input.get("command", tool_input.get("cmd"))
         if is_provably_read_only_shell(
             command,
-            allowed_executables=binding.read_only_executables,
             agentic_task_executable=binding.agentic_task_executable,
         ):
             return None
@@ -483,7 +468,6 @@ def evaluate_prewrite(
         and isinstance(tool_input, Mapping)
         and is_provably_read_only_shell(
             tool_input.get("command", tool_input.get("cmd")),
-            allowed_executables=binding.read_only_executables,
             agentic_task_executable=binding.agentic_task_executable,
         )
     ):

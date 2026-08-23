@@ -10,7 +10,6 @@
   "policy_hash": "REPLACE_WITH_64_LOWERCASE_HEX",
   "adapter_sha256": "REPLACE_WITH_INSTALLED_PREWRITE_PY_SHA256",
   "agentic_task_executable": "/opt/multi-agentic-governance/sha256-REPLACE_WITH_REVIEWED_WHEEL_SHA256/bin/agentic-task",
-  "read_only_executables": {},
   "allowed_read_tools": [
     "Read",
     "Glob",
