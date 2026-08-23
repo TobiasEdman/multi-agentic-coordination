@@ -17,7 +17,6 @@ import os
 from pathlib import Path
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 from typing import Any, Callable, Mapping
@@ -43,6 +42,10 @@ SESSION_ENV = "AGENTIC_GOVERNANCE_SESSION_ID"
 TASK_ENV = "AGENTIC_GOVERNANCE_TASK_ID"
 FENCING_TOKEN_ENV = "AGENTIC_GOVERNANCE_FENCING_TOKEN"
 ACTIVE_BINDING_FILE_ENV = "AGENTIC_GOVERNANCE_ACTIVE_BINDING_FILE"
+
+# Subprocess queries must not consult the caller-controlled $PATH; the
+# sanitized launcher is not guaranteed to be the only invocation path.
+_PINNED_ENVIRONMENT = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
 
 _PATCH_PATH_PREFIXES = (
     "*** Add File: ",
@@ -120,6 +123,7 @@ def _git_root(cwd: Path) -> Path | None:
         capture_output=True,
         text=True,
         check=False,
+        env=_PINNED_ENVIRONMENT,
     )
     if result.returncode != 0 or not result.stdout.strip():
         return None
@@ -142,6 +146,7 @@ def _repository_opt_in_boundary(repo: Path, explicit_branch: str | None) -> tupl
             capture_output=True,
             text=True,
             check=False,
+        env=_PINNED_ENVIRONMENT,
         )
         if result.returncode != 0 or not result.stdout.strip():
             return False, branch
@@ -220,10 +225,12 @@ def is_provably_read_only_shell(
         return False
     if not tokens or any(token and set(token) <= set("|&;()<>") for token in tokens):
         return False
-    resolved = shutil.which(tokens[0])
-    if resolved is None:
+    # Never consult $PATH: the broker must be named by the exact absolute
+    # path pinned in the active binding.
+    executable = Path(tokens[0])
+    if not executable.is_absolute():
         return False
-    resolved_path = Path(resolved).resolve()
+    resolved_path = executable.resolve()
     if agentic_task_executable is not None and resolved_path == agentic_task_executable:
         return _trusted_broker_command(tokens[1:])
     return False
@@ -330,6 +337,7 @@ def _verify_active_binding(repo: Path, binding: ActiveBinding) -> None:
             capture_output=True,
             text=True,
             check=False,
+        env=_PINNED_ENVIRONMENT,
         )
         if result.returncode != 0 or result.stdout.strip().lower() != binding.policy_commit:
             raise PreWriteError("protected policy commit moved after activation")
@@ -338,6 +346,7 @@ def _verify_active_binding(repo: Path, binding: ActiveBinding) -> None:
             capture_output=True,
             text=True,
             check=False,
+        env=_PINNED_ENVIRONMENT,
         )
         if (
             remote.returncode != 0

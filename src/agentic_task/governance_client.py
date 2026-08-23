@@ -31,6 +31,10 @@ TOKEN_FILE_ENV = "AGENTIC_GOVERNANCE_TOKEN_FILE"
 MAX_JSON_INPUT_BYTES = 1_048_576
 MAX_SECRET_BYTES = 65_536
 
+# Subprocess queries must not consult the caller-controlled $PATH; the
+# sanitized launcher is not guaranteed to be the only invocation path.
+_PINNED_ENVIRONMENT = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+
 _SHA_RE = re.compile(r"(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})")
 _SENSITIVE_KEYS = frozenset(
     {
@@ -115,6 +119,7 @@ def _git(repo: Path, *args: str) -> str:
         capture_output=True,
         text=True,
         check=False,
+        env=_PINNED_ENVIRONMENT,
     )
     if result.returncode != 0:
         raise GovernanceClientError(
@@ -143,6 +148,7 @@ def derive_target_branch(repo: Path, explicit: str | None) -> str:
             capture_output=True,
             text=True,
             check=False,
+        env=_PINNED_ENVIRONMENT,
         )
         if result.returncode != 0:
             raise GovernanceClientError(
@@ -163,6 +169,7 @@ def derive_target_branch(repo: Path, explicit: str | None) -> str:
         capture_output=True,
         text=True,
         check=False,
+        env=_PINNED_ENVIRONMENT,
     )
     symbolic = result.stdout.strip() if result.returncode == 0 else ""
     prefix = "origin/"
@@ -292,6 +299,7 @@ def changed_paths(repo: Path, base_sha: str, head_sha: str) -> list[str]:
         ["git", "-C", str(repo), "diff", "--name-only", "-z", base_sha, head_sha, "--"],
         capture_output=True,
         check=False,
+        env=_PINNED_ENVIRONMENT,
     )
     if result.returncode != 0:
         raise GovernanceClientError("git_query_failed", "changed paths could not be resolved")
