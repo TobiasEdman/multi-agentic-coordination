@@ -10,6 +10,10 @@ Spec source: [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com
 .agents/
 ├── README.md     # this file
 ├── schema.json   # JSON Schema for tasks/*.json (draft 2020-12)
+├── personas/     # canonical cross-runtime agent personas (see personas/INDEX.md);
+│                 # synced to ~/.claude/agents/ + ~/.codex/agent-personas.md by
+│                 # scripts/sync_agent_personas.py
+├── prompts/      # repo-scoped PR-review prompts used by the governed review flow
 └── tasks/
     ├── 0001.json   # one task = one file (zero-padded 4-digit id)
     ├── 0002.json
