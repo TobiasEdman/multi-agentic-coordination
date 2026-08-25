@@ -3,10 +3,10 @@
 Plan: docs/specs/tier2_multi_agent.md §A.
 
 The three subcommands implement the lock protocol from §A.1: claim a
-``pending`` task by writing JSON + committing + pushing; if push fails
-(non-fast-forward) another agent already claimed it — pull --rebase and
-try a different task. Vendor-neutral: any runtime (Claude / Codex /
-Mistral) can call this CLI via its Bash-equivalent tool.
+``pending`` task by writing JSON + committing + pushing. A push failure leaves
+the local metadata commit intact for explicit recovery; the CLI never rewrites
+the caller's branch or working tree. Vendor-neutral: any runtime (Claude /
+Codex / Mistral) can call this CLI via its Bash-equivalent tool.
 
 Subcommand bodies are filled in over commits 2–4. This file (commit 1)
 wires the typer entrypoint and stubs the three commands.
@@ -19,18 +19,40 @@ import os
 import subprocess
 import sys
 import tempfile
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, NoReturn, Optional
+
+import fcntl
 
 import typer
 
 from agentic_task.dryrun import dry_run
 from agentic_task.governance_cli import register_governance_cli
+from agentic_task.installer import (
+    InstallerError,
+    apply_plan,
+    format_human,
+    plan_init,
+    plan_uninit,
+)
 from agentic_task.schema import validate_task
 
 _VALID_RUNTIMES = {"claude", "codex", "mistral"}
-_MAX_CLAIM_RETRIES = 3
+
+
+@dataclass(frozen=True)
+class PushResult:
+    confirmed: bool
+    diagnostic: str = ""
+
+
+class InstallProfile(str, Enum):
+    coordination = "coordination"
+    review = "review"
 
 app = typer.Typer(
     name="agentic-task",
@@ -58,8 +80,8 @@ def claim(
     """Claim the first pending task in <repo>/.agents/tasks/.
 
     Writes status=claimed, claimed_by=$AGENT_ID, runtime=$AGENT_RUNTIME,
-    claimed_at=now. Commits + pushes. On push failure (non-fast-forward),
-    pulls --rebase and tries another pending task.
+    claimed_at=now. Commits + pushes. On push failure, keeps the local commit
+    intact and exits non-zero for explicit recovery.
     """
     agent_id = os.environ.get("AGENT_ID", "").strip()
     agent_runtime = os.environ.get("AGENT_RUNTIME", "").strip()
@@ -78,7 +100,8 @@ def claim(
         typer.echo(f"{tasks_dir} not found", err=True)
         raise typer.Exit(1)
 
-    for _ in range(_MAX_CLAIM_RETRIES):
+    with _coordination_lock(repo):
+        _require_clean_worktree(repo)
         task_file = _find_first_pending(tasks_dir)
         if task_file is None:
             typer.echo("no pending tasks", err=True)
@@ -92,22 +115,15 @@ def claim(
         task["claimed_at"] = now
         task["updated_at"] = now
         validate_task(task)
-        _write_task(task_file, task)
+        expected = _write_task(task_file, task)
 
-        _git(repo, "add", str(task_file))
-        _git(repo, "commit", "-m", f"task {task['id']}: claimed by {agent_id}")
+        _commit_task(repo, task_file, expected, f"task {task['id']}: claimed by {agent_id}")
+        commit_sha = _head_sha(repo)
+        push = _try_push(repo)
+        if not push.confirmed:
+            _report_unconfirmed_push("claim", task["id"], commit_sha, push)
 
-        if _try_push(repo):
-            typer.echo(task["id"])
-            return
-
-        # Push failed (non-fast-forward) — undo local commit, rebase, retry
-        # against whatever the remote now considers pending.
-        _git(repo, "reset", "--hard", "HEAD~1")
-        _git(repo, "pull", "--rebase")
-
-    typer.echo("could not claim task after retries", err=True)
-    raise typer.Exit(1)
+        typer.echo(task["id"])
 
 
 @app.command(name="list")
@@ -182,18 +198,85 @@ def complete(
         typer.echo(f"task {task_id} not found at {task_file}", err=True)
         raise typer.Exit(1)
 
-    task = json.loads(task_file.read_text())
-    now = _utcnow_iso()
-    task["status"] = "completed"
-    task["completed_at"] = now
-    task["updated_at"] = now
-    validate_task(task)
-    _write_task(task_file, task)
+    with _coordination_lock(repo):
+        _require_clean_worktree(repo)
+        task = json.loads(task_file.read_text())
+        now = _utcnow_iso()
+        task["status"] = "completed"
+        task["completed_at"] = now
+        task["updated_at"] = now
+        validate_task(task)
+        expected = _write_task(task_file, task)
 
-    _git(repo, "add", str(task_file))
-    _git(repo, "commit", "-m", f"task {task_id}: completed")
-    _try_push(repo)
-    typer.echo(task_id)
+        _commit_task(repo, task_file, expected, f"task {task_id}: completed")
+        commit_sha = _head_sha(repo)
+        push = _try_push(repo)
+        if not push.confirmed:
+            _report_unconfirmed_push("completion", task_id, commit_sha, push)
+        typer.echo(task_id)
+
+
+@app.command("init")
+def init_repo(
+    repo: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        resolve_path=True,
+        help="Clean Git repository root to initialize.",
+    ),
+    profile: InstallProfile = typer.Option(
+        InstallProfile.coordination,
+        "--profile",
+        help="Installer profile: coordination or review.",
+    ),
+    apply_changes: bool = typer.Option(
+        False,
+        "--apply",
+        help="Apply the plan. Without this flag, init is a dry-run.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit stable JSON output."),
+) -> None:
+    """Plan or apply cross-runtime coordination protection."""
+    try:
+        plan = plan_init(repo, profile.value)
+        result = apply_plan(plan) if apply_changes else plan.result(applied=False)
+    except InstallerError as exc:
+        _installer_failure("init", repo, json_output, exc)
+    if json_output:
+        typer.echo(json.dumps(result, sort_keys=True))
+    else:
+        typer.echo(format_human(plan, applied=apply_changes))
+
+
+@app.command("uninit")
+def uninit_repo(
+    repo: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        resolve_path=True,
+        help="Git repository root to roll back.",
+    ),
+    apply_changes: bool = typer.Option(
+        False,
+        "--apply",
+        help="Apply the rollback. Without this flag, uninit is a dry-run.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit stable JSON output."),
+) -> None:
+    """Plan or apply drift-safe rollback of installed protection."""
+    try:
+        plan = plan_uninit(repo)
+        result = apply_plan(plan) if apply_changes else plan.result(applied=False)
+    except InstallerError as exc:
+        _installer_failure("uninit", repo, json_output, exc)
+    if json_output:
+        typer.echo(json.dumps(result, sort_keys=True))
+    else:
+        typer.echo(format_human(plan, applied=apply_changes))
 
 
 @app.command()
@@ -303,6 +386,27 @@ def _utcnow_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _installer_failure(
+    command: str, repo: Path, json_output: bool, error: InstallerError
+) -> NoReturn:
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {
+                    "schema_version": "1",
+                    "command": command,
+                    "status": "error",
+                    "repository": str(repo),
+                    "error": str(error),
+                },
+                sort_keys=True,
+            )
+        )
+    else:
+        typer.echo(f"{command} failed: {error}", err=True)
+    raise typer.Exit(1)
+
+
 def _git(
     repo: Path, *args: str, check: bool = True
 ) -> subprocess.CompletedProcess[str]:
@@ -318,11 +422,61 @@ def _has_remote(repo: Path) -> bool:
     return bool(_git(repo, "remote").stdout.strip())
 
 
-def _try_push(repo: Path) -> bool:
+def _try_push(repo: Path) -> PushResult:
     """Push if a remote is configured. No remote → treat as success (local-only repo)."""
     if not _has_remote(repo):
-        return True
-    return _git(repo, "push", check=False).returncode == 0
+        return PushResult(True)
+    result = _git(repo, "push", check=False)
+    diagnostic = result.stderr.strip() or result.stdout.strip()
+    return PushResult(result.returncode == 0, diagnostic)
+
+
+def _report_unconfirmed_push(
+    operation: str, task_id: str, commit_sha: str, push: PushResult
+) -> None:
+    message = (
+        f"push did not confirm {operation} for task {task_id}; "
+        f"local commit {commit_sha} was kept for safe manual recovery"
+    )
+    if push.diagnostic:
+        message = f"{message}\ngit push: {push.diagnostic}"
+    typer.echo(message, err=True)
+    raise typer.Exit(1)
+
+
+def _head_sha(repo: Path) -> str:
+    return _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+
+@contextmanager
+def _coordination_lock(repo: Path) -> Iterator[None]:
+    """Serialize cooperating CLI mutations across local linked worktrees.
+
+    Exclusive worktree ownership remains mandatory: filesystem locks cannot
+    protect against an unrelated editor or process that ignores this protocol.
+    """
+    result = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    lock_path = Path(result.stdout.strip()) / "agentic-task.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _require_clean_worktree(repo: Path) -> None:
+    """Refuse metadata mutations when any user work is already present."""
+    result = _git(repo, "status", "--porcelain=v1", "--untracked-files=all", check=False)
+    if result.returncode != 0:
+        typer.echo("could not inspect working tree state", err=True)
+        raise typer.Exit(1)
+    if result.stdout:
+        typer.echo(
+            "working tree is not clean; use a dedicated clean worktree",
+            err=True,
+        )
+        raise typer.Exit(1)
 
 
 def _find_first_pending(tasks_dir: Path) -> Optional[Path]:
@@ -337,9 +491,28 @@ def _find_first_pending(tasks_dir: Path) -> Optional[Path]:
     return None
 
 
-def _write_task(path: Path, task: dict) -> None:
+def _commit_task(repo: Path, task_file: Path, expected: str, message: str) -> None:
+    """Commit exactly one task file and reject unexpected concurrent content."""
+    if task_file.read_text() != expected:
+        typer.echo(f"task changed concurrently before commit: {task_file.name}", err=True)
+        raise typer.Exit(1)
+    relative = task_file.relative_to(repo)
+    _git(repo, "add", "--", str(relative))
+    _git(repo, "commit", "--only", "-m", message, "--", str(relative))
+    committed = _git(repo, "show", f"HEAD:{relative.as_posix()}").stdout
+    if committed != expected:
+        typer.echo(
+            f"committed task content did not match expected content: {task_file.name}",
+            err=True,
+        )
+        raise typer.Exit(1)
+
+
+def _write_task(path: Path, task: dict) -> str:
     """Write task JSON deterministically (sorted-ish keys, trailing newline)."""
-    path.write_text(json.dumps(task, indent=2) + "\n")
+    rendered = json.dumps(task, indent=2) + "\n"
+    path.write_text(rendered)
+    return rendered
 
 
 if __name__ == "__main__":

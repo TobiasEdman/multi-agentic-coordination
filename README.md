@@ -52,20 +52,57 @@ Vendor-neutral command for the `.agents/tasks/` lock protocol (plan §A.1). All 
 
 ```bash
 # Claim the lowest-id pending task. Sets status=claimed + claimed_by +
-# runtime + claimed_at, commits, pushes. On non-fast-forward push:
-# pull --rebase + retry against another pending task. Prints the
-# claimed task id on success.
+# runtime + claimed_at, commits, pushes. Requires a clean worktree. On
+# push failure, exits non-zero and keeps the local commit intact for
+# explicit recovery. Prints the claimed task id on success.
 AGENT_ID=te-claude AGENT_RUNTIME=claude  agentic-task claim  <repo-path>
 
 # List tasks as a plain table. --status filters by lifecycle state.
 agentic-task list  <repo-path> [--status pending|claimed|in_progress|completed|blocked|abandoned]
 
 # Mark a task completed. Sets status=completed + completed_at, commits,
-# pushes. Preserves claimed_by/runtime/claimed_at.
+# pushes. Requires a clean worktree and preserves
+# claimed_by/runtime/claimed_at.
 agentic-task complete  <repo-path> <task-id>
 ```
 
 `AGENT_RUNTIME` must be one of `claude | codex | mistral`. The schema for `.agents/tasks/*.json` is `agentic_task.schema.TASK_SCHEMA` — same shape as the on-disk `.agents/schema.json` per repo (Track 1 #1 ships that file).
+
+Run mutating commands only from the agent's exclusively owned, dedicated clean
+worktree. Cooperating local CLI processes are serialized across linked
+worktrees, unexpected task-content changes are rejected before commit, and
+commits are restricted to the selected task file. The local lock cannot protect
+against an unrelated process that ignores the protocol in the same worktree.
+Cross-machine races are resolved by the remote push; an unconfirmed push
+retains the local commit for explicit recovery.
+
+### Initialize a target repository
+
+Preview is the default and performs no writes:
+
+```bash
+agentic-task init /absolute/path/to/repo
+agentic-task init /absolute/path/to/repo --json
+```
+
+Apply the minimal coordination profile explicitly, or opt into the additive
+review-resource profile:
+
+```bash
+agentic-task init /absolute/path/to/repo --apply
+agentic-task init /absolute/path/to/repo --profile review --apply
+```
+
+Rollback has the same preview/apply split:
+
+```bash
+agentic-task uninit /absolute/path/to/repo
+agentic-task uninit /absolute/path/to/repo --apply
+```
+
+The installer is atomic, manifest-backed, drift-safe, and never commits or
+pushes. See [`docs/installation.md`](docs/installation.md) for the full safety
+contract.
 
 ## License
 

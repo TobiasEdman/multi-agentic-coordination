@@ -84,7 +84,7 @@ The table below replaces v1 decisions entirely. ⚠ marks decisions that **break
 **Lock protocol** (Anthropic C-compiler pattern, scaled to multi-vendor):
 
 1. An agent (any of them) picks a **pending** task. Writes `claimed_by` + `claimed_at` + `runtime` (`claude|codex|mistral`) → commits → `git push`.
-2. Push succeeds → the agent holds the lock. Push fails (non-fast-forward) → the agent runs `git pull --rebase`, sees that the task status changed, picks a different one.
+2. Push succeeds → the agent holds the lock. Push fails → the CLI exits non-zero and preserves its local metadata commit. The agent resolves the collision explicitly from an exclusively owned dedicated clean worktree; the CLI never resets or rebases a caller's working tree automatically. Local serialization covers cooperating CLI processes, not unrelated editors that ignore the protocol.
 3. When the task is done: the agent writes `status: completed` + `completed_at` → commit + push.
 4. Cleanup policy: completed tasks > 30 days are archived to `.agents/tasks/archive/YYYY-MM/`.
 
@@ -170,7 +170,7 @@ Pass criterion: 3 commits, JSON schema validation passes (`jsonschema -i .agents
 
 ### A.4 Open questions
 
-1. **Push race in practice.** If two agents on the same machine claim simultaneously: both local commits can be made, but `push` resolves it. Cross-machine: same. But high-frequency claiming (3+ agents, 1+/min) → many failed pushes. **Mitigation:** low claiming frequency (3–5 times/hour/agent maximum) or future exponential backoff in the runtime wrapper.
+1. **Push race in practice.** If two agents on the same machine claim simultaneously: both local commits can be made, but `push` resolves it. Cross-machine: same. The losing agent retains a local claim commit and must reconcile it explicitly in its dedicated worktree. But high-frequency claiming (3+ agents, 1+/min) → many failed pushes. **Mitigation:** low claiming frequency (3–5 times/hour/agent maximum) or a future retry implementation that operates only in an isolated coordination worktree.
 2. **Manual edit vs. agent edit.** What happens when a human edits `.agents/tasks/0042.json` directly? **Decision:** the human is allowed to edit. We do not log who edited — `git blame` is sufficient.
 3. **Vendor runtime wrapper.** Each runtime (Claude, Codex, Mistral) needs an *opt-in* wrapper that teaches it to claim-via-git. No runtime does this natively. **Plan:** a small Python CLI `agentic-task` that all three runtimes can invoke via the `Bash` tool. (New mini-deliverable, ~1 session.)
 

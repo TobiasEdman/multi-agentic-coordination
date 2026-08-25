@@ -52,6 +52,9 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 include = ["agentic_task*"]
 
+[tool.setuptools.package-data]
+agentic_task = ["resources/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = "test_*.py"

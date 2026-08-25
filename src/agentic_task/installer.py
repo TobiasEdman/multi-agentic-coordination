@@ -1,0 +1,1403 @@
+"""Transactional installer for cross-runtime coordination artifacts."""
+
+from __future__ import annotations
+
+import difflib
+import errno
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
+from typing import Any, Iterable, Mapping
+
+INSTALLER_VERSION = "1"
+MANIFEST_PATH = Path(".agents/install-manifest.json")
+PROFILES = {"coordination", "review"}
+BLOCK_START = "<!-- agentic-task:coordination:start -->"
+BLOCK_END = "<!-- agentic-task:coordination:end -->"
+
+_COORDINATION_RESOURCES = {
+    Path(".agents/README.md"): "agents-readme.md",
+    Path(".agents/schema.json"): "schema.json",
+    Path(".agents/tasks/.gitkeep"): "tasks.gitkeep",
+}
+_REVIEW_RESOURCES = {
+    Path(".agents/prompts/pragmatic-reviewer.md"): "pragmatic-reviewer.md",
+    Path(".agents/prompts/security-reviewer.md"): "security-reviewer.md",
+    Path(".agents/prompts/docs-reviewer.md"): "docs-reviewer.md",
+    Path(".github/workflows/agent-review.yml"): "agent-review.yml",
+}
+_INSTRUCTION_RESOURCES = {
+    Path("AGENTS.md"): "agents-block.md",
+    Path("CLAUDE.md"): "claude-block.md",
+}
+_LEGACY_RESOURCE_MIGRATIONS = {
+    Path(".agents/README.md"): (
+        "agents-readme-legacy-v1.md",
+        "agents-readme-legacy-v2.md",
+        "agents-readme-legacy-v3.md",
+    ),
+}
+_COORDINATION_PATHS = {
+    path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES
+}
+_REVIEW_PATHS = {path.as_posix() for path in _REVIEW_RESOURCES}
+_COORDINATION_DIRECTORIES = {".agents", ".agents/tasks"}
+_REVIEW_DIRECTORIES = {
+    ".agents",
+    ".agents/tasks",
+    ".agents/prompts",
+    ".github",
+    ".github/workflows",
+}
+
+
+class InstallerError(RuntimeError):
+    """A safe, user-facing installer failure."""
+
+
+@dataclass(frozen=True)
+class FileMetadata:
+    mode: int
+    uid: int
+    gid: int
+    atime_ns: int | None
+    mtime_ns: int | None
+    xattrs: tuple[tuple[str, bytes], ...]
+
+
+@dataclass(frozen=True)
+class Change:
+    path: Path
+    before: bytes | None
+    after: bytes | None
+    action: str
+    scope: str = "repo"
+    before_metadata: FileMetadata | None = None
+    after_metadata: FileMetadata | None = None
+
+
+@dataclass(frozen=True)
+class DirectoryRef:
+    path: Path
+    scope: str = "repo"
+
+
+@dataclass(frozen=True)
+class InstallPlan:
+    command: str
+    repo: Path
+    trusted_root: Path
+    profile: str | None
+    status: str
+    changes: tuple[Change, ...]
+    actions: tuple[dict[str, Any], ...]
+    create_directories: tuple[DirectoryRef, ...] = ()
+    remove_directories: tuple[DirectoryRef, ...] = ()
+
+    def result(self, *, applied: bool) -> dict[str, Any]:
+        return {
+            "schema_version": "1",
+            "command": self.command,
+            "mode": "apply" if applied else "dry-run",
+            "status": "applied" if applied and self.changes else self.status,
+            "profile": self.profile,
+            "repository": str(self.repo),
+            "actions": list(self.actions),
+        }
+
+
+def plan_init(repo: Path, profile: str = "coordination") -> InstallPlan:
+    repo = _repository_root(repo)
+    trusted_root = _git_common_dir(repo)
+    if profile not in PROFILES:
+        raise InstallerError(f"unknown profile: {profile}")
+
+    manifest_file = repo / MANIFEST_PATH
+    receipt_relative = _receipt_path(repo)
+    if _path_exists(manifest_file):
+        manifest_bytes, _ = _read_file(repo, MANIFEST_PATH)
+        manifest = _load_manifest(manifest_bytes, manifest_file)
+        allowed = _manifest_paths(manifest) | {MANIFEST_PATH.as_posix()}
+        _require_clean_except(repo, allowed)
+        installed_profile = manifest["profile"]
+        if installed_profile != profile:
+            raise InstallerError(
+                "profile conflict: "
+                f"installed={installed_profile}, requested={profile}; "
+                "run uninit before changing profiles"
+            )
+        _require_trusted_receipt(
+            repo, trusted_root, receipt_relative, manifest, manifest_bytes
+        )
+        _verify_manifest(repo, manifest)
+        return InstallPlan("init", repo, trusted_root, profile, "unchanged", (), ())
+
+    if _path_exists(trusted_root / receipt_relative):
+        raise InstallerError(
+            "trusted installer receipt exists without a repository manifest; "
+            "manual audit is required"
+        )
+
+    _require_clean_except(repo, set())
+    changes: list[Change] = []
+    actions: list[dict[str, Any]] = []
+    artifacts: list[dict[str, Any]] = []
+    instruction_blocks = _instruction_blocks()
+
+    for relative in _INSTRUCTION_RESOURCES:
+        change, artifact = _plan_managed_block(
+            repo, relative, instruction_blocks[relative]
+        )
+        changes.append(change)
+        artifacts.append(artifact)
+        actions.append(_action(relative, [change], artifact))
+
+    resource_files = _profile_resources(profile)
+    for relative, content in resource_files.items():
+        file_changes, artifact = _plan_file(repo, relative, content)
+        changes.extend(file_changes)
+        artifacts.append(artifact)
+        actions.append(_action(relative, file_changes, artifact))
+
+    prospective_paths = [change.path for change in changes] + [MANIFEST_PATH]
+    created_directories = _missing_parent_directories(repo, prospective_paths)
+    manifest = {
+        "schema_version": "1",
+        "installer_version": INSTALLER_VERSION,
+        "profile": profile,
+        "created_directories": [path.as_posix() for path in created_directories],
+        "artifacts": artifacts,
+    }
+    _validate_manifest(manifest, Path("<planned manifest>"))
+    manifest_bytes = _canonical_json(manifest)
+    manifest_change = _new_change(MANIFEST_PATH, None, manifest_bytes, "create")
+    changes.append(manifest_change)
+    actions.append(
+        _action(
+            MANIFEST_PATH,
+            [manifest_change],
+            {"owned": True, "kind": "manifest"},
+        )
+    )
+
+    trusted_created_directories = _missing_parent_directories(
+        trusted_root,
+        [receipt_relative],
+        enforce_repo_metadata=False,
+    )
+    receipt = _receipt_document(
+        repo,
+        manifest,
+        manifest_bytes,
+        trusted_created_directories,
+    )
+    receipt_bytes = _canonical_json(receipt)
+    receipt_change = _new_change(
+        receipt_relative,
+        None,
+        receipt_bytes,
+        "create trusted receipt",
+        scope="trusted",
+        mode=0o600,
+    )
+    changes.append(receipt_change)
+
+    repo_directories = tuple(DirectoryRef(path) for path in created_directories)
+    trusted_directories = tuple(
+        DirectoryRef(path, "trusted")
+        for path in trusted_created_directories
+    )
+    directory_actions = [
+        _operation_action(
+            directory.path,
+            "create directory",
+            directory.scope,
+            trusted_root,
+        )
+        for directory in repo_directories + trusted_directories
+    ]
+    receipt_action = _operation_action(
+        receipt_relative,
+        "create trusted receipt",
+        "trusted",
+        trusted_root,
+        before=None,
+        after=receipt_bytes,
+    )
+    return InstallPlan(
+        "init",
+        repo,
+        trusted_root,
+        profile,
+        "planned",
+        tuple(changes),
+        tuple(directory_actions + actions + [receipt_action]),
+        repo_directories + trusted_directories,
+    )
+
+
+def plan_uninit(repo: Path) -> InstallPlan:
+    repo = _repository_root(repo)
+    trusted_root = _git_common_dir(repo)
+    manifest_file = repo / MANIFEST_PATH
+    if not _path_exists(manifest_file):
+        _require_clean_except(repo, set())
+        return InstallPlan("uninit", repo, trusted_root, None, "unchanged", (), ())
+
+    manifest_bytes, manifest_metadata = _read_file(repo, MANIFEST_PATH)
+    manifest = _load_manifest(manifest_bytes, manifest_file)
+    allowed = _manifest_paths(manifest) | {MANIFEST_PATH.as_posix()}
+    _require_clean_except(repo, allowed)
+    receipt_relative = _receipt_path(repo)
+    receipt_bytes, receipt_metadata, trusted_created_directories = _require_trusted_receipt(
+        repo, trusted_root, receipt_relative, manifest, manifest_bytes
+    )
+    _verify_manifest(repo, manifest)
+
+    changes: list[Change] = []
+    actions: list[dict[str, Any]] = []
+    for artifact in manifest["artifacts"]:
+        relative = _artifact_path(artifact["path"])
+        current, current_metadata = _read_file(repo, relative)
+        kind = artifact["kind"]
+        owned = bool(artifact["owned"])
+        if kind == "block":
+            fragment = artifact["fragment"].encode()
+            restored = current[: -len(fragment)]
+            change = Change(
+                relative,
+                current,
+                restored,
+                "restore",
+                before_metadata=current_metadata,
+                after_metadata=current_metadata,
+            )
+            changes.append(change)
+            actions.append(_action(relative, [change], artifact))
+        elif kind == "replace":
+            restored = _resource_bytes(artifact["before_resource"])
+            change = Change(
+                relative,
+                current,
+                restored,
+                "restore",
+                before_metadata=current_metadata,
+                after_metadata=current_metadata,
+            )
+            changes.append(change)
+            actions.append(_action(relative, [change], artifact))
+        elif owned:
+            change = Change(
+                relative,
+                current,
+                None,
+                "remove",
+                before_metadata=current_metadata,
+            )
+            changes.append(change)
+            actions.append(_action(relative, [change], artifact))
+        else:
+            actions.append(_action(relative, [], artifact))
+
+    manifest_change = Change(
+        MANIFEST_PATH,
+        manifest_bytes,
+        None,
+        "remove",
+        before_metadata=manifest_metadata,
+    )
+    changes.append(manifest_change)
+    actions.append(
+        _action(
+            MANIFEST_PATH,
+            [manifest_change],
+            {"owned": True, "kind": "manifest"},
+        )
+    )
+    changes.append(
+        Change(
+            receipt_relative,
+            receipt_bytes,
+            None,
+            "remove trusted receipt",
+            scope="trusted",
+            before_metadata=receipt_metadata,
+        )
+    )
+    remove_directories = _removable_directories(
+        repo,
+        [Path(value) for value in manifest["created_directories"]],
+        changes,
+    )
+    remove_directories += _removable_directories(
+        trusted_root,
+        list(trusted_created_directories),
+        changes,
+        scope="trusted",
+    )
+    actions.append(
+        _operation_action(
+            receipt_relative,
+            "remove trusted receipt",
+            "trusted",
+            trusted_root,
+            before=receipt_bytes,
+            after=None,
+        )
+    )
+    actions.extend(
+        _operation_action(
+            directory.path,
+            "remove directory",
+            directory.scope,
+            trusted_root,
+        )
+        for directory in remove_directories
+    )
+    return InstallPlan(
+        "uninit",
+        repo,
+        trusted_root,
+        str(manifest["profile"]),
+        "planned",
+        tuple(changes),
+        tuple(actions),
+        remove_directories=remove_directories,
+    )
+
+
+def apply_plan(plan: InstallPlan) -> dict[str, Any]:
+    """Apply a fully prepared plan and restore exact prior state on failure."""
+    _preflight_plan(plan)
+    completed: list[Change] = []
+    created_directories: list[DirectoryRef] = []
+    removed_directories: list[DirectoryRef] = []
+    try:
+        for directory in plan.create_directories:
+            _create_directory(plan, directory)
+            created_directories.append(directory)
+        for change in plan.changes:
+            _preflight_change(plan, change)
+            completed.append(change)
+            _replace(
+                _target(plan, change.path, change.scope),
+                change.after,
+                change.after_metadata,
+            )
+        for directory in plan.remove_directories:
+            _remove_directory(plan, directory)
+            removed_directories.append(directory)
+    except Exception as exc:
+        rollback_errors: list[str] = []
+        for directory in reversed(removed_directories):
+            try:
+                _create_directory(plan, directory)
+            except Exception as rollback_exc:  # pragma: no cover - catastrophic path
+                rollback_errors.append(f"{directory.path}: {rollback_exc}")
+        for change in reversed(completed):
+            try:
+                _replace(
+                    _target(plan, change.path, change.scope),
+                    change.before,
+                    change.before_metadata,
+                )
+            except Exception as rollback_exc:  # pragma: no cover - catastrophic path
+                rollback_errors.append(f"{change.path}: {rollback_exc}")
+        for directory in reversed(created_directories):
+            try:
+                _remove_directory(plan, directory)
+            except Exception as rollback_exc:  # pragma: no cover - catastrophic path
+                rollback_errors.append(f"{directory.path}: {rollback_exc}")
+        suffix = ""
+        if rollback_errors:
+            suffix = f"; rollback errors: {'; '.join(rollback_errors)}"
+        if isinstance(exc, InstallerError):
+            raise InstallerError(f"{exc}{suffix}") from exc
+        raise InstallerError(f"apply failed and was rolled back: {exc}{suffix}") from exc
+    return plan.result(applied=True)
+
+
+def format_human(plan: InstallPlan, *, applied: bool) -> str:
+    mode = "APPLY" if applied else "DRY-RUN"
+    status = "applied" if applied and plan.changes else plan.status
+    lines = [f"[{plan.command}] {mode} {status} — {plan.repo}"]
+    for action in plan.actions:
+        lines.append(f"{action['action']:>9}  {action['path']}")
+        if not applied and action.get("diff"):
+            lines.extend(f"  {line}" for line in action["diff"].splitlines())
+    return "\n".join(lines)
+
+
+def _plan_managed_block(
+    repo: Path, relative: Path, block: str
+) -> tuple[Change, dict[str, Any]]:
+    target = repo / relative
+    if _path_exists(target):
+        before, before_metadata = _read_file(repo, relative)
+    else:
+        _inspect_managed_path(repo, relative)
+        before, before_metadata = None, None
+    try:
+        text = before.decode("utf-8") if before is not None else ""
+    except UnicodeDecodeError as exc:
+        raise InstallerError(f"managed instruction file is not UTF-8: {relative}") from exc
+    if BLOCK_START in text or BLOCK_END in text:
+        raise InstallerError(f"unmanaged or incomplete managed block already exists: {relative}")
+    fragment_text = _managed_fragment(text, block)
+    after = (before or b"") + fragment_text.encode()
+    artifact = {
+        "path": relative.as_posix(),
+        "kind": "file" if before is None else "block",
+        "owned": before is None,
+        "before_sha256": _sha256(before) if before is not None else None,
+        "after_sha256": _sha256(after),
+    }
+    if before is not None:
+        artifact["fragment"] = fragment_text
+    after_metadata = before_metadata or _default_metadata(0o644)
+    return (
+        Change(
+            relative,
+            before,
+            after,
+            "create" if before is None else "append",
+            before_metadata=before_metadata,
+            after_metadata=after_metadata,
+        ),
+        artifact,
+    )
+
+
+def _managed_fragment(existing: str, block: str) -> str:
+    separator = "" if not existing else ("\n" if existing.endswith("\n") else "\n\n")
+    return f"{separator}{BLOCK_START}\n{block.rstrip()}\n{BLOCK_END}\n"
+
+
+def _plan_file(
+    repo: Path, relative: Path, content: bytes
+) -> tuple[list[Change], dict[str, Any]]:
+    target = repo / relative
+    if _path_exists(target):
+        before, before_metadata = _read_file(repo, relative)
+    else:
+        _inspect_managed_path(repo, relative)
+        before, before_metadata = None, None
+    if before is not None and before != content:
+        legacy_resource = _matching_legacy_resource(relative, before)
+        if legacy_resource is None:
+            raise InstallerError(f"existing unmanaged artifact differs: {relative}")
+        artifact = {
+            "path": relative.as_posix(),
+            "kind": "replace",
+            "owned": False,
+            "before_sha256": _sha256(before),
+            "after_sha256": _sha256(content),
+            "before_resource": legacy_resource,
+        }
+        return [
+            Change(
+                relative,
+                before,
+                content,
+                "migrate",
+                before_metadata=before_metadata,
+                after_metadata=before_metadata,
+            )
+        ], artifact
+    owned = before is None
+    artifact = {
+        "path": relative.as_posix(),
+        "kind": "file",
+        "owned": owned,
+        "before_sha256": _sha256(before) if before is not None else None,
+        "after_sha256": _sha256(content),
+    }
+    if owned:
+        return [
+            Change(
+                relative,
+                None,
+                content,
+                "create",
+                after_metadata=_default_metadata(0o644),
+            )
+        ], artifact
+    return [], artifact
+
+
+def _matching_legacy_resource(relative: Path, content: bytes) -> str | None:
+    for resource_name in _LEGACY_RESOURCE_MIGRATIONS.get(relative, ()):
+        if content == _resource_bytes(resource_name):
+            return resource_name
+    return None
+
+
+def _instruction_blocks() -> dict[Path, str]:
+    result: dict[Path, str] = {}
+    for relative, resource_name in _INSTRUCTION_RESOURCES.items():
+        content = _resource_bytes(resource_name)
+        try:
+            result[relative] = content.decode("utf-8")
+        except UnicodeDecodeError as exc:  # pragma: no cover - package corruption
+            raise InstallerError(f"packaged resource is not UTF-8: {resource_name}") from exc
+    return result
+
+
+def _profile_resources(profile: str) -> dict[Path, bytes]:
+    mapping = dict(_COORDINATION_RESOURCES)
+    if profile == "review":
+        mapping.update(_REVIEW_RESOURCES)
+    return {path: _resource_bytes(name) for path, name in mapping.items()}
+
+
+def _resource_bytes(name: str) -> bytes:
+    try:
+        return files("agentic_task.resources").joinpath(name).read_bytes()
+    except OSError as exc:  # pragma: no cover - package corruption
+        raise InstallerError(f"could not read packaged installer resource: {name}") from exc
+
+
+def _load_manifest(content: bytes, path: Path) -> dict[str, Any]:
+    try:
+        manifest = json.loads(content.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InstallerError(f"invalid install manifest: {path}") from exc
+    _validate_manifest(manifest, path)
+    return manifest
+
+
+def _validate_manifest(manifest: object, path: Path) -> None:
+    if not isinstance(manifest, dict):
+        raise InstallerError(f"invalid install manifest: {path}")
+    if set(manifest) != {
+        "schema_version",
+        "installer_version",
+        "profile",
+        "created_directories",
+        "artifacts",
+    }:
+        raise InstallerError(f"unsupported install manifest shape: {path}")
+    if manifest["schema_version"] != "1" or manifest["installer_version"] != INSTALLER_VERSION:
+        raise InstallerError(f"unsupported install manifest version: {path}")
+    profile = manifest["profile"]
+    if profile not in PROFILES:
+        raise InstallerError(f"unsupported install profile in manifest: {profile}")
+    artifacts = manifest["artifacts"]
+    if not isinstance(artifacts, list):
+        raise InstallerError(f"invalid artifacts in install manifest: {path}")
+    allowed_paths = _COORDINATION_PATHS | (_REVIEW_PATHS if profile == "review" else set())
+    artifact_paths: list[str] = []
+    blocks = _instruction_blocks()
+    resources = _profile_resources(profile)
+    for artifact in artifacts:
+        if not isinstance(artifact, dict):
+            raise InstallerError(f"invalid artifact in install manifest: {path}")
+        relative = _artifact_path(artifact.get("path"))
+        artifact_paths.append(relative.as_posix())
+        expected_keys = {"path", "kind", "owned", "before_sha256", "after_sha256"}
+        if artifact.get("kind") == "block":
+            expected_keys.add("fragment")
+        elif artifact.get("kind") == "replace":
+            expected_keys.add("before_resource")
+        if set(artifact) != expected_keys:
+            raise InstallerError(f"invalid artifact shape for {relative}")
+        if not isinstance(artifact.get("owned"), bool):
+            raise InstallerError(f"invalid artifact ownership for {relative}")
+        before_digest = artifact.get("before_sha256")
+        after_digest = artifact.get("after_sha256")
+        if before_digest is not None and not _is_digest(before_digest):
+            raise InstallerError(f"invalid prior digest for {relative}")
+        if not _is_digest(after_digest):
+            raise InstallerError(f"invalid artifact digest for {relative}")
+        if relative in blocks:
+            _validate_instruction_artifact(artifact, relative, blocks[relative])
+        elif relative in resources:
+            _validate_resource_artifact(artifact, relative, resources[relative])
+        else:
+            raise InstallerError(f"artifact path is outside profile allowlist: {relative}")
+    if set(artifact_paths) != allowed_paths or len(artifact_paths) != len(allowed_paths):
+        raise InstallerError("install manifest must contain each profile artifact exactly once")
+
+    directories = manifest["created_directories"]
+    if not isinstance(directories, list) or not all(
+        isinstance(value, str) for value in directories
+    ):
+        raise InstallerError(f"invalid created directory list: {path}")
+    allowed_directories = (
+        _REVIEW_DIRECTORIES if profile == "review" else _COORDINATION_DIRECTORIES
+    )
+    if len(directories) != len(set(directories)):
+        raise InstallerError(f"duplicate created directory in manifest: {path}")
+    for value in directories:
+        relative = _artifact_path(value)
+        if relative.as_posix() not in allowed_directories:
+            raise InstallerError(f"created directory is outside profile allowlist: {relative}")
+
+
+def _validate_instruction_artifact(
+    artifact: Mapping[str, Any], relative: Path, block: str
+) -> None:
+    owned = artifact["owned"]
+    if owned:
+        expected = _managed_fragment("", block).encode()
+        if (
+            artifact["kind"] != "file"
+            or artifact["before_sha256"] is not None
+            or artifact["after_sha256"] != _sha256(expected)
+        ):
+            raise InstallerError(f"invalid owned instruction artifact: {relative}")
+        return
+    valid_fragments = {
+        _managed_fragment("", block),
+        _managed_fragment("text", block),
+        _managed_fragment("text\n", block),
+    }
+    if (
+        artifact["kind"] != "block"
+        or not _is_digest(artifact["before_sha256"])
+        or artifact["fragment"] not in valid_fragments
+    ):
+        raise InstallerError(f"invalid managed instruction block: {relative}")
+
+
+def _validate_resource_artifact(
+    artifact: Mapping[str, Any], relative: Path, content: bytes
+) -> None:
+    expected = _sha256(content)
+    before_digest = artifact["before_sha256"]
+    if artifact["kind"] == "replace":
+        resource_name = artifact.get("before_resource")
+        if (
+            artifact["owned"]
+            or not isinstance(resource_name, str)
+            or resource_name not in _LEGACY_RESOURCE_MIGRATIONS.get(relative, ())
+        ):
+            raise InstallerError(f"invalid legacy resource migration: {relative}")
+        legacy_content = _resource_bytes(resource_name)
+        if before_digest != _sha256(legacy_content) or artifact["after_sha256"] != expected:
+            raise InstallerError(f"invalid legacy resource migration: {relative}")
+        return
+    if artifact["kind"] != "file" or artifact["after_sha256"] != expected:
+        raise InstallerError(f"invalid packaged resource artifact: {relative}")
+    if artifact["owned"]:
+        if before_digest is not None:
+            raise InstallerError(f"invalid owned resource artifact: {relative}")
+    elif before_digest != expected:
+        raise InstallerError(f"invalid adopted resource artifact: {relative}")
+
+
+def _verify_manifest(repo: Path, manifest: Mapping[str, Any]) -> None:
+    for artifact in manifest["artifacts"]:
+        relative = _artifact_path(artifact["path"])
+        content, _ = _read_file(repo, relative)
+        if _sha256(content) != artifact["after_sha256"]:
+            raise InstallerError(f"managed artifact drifted: {relative}")
+        if artifact["kind"] == "block":
+            fragment = artifact["fragment"].encode()
+            if not fragment or not content.endswith(fragment):
+                raise InstallerError(f"managed block is not the expected suffix: {relative}")
+            restored = content[: -len(fragment)]
+            if _sha256(restored) != artifact["before_sha256"]:
+                raise InstallerError(f"managed block rollback hash mismatch: {relative}")
+
+
+def _receipt_document(
+    repo: Path,
+    manifest: Mapping[str, Any],
+    manifest_bytes: bytes,
+    trusted_created_directories: Iterable[Path],
+) -> dict[str, Any]:
+    return {
+        "schema_version": "1",
+        "installer_version": INSTALLER_VERSION,
+        "repository": str(repo),
+        "profile": manifest["profile"],
+        "manifest_sha256": _sha256(manifest_bytes),
+        "created_directories": list(manifest["created_directories"]),
+        "trusted_created_directories": [
+            path.as_posix() for path in trusted_created_directories
+        ],
+        "artifacts": [
+            {
+                "path": artifact["path"],
+                "kind": artifact["kind"],
+                "owned": artifact["owned"],
+                "before_sha256": artifact["before_sha256"],
+                "after_sha256": artifact["after_sha256"],
+                "fragment_sha256": _sha256(artifact["fragment"].encode())
+                if "fragment" in artifact
+                else None,
+            }
+            for artifact in manifest["artifacts"]
+        ],
+    }
+
+
+def _require_trusted_receipt(
+    repo: Path,
+    trusted_root: Path,
+    receipt_relative: Path,
+    manifest: Mapping[str, Any],
+    manifest_bytes: bytes,
+) -> tuple[bytes, FileMetadata, tuple[Path, ...]]:
+    if not _path_exists(trusted_root / receipt_relative):
+        raise InstallerError(
+            "trusted installer receipt is missing; refuse to trust repository-owned manifest"
+        )
+    receipt_bytes, metadata = _read_file(trusted_root, receipt_relative)
+    try:
+        receipt = json.loads(receipt_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InstallerError("trusted installer receipt is invalid") from exc
+    if not isinstance(receipt, dict):
+        raise InstallerError("trusted installer receipt is invalid")
+    trusted_values = receipt.get("trusted_created_directories")
+    if not isinstance(trusted_values, list) or not all(
+        isinstance(value, str) for value in trusted_values
+    ):
+        raise InstallerError("trusted installer receipt directory journal is invalid")
+    trusted_directories = tuple(_artifact_path(value) for value in trusted_values)
+    allowed_directories = {Path("agentic-task"), Path("agentic-task/receipts")}
+    if (
+        len(trusted_directories) != len(set(trusted_directories))
+        or not set(trusted_directories).issubset(allowed_directories)
+    ):
+        raise InstallerError("trusted installer receipt directory journal is invalid")
+    expected = _canonical_json(
+        _receipt_document(
+            repo,
+            manifest,
+            manifest_bytes,
+            trusted_directories,
+        )
+    )
+    if receipt_bytes != expected:
+        raise InstallerError(
+            "trusted installer receipt does not match repository manifest; refusing rollback"
+        )
+    return receipt_bytes, metadata, trusted_directories
+
+
+def _manifest_paths(manifest: Mapping[str, Any]) -> set[str]:
+    return {_artifact_path(item["path"]).as_posix() for item in manifest["artifacts"]}
+
+
+def _artifact_path(value: object) -> Path:
+    if not isinstance(value, str) or not value:
+        raise InstallerError("manifest artifact path must be a non-empty string")
+    relative = Path(value)
+    if (
+        relative.is_absolute()
+        or ".." in relative.parts
+        or relative.as_posix() != value
+        or not relative.parts
+    ):
+        raise InstallerError(f"unsafe manifest artifact path: {value}")
+    return relative
+
+
+def _repository_root(repo: Path) -> Path:
+    try:
+        requested = repo.resolve(strict=True)
+        result = subprocess.run(
+            ["git", "-C", str(requested), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise InstallerError(f"could not inspect repository path: {repo}") from exc
+    if result.returncode != 0:
+        raise InstallerError(f"not a Git repository: {requested}")
+    root = Path(result.stdout.strip()).resolve()
+    if root != requested:
+        raise InstallerError(f"repository path must be its root: {requested}")
+    return root
+
+
+def _git_common_dir(repo: Path) -> Path:
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "rev-parse",
+                "--path-format=absolute",
+                "--git-common-dir",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise InstallerError("could not locate trusted Git metadata directory") from exc
+    if result.returncode != 0:
+        raise InstallerError("could not locate trusted Git metadata directory")
+    return Path(result.stdout.strip()).resolve()
+
+
+def _receipt_path(repo: Path) -> Path:
+    repository_id = _sha256(str(repo).encode())
+    return Path("agentic-task/receipts") / f"{repository_id}.json"
+
+
+def _require_clean_except(repo: Path, allowed: set[str]) -> None:
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+            ],
+            capture_output=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise InstallerError("could not inspect target Git status") from exc
+    if result.returncode != 0:
+        raise InstallerError("could not inspect target Git status")
+    entries = _porcelain_entries(result.stdout)
+    conflicted = sorted(
+        path for status, path in entries if "U" in status or status in {"AA", "DD"}
+    )
+    if conflicted:
+        raise InstallerError(f"working tree has unmerged changes: {', '.join(conflicted)}")
+    unexpected = sorted({path for _, path in entries if path not in allowed})
+    if unexpected:
+        raise InstallerError(f"working tree has unmanaged changes: {', '.join(unexpected)}")
+
+
+def _porcelain_entries(output: bytes) -> list[tuple[str, str]]:
+    records = output.decode(errors="surrogateescape").split("\0")
+    entries: list[tuple[str, str]] = []
+    index = 0
+    while index < len(records):
+        record = records[index]
+        index += 1
+        if not record:
+            continue
+        status = record[:2]
+        entries.append((status, record[3:]))
+        if "R" in status or "C" in status:
+            if index < len(records) and records[index]:
+                entries.append((status, records[index]))
+                index += 1
+    return entries
+
+
+def _preflight_plan(plan: InstallPlan) -> None:
+    for change in plan.changes:
+        _preflight_change(plan, change)
+    for directory in plan.create_directories:
+        root = _root(plan, directory.scope)
+        _inspect_managed_path(root, directory.path, expect_directory=True)
+        if _path_exists(root / directory.path):
+            raise InstallerError(f"directory changed after planning: {directory.path}")
+    for directory in plan.remove_directories:
+        root = _root(plan, directory.scope)
+        _inspect_managed_path(root, directory.path, expect_directory=True)
+        target = root / directory.path
+        if not _path_exists(target) or not stat.S_ISDIR(target.lstat().st_mode):
+            raise InstallerError(f"managed directory missing: {directory.path}")
+        _require_directory_empty_after_plan(plan, directory)
+
+
+def _preflight_change(plan: InstallPlan, change: Change) -> None:
+    root = _root(plan, change.scope)
+    target = root / change.path
+    if change.before is None:
+        _inspect_managed_path(
+            root,
+            change.path,
+            enforce_repo_metadata=True,
+        )
+        if _path_exists(target):
+            raise InstallerError(f"target changed after planning: {change.path}")
+        return
+    actual, metadata = _read_file(
+        root,
+        change.path,
+        enforce_repo_metadata=True,
+    )
+    if actual != change.before or metadata != change.before_metadata:
+        raise InstallerError(f"target changed after planning: {change.path}")
+
+
+def _require_directory_empty_after_plan(plan: InstallPlan, directory: DirectoryRef) -> None:
+    root = _root(plan, directory.scope)
+    actual = {entry.name for entry in (root / directory.path).iterdir()}
+    removed_files = {
+        change.path.name
+        for change in plan.changes
+        if change.scope == directory.scope
+        and change.after is None
+        and change.path.parent == directory.path
+    }
+    removed_directories = {
+        item.path.name
+        for item in plan.remove_directories
+        if item.scope == directory.scope and item.path.parent == directory.path
+    }
+    unexpected = actual - removed_files - removed_directories
+    if unexpected:
+        names = ", ".join(sorted(unexpected))
+        raise InstallerError(
+            f"managed directory contains unmanaged entries: {directory.path}: {names}"
+        )
+
+
+def _removable_directories(
+    root: Path,
+    candidates: list[Path],
+    changes: list[Change],
+    *,
+    scope: str = "repo",
+) -> tuple[DirectoryRef, ...]:
+    """Select installer-created directories that will be empty after file changes."""
+    removable: set[Path] = set()
+    ordered = sorted(
+        candidates,
+        key=lambda item: (len(item.parts), item.as_posix()),
+        reverse=True,
+    )
+    removed_files = {
+        change.path
+        for change in changes
+        if change.scope == scope and change.after is None
+    }
+    for relative in ordered:
+        _inspect_managed_path(root, relative, expect_directory=True)
+        target = root / relative
+        if not _path_exists(target) or not stat.S_ISDIR(target.lstat().st_mode):
+            raise InstallerError(f"managed directory missing: {relative}")
+        actual = {entry.name for entry in target.iterdir()}
+        removed_names = {
+            path.name for path in removed_files if path.parent == relative
+        } | {path.name for path in removable if path.parent == relative}
+        if not actual - removed_names:
+            removable.add(relative)
+    return tuple(DirectoryRef(path, scope) for path in ordered if path in removable)
+
+
+def _missing_parent_directories(
+    root: Path,
+    paths: Iterable[Path],
+    *,
+    enforce_repo_metadata: bool = True,
+) -> list[Path]:
+    missing: set[Path] = set()
+    for path in paths:
+        _inspect_managed_path(
+            root,
+            path,
+            enforce_repo_metadata=enforce_repo_metadata,
+        )
+        parent = path.parent
+        while parent != Path("."):
+            target = root / parent
+            if _path_exists(target):
+                break
+            missing.add(parent)
+            parent = parent.parent
+    return sorted(missing, key=lambda item: (len(item.parts), item.as_posix()))
+
+
+def _inspect_managed_path(
+    root: Path,
+    relative: Path,
+    *,
+    expect_directory: bool = False,
+    enforce_repo_metadata: bool = True,
+) -> None:
+    current = root
+    for part in relative.parent.parts:
+        current = current / part
+        if not _path_exists(current):
+            continue
+        try:
+            metadata = current.lstat()
+        except OSError as exc:
+            raise InstallerError(f"could not inspect managed path: {current}") from exc
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise InstallerError(f"managed parent must be a real directory: {current}")
+    target = root / relative
+    if not _path_exists(target):
+        return
+    try:
+        metadata = target.lstat()
+    except OSError as exc:
+        raise InstallerError(f"could not inspect managed path: {target}") from exc
+    if expect_directory:
+        if stat.S_ISLNK(metadata.st_mode) or not stat.S_ISDIR(metadata.st_mode):
+            raise InstallerError(f"managed directory must not be aliased: {target}")
+        return
+    _validate_file_metadata(target, metadata, enforce_repo_metadata)
+
+
+def _validate_file_metadata(
+    target: Path, metadata: os.stat_result, enforce_repo_metadata: bool
+) -> None:
+    if stat.S_ISLNK(metadata.st_mode):
+        raise InstallerError(f"managed artifact must not be a symlink: {target}")
+    if not stat.S_ISREG(metadata.st_mode):
+        raise InstallerError(f"managed artifact must be a regular file: {target}")
+    if metadata.st_nlink != 1:
+        raise InstallerError(f"managed artifact must not be hard-linked: {target}")
+    if enforce_repo_metadata and metadata.st_uid != os.getuid():
+        raise InstallerError(f"managed artifact must be owned by the current user: {target}")
+    flags = getattr(metadata, "st_flags", 0)
+    if flags:
+        raise InstallerError(f"managed artifact has unsupported filesystem flags: {target}")
+    attribute_names = _list_extended_attributes(target)
+    known_acl_attributes = {
+        "com.apple.acl.text",
+        "system.posix_acl_access",
+        "system.posix_acl_default",
+    }
+    if known_acl_attributes.intersection(attribute_names):
+        raise InstallerError(f"managed artifact has unsupported access controls: {target}")
+    _reject_access_control_list(target)
+
+
+def _list_extended_attributes(target: Path) -> list[str]:
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is not None:
+        try:
+            return sorted(listxattr(target, follow_symlinks=False))
+        except OSError as exc:
+            if exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                return []
+            raise InstallerError(f"could not inspect extended attributes: {target}") from exc
+    xattr = shutil.which("xattr")
+    if xattr is None:  # pragma: no cover - platform-specific fail-closed path
+        raise InstallerError("platform cannot inspect extended attributes safely")
+    try:
+        result = subprocess.run(
+            [xattr, str(target)], capture_output=True, text=True, check=False
+        )
+    except OSError as exc:  # pragma: no cover - platform-specific failure
+        raise InstallerError(f"could not inspect extended attributes: {target}") from exc
+    if result.returncode != 0:
+        raise InstallerError(f"could not inspect extended attributes: {target}")
+    return sorted(line for line in result.stdout.splitlines() if line)
+
+
+def _read_extended_attributes(target: Path) -> tuple[tuple[str, bytes], ...]:
+    result: list[tuple[str, bytes]] = []
+    getxattr = getattr(os, "getxattr", None)
+    xattr = shutil.which("xattr")
+    for name in _list_extended_attributes(target):
+        try:
+            if getxattr is not None:
+                value = getxattr(target, name, follow_symlinks=False)
+            elif xattr is not None:
+                completed = subprocess.run(
+                    [xattr, "-px", name, str(target)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    raise OSError(completed.stderr.strip())
+                value = bytes.fromhex(completed.stdout)
+            else:  # pragma: no cover - guarded by _list_extended_attributes
+                raise OSError("xattr reader unavailable")
+        except (OSError, ValueError) as exc:
+            raise InstallerError(f"could not read extended attributes: {target}") from exc
+        result.append((name, value))
+    return tuple(result)
+
+
+def _write_extended_attributes(
+    target: Path, attributes: tuple[tuple[str, bytes], ...]
+) -> None:
+    setxattr = getattr(os, "setxattr", None)
+    removexattr = getattr(os, "removexattr", None)
+    xattr = shutil.which("xattr")
+    for name in _list_extended_attributes(target):
+        try:
+            if removexattr is not None:
+                removexattr(target, name, follow_symlinks=False)
+            elif xattr is not None:
+                completed = subprocess.run(
+                    [xattr, "-d", name, str(target)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    raise OSError(completed.stderr.strip())
+            else:  # pragma: no cover - platform-specific fail-closed path
+                raise OSError("xattr remover unavailable")
+        except OSError as exc:
+            raise InstallerError(f"could not reset extended attributes: {target}") from exc
+    for name, value in attributes:
+        try:
+            if setxattr is not None:
+                setxattr(target, name, value, follow_symlinks=False)
+            elif xattr is not None:
+                completed = subprocess.run(
+                    [xattr, "-wx", name, value.hex(), str(target)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if completed.returncode != 0:
+                    raise OSError(completed.stderr.strip())
+            else:  # pragma: no cover - platform-specific fail-closed path
+                raise OSError("xattr writer unavailable")
+        except OSError as exc:
+            raise InstallerError(f"could not preserve extended attributes: {target}") from exc
+
+
+def _reject_access_control_list(target: Path) -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        result = subprocess.run(
+            ["/bin/ls", "-lde", str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:  # pragma: no cover - system utility missing
+        raise InstallerError(f"could not inspect access controls: {target}") from exc
+    if result.returncode != 0:
+        raise InstallerError(f"could not inspect access controls: {target}")
+    mode_token = result.stdout.split(maxsplit=1)[0]
+    if mode_token.endswith("+"):
+        raise InstallerError(f"managed artifact has unsupported access controls: {target}")
+
+
+def _read_file(
+    root: Path,
+    relative: Path,
+    *,
+    enforce_repo_metadata: bool = True,
+) -> tuple[bytes, FileMetadata]:
+    _inspect_managed_path(
+        root,
+        relative,
+        enforce_repo_metadata=enforce_repo_metadata,
+    )
+    target = root / relative
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(target, flags)
+        try:
+            metadata = os.fstat(descriptor)
+            _validate_file_metadata(target, metadata, enforce_repo_metadata)
+            with os.fdopen(descriptor, "rb") as stream:
+                content = stream.read()
+            descriptor = -1
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+    except OSError as exc:
+        raise InstallerError(f"could not read managed artifact: {target}") from exc
+    return content, _metadata_from_stat(metadata, target)
+
+
+def _create_directory(plan: InstallPlan, directory: DirectoryRef) -> None:
+    root = _root(plan, directory.scope)
+    _inspect_managed_path(root, directory.path, expect_directory=True)
+    target = root / directory.path
+    if _path_exists(target):
+        raise InstallerError(f"directory changed after planning: {directory.path}")
+    try:
+        target.mkdir(mode=0o755)
+    except OSError as exc:
+        raise InstallerError(f"could not create managed directory: {directory.path}") from exc
+
+
+def _remove_directory(plan: InstallPlan, directory: DirectoryRef) -> None:
+    root = _root(plan, directory.scope)
+    _inspect_managed_path(root, directory.path, expect_directory=True)
+    try:
+        (root / directory.path).rmdir()
+    except OSError as exc:
+        raise InstallerError(f"could not remove managed directory: {directory.path}") from exc
+
+
+def _replace(target: Path, content: bytes | None, metadata: FileMetadata | None) -> None:
+    if content is None:
+        try:
+            target.unlink()
+            _fsync_directory(target.parent)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise InstallerError(f"could not remove managed artifact: {target}") from exc
+        return
+    if metadata is None:
+        raise InstallerError(f"missing metadata for managed artifact: {target}")
+    descriptor: int | None = None
+    temporary: str | None = None
+    try:
+        descriptor, temporary = tempfile.mkstemp(prefix=f".{target.name}.", dir=target.parent)
+        os.fchmod(descriptor, metadata.mode)
+        os.fchown(descriptor, metadata.uid, metadata.gid)
+        with os.fdopen(descriptor, "wb") as stream:
+            descriptor = None
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if metadata.atime_ns is not None and metadata.mtime_ns is not None:
+            os.utime(
+                temporary,
+                ns=(metadata.atime_ns, metadata.mtime_ns),
+                follow_symlinks=False,
+            )
+        _write_extended_attributes(Path(temporary), metadata.xattrs)
+        os.replace(temporary, target)
+        temporary = None
+        _fsync_directory(target.parent)
+    except OSError as exc:
+        raise InstallerError(f"could not write managed artifact: {target}") from exc
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if temporary is not None and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _fsync_directory(directory: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    descriptor = os.open(directory, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _new_change(
+    path: Path,
+    before: bytes | None,
+    after: bytes | None,
+    action: str,
+    *,
+    scope: str = "repo",
+    mode: int = 0o644,
+) -> Change:
+    return Change(
+        path,
+        before,
+        after,
+        action,
+        scope=scope,
+        before_metadata=None,
+        after_metadata=_default_metadata(mode) if after is not None else None,
+    )
+
+
+def _default_metadata(mode: int) -> FileMetadata:
+    return FileMetadata(mode, os.getuid(), os.getgid(), None, None, ())
+
+
+def _metadata_from_stat(metadata: os.stat_result, target: Path) -> FileMetadata:
+    return FileMetadata(
+        stat.S_IMODE(metadata.st_mode),
+        metadata.st_uid,
+        metadata.st_gid,
+        metadata.st_atime_ns,
+        metadata.st_mtime_ns,
+        _read_extended_attributes(target),
+    )
+
+
+def _root(plan: InstallPlan, scope: str) -> Path:
+    if scope == "repo":
+        return plan.repo
+    if scope == "trusted":
+        return plan.trusted_root
+    raise InstallerError(f"unknown installer target scope: {scope}")
+
+
+def _target(plan: InstallPlan, path: Path, scope: str) -> Path:
+    return _root(plan, scope) / path
+
+
+def _action(
+    relative: Path, changes: Iterable[Change], artifact: Mapping[str, Any]
+) -> dict[str, Any]:
+    change_list = list(changes)
+    action = change_list[0].action if change_list else "adopt"
+    result: dict[str, Any] = {
+        "path": relative.as_posix(),
+        "action": action,
+        "owned": bool(artifact.get("owned")),
+    }
+    if change_list:
+        result["diff"] = _diff(relative, change_list[0].before, change_list[0].after)
+    return result
+
+
+def _operation_action(
+    relative: Path,
+    action: str,
+    scope: str,
+    trusted_root: Path,
+    *,
+    before: bytes | None = None,
+    after: bytes | None = None,
+) -> dict[str, Any]:
+    path = str(trusted_root / relative) if scope == "trusted" else relative.as_posix()
+    result: dict[str, Any] = {
+        "path": path,
+        "action": action,
+        "scope": scope,
+        "owned": True,
+    }
+    if before is not None or after is not None:
+        result["diff"] = _diff(Path(path), before, after)
+    return result
+
+
+def _diff(path: Path, before: bytes | None, after: bytes | None) -> str:
+    before_text = "" if before is None else before.decode(errors="replace")
+    after_text = "" if after is None else after.decode(errors="replace")
+    return "".join(
+        difflib.unified_diff(
+            before_text.splitlines(keepends=True),
+            after_text.splitlines(keepends=True),
+            fromfile=f"a/{path}",
+            tofile=f"b/{path}",
+        )
+    )
+
+
+def _canonical_json(value: Mapping[str, Any]) -> bytes:
+    return (json.dumps(value, indent=2, sort_keys=True) + "\n").encode()
+
+
+def _sha256(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _is_digest(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(
+        character in "0123456789abcdef" for character in value
+    )
+
+
+def _path_exists(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise InstallerError(f"could not inspect managed path: {path}") from exc
+    return True
