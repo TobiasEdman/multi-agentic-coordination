@@ -1040,7 +1040,31 @@ def query_remote_head(repo: Path, remote_url: str) -> tuple[str, str]:
     return symbolic[0], heads[0]
 
 
-def discover_base(repo: Path) -> BaseSpec:
+def discover_local_branch(repo: Path, branch_name: str) -> BaseSpec | None:
+    result = git(
+        repo,
+        "show-ref",
+        "--verify",
+        "--quiet",
+        f"refs/heads/{branch_name}",
+        allowed_codes=frozenset({0, 1}),
+    )
+    if result.returncode == 1:
+        return None
+    branch_ref = f"refs/heads/{branch_name}^{{commit}}"
+    base_sha = text(git(repo, "rev-parse", "--verify", branch_ref)).strip()
+    if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base_sha) is None:
+        raise RolloutError("local default branch has an invalid commit identity")
+    return BaseSpec(branch_name, branch_name, None, None, base_sha)
+
+
+def discover_base(repo: Path, *, local_base: bool = False) -> BaseSpec:
+    if local_base:
+        local_main = discover_local_branch(repo, "main")
+        if local_main is None:
+            raise RolloutError("explicit local base requires refs/heads/main")
+        return local_main
+
     remote_url = raw_origin_url(repo)
     if remote_url is not None:
         validate_remote_url(remote_url)
@@ -1062,20 +1086,9 @@ def discover_base(repo: Path) -> BaseSpec:
             advertised_sha,
         )
     for candidate in ("main", "master"):
-        result = git(
-            repo,
-            "show-ref",
-            "--verify",
-            "--quiet",
-            f"refs/heads/{candidate}",
-            allowed_codes=frozenset({0, 1}),
-        )
-        if result.returncode == 0:
-            branch_ref = f"refs/heads/{candidate}^{{commit}}"
-            base_sha = text(git(repo, "rev-parse", "--verify", branch_ref)).strip()
-            if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base_sha) is None:
-                raise RolloutError("local default branch has an invalid commit identity")
-            return BaseSpec(candidate, candidate, None, None, base_sha)
+        local_branch = discover_local_branch(repo, candidate)
+        if local_branch is not None:
+            return local_branch
     raise RolloutError("repository has neither origin nor a local main/master branch")
 
 
@@ -1166,7 +1179,8 @@ def materialize_base(repo: Path, spec: BaseSpec) -> str:
     missing = missing_reachable_objects(repo, base_sha)
     if missing:
         raise RolloutError(
-            f"local base is incomplete and has no origin: {len(missing)} object(s) missing"
+            "local base object graph is incomplete; origin was not consulted: "
+            f"{len(missing)} object(s) missing"
         )
     return base_sha
 
@@ -1702,8 +1716,9 @@ def validate_state(
     common: Path,
     worktree: Path,
     state_path: Path,
+    local_base: bool = False,
 ) -> None:
-    expected_keys = {
+    version_one_keys = {
         "attempt",
         "base_advertised_sha",
         "base_branch",
@@ -1729,10 +1744,25 @@ def validate_state(
         "status",
         "worktree",
     }
-    if set(state) != expected_keys:
+    schema_version = state.get("schema_version")
+    if schema_version == "1":
+        if set(state) != version_one_keys:
+            raise RolloutError("rollout receipt has an unexpected field set")
+        if local_base:
+            raise RolloutError("legacy rollout receipt cannot resume with --local-base")
+        base_mode = "default"
+    elif schema_version == "2":
+        if set(state) != version_one_keys | {"base_mode"}:
+            raise RolloutError("rollout receipt has an unexpected field set")
+        base_mode = state.get("base_mode")
+        expected_mode = "local-main-explicit" if local_base else "default"
+        if base_mode != expected_mode:
+            raise RolloutError("rollout receipt base mode does not match this invocation")
+    else:
+        raise RolloutError("rollout receipt schema version is invalid")
+    if base_mode not in {"default", "local-main-explicit"}:
         raise RolloutError("rollout receipt has an unexpected field set")
     required = {
-        "schema_version": "1",
         "repository": str(repo),
         "git_common_dir": str(common),
         "branch": BRANCH,
@@ -1757,6 +1787,12 @@ def validate_state(
         raise RolloutError("rollout receipt identity is invalid")
     if not isinstance(state.get("base_ref"), str) or not isinstance(state.get("base_branch"), str):
         raise RolloutError("rollout receipt base description is invalid")
+    if base_mode == "local-main-explicit" and (
+        state.get("base_ref") != "main"
+        or state.get("base_branch") != "main"
+        or state.get("remote_url_sha256") is not None
+    ):
+        raise RolloutError("explicit local rollout receipt is not bound to local main")
     remote_digest = state.get("remote_url_sha256")
     advertised_sha = state.get("base_advertised_sha")
     if (
@@ -2286,15 +2322,27 @@ def validate_frozen_base(repo: Path, base_sha: str) -> None:
         )
 
 
-def rollout(repo_argument: Path, resume_run_id: str | None) -> dict[str, str]:
+def rollout(
+    repo_argument: Path,
+    resume_run_id: str | None,
+    *,
+    local_base: bool = False,
+) -> dict[str, str]:
     with pinned_installer() as installer:
-        return rollout_with_installer(installer, repo_argument, resume_run_id)
+        return rollout_with_installer(
+            installer,
+            repo_argument,
+            resume_run_id,
+            local_base=local_base,
+        )
 
 
 def rollout_with_installer(
     installer: InstallerBinding,
     repo_argument: Path,
     resume_run_id: str | None,
+    *,
+    local_base: bool = False,
 ) -> dict[str, str]:
     repo, common = require_primary_repository(repo_argument)
     worktree = worktree_path(repo, common)
@@ -2312,9 +2360,9 @@ def rollout_with_installer(
                     raise RolloutError(
                         "rollout branch or worktree exists without a trusted run receipt"
                     )
-                base_spec = discover_base(repo)
+                base_spec = discover_base(repo, local_base=local_base)
                 state = {
-                    "schema_version": "1",
+                    "schema_version": "2",
                     "run_id": str(uuid.uuid4()),
                     "attempt": 1,
                     "status": "running",
@@ -2324,6 +2372,7 @@ def rollout_with_installer(
                     "branch": BRANCH,
                     "worktree": str(worktree),
                     "state_path": str(state_path),
+                    "base_mode": ("local-main-explicit" if local_base else "default"),
                     "base_ref": base_spec.description,
                     "base_branch": base_spec.branch_name,
                     "remote_url_sha256": base_spec.remote_url_sha256,
@@ -2349,6 +2398,7 @@ def rollout_with_installer(
                     common=common,
                     worktree=worktree,
                     state_path=state_path,
+                    local_base=local_base,
                 )
                 if state["phase"] == "preserved":
                     state["status"] = "preserved"
@@ -2402,7 +2452,7 @@ def rollout_with_installer(
                 )
 
             if not phase_at_least(state, "base_fetched"):
-                base_spec = discover_base(repo)
+                base_spec = discover_base(repo, local_base=local_base)
                 if (
                     base_spec.description != state["base_ref"]
                     or base_spec.branch_name != state["base_branch"]
@@ -2588,12 +2638,17 @@ def main() -> int:
     parser.add_argument("repo", type=Path)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--resume", metavar="RUN_ID")
+    parser.add_argument(
+        "--local-base",
+        action="store_true",
+        help="explicitly ignore origin and bind exactly refs/heads/main^{commit}",
+    )
     args = parser.parse_args()
     if not args.apply:
         parser.error("rollout mutation requires --apply")
     try:
         with termination_signal_handlers():
-            result = rollout(args.repo, args.resume)
+            result = rollout(args.repo, args.resume, local_base=args.local_base)
     except TerminationSignal as exc:
         print(
             json.dumps(

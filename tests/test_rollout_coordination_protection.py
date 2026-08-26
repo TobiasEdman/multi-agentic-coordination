@@ -592,6 +592,56 @@ def test_remote_default_branch_is_always_queried(
     assert all(arguments[0] != "symbolic-ref" for arguments in calls)
 
 
+def test_explicit_local_base_ignores_configured_origin(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    original = init_repository(repo)
+    subprocess.run(
+        [
+            "/usr/bin/git",
+            "-C",
+            repo,
+            "remote",
+            "add",
+            "origin",
+            "ssh://unreachable.example.invalid/private.git",
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(
+        rollout,
+        "raw_origin_url",
+        lambda _repo: pytest.fail("explicit local mode must not inspect origin"),
+    )
+
+    spec = rollout.discover_base(repo, local_base=True)
+
+    assert spec == rollout.BaseSpec("main", "main", None, None, original)
+    assert rollout.materialize_base(repo, spec) == original
+
+
+def test_explicit_local_base_requires_main(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    subprocess.run(["/usr/bin/git", "init", "-q", "-b", "master", repo], check=True)
+    subprocess.run(
+        ["/usr/bin/git", "-C", repo, "config", "user.name", "Rollout Test"],
+        check=True,
+    )
+    subprocess.run(
+        ["/usr/bin/git", "-C", repo, "config", "user.email", "test@example.invalid"],
+        check=True,
+    )
+    tracked = repo / "base.txt"
+    tracked.write_text("base\n", encoding="utf-8")
+    subprocess.run(["/usr/bin/git", "-C", repo, "add", "base.txt"], check=True)
+    subprocess.run(["/usr/bin/git", "-C", repo, "commit", "-q", "-m", "base"], check=True)
+
+    with pytest.raises(rollout.RolloutError, match="requires refs/heads/main"):
+        rollout.discover_base(repo, local_base=True)
+
+
 def test_local_base_is_bound_before_materialization(tmp_path: Path) -> None:
     repo = tmp_path / "repo"
     original = init_repository(repo)
@@ -857,6 +907,114 @@ def test_install_planned_state_requires_receipt_digest(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.parametrize(
+    ("schema_version", "receipt_mode", "invocation_local"),
+    [
+        ("2", "local-main-explicit", False),
+        ("2", "default", True),
+        ("1", None, True),
+    ],
+)
+def test_resumed_state_rejects_base_mode_change(
+    schema_version: str,
+    receipt_mode: str | None,
+    invocation_local: bool,
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    common = repo / ".git"
+    worktree = tmp_path / "worktree"
+    state_path = common / "agentic-task/rollouts/run.json"
+    provenance = "e" * 64
+    state: dict[str, object] = {
+        "schema_version": schema_version,
+        "run_id": "55555555-5555-4555-8555-555555555555",
+        "attempt": 1,
+        "status": "running",
+        "phase": "prepared",
+        "repository": str(repo),
+        "git_common_dir": str(common),
+        "branch": rollout.BRANCH,
+        "worktree": str(worktree),
+        "state_path": str(state_path),
+        "base_ref": "main",
+        "base_branch": "main",
+        "remote_url_sha256": None,
+        "base_advertised_sha": "a" * 40,
+        "base_sha": None,
+        "installer_provenance_sha256": provenance,
+        "installer_receipt": None,
+        "installer_receipt_sha256": None,
+        "commit": None,
+        "expected_paths": [],
+        "expected_content_sha256": {},
+        "expected_tree": None,
+        "events": [],
+        "last_error": None,
+    }
+    if receipt_mode is not None:
+        state["base_mode"] = receipt_mode
+    installer = rollout.InstallerBinding(-1, 0, 0, 0, provenance)
+
+    with pytest.raises(rollout.RolloutError, match="base mode|legacy rollout"):
+        rollout.validate_state(
+            state,
+            installer=installer,
+            repo=repo,
+            common=common,
+            worktree=worktree,
+            state_path=state_path,
+            local_base=invocation_local,
+        )
+
+
+def test_explicit_local_rollout_and_repeat_stay_offline(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(rollout, "DEVELOPER_ROOT", tmp_path)
+    monkeypatch.setattr(rollout, "CODEX_STATE", tmp_path / ".Codex")
+    rollout.CODEX_STATE.mkdir()
+    repo = tmp_path / "repo"
+    base = init_repository(repo)
+    subprocess.run(
+        [
+            "/usr/bin/git",
+            "-C",
+            repo,
+            "remote",
+            "add",
+            "origin",
+            "ssh://unreachable.example.invalid/private.git",
+        ],
+        check=True,
+    )
+    monkeypatch.setattr(
+        rollout,
+        "raw_origin_url",
+        lambda _repo: pytest.fail("explicit local rollout must not inspect origin"),
+    )
+
+    with rollout.pinned_installer() as installer:
+        first = rollout.rollout_with_installer(
+            installer,
+            repo,
+            None,
+            local_base=True,
+        )
+        repeated = rollout.rollout_with_installer(
+            installer,
+            repo,
+            None,
+            local_base=True,
+        )
+
+    assert first["status"] == "committed-worktree-preserved"
+    assert repeated["status"] == "already-committed"
+    assert first["base_sha"] == base
+    assert repeated["base_sha"] == base
+
+
 def test_installer_receipt_digest_mismatch_is_rejected(tmp_path: Path) -> None:
     receipt = tmp_path / "receipt.json"
     receipt.write_text("{}\n", encoding="utf-8")
@@ -1058,7 +1216,7 @@ def test_termination_signal_records_failure_before_reraise(
     monkeypatch.setattr(
         rollout,
         "discover_base",
-        lambda _repo: (_ for _ in ()).throw(rollout.TerminationSignal(signal.SIGTERM)),
+        lambda _repo, **_kwargs: (_ for _ in ()).throw(rollout.TerminationSignal(signal.SIGTERM)),
     )
 
     with pytest.raises(rollout.TerminationSignal):
@@ -1305,7 +1463,7 @@ def test_committed_resume_finishes_without_remote_discovery(
     monkeypatch.setattr(
         rollout,
         "discover_base",
-        lambda _repo: pytest.fail("committed resume must not contact the remote"),
+        lambda _repo, **_kwargs: pytest.fail("committed resume must not contact the remote"),
     )
 
     result = rollout.rollout(repo, run_id)
