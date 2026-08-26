@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -43,9 +44,7 @@ def test_init_defaults_to_dry_run_without_writes(repo: Path) -> None:
     payload = plan_init(repo).result(applied=False)
     actions = payload["actions"]
     assert any(action["action"] == "create directory" for action in actions)
-    receipt = next(
-        action for action in actions if action["action"] == "create trusted receipt"
-    )
+    receipt = next(action for action in actions if action["action"] == "create trusted receipt")
     assert receipt["scope"] == "trusted"
     assert receipt["path"].startswith(str(repo / ".git"))
     assert "manifest_sha256" in receipt["diff"]
@@ -132,6 +131,130 @@ def test_existing_instruction_files_are_preserved_by_managed_blocks(repo: Path) 
     assert (repo / "CLAUDE.md").read_text() == claude
 
 
+def test_v1_install_upgrades_atomically_and_uninit_restores_originals(
+    repo: Path,
+) -> None:
+    original_agents = "# Local agents\n\nKeep this rule.\n"
+    (repo / "AGENTS.md").write_text(original_agents)
+    agents_dir = repo / ".agents"
+    agents_dir.mkdir()
+    v1_readme = (
+        files("agentic_task.resources").joinpath("agents-readme-installer-v1.md").read_bytes()
+    )
+    v1_schema = files("agentic_task.resources").joinpath("schema-installer-v1.json").read_bytes()
+    (agents_dir / "README.md").write_bytes(v1_readme)
+    (agents_dir / "schema.json").write_bytes(v1_schema)
+    _commit_all(repo, "seed pre-v1 coordination files")
+    before = _snapshot(repo)
+    _install_v1_fixture(repo)
+
+    preview = plan_init(repo)
+    assert preview.status == "planned"
+    assert any(change.action == "upgrade" for change in preview.changes)
+    assert any(change.action == "upgrade trusted receipt" for change in preview.changes)
+
+    apply_plan(preview)
+    manifest = json.loads((agents_dir / "install-manifest.json").read_text())
+    assert manifest["installer_version"] == "2"
+    assert (agents_dir / "README.md").read_bytes() == files("agentic_task.resources").joinpath(
+        "agents-readme.md"
+    ).read_bytes()
+    assert (agents_dir / "schema.json").read_bytes() == files("agentic_task.resources").joinpath(
+        "schema.json"
+    ).read_bytes()
+
+    second = plan_init(repo)
+    assert second.status == "unchanged"
+    assert second.changes == ()
+
+    apply_plan(installer.plan_uninit(repo))
+    assert _snapshot(repo) == before
+    assert (repo / "AGENTS.md").read_text() == original_agents
+    assert (agents_dir / "README.md").read_bytes() == v1_readme
+    assert (agents_dir / "schema.json").read_bytes() == v1_schema
+
+
+def test_v1_upgrade_stale_unchanged_artifact_causes_zero_installer_writes(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_v1_fixture(repo)
+    plan = plan_init(repo)
+    unchanged = repo / ".agents/tasks/.gitkeep"
+    unchanged.write_text("concurrent change\n")
+    before_apply = _snapshot(repo)
+    writes = 0
+    original = installer._replace
+
+    def count_writes(
+        target: Path,
+        content: bytes | None,
+        metadata: installer.FileMetadata | None,
+    ) -> None:
+        nonlocal writes
+        writes += 1
+        original(target, content, metadata)
+
+    monkeypatch.setattr(installer, "_replace", count_writes)
+
+    with pytest.raises(InstallerError, match="unchanged managed artifact changed"):
+        apply_plan(plan)
+
+    assert writes == 0
+    assert _snapshot(repo) == before_apply
+
+
+def test_v1_legacy_replacement_upgrade_uninit_restores_exact_legacy(
+    repo: Path,
+) -> None:
+    legacy = files("agentic_task.resources").joinpath("agents-readme-legacy-v3.md").read_bytes()
+    readme = repo / ".agents/README.md"
+    readme.parent.mkdir()
+    readme.write_bytes(legacy)
+    _commit_all(repo, "seed legacy coordination readme")
+    before = _snapshot(repo)
+    _install_v1_fixture(repo)
+    v1_manifest = json.loads((repo / installer.MANIFEST_PATH).read_text())
+    v1_readme = next(
+        item for item in v1_manifest["artifacts"] if item["path"] == ".agents/README.md"
+    )
+    assert v1_readme["kind"] == "replace"
+
+    apply_plan(plan_init(repo))
+    apply_plan(installer.plan_uninit(repo))
+
+    assert _snapshot(repo) == before
+    assert readme.read_bytes() == legacy
+
+
+def test_v1_upgrade_receipt_failure_rolls_back_repo_and_trusted_receipt(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install_v1_fixture(repo)
+    before_repo = _snapshot(repo)
+    trusted_root = installer._git_common_dir(repo)
+    receipt_relative = installer._receipt_path(repo)
+    before_receipt = installer._read_file(trusted_root, receipt_relative)
+    plan = plan_init(repo)
+    original = installer._replace
+
+    def fail_on_receipt(
+        target: Path,
+        content: bytes | None,
+        metadata: installer.FileMetadata | None,
+    ) -> None:
+        if target == trusted_root / receipt_relative and content != before_receipt[0]:
+            raise OSError("injected trusted-receipt failure")
+        original(target, content, metadata)
+
+    monkeypatch.setattr(installer, "_replace", fail_on_receipt)
+
+    with pytest.raises(InstallerError, match="rolled back"):
+        apply_plan(plan)
+
+    assert _snapshot(repo) == before_repo
+    assert installer._read_file(trusted_root, receipt_relative) == before_receipt
+
+
 @pytest.mark.parametrize(
     "resource_name",
     [
@@ -150,9 +273,7 @@ def test_known_legacy_readme_migrates_and_uninit_restores_it(
     _commit_all(repo, "legacy coordination readme")
 
     preview = plan_init(repo)
-    migration = next(
-        action for action in preview.actions if action["path"] == ".agents/README.md"
-    )
+    migration = next(action for action in preview.actions if action["path"] == ".agents/README.md")
     assert migration["action"] == "migrate"
 
     applied = runner.invoke(app, ["init", str(repo), "--apply"])
@@ -310,9 +431,7 @@ def test_trusted_receipt_rejects_forged_ownership(repo: Path) -> None:
     assert applied.exit_code == 0, applied.output
     manifest_file = repo / ".agents/install-manifest.json"
     manifest = json.loads(manifest_file.read_text())
-    artifact = next(
-        item for item in manifest["artifacts"] if item["path"] == ".agents/README.md"
-    )
+    artifact = next(item for item in manifest["artifacts"] if item["path"] == ".agents/README.md")
     artifact["owned"] = False
     artifact["before_sha256"] = artifact["after_sha256"]
     manifest_file.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -438,9 +557,7 @@ def test_apply_and_uninit_preserve_mtime_and_extended_attributes(repo: Path) -> 
     original_mtime = 1_700_000_000_123_456_789
     os.utime(agents, ns=(original_mtime, original_mtime))
     original_xattrs = installer._read_extended_attributes(agents)
-    assert [name for name, _ in original_xattrs] == sorted(
-        name for name, _ in original_xattrs
-    )
+    assert [name for name, _ in original_xattrs] == sorted(name for name, _ in original_xattrs)
     _commit_all(repo, "local metadata")
 
     applied = runner.invoke(app, ["init", str(repo), "--apply"])
@@ -552,12 +669,16 @@ def test_review_resources_are_available_via_package_api() -> None:
     root = files("agentic_task.resources")
     for name in (
         "agents-block.md",
+        "agents-block-installer-v1.md",
         "claude-block.md",
+        "claude-block-installer-v1.md",
         "agents-readme.md",
+        "agents-readme-installer-v1.md",
         "agents-readme-legacy-v1.md",
         "agents-readme-legacy-v2.md",
         "agents-readme-legacy-v3.md",
         "schema.json",
+        "schema-installer-v1.json",
         "tasks.gitkeep",
         "pragmatic-reviewer.md",
         "security-reviewer.md",
@@ -566,6 +687,79 @@ def test_review_resources_are_available_via_package_api() -> None:
     ):
         assert root.joinpath(name).is_file()
     assert json.loads(root.joinpath("schema.json").read_text()) == TASK_SCHEMA
+
+
+def test_installer_v1_snapshots_match_published_rollout_bytes() -> None:
+    root = files("agentic_task.resources")
+    published = {
+        "agents-block-installer-v1.md": (
+            "39c3f991db927ee97924d391fed3be6596032d021c0cb889c18a18c3901d1a26"
+        ),
+        "claude-block-installer-v1.md": (
+            "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3"
+        ),
+        "agents-readme-installer-v1.md": (
+            "a746f158a6d68672b83fb77701307b16b5746247a7b7678dd796bf9035ccacb3"
+        ),
+        "schema-installer-v1.json": (
+            "3e0c5f42d05e87decc36fa234336f3c8d161489f09c818cb9bcd865d14f17894"
+        ),
+    }
+    for name, expected in published.items():
+        assert hashlib.sha256(root.joinpath(name).read_bytes()).hexdigest() == expected
+
+
+def _install_v1_fixture(repo: Path) -> None:
+    artifacts: list[dict[str, object]] = []
+    changes: list[installer.Change] = []
+    for relative, block in installer._instruction_blocks("1").items():
+        change, artifact = installer._plan_managed_block(repo, relative, block)
+        changes.append(change)
+        artifacts.append(artifact)
+    for relative, content in installer._profile_resources("coordination", "1").items():
+        file_changes, artifact = installer._plan_file(repo, relative, content)
+        changes.extend(file_changes)
+        artifacts.append(artifact)
+
+    prospective = [change.path for change in changes] + [installer.MANIFEST_PATH]
+    created = installer._missing_parent_directories(repo, prospective)
+    for relative in created:
+        (repo / relative).mkdir()
+    for change in changes:
+        assert change.after is not None
+        target = repo / change.path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(change.after)
+
+    manifest = {
+        "schema_version": "1",
+        "installer_version": "1",
+        "profile": "coordination",
+        "created_directories": [path.as_posix() for path in created],
+        "artifacts": artifacts,
+    }
+    installer._validate_manifest(manifest, Path("<v1 fixture>"))
+    manifest_bytes = installer._canonical_json(manifest)
+    (repo / installer.MANIFEST_PATH).write_bytes(manifest_bytes)
+
+    trusted_root = installer._git_common_dir(repo)
+    receipt_relative = installer._receipt_path(repo)
+    trusted_created = installer._missing_parent_directories(
+        trusted_root,
+        [receipt_relative],
+        enforce_repo_metadata=False,
+    )
+    for relative in trusted_created:
+        (trusted_root / relative).mkdir()
+    receipt = installer._receipt_document(
+        repo,
+        manifest,
+        manifest_bytes,
+        trusted_created,
+    )
+    receipt_path = trusted_root / receipt_relative
+    receipt_path.write_bytes(installer._canonical_json(receipt))
+    receipt_path.chmod(0o600)
 
 
 def _make_dirty(repo: Path, kind: str) -> None:

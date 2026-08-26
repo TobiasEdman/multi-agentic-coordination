@@ -19,7 +19,10 @@ Not messaging, not shared memory — git.
 
 **The unifying claim:** you don't need a custom multi-agent coordination protocol. You need git worktrees, a lockfile convention, PRs as integration points, and CI as the verification gate. The infrastructure already exists.
 
-**How this toolkit applies it:** `.agents/tasks/*.json` with git push as the atomic lock (spec §A); branch-per-agent convention `agent/<initials>/<runtime>/<area>-<slug>` (spec §B); reviewer agents as a PR gate (spec §C).
+**How this toolkit applies it:** `.agents/tasks/*.json` with a deterministic
+compare-and-swap authority ref per task (spec §A); branch-per-agent convention
+`agent/<initials>/<runtime>/<area>-<slug>` (spec §B); reviewer agents as a PR
+gate (spec §C).
 
 ---
 

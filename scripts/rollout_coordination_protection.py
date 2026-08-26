@@ -46,18 +46,22 @@ SYSTEM_STDLIB = Path(
 )
 PINNED_INSTALLER_FILES = {
     "agentic_task/__init__.py": "e90cabc1287b30b7a5c898209ec3df89d72f016fba2ba07b0f2e39cec02daa0f",
-    "agentic_task/installer.py": "3cfed10c15c2e06bc822a485c8f14dc8f96a6922dff3631493ab7e6d7a399e8c",
+    "agentic_task/installer.py": "bd891ca9cdc08430e3ddc2dd1a4309939d0c2ee543e1d6db1ad6b229fd2f9c9e",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
     "agentic_task/resources/agent-review.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
-    "agentic_task/resources/agents-block.md": "39c3f991db927ee97924d391fed3be6596032d021c0cb889c18a18c3901d1a26",
+    "agentic_task/resources/agents-block-installer-v1.md": "39c3f991db927ee97924d391fed3be6596032d021c0cb889c18a18c3901d1a26",
+    "agentic_task/resources/agents-block.md": "ef274e0ac0349ea70197916b06288e4685ee2965f3bc29b1e48f6337c9d1f7ef",
     "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
     "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
     "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
-    "agentic_task/resources/agents-readme.md": "a746f158a6d68672b83fb77701307b16b5746247a7b7678dd796bf9035ccacb3",
-    "agentic_task/resources/claude-block.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
+    "agentic_task/resources/agents-readme-installer-v1.md": "a746f158a6d68672b83fb77701307b16b5746247a7b7678dd796bf9035ccacb3",
+    "agentic_task/resources/agents-readme.md": "6838c4f7586b753a9161fa880d8c87167502bdbcfa12d5db626a155c721a1d85",
+    "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
+    "agentic_task/resources/claude-block.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
     "agentic_task/resources/docs-reviewer.md": "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e",
     "agentic_task/resources/pragmatic-reviewer.md": "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968",
-    "agentic_task/resources/schema.json": "3e0c5f42d05e87decc36fa234336f3c8d161489f09c818cb9bcd865d14f17894",
+    "agentic_task/resources/schema-installer-v1.json": "3e0c5f42d05e87decc36fa234336f3c8d161489f09c818cb9bcd865d14f17894",
+    "agentic_task/resources/schema.json": "3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f",
     "agentic_task/resources/security-reviewer.md": "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20",
     "agentic_task/resources/tasks.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
 }
@@ -65,6 +69,11 @@ GIT = Path("/usr/bin/git")
 FALSE = Path("/usr/bin/false")
 SSH = Path("/usr/bin/ssh")
 BRANCH = "agent/te/codex/coordination-protection"
+PINNED_INSTALLER_VERSION = "2"
+LEGACY_INSTALLER_VERSION = "1"
+LEGACY_INSTALLER_PROVENANCE_SHA256 = (
+    "069295145f8c670c42a3b6aa32c1c8e279fa6832e46d42d38b37b7234ec63695"
+)
 COMMAND_TIMEOUT_SECONDS = 55
 COMMIT_AUTHOR_NAME = "Tobias Edman"
 COMMIT_AUTHOR_EMAIL = "15126971+TobiasEdman@users.noreply.github.com"
@@ -1408,6 +1417,8 @@ def expected_content_from_receipt(
     receipt: Path,
     worktree: Path,
     expected_receipt_sha256: str,
+    *,
+    installer_version: str = PINNED_INSTALLER_VERSION,
 ) -> dict[str, str]:
     try:
         content = read_owned_regular_file(receipt, exact_mode=0o600)
@@ -1430,7 +1441,7 @@ def expected_content_from_receipt(
         raise RolloutError("trusted installer receipt has an unexpected shape")
     if (
         payload["schema_version"] != "1"
-        or payload["installer_version"] != "1"
+        or payload["installer_version"] != installer_version
         or payload["profile"] != "coordination"
         or payload["repository"] != str(worktree)
     ):

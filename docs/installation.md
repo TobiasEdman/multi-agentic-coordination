@@ -49,6 +49,12 @@ them. Byte-exact known legacy `.agents/README.md` variants are migrated to the
 current safe protocol and restored by rollback. Any other differing unmanaged
 artifact is a conflict and aborts the whole apply.
 
+A repeated `init` also performs a drift-checked v1→v2 upgrade when it finds a
+trusted v1 manifest and matching machine-local receipt. Published v1 resources
+are retained as byte-exact package snapshots. The upgrade replaces only managed
+content, atomically advances the manifest and receipt, and preserves the
+original pre-v1 rollback boundary. A second `init` is unchanged.
+
 The optional review profile is explicit because CI configuration can affect
 repository policy:
 

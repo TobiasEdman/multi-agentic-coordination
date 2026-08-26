@@ -1,8 +1,8 @@
 """End-to-end tests for the agentic-task CLI subcommands.
 
 Each test gets a fresh tmp git repo (no remote) via the ``repo`` fixture.
-``_try_push`` treats no-remote as success, so claim/complete commit locally
-without needing a real upstream.
+Local-only claim/complete operations compare-and-swap a common-directory ref;
+remote tests use a temporary bare repository as the canonical authority.
 
 Source spec: docs/specs/tier2_multi_agent.md §A.
 """
@@ -37,9 +37,7 @@ def repo(tmp_path: Path) -> Path:
     # Initial commit provides a stable baseline for mutation assertions.
     (tmp_path / ".agents" / "tasks" / ".gitkeep").write_text("")
     subprocess.run(["git", "-C", str(tmp_path), "add", "."], check=True)
-    subprocess.run(
-        ["git", "-C", str(tmp_path), "commit", "-q", "-m", "init"], check=True
-    )
+    subprocess.run(["git", "-C", str(tmp_path), "commit", "-q", "-m", "init"], check=True)
     return tmp_path
 
 
@@ -74,12 +72,53 @@ def _git_log(repo: Path) -> str:
     ).stdout
 
 
+def _set_identity(
+    monkeypatch: pytest.MonkeyPatch,
+    agent_id: str = "te-codex",
+    runtime: str = "codex",
+) -> None:
+    monkeypatch.setenv("AGENT_ID", agent_id)
+    monkeypatch.setenv("AGENT_RUNTIME", runtime)
+
+
+def _parsed_trailers(repo: Path) -> str:
+    message = subprocess.run(
+        ["git", "-C", str(repo), "log", "-1", "--format=%B"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return subprocess.run(
+        ["git", "interpret-trailers", "--parse"],
+        input=message,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+
+def _remote_claim_sha(repo: Path, task_id: str) -> str:
+    output = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "ls-remote",
+            "--heads",
+            "origin",
+            f"refs/heads/agentic-task/claims/{task_id}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    return output.split()[0] if output else ""
+
+
 # --- claim ------------------------------------------------------------------
 
 
-def test_claim_picks_lowest_id_pending(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_claim_picks_lowest_id_pending(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _add_pending(repo, "0002")
     _add_pending(repo, "0001")  # added later, but lowest id wins
     monkeypatch.setenv("AGENT_ID", "te-claude")
@@ -98,11 +137,12 @@ def test_claim_picks_lowest_id_pending(
     assert _read_task(repo, "0002")["status"] == "pending"
     # commit landed
     assert "claimed by te-claude" in _git_log(repo)
+    trailers = _parsed_trailers(repo)
+    assert "Verified-by: agentic-task claim — task schema validated" in trailers
+    assert "Co-Authored-By: Claude <noreply@anthropic.com>" in trailers
 
 
-def test_claim_requires_agent_id(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_claim_requires_agent_id(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _add_pending(repo, "0001")
     monkeypatch.delenv("AGENT_ID", raising=False)
     monkeypatch.setenv("AGENT_RUNTIME", "claude")
@@ -111,9 +151,22 @@ def test_claim_requires_agent_id(
     assert "AGENT_ID" in result.output
 
 
-def test_claim_requires_valid_runtime(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("agent_id", ["line\nbreak", "space id", "a" * 65])
+def test_claim_rejects_unsafe_agent_identity_before_mutation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, agent_id: str
 ) -> None:
+    _add_pending(repo, "0001")
+    before = _head_sha(repo)
+    _set_identity(monkeypatch, agent_id)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 2
+    assert _head_sha(repo) == before
+    assert _read_task(repo, "0001")["status"] == "pending"
+
+
+def test_claim_requires_valid_runtime(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _add_pending(repo, "0001")
     monkeypatch.setenv("AGENT_ID", "te-claude")
     monkeypatch.setenv("AGENT_RUNTIME", "bard")
@@ -122,9 +175,7 @@ def test_claim_requires_valid_runtime(
     assert "AGENT_RUNTIME" in result.output
 
 
-def test_claim_no_pending_tasks_exits_1(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_claim_no_pending_tasks_exits_1(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _add_pending(
         repo,
         "0001",
@@ -138,9 +189,26 @@ def test_claim_no_pending_tasks_exits_1(
     assert "no pending tasks" in result.output
 
 
-def test_claim_missing_agents_dir_exits_1(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_claim_rejects_task_id_different_from_filename(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _add_pending(repo, "0001")
+    path = repo / ".agents/tasks/0001.json"
+    task = json.loads(path.read_text())
+    task["id"] = "0002"
+    path.write_text(json.dumps(task, indent=2) + "\n")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "mismatch id"], check=True)
+    before = _head_sha(repo)
+    _set_identity(monkeypatch)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 1
+    assert "filename does not match" in result.output
+    assert _head_sha(repo) == before
+
+
+def test_claim_missing_agents_dir_exits_1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
     monkeypatch.setenv("AGENT_ID", "te-claude")
     monkeypatch.setenv("AGENT_RUNTIME", "claude")
@@ -167,7 +235,7 @@ def test_claim_refuses_dirty_worktree_without_mutating_task(
     assert (repo / "unrelated.txt").read_text() == "user work\n"
 
 
-def test_claim_real_push_race_keeps_local_claim_commit(
+def test_claim_remote_authority_allows_only_one_winner(
     repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _add_pending(repo, "0001")
@@ -175,21 +243,318 @@ def test_claim_real_push_race_keeps_local_claim_commit(
 
     monkeypatch.setenv("AGENT_ID", "te-claude")
     monkeypatch.setenv("AGENT_RUNTIME", "claude")
-    first = runner.invoke(app, ["claim", str(clone_a)])
+    first = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"])
     assert first.exit_code == 0, first.output
 
     monkeypatch.setenv("AGENT_ID", "te-codex")
     monkeypatch.setenv("AGENT_RUNTIME", "codex")
-    result = runner.invoke(app, ["claim", str(clone_b)])
+    before = _head_sha(clone_b)
+    result = runner.invoke(app, ["claim", str(clone_b), "--remote", "origin"])
 
     assert result.exit_code == 1
-    local_sha = _head_sha(clone_b)
-    assert "push did not confirm claim" in result.output
-    assert local_sha in result.output
-    assert "rejected" in result.output
-    assert _read_task(clone_b, "0001")["status"] == "claimed"
+    assert "no pending tasks" in result.output
+    assert _head_sha(clone_b) == before
+    assert _read_task(clone_b, "0001")["status"] == "pending"
+
+
+def test_claim_remote_race_preserves_losing_commit_without_overriding_authority(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch, "te-claude", "claude")
+    winner = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"])
+    assert winner.exit_code == 0, winner.output
+    winner_sha = _remote_claim_sha(clone_a, "0001")
+
+    original_query = cli._query_remote_claims
+    stale_once = True
+
+    def stale_query(
+        target: Path, remote: str, pattern: str = "*"
+    ) -> tuple[dict[str, str] | None, str]:
+        nonlocal stale_once
+        if target == clone_b and pattern == "*" and stale_once:
+            stale_once = False
+            return {}, ""
+        return original_query(target, remote, pattern)
+
+    monkeypatch.setattr(cli, "_query_remote_claims", stale_query)
+    _set_identity(monkeypatch, "te-codex", "codex")
+    loser = runner.invoke(app, ["claim", str(clone_b), "--remote", "origin"])
+
+    assert loser.exit_code == 1
+    assert "coordination ref did not confirm claim" in loser.output
     assert _read_task(clone_b, "0001")["claimed_by"] == "te-codex"
-    assert "claimed by te-codex" in _git_log(clone_b).splitlines()[0]
+    assert _remote_claim_sha(clone_b, "0001") == winner_sha
+
+
+def test_different_tasks_use_independent_remote_authority_refs(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _add_pending(repo, "0002")
+    clone_a, clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch, "te-claude", "claude")
+    first = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"])
+    assert first.exit_code == 0, first.output
+
+    _set_identity(monkeypatch, "te-codex", "codex")
+    second = runner.invoke(app, ["claim", str(clone_b), "--remote", "origin"])
+
+    assert second.exit_code == 0, second.output
+    assert "0002" in second.output
+    assert _remote_claim_sha(clone_a, "0001")
+    assert _remote_claim_sha(clone_b, "0002")
+
+
+def test_linked_worktrees_share_local_claim_authority(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    linked = repo.parent / f"{repo.name}-linked"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "agent/te/codex/linked-claim",
+            str(linked),
+            "HEAD",
+        ],
+        check=True,
+    )
+    _set_identity(monkeypatch, "te-claude", "claude")
+    first = runner.invoke(app, ["claim", str(repo)])
+    assert first.exit_code == 0, first.output
+
+    _set_identity(monkeypatch, "te-codex", "codex")
+    before = _head_sha(linked)
+    second = runner.invoke(app, ["claim", str(linked)])
+
+    assert second.exit_code == 1
+    assert "no pending tasks" in second.output
+    assert _head_sha(linked) == before
+
+
+def test_accepted_push_with_client_error_is_confirmed_by_remote_reread(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, _clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch)
+    original_git = cli._git
+
+    def ambiguous_git(
+        target: Path, *arguments: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        completed = original_git(target, *arguments, check=check)
+        if arguments and arguments[0] == "push" and completed.returncode == 0:
+            return subprocess.CompletedProcess(
+                completed.args,
+                1,
+                completed.stdout,
+                "simulated client-side transport error",
+            )
+        return completed
+
+    monkeypatch.setattr(cli, "_git", ambiguous_git)
+    result = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"])
+
+    assert result.exit_code == 0, result.output
+    assert _remote_claim_sha(clone_a, "0001") == _head_sha(clone_a)
+
+
+def test_remote_repository_requires_explicit_authority_before_mutation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    remote = repo.parent / f"{repo.name}-authority.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", str(remote)],
+        check=True,
+    )
+    _set_identity(monkeypatch)
+    before = _head_sha(repo)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 1
+    assert "choose the canonical coordination remote" in result.output
+    assert _head_sha(repo) == before
+    assert _read_task(repo, "0001")["status"] == "pending"
+
+
+def test_relative_coordination_remote_is_rejected_before_mutation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", "../authority.git"],
+        check=True,
+    )
+    _set_identity(monkeypatch)
+    before = _head_sha(repo)
+
+    result = runner.invoke(app, ["claim", str(repo), "--remote", "origin"])
+
+    assert result.exit_code == 1
+    assert "absolute, credential-free" in result.output
+    assert _head_sha(repo) == before
+
+
+def test_url_rewrite_with_credentials_is_rejected_without_leaking_secret(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", "https://example.invalid/x.git"],
+        check=True,
+    )
+    secret = "top-secret-token"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "config",
+            f"url.https://{secret}@example.invalid/.insteadOf",
+            "https://example.invalid/",
+        ],
+        check=True,
+    )
+    _set_identity(monkeypatch)
+
+    result = runner.invoke(app, ["claim", str(repo), "--remote", "origin"])
+
+    assert result.exit_code == 1
+    assert "rewrite rules" in result.output
+    assert secret not in result.output
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://token@example.invalid/x.git",
+        "https://user:password@example.invalid/x.git",
+        "ssh://user:password@example.invalid/x.git",
+        "https://example.invalid/x.git?token=secret",
+        "https://example.invalid/x.git#secret",
+    ],
+)
+def test_direct_remote_credentials_and_suffixes_are_rejected_before_mutation(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    url: str,
+) -> None:
+    _add_pending(repo, "0001")
+    subprocess.run(
+        ["git", "-C", str(repo), "remote", "add", "origin", url],
+        check=True,
+    )
+    _set_identity(monkeypatch)
+    before = _head_sha(repo)
+
+    result = runner.invoke(app, ["claim", str(repo), "--remote", "origin"])
+
+    assert result.exit_code == 1
+    assert "absolute, credential-free" in result.output
+    assert "password" not in result.output
+    assert "token=" not in result.output
+    assert _head_sha(repo) == before
+
+
+def test_ipv6_remote_identity_preserves_host_boundaries() -> None:
+    assert cli._normalize_remote_url("ssh://git@[2001:db8::1]:2222/org/repo.git") == (
+        "ssh://git@[2001:db8::1]:2222/org/repo.git"
+    )
+
+
+def test_unreachable_coordination_remote_fails_before_commit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = repo.parent / "missing.git"
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "remote",
+            "add",
+            "origin",
+            str(missing),
+        ],
+        check=True,
+    )
+    _add_pending(
+        repo,
+        "0001",
+        coordination_authority=cli._coordination_remote_identity(repo, "origin"),
+    )
+    _set_identity(monkeypatch)
+    before = _head_sha(repo)
+
+    result = runner.invoke(app, ["claim", str(repo), "--remote", "origin"])
+
+    assert result.exit_code == 1
+    assert "could not read canonical coordination remote" in result.output
+    assert _head_sha(repo) == before
+
+
+def test_task_authority_rejects_fork_remote_before_commit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, _clone_b = _remote_clones(repo)
+    fork = repo.parent / f"{repo.name}-fork.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(fork)], check=True)
+    subprocess.run(
+        ["git", "-C", str(clone_a), "remote", "add", "fork", str(fork)],
+        check=True,
+    )
+    _set_identity(monkeypatch)
+    before = _head_sha(clone_a)
+
+    result = runner.invoke(app, ["claim", str(clone_a), "--remote", "fork"])
+
+    assert result.exit_code == 1
+    assert "task coordination authority does not match" in result.output
+    assert _head_sha(clone_a) == before
+
+
+def test_mismatched_fetch_and_push_urls_fail_before_commit(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, _clone_b = _remote_clones(repo)
+    other = repo.parent / f"{repo.name}-other.git"
+    subprocess.run(["git", "init", "--bare", "-q", str(other)], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone_a),
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            str(other),
+        ],
+        check=True,
+    )
+    _set_identity(monkeypatch)
+    before = _head_sha(clone_a)
+
+    result = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"])
+
+    assert result.exit_code == 1
+    assert "identical fetch and push URL" in result.output
+    assert _head_sha(clone_a) == before
 
 
 def test_claim_commits_only_task_when_unrelated_work_appears_after_clean_check(
@@ -277,10 +642,7 @@ def test_list_shows_all_tasks_with_header(repo: Path) -> None:
     assert lines[0].startswith("id")
     assert "status" in lines[0]
     assert any("0001" in line and "pending" in line for line in lines[1:])
-    assert any(
-        "0002" in line and "claimed" in line and "te-claude" in line
-        for line in lines[1:]
-    )
+    assert any("0002" in line and "claimed" in line and "te-claude" in line for line in lines[1:])
 
 
 def test_list_status_filter(repo: Path) -> None:
@@ -311,15 +673,11 @@ def test_list_missing_agents_dir_exits_1(tmp_path: Path) -> None:
 # --- complete ---------------------------------------------------------------
 
 
-def test_complete_marks_claimed_task_done(repo: Path) -> None:
-    _add_pending(
-        repo,
-        "0001",
-        status="claimed",
-        claimed_by="te-claude",
-        runtime="claude",
-        claimed_at="2026-04-27T13:01:00Z",
-    )
+def test_complete_marks_claimed_task_done(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, "te-claude", "claude")
+    claimed = runner.invoke(app, ["claim", str(repo)])
+    assert claimed.exit_code == 0, claimed.output
     result = runner.invoke(app, ["complete", str(repo), "0001"])
     assert result.exit_code == 0, result.output
     assert "0001" in result.output
@@ -331,23 +689,34 @@ def test_complete_marks_claimed_task_done(repo: Path) -> None:
     assert task["claimed_by"] == "te-claude"
     assert task["runtime"] == "claude"
     assert "task 0001: completed" in _git_log(repo)
+    trailers = _parsed_trailers(repo)
+    assert "Verified-by: agentic-task complete — task schema validated" in trailers
+    assert "Co-Authored-By: Claude <noreply@anthropic.com>" in trailers
 
 
-def test_complete_unknown_id_exits_1(repo: Path) -> None:
+def test_complete_unknown_id_exits_1(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_identity(monkeypatch)
     result = runner.invoke(app, ["complete", str(repo), "9999"])
     assert result.exit_code == 1
     assert "9999" in result.output
 
 
-def test_complete_refuses_dirty_worktree_without_mutating_task(repo: Path) -> None:
-    _add_pending(
-        repo,
-        "0001",
-        status="claimed",
-        claimed_by="te-codex",
-        runtime="codex",
-        claimed_at="2026-04-27T13:01:00Z",
-    )
+def test_complete_rejects_invalid_task_id_before_path_lookup(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _set_identity(monkeypatch)
+    result = runner.invoke(app, ["complete", str(repo), "../1"])
+    assert result.exit_code == 2
+    assert "exactly four digits" in result.output
+
+
+def test_complete_refuses_dirty_worktree_without_mutating_task(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    claimed = runner.invoke(app, ["claim", str(repo)])
+    assert claimed.exit_code == 0, claimed.output
     before_head = _git_log(repo)
     (repo / "unrelated.txt").write_text("user work\n")
 
@@ -360,30 +729,183 @@ def test_complete_refuses_dirty_worktree_without_mutating_task(repo: Path) -> No
     assert (repo / "unrelated.txt").read_text() == "user work\n"
 
 
-def test_complete_real_push_race_keeps_local_completion_commit(
-    repo: Path
+@pytest.mark.parametrize(
+    ("agent_id", "runtime"),
+    [("other-codex", "codex"), ("te-codex", "claude")],
+)
+def test_complete_rejects_wrong_owner_or_runtime_without_mutation(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    agent_id: str,
+    runtime: str,
 ) -> None:
-    _add_pending(
-        repo,
-        "0001",
-        status="claimed",
-        claimed_by="te-codex",
-        runtime="codex",
-        claimed_at="2026-04-27T13:01:00Z",
-    )
-    clone_a, clone_b = _remote_clones(repo)
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    claimed = runner.invoke(app, ["claim", str(repo)])
+    assert claimed.exit_code == 0, claimed.output
+    before = _head_sha(repo)
+    authority_before = cli._local_claims(repo)["0001"]
+    _set_identity(monkeypatch, agent_id, runtime)
 
-    first = runner.invoke(app, ["complete", str(clone_a), "0001"])
-    assert first.exit_code == 0, first.output
-    result = runner.invoke(app, ["complete", str(clone_b), "0001"])
+    result = runner.invoke(app, ["complete", str(repo), "0001"])
 
     assert result.exit_code == 1
-    local_sha = _head_sha(clone_b)
-    assert "push did not confirm completion" in result.output
-    assert local_sha in result.output
-    assert "rejected" in result.output
+    assert "owned by another" in result.output
+    assert _head_sha(repo) == before
+    assert cli._local_claims(repo)["0001"] == authority_before
+    assert _read_task(repo, "0001")["status"] == "claimed"
+
+
+def test_complete_rejects_local_claim_identity_drift_without_mutation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    task = _read_task(repo, "0001")
+    task["claimed_at"] = "2026-04-27T15:00:00Z"
+    path = repo / ".agents/tasks/0001.json"
+    path.write_text(json.dumps(task, indent=2) + "\n")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", "drift claim identity"], check=True)
+    before = _head_sha(repo)
+    authority_before = cli._local_claims(repo)["0001"]
+
+    result = runner.invoke(app, ["complete", str(repo), "0001"])
+
+    assert result.exit_code == 1
+    assert "identity differs" in result.output
+    assert _head_sha(repo) == before
+    assert cli._local_claims(repo)["0001"] == authority_before
+
+
+def test_remote_authority_ignores_stale_local_claim_ref(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, _clone_b = _remote_clones(repo)
+    stale = _head_sha(clone_a)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone_a),
+            "update-ref",
+            "refs/agentic-task/claims/0001",
+            stale,
+        ],
+        check=True,
+    )
+    _set_identity(monkeypatch)
+
+    result = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"])
+
+    assert result.exit_code == 0, result.output
+    assert _remote_claim_sha(clone_a, "0001") == _head_sha(clone_a)
+    assert cli._local_claims(clone_a)["0001"] == stale
+
+
+def test_completed_task_cannot_be_completed_again(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    assert runner.invoke(app, ["complete", str(repo), "0001"]).exit_code == 0
+    before = _head_sha(repo)
+    authority_before = cli._local_claims(repo)["0001"]
+
+    result = runner.invoke(app, ["complete", str(repo), "0001"])
+
+    assert result.exit_code == 1
+    assert "not in a completable state" in result.output
+    assert _head_sha(repo) == before
+    assert cli._local_claims(repo)["0001"] == authority_before
+
+
+def test_complete_remote_ref_advances_from_authoritative_claim(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, _clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch)
+
+    claimed = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"])
+    assert claimed.exit_code == 0, claimed.output
+    claim_sha = _head_sha(clone_a)
+    result = runner.invoke(app, ["complete", str(clone_a), "0001", "--remote", "origin"])
+
+    assert result.exit_code == 0, result.output
+    completed_sha = _head_sha(clone_a)
+    assert completed_sha != claim_sha
+    remote_sha = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone_a),
+            "ls-remote",
+            "--heads",
+            "origin",
+            "refs/heads/agentic-task/claims/0001",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()[0]
+    assert remote_sha == completed_sha
+
+
+def test_stale_completion_cannot_overwrite_authoritative_remote_ref(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch)
+    claimed = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"])
+    assert claimed.exit_code == 0, claimed.output
+    claim_sha = _remote_claim_sha(clone_a, "0001")
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone_b),
+            "fetch",
+            "-q",
+            "origin",
+            "refs/heads/agentic-task/claims/0001",
+        ],
+        check=True,
+    )
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone_b),
+            "switch",
+            "-q",
+            "-c",
+            "agent/te/codex/stale-completion",
+            "FETCH_HEAD",
+        ],
+        check=True,
+    )
+    completed = runner.invoke(app, ["complete", str(clone_a), "0001", "--remote", "origin"])
+    assert completed.exit_code == 0, completed.output
+    winner_sha = _remote_claim_sha(clone_a, "0001")
+
+    original_authority = cli._authoritative_claims
+
+    def stale_authority(target: Path, remote: str | None) -> dict[str, str]:
+        if target == clone_b:
+            return {"0001": claim_sha}
+        return original_authority(target, remote)
+
+    monkeypatch.setattr(cli, "_authoritative_claims", stale_authority)
+    stale = runner.invoke(app, ["complete", str(clone_b), "0001", "--remote", "origin"])
+
+    assert stale.exit_code == 1
+    assert "coordination ref did not confirm completion" in stale.output
+    assert _remote_claim_sha(clone_b, "0001") == winner_sha
     assert _read_task(clone_b, "0001")["status"] == "completed"
-    assert "task 0001: completed" in _git_log(clone_b).splitlines()[0]
 
 
 def _remote_clones(repo: Path) -> tuple[Path, Path]:
@@ -396,6 +918,29 @@ def _remote_clones(repo: Path) -> tuple[Path, Path]:
         check=True,
     )
     subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(remote)], check=True)
+    authority = cli._coordination_remote_identity(repo, "origin")
+    task_files = sorted((repo / ".agents" / "tasks").glob("*.json"))
+    for task_file in task_files:
+        task = json.loads(task_file.read_text())
+        task["coordination_authority"] = authority
+        task_file.write_text(json.dumps(task, indent=2) + "\n")
+    if task_files:
+        subprocess.run(
+            ["git", "-C", str(repo), "add", *[str(path) for path in task_files]],
+            check=True,
+        )
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo),
+                "commit",
+                "-q",
+                "-m",
+                "bind coordination authority",
+            ],
+            check=True,
+        )
     subprocess.run(
         ["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"],
         check=True,

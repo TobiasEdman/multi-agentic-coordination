@@ -53,7 +53,10 @@ Two layers: [`docs/conventions-base.md`](docs/conventions-base.md) is the univer
 
 Quick pointers:
 
-- **Task lock protocol** — `.agents/tasks/*.json`, one file per task, git push as atomic lock (plan §A). Reference impl: the `agentic-task` CLI in this repo.
+- **Task lock protocol** — `.agents/tasks/*.json`, one file per task, with a
+  deterministic compare-and-swap authority ref per task (plan §A). Reference
+  implementation: the `agentic-task` CLI in this repo. Claims are task-level;
+  intended file scope is coordinated explicitly.
 - **Branch-per-agent** — `agent/<initials>/<runtime>/<area>-<slug>` so `git branch --list 'agent/te/codex/*'` filters per runtime.
 - **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
 - **Multi-vendor attribution** — [`hooks/co-authored-by-dual.sh`](hooks/co-authored-by-dual.sh) accepts `Co-Authored-By: <Claude|Codex|Mistral>`, `Assisted-by:`, or `Codex-Generated:`.

@@ -48,31 +48,44 @@ PYTHONPATH=.:src python -m pytest
 
 ## Usage — `agentic-task` CLI
 
-Vendor-neutral command for the `.agents/tasks/` lock protocol (plan §A.1). All three runtimes (Claude / Codex / Mistral) call the same binary; coordination is via git push collisions.
+Vendor-neutral command for the `.agents/tasks/` lock protocol (plan §A.1). All
+three runtimes (Claude / Codex / Mistral) call the same binary. One
+compare-and-swap remote ref per task arbitrates claims across agent branches.
 
 ```bash
 # Claim the lowest-id pending task. Sets status=claimed + claimed_by +
-# runtime + claimed_at, commits, pushes. Requires a clean worktree. On
-# push failure, exits non-zero and keeps the local commit intact for
-# explicit recovery. Prints the claimed task id on success.
-AGENT_ID=te-claude AGENT_RUNTIME=claude  agentic-task claim  <repo-path>
+# runtime + claimed_at, commits with required trailers, and atomically
+# publishes the task authority ref. Requires a clean worktree. On an
+# unconfirmed outcome, exits non-zero and preserves the local commit.
+AGENT_ID=te-claude AGENT_RUNTIME=claude \
+  agentic-task claim <repo-path> --remote origin
 
 # List tasks as a plain table. --status filters by lifecycle state.
 agentic-task list  <repo-path> [--status pending|claimed|in_progress|completed|blocked|abandoned]
 
-# Mark a task completed. Sets status=completed + completed_at, commits,
-# pushes. Requires a clean worktree and preserves
-# claimed_by/runtime/claimed_at.
-agentic-task complete  <repo-path> <task-id>
+# Complete a task owned by the same identity/runtime. Requires a clean
+# worktree and exact authoritative-ref ancestry.
+AGENT_ID=te-claude AGENT_RUNTIME=claude \
+  agentic-task complete <repo-path> <task-id> --remote origin
 ```
 
-`AGENT_RUNTIME` must be one of `claude | codex | mistral`. The schema for `.agents/tasks/*.json` is `agentic_task.schema.TASK_SCHEMA` — same shape as the on-disk `.agents/schema.json` per repo (Track 1 #1 ships that file).
+Omit `--remote` only for a genuinely local-only repository with no configured
+remotes. `AGENT_RUNTIME` must be one of `claude | codex | mistral`. The schema
+for `.agents/tasks/*.json` is `agentic_task.schema.TASK_SCHEMA` — the same shape
+as the on-disk `.agents/schema.json` per repo.
 
 Run mutating commands only from the agent's exclusively owned, dedicated clean
 worktree. Cooperating local CLI processes are serialized across linked
 worktrees, unexpected task-content changes are rejected before commit, and
 commits are restricted to the selected task file. The local lock cannot protect
 against an unrelated process that ignores the protocol in the same worktree.
+Claims arbitrate tasks, not paths; contributors still coordinate each task's
+intended file scope explicitly.
+Before committing a remote task, run `agentic-task authority <repo-path>
+--remote origin` and store its credential-free `sha256:…` output as
+`coordination_authority`. Selecting a fork or mismatched remote fails before a
+metadata commit is created. Relative URLs, embedded credentials, URL rewrite
+rules, and differing fetch/push targets are rejected.
 Cross-machine races are resolved by the remote push; an unconfirmed push
 retains the local commit for explicit recovery.
 

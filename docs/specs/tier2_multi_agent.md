@@ -63,7 +63,7 @@ The table below replaces v1 decisions entirely. ⚠ marks decisions that **break
 | # | Fork | Decision | Rationale |
 |---|---|---|---|
 | 1 | **Vendor diversity** | **Design the spec for 3 LLM tracks from day one.** Implement the Claude track first. | Whiteboard architecture. Lock-in protection. Cloudflare already does this (Sonnet/Opus/GPT-5.4 routing). |
-| 2 | Lock-dir scope | **Per-repo `.agents/tasks/` (committed JSON), git-lock via push collision** (Anthropic C-compiler pattern). Leave the global `~/.claude/active-jobs/` untouched. | 4-of-4 lens convergence on git substrate. Vendor-neutral — all three LLMs read the same JSON. |
+| 2 | Lock-dir scope | **Per-repo `.agents/tasks/` (committed JSON), Git lock via one compare-and-swap authority ref per task.** Leave the global `~/.claude/active-jobs/` untouched. | Git remains the shared substrate while the deterministic ref prevents separate agent branches from both winning. Vendor-neutral — all three LLMs read the same JSON. |
 | 3 ⚠ | Task-claim runtime | **Breaks with v1.** Do **not** use Claude Code's Agent Teams (`~/.claude/tasks/`) — Claude-only, single-host, not cross-vendor. **Use** repo-committed JSON with atomic git push as the lock mechanism. | Agent Teams orchestrates only Claude teammates. Mistral/Codex would not see the task list. |
 | 4 | CI architecture | **Per-repo GH Action with matrix over (lens × model)**. Claude-only in MVP; Codex/Mistral in v2 once a runtime image exists. | Matrix job with `fail-fast: false` + dynamic strategy. Upgrades are additive. |
 | 5 | Risk-tier classifier | **3-line bash heuristic** (Cloudflare style) — vendor-neutral. | LOC + file count + security glob. Which lens runs is affected; which model drives the lens is orthogonal. |
@@ -79,14 +79,26 @@ The table below replaces v1 decisions entirely. ⚠ marks decisions that **break
 
 ### A.1 MVP cut
 
-**Repo-committed `.agents/tasks/*.json`** with git push as the atomic lock mechanism. Vendor-neutral: all three runtimes read and write the same files.
+**Repo-committed `.agents/tasks/*.json`** with a deterministic per-task Git ref
+as the atomic lock. Vendor-neutral: all three runtimes read the same task files
+and arbitrate through the same canonical remote.
 
 **Lock protocol** (Anthropic C-compiler pattern, scaled to multi-vendor):
 
-1. An agent (any of them) picks a **pending** task. Writes `claimed_by` + `claimed_at` + `runtime` (`claude|codex|mistral`) → commits → `git push`.
-2. Push succeeds → the agent holds the lock. Push fails → the CLI exits non-zero and preserves its local metadata commit. The agent resolves the collision explicitly from an exclusively owned dedicated clean worktree; the CLI never resets or rebases a caller's working tree automatically. Local serialization covers cooperating CLI processes, not unrelated editors that ignore the protocol.
-3. When the task is done: the agent writes `status: completed` + `completed_at` → commit + push.
-4. Cleanup policy: completed tasks > 30 days are archived to `.agents/tasks/archive/YYYY-MM/`.
+1. An agent picks a **pending** task, writes `claimed_by` + `claimed_at` +
+   `runtime`, binds the credential-free canonical remote identity from
+   `agentic-task authority` in `coordination_authority`, and commits the one
+   task file with verification and attribution trailers.
+2. The CLI compare-and-swap creates
+   `refs/heads/agentic-task/claims/<task-id>` on the canonical remote. The agent
+   holds the task only after rereading that ref and confirming its exact SHA.
+3. Rejection or an ambiguous transport outcome exits non-zero and preserves the
+   local metadata commit. Recovery is explicit; the CLI never resets or rebases
+   the caller's worktree.
+4. Completion requires the same owner/runtime, authoritative claim ancestry,
+   and an exact-old-SHA update of the same task ref.
+5. Completed authority refs remain until a separately verified archival flow
+   makes stale task records unable to reacquire them.
 
 ### A.2 Files
 
@@ -535,7 +547,7 @@ Rationale:
 | CI matrix | tier × lens × model | Action step per model |
 | Trailer | "every agent commit must have an attribution trailer" | Trailer format per runtime (Co-Authored-By / Codex-Generated / TBD) |
 | Shared Context | "read via MCP or filesystem" | MCP server implementation |
-| Orchestration | "coordination via git push collisions" | Per-runtime CLI wrapper (`agentic-task` Python CLI) |
+| Orchestration | Per-task Git authority refs with exact compare-and-swap | Per-runtime CLI wrapper (`agentic-task` Python CLI) |
 
 ### E.2 Track-rollout strategy
 
