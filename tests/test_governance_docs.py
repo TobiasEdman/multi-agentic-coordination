@@ -44,6 +44,7 @@ def test_default_installed_skills_exist_in_operational_snapshot():
         "review",
         "worktree",
         "tell",
+        "handoff",
         "team-loop",
     }
 

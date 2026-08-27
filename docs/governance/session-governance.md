@@ -1,7 +1,7 @@
 # Session governance
 
 > Generated from `lessons-repo/docs/governance/control-catalog.json`.
-> Catalog `2026-08-21.1`, SHA-256 `ddb9210f9fea4da7`. Do not hand-edit.
+> Catalog `2026-08-27.1`, SHA-256 `2946a240fe1d647b`. Do not hand-edit.
 
 These controls apply equally to Claude and Codex. Runtime addenda explain
 mechanics only; `AGENTS.md` and this document carry the policy.
@@ -25,7 +25,7 @@ Evidence: misunderstandings, self-propagating-rule.
 Treat code used by a running job, server or fetch as read-only until the user explicitly directs a change. Questions about running code receive answers, not edits.
 
 Mechanism: **policy+hook**. Supporting skills: none.
-Evidence: pitfalls.
+Evidence: pitfalls, multimodel-continuity-2026-08-27.
 
 ## 4. Goal anchor
 
@@ -36,10 +36,10 @@ Evidence: sessions-2026-07-03.
 
 ## 5. Checkpoint resume
 
-Checkpoint long sessions and milestones, recall existing history without asking permission, and fold context before destructive compaction. Include active goal, next steps and provenance-tagged rules.
+Use one runtime-neutral personal store for checkpoints and mechanical session state. Checkpoint long sessions and milestones, recall existing history without asking permission, and fold context before destructive compaction. Include active goal, next steps and provenance-tagged rules.
 
 Mechanism: **skill+hook**. Supporting skills: `checkpoint`, `recall`, `fold`.
-Evidence: post-rework-evidence, sessions-2026-07-03.
+Evidence: post-rework-evidence, sessions-2026-07-03, multimodel-continuity-2026-08-27.
 
 ## 6. Front load context
 
@@ -78,10 +78,10 @@ Evidence: sessions-2026-07-03.
 
 ## 11. Concurrent session isolation
 
-Do not let concurrent writing sessions share one branch and working tree. Isolate work with a worktree and communicate short-lived collision warnings through the session inbox.
+Do not let concurrent writing sessions share one branch and working tree. Isolate work with a worktree, communicate short-lived collision warnings through the shared multimodel inbox, and use immutable task-scoped handoffs when ownership moves between runtimes or machines.
 
-Mechanism: **policy+skill**. Supporting skills: `worktree`, `tell`.
-Evidence: concurrent-sessions.
+Mechanism: **policy+skill+hook**. Supporting skills: `worktree`, `tell`, `handoff`.
+Evidence: concurrent-sessions, multimodel-continuity-2026-08-27.
 
 ## 12. Phased product orchestration
 

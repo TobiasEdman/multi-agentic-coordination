@@ -1,0 +1,339 @@
+#!/usr/bin/python3 -I
+"""Upgrade one preserved coordination worktree to multimodel continuity v3."""
+
+from __future__ import annotations
+
+import sys
+
+if __name__ == "__main__" and not sys.flags.isolated:
+    sys.stdout.write('{"error": "operator must run via /usr/bin/python3 -I", "status": "error"}\n')
+    raise SystemExit(2)
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+from pathlib import Path
+from typing import Mapping
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ROLLOUT_SCRIPT = Path(__file__).with_name("rollout_coordination_protection.py")
+SPEC = importlib.util.spec_from_file_location("multimodel_rollout_core", ROLLOUT_SCRIPT)
+if SPEC is None or SPEC.loader is None:  # pragma: no cover - installation corruption
+    raise RuntimeError("could not load rollout operator core")
+rollout = importlib.util.module_from_spec(SPEC)
+sys.modules[SPEC.name] = rollout
+SPEC.loader.exec_module(rollout)
+
+V3_INSTALLER_FILES = {
+    "agentic_task/__init__.py": "e9516080351cfa3ea2a93d71293de0530e36c0c6eb62c3a19db2c8f8512bb368",
+    "agentic_task/installer.py": "f404b4b3e515f859d10fbe85f760185f32f29c2ecacf0914c2a32fabafe9a2a0",
+    "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
+    "agentic_task/resources/agent-review.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
+    "agentic_task/resources/agents-block-installer-v1.md": "39c3f991db927ee97924d391fed3be6596032d021c0cb889c18a18c3901d1a26",
+    "agentic_task/resources/agents-block-installer-v2.md": "ef274e0ac0349ea70197916b06288e4685ee2965f3bc29b1e48f6337c9d1f7ef",
+    "agentic_task/resources/agents-block.md": "6eb06e0e96bd70d759a7985b8560351f0fe3dd4cde0edb3a80befab0b6bb8822",
+    "agentic_task/resources/agents-readme-installer-v1.md": "a746f158a6d68672b83fb77701307b16b5746247a7b7678dd796bf9035ccacb3",
+    "agentic_task/resources/agents-readme-installer-v2.md": "6838c4f7586b753a9161fa880d8c87167502bdbcfa12d5db626a155c721a1d85",
+    "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
+    "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
+    "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
+    "agentic_task/resources/agents-readme.md": "59ef92bba167614695916aa46c252194d39e6c869f250907ee01673bbc852068",
+    "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
+    "agentic_task/resources/claude-block-installer-v2.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
+    "agentic_task/resources/claude-block.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
+    "agentic_task/resources/docs-reviewer.md": "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e",
+    "agentic_task/resources/handoff-schema.json": "4b04d30517d769c67039b2ae006dc9ec16c2dc186334f6525a8ce946f115eb43",
+    "agentic_task/resources/handoffs.gitkeep": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
+    "agentic_task/resources/pragmatic-reviewer.md": "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968",
+    "agentic_task/resources/schema-installer-v1.json": "3e0c5f42d05e87decc36fa234336f3c8d161489f09c818cb9bcd865d14f17894",
+    "agentic_task/resources/schema.json": "3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f",
+    "agentic_task/resources/security-reviewer.md": "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20",
+    "agentic_task/resources/tasks.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+}
+
+# The historical v1/v2 operators stay byte-pinned. This operator reuses only
+# their hardened Git/process primitives and binds a separate v3 source set.
+rollout.INSTALLER_SOURCE_ROOT = ROOT / "src" / "agentic_task"
+rollout.PINNED_INSTALLER_FILES = V3_INSTALLER_FILES
+rollout.PINNED_INSTALLER_VERSION = "3"
+rollout.ALLOWED_PATHS = {
+    ".agents/README.md",
+    ".agents/handoff-schema.json",
+    ".agents/handoffs/.gitkeep",
+    ".agents/install-manifest.json",
+    ".agents/schema.json",
+    ".agents/tasks/.gitkeep",
+    "AGENTS.md",
+    "CLAUDE.md",
+}
+_expected_content_from_receipt = rollout.expected_content_from_receipt
+
+
+def _v3_expected_content_from_receipt(
+    receipt: Path,
+    worktree: Path,
+    expected_receipt_sha256: str,
+    *,
+    installer_version: str = "3",
+) -> dict[str, str]:
+    return _expected_content_from_receipt(
+        receipt,
+        worktree,
+        expected_receipt_sha256,
+        installer_version=installer_version,
+    )
+
+
+rollout.expected_content_from_receipt = _v3_expected_content_from_receipt
+
+COMMIT_MESSAGE = """Add multimodel continuity handoffs
+
+Upgrade the shared coordination baseline to installer v3. Add the immutable,
+task-scoped handoff schema and point both runtime instruction blocks at the
+runtime-neutral continuity layer.
+
+Preserve the original installer rollback boundary and trusted local receipt.
+
+Not in this commit: pushes, merges, or primary-worktree changes.
+
+Verified-by: agentic-task init --apply --json — unchanged on repeat
+Verified-by: agentic-task uninit --json — original rollback planned
+Co-Authored-By: Codex <noreply@openai.com>
+"""
+
+
+def _head_manifest_version(worktree: Path, head: str) -> str | None:
+    result = rollout.git_bytes(
+        worktree,
+        "show",
+        f"{head}:.agents/install-manifest.json",
+        allowed_codes=frozenset({0, 128}),
+        attribute_source=head,
+    )
+    if result.returncode == 128:
+        return None
+    try:
+        value = json.loads(rollout.bytes_output(result))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise rollout.RolloutError("committed installer manifest is invalid") from exc
+    version = value.get("installer_version") if isinstance(value, dict) else None
+    if version not in {"1", "2", "3"}:
+        raise rollout.RolloutError("committed installer version is unsupported")
+    return str(version)
+
+
+def _locate(repo_argument: Path) -> tuple[Path, Path, Path, str]:
+    repo, common = rollout.require_primary_repository(repo_argument)
+    worktree = rollout.worktree_path(repo, common)
+    if not os.path.lexists(worktree):
+        registered = rollout.text(rollout.git(repo, "worktree", "list", "--porcelain"))
+        candidates: list[Path] = []
+        current: Path | None = None
+        for line in registered.splitlines():
+            if line.startswith("worktree "):
+                current = Path(line.removeprefix("worktree "))
+            elif line == f"branch refs/heads/{rollout.BRANCH}" and current is not None:
+                candidates.append(current)
+        if len(candidates) != 1:
+            raise rollout.RolloutError(
+                "preserved coordination rollout worktree is missing and the "
+                f"{rollout.BRANCH!r} branch has {len(candidates)} registered worktrees"
+            )
+        worktree = candidates[0]
+    head = rollout.text(rollout.git(worktree, "rev-parse", "HEAD")).strip()
+    rollout.validate_worktree(repo, worktree, common, expected_head=head)
+    rollout.verify_direct_rollout_branch(worktree, head)
+    changes = rollout.changed_paths(worktree, attribute_source=head)
+    unexpected = changes - rollout.ALLOWED_PATHS
+    if unexpected:
+        raise rollout.RolloutError(f"worktree has unexpected changes: {sorted(unexpected)}")
+    return repo, common, worktree, head
+
+
+def plan(installer: object, repo_argument: Path) -> dict[str, object]:
+    repo, common, worktree, head = _locate(repo_argument)
+    preview = rollout.json_command(
+        installer,
+        "init",
+        worktree,
+        "--json",
+        cwd=worktree,
+        attribute_source=head,
+    )
+    if preview.get("status") not in {"planned", "unchanged"}:
+        raise rollout.RolloutError("installer preview returned an ambiguous status")
+    return {
+        "repo": str(repo.relative_to(rollout.DEVELOPER_ROOT)),
+        "worktree": str(worktree),
+        "head": head,
+        "source_installer_version": _head_manifest_version(worktree, head),
+        "status": preview["status"],
+        "actions": preview.get("actions", []),
+        "git_common_dir": str(common),
+    }
+
+
+def _verify_commit(
+    worktree: Path,
+    parent: str,
+    commit: str,
+    paths: set[str],
+    content: Mapping[str, str],
+) -> None:
+    raw = rollout.bytes_output(rollout.git_bytes(worktree, "cat-file", "commit", commit))
+    headers, separator, message = raw.partition(b"\n\n")
+    if not separator or message != COMMIT_MESSAGE.encode():
+        raise rollout.RolloutError("multimodel commit message or trailers changed")
+    lines = headers.splitlines()
+    if len(lines) != 4 or [line.split(b" ", 1)[0] for line in lines] != [
+        b"tree",
+        b"parent",
+        b"author",
+        b"committer",
+    ]:
+        raise rollout.RolloutError("multimodel commit contains unexpected raw headers")
+    tree = lines[0].removeprefix(b"tree ").decode()
+    if lines[1].removeprefix(b"parent ").decode() != parent:
+        raise rollout.RolloutError("multimodel commit parent changed")
+    identity = f"{rollout.COMMIT_AUTHOR_NAME} <{rollout.COMMIT_AUTHOR_EMAIL}> ".encode()
+    for line in lines[2:]:
+        value = line.split(b" ", 1)[1]
+        if not value.startswith(identity) or re.fullmatch(
+            rb"[0-9]+ [+-][0-9]{4}", value[len(identity) :]
+        ) is None:
+            raise rollout.RolloutError("multimodel commit author identity changed")
+    rollout.verify_tree_contract(worktree, parent, tree, paths, content)
+
+
+def _commit(
+    worktree: Path,
+    parent: str,
+    tree: str,
+    paths: set[str],
+    content: Mapping[str, str],
+) -> str:
+    rollout.verify_direct_rollout_branch(worktree, parent)
+    commit = (
+        rollout.bytes_output(
+            rollout.git_bytes(
+                worktree,
+                "commit-tree",
+                tree,
+                "-p",
+                parent,
+                input_data=COMMIT_MESSAGE.encode(),
+                attribute_source=parent,
+            )
+        )
+        .decode("ascii", errors="strict")
+        .strip()
+    )
+    _verify_commit(worktree, parent, commit, paths, content)
+    rollout.git(
+        worktree,
+        "update-ref",
+        "--no-deref",
+        f"refs/heads/{rollout.BRANCH}",
+        commit,
+        parent,
+        attribute_source=parent,
+    )
+    if rollout.text(rollout.git(worktree, "rev-parse", "HEAD")).strip() != commit:
+        raise rollout.RolloutError("worktree HEAD did not advance to multimodel commit")
+    rollout.require_clean(worktree, include_ignored=True, attribute_source=commit)
+    return commit
+
+
+def apply(installer: object, repo_argument: Path) -> dict[str, object]:
+    repo, common, worktree, parent = _locate(repo_argument)
+    source_version = _head_manifest_version(worktree, parent)
+    preview = rollout.json_command(
+        installer,
+        "init",
+        worktree,
+        "--json",
+        cwd=worktree,
+        attribute_source=parent,
+    )
+    status = preview.get("status")
+    if status not in {"planned", "unchanged"}:
+        raise rollout.RolloutError("installer preview returned an ambiguous status")
+    receipt, receipt_digest = rollout.receipt_binding_from_payload(preview, common, worktree)
+
+    if status == "planned":
+        rollout.apply_and_verify_installation(
+            installer,
+            worktree,
+            common,
+            receipt_digest,
+            parent,
+        )
+    elif source_version == "3" and not rollout.changed_paths(
+        worktree, attribute_source=parent
+    ):
+        rollout.verify_installed_state(
+            installer,
+            worktree,
+            common,
+            receipt_digest,
+            parent,
+            require_changes=False,
+        )
+        return {
+            "repo": str(repo.relative_to(rollout.DEVELOPER_ROOT)),
+            "worktree": str(worktree),
+            "commit": parent,
+            "status": "already-v3",
+        }
+
+    paths = rollout.require_allowed_changes(worktree, attribute_source=parent)
+    content = rollout.expected_content_from_receipt(receipt, worktree, receipt_digest)
+    staged, tree = rollout.reconcile_staging(worktree, parent, content)
+    if staged != paths:
+        raise rollout.RolloutError("staged multimodel paths changed")
+    commit = _commit(worktree, parent, tree, paths, content)
+    _verify_commit(worktree, parent, commit, paths, content)
+    rollout.verify_installed_state(
+        installer,
+        worktree,
+        common,
+        receipt_digest,
+        commit,
+        require_changes=False,
+    )
+    return {
+        "repo": str(repo.relative_to(rollout.DEVELOPER_ROOT)),
+        "worktree": str(worktree),
+        "source_commit": parent,
+        "commit": commit,
+        "source_installer_version": source_version,
+        "installer_receipt": str(receipt),
+        "status": "upgraded-worktree-preserved",
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", type=Path)
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    try:
+        with rollout.termination_signal_handlers(), rollout.pinned_installer() as installer:
+            result = apply(installer, args.repo) if args.apply else plan(installer, args.repo)
+    except rollout.TerminationSignal as exc:
+        result = {"repo": str(args.repo), "status": "error", "error": rollout.redact(str(exc))}
+        print(json.dumps(result, sort_keys=True))
+        return 128 + exc.signum
+    except (OSError, rollout.RolloutError, UnicodeError) as exc:
+        result = {"repo": str(args.repo), "status": "error", "error": rollout.redact(str(exc))}
+        print(json.dumps(result, sort_keys=True))
+        return 1
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

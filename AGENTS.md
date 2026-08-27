@@ -57,6 +57,9 @@ Quick pointers:
   deterministic compare-and-swap authority ref per task (plan §A). Reference
   implementation: the `agentic-task` CLI in this repo. Claims are task-level;
   intended file scope is coordinated explicitly.
+- **Durable handoffs** — `.agents/handoffs/<task-id>/*.json`, immutable and
+  schema-valid. Personal checkpoint history remains in the shared local
+  `~/.agents/continuity/` store and is never committed wholesale.
 - **Branch-per-agent** — `agent/<initials>/<runtime>/<area>-<slug>` so `git branch --list 'agent/te/codex/*'` filters per runtime.
 - **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
 - **Multi-vendor attribution** — [`hooks/co-authored-by-dual.sh`](hooks/co-authored-by-dual.sh) accepts `Co-Authored-By: <Claude|Codex|Mistral>`, `Assisted-by:`, or `Codex-Generated:`.
@@ -76,3 +79,9 @@ promoted from session evidence in `lessons-repo`.
 Runtime addenda may map controls to runtime-specific paths, hooks and tools.
 They may not weaken, duplicate or reinterpret the controls. When an addendum
 appears to conflict with the generated policy, the generated policy wins.
+
+Claude, Codex, and future runtimes use the same personal continuity store at
+`~/.agents/continuity/`. Runtime-specific checkpoint, inbox, active-session,
+and active-job directories are read-only migration sources. Use the shared
+`checkpoint`, `recall`, `tell`, and `handoff` skills; use task-scoped immutable
+handoffs for cross-machine transfer, never a mutable `LATEST.md`.

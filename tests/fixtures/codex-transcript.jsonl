@@ -1,0 +1,4 @@
+{"type":"event_msg","payload":{"type":"user_message","message":"first"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]}}
+{"type":"event_msg","payload":{"type":"user_message","message":"second"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}}

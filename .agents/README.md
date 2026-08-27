@@ -10,6 +10,8 @@ Spec source: [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com
 .agents/
 ├── README.md     # this file
 ├── schema.json   # JSON Schema for tasks/*.json (draft 2020-12)
+├── handoff-schema.json # schema for immutable cross-runtime handoffs
+├── handoffs/<task-id>/*.json # committable records; no LATEST pointer
 ├── personas/     # canonical cross-runtime agent personas (see personas/INDEX.md);
 │                 # synced to ~/.claude/agents/ + ~/.codex/agent-personas.md by
 │                 # scripts/sync_agent_personas.py
@@ -30,6 +32,18 @@ Spec source: [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com
 3. **Complete.** When the work lands (PR merged), set `status=completed`, `completed_at`, `updated_at`. Commit, push.
 
 The reference implementation is the `agentic-task` CLI in this repo (`agentic-task claim|list|complete <repo-path>`). Mutation commands require an exclusively owned clean worktree, serialize cooperating local CLI processes through the repository's shared Git directory, reject task content that changes before commit, and commit only the selected task path. The lock cannot protect against an unrelated editor or process that ignores the protocol in the same worktree; one writing session per worktree is therefore mandatory. Other runtimes are expected to call the CLI via their shell-tool equivalent rather than reimplement the protocol.
+
+## Durable multimodel handoffs
+
+When work moves between runtimes or machines, write one immutable record with
+`agentic-continuity handoff --repo <path>`. The record lives under
+`.agents/handoffs/<task-id>/`, validates against `handoff-schema.json`, and can
+be committed with the task branch. Personal checkpoints, session snapshots,
+and live messages stay outside Git in `~/.agents/continuity/`.
+
+Do not create `.agents/checkpoints/LATEST.md`: one mutable pointer races across
+concurrent tasks and worktrees and encourages raw session narrative to leak
+into the repository.
 
 ## Cleanup
 

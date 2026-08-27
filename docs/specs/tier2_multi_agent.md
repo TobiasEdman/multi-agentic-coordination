@@ -63,7 +63,7 @@ The table below replaces v1 decisions entirely. ⚠ marks decisions that **break
 | # | Fork | Decision | Rationale |
 |---|---|---|---|
 | 1 | **Vendor diversity** | **Design the spec for 3 LLM tracks from day one.** Implement the Claude track first. | Whiteboard architecture. Lock-in protection. Cloudflare already does this (Sonnet/Opus/GPT-5.4 routing). |
-| 2 | Lock-dir scope | **Per-repo `.agents/tasks/` (committed JSON), Git lock via one compare-and-swap authority ref per task.** Leave the global `~/.claude/active-jobs/` untouched. | Git remains the shared substrate while the deterministic ref prevents separate agent branches from both winning. Vendor-neutral — all three LLMs read the same JSON. |
+| 2 | Lock-dir scope | **Per-repo `.agents/tasks/` (committed JSON), Git lock via one compare-and-swap authority ref per task.** Keep running-code guards separate under personal `~/.agents/continuity/active-jobs/`. | Git remains the shared task substrate while the deterministic ref prevents separate agent branches from both winning. Runtime-neutral active-job locks protect live code locally without becoming task claims. |
 | 3 ⚠ | Task-claim runtime | **Breaks with v1.** Do **not** use Claude Code's Agent Teams (`~/.claude/tasks/`) — Claude-only, single-host, not cross-vendor. **Use** repo-committed JSON with atomic git push as the lock mechanism. | Agent Teams orchestrates only Claude teammates. Mistral/Codex would not see the task list. |
 | 4 | CI architecture | **Per-repo GH Action with matrix over (lens × model)**. Claude-only in MVP; Codex/Mistral in v2 once a runtime image exists. | Matrix job with `fail-fast: false` + dynamic strategy. Upgrades are additive. |
 | 5 | Risk-tier classifier | **3-line bash heuristic** (Cloudflare style) — vendor-neutral. | LOC + file count + security glob. Which lens runs is affected; which model drives the lens is orthogonal. |
@@ -526,7 +526,7 @@ Rationale:
 - Building Neo4j prematurely is weeks of schema design, ingestion, and maintenance for a problem that has not yet bitten in practice.
 - A `tree-sitter` + `sourcegraph/scip` symbol graph would be cheap and repo-local, but only worth it once we observe RAG failing at known-symbol queries.
 
-**Trigger metric** (instrumented in `~/.claude/checkpoints/`): log a line tagged `[kg-trigger]` whenever a session takes more than 3 tool calls to discover a caller of a function whose name was known at the start. If the count exceeds 3 logged events per month, revisit the KG decision and evaluate `tree-sitter` + SCIP first; Neo4j only if SCIP can't model the relationships the trigger surfaced.
+**Trigger metric** (instrumented in `~/.agents/continuity/checkpoints/`): log a line tagged `[kg-trigger]` whenever a session takes more than 3 tool calls to discover a caller of a function whose name was known at the start. If the count exceeds 3 logged events per month, revisit the KG decision and evaluate `tree-sitter` + SCIP first; Neo4j only if SCIP can't model the relationships the trigger surfaced.
 
 **What we do not promise:** the diagram's "Knowledge Graph" box represents a *deferred* artefact, not a planned one. If we never observe the trigger metric firing, we never build it — and the conceptual gap is documented rather than papered over.
 

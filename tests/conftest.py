@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -35,36 +36,61 @@ def portable_rollout_runtime(
             rollout.INSTALLER_SOURCE_ROOT,
         )
     )
-    if production_runtime_available:
+    portable_v2 = rollout.PINNED_INSTALLER_VERSION == "2"
+    if production_runtime_available and not portable_v2:
         return
 
-    system_python = next(
-        candidate.resolve(strict=True)
-        for candidate in (Path("/usr/bin/python3"), Path(sys.executable))
-        if candidate.exists()
-    )
-    system_stdlib = Path(
-        subprocess.run(
-            [
-                system_python,
-                "-I",
-                "-S",
-                "-c",
-                "import sysconfig; print(sysconfig.get_path('stdlib'))",
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout.strip()
-    )
+    if not production_runtime_available:
+        system_python = next(
+            candidate.resolve(strict=True)
+            for candidate in (Path("/usr/bin/python3"), Path(sys.executable))
+            if candidate.exists()
+        )
+        system_stdlib = Path(
+            subprocess.run(
+                [
+                    system_python,
+                    "-I",
+                    "-S",
+                    "-c",
+                    "import sysconfig; print(sysconfig.get_path('stdlib'))",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+        )
     source_root = Path(__file__).resolve().parents[1] / "src/agentic_task"
+    pinned_names = set(rollout.PINNED_INSTALLER_FILES)
+    if portable_v2:
+        portable_parent = tmp_path / "portable-installer-v2"
+        portable_source = portable_parent / "agentic_task"
+        shutil.copytree(source_root, portable_source)
+        installer_path = portable_source / "installer.py"
+        installer_text = installer_path.read_text(encoding="utf-8")
+        version_marker = 'INSTALLER_VERSION = "3"'
+        if installer_text.count(version_marker) != 1:
+            raise AssertionError("portable v2 installer version marker changed")
+        installer_path.write_text(
+            installer_text.replace(version_marker, 'INSTALLER_VERSION = "2"', 1),
+            encoding="utf-8",
+        )
+        pinned_names.update(
+            {
+                "agentic_task/resources/agents-block-installer-v2.md",
+                "agentic_task/resources/agents-readme-installer-v2.md",
+                "agentic_task/resources/claude-block-installer-v2.md",
+            }
+        )
+        source_root = portable_source
     source_parent = source_root.parent
     pinned_files = {
         archive_name: hashlib.sha256((source_parent / archive_name).read_bytes()).hexdigest()
-        for archive_name in rollout.PINNED_INSTALLER_FILES
+        for archive_name in pinned_names
     }
-    monkeypatch.setattr(rollout, "SYSTEM_PYTHON", system_python)
-    monkeypatch.setattr(rollout, "SYSTEM_STDLIB", system_stdlib)
+    if not production_runtime_available:
+        monkeypatch.setattr(rollout, "SYSTEM_PYTHON", system_python)
+        monkeypatch.setattr(rollout, "SYSTEM_STDLIB", system_stdlib)
     monkeypatch.setattr(rollout, "INSTALLER_SOURCE_ROOT", source_root)
     monkeypatch.setattr(rollout, "PINNED_INSTALLER_FILES", pinned_files)
 
