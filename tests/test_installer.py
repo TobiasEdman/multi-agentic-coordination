@@ -203,6 +203,20 @@ def test_v1_upgrade_stale_unchanged_artifact_causes_zero_installer_writes(
     assert _snapshot(repo) == before_apply
 
 
+def test_access_time_change_after_plan_is_not_content_drift(repo: Path) -> None:
+    agents = repo / "AGENTS.md"
+    agents.write_text("# Local rules\n")
+    _commit_all(repo, "local rules")
+    plan = plan_init(repo)
+    metadata = agents.stat()
+    changed_atime = metadata.st_atime_ns + 1_000_000_000
+
+    os.utime(agents, ns=(changed_atime, metadata.st_mtime_ns))
+
+    apply_plan(plan)
+    assert "agentic-task:coordination:start" in agents.read_text()
+
+
 def test_v1_legacy_replacement_upgrade_uninit_restores_exact_legacy(
     repo: Path,
 ) -> None:

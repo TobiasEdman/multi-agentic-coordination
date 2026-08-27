@@ -23,6 +23,8 @@ rollout = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = rollout
 SPEC.loader.exec_module(rollout)
 
+pytestmark = pytest.mark.usefixtures("portable_rollout_runtime")
+
 
 def init_repository(repo: Path) -> str:
     subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", repo], check=True)
@@ -208,7 +210,7 @@ def test_unsealed_python_runtime_is_rejected(
     fake_python.write_text("not trusted\n", encoding="utf-8")
     monkeypatch.setattr(rollout, "SYSTEM_PYTHON", fake_python)
 
-    with pytest.raises(rollout.RolloutError, match="not sealed"):
+    with pytest.raises(rollout.RolloutError, match="system Python runtime path"):
         rollout.validate_sealed_system_runtime()
 
 

@@ -21,6 +21,8 @@ upgrade = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = upgrade
 SPEC.loader.exec_module(upgrade)
 
+pytestmark = pytest.mark.usefixtures("portable_rollout_runtime")
+
 
 def test_full_v1_upgrade_and_repeat_preserve_primary_worktree(
     tmp_path: Path,

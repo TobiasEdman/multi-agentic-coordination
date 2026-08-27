@@ -12,7 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -75,7 +75,7 @@ class FileMetadata:
     mode: int
     uid: int
     gid: int
-    atime_ns: int | None
+    atime_ns: int | None = field(compare=False)
     mtime_ns: int | None
     xattrs: tuple[tuple[str, bytes], ...]
 

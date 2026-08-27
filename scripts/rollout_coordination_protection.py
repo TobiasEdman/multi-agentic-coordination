@@ -33,6 +33,7 @@ from urllib.parse import urlsplit
 
 DEVELOPER_ROOT = Path("/Users/example/Developer")
 CODEX_STATE = Path("/Users/example/.Codex")
+PRIVATE_TEMP_ROOT = Path("/private/tmp")
 INSTALLER_SOURCE_ROOT = (
     DEVELOPER_ROOT / ".agentic-task-runtime/lib/python3.11/site-packages/agentic_task"
 )
@@ -424,7 +425,7 @@ def validate_installer_binding(binding: InstallerBinding) -> None:
 @contextmanager
 def pinned_installer() -> Iterator[InstallerBinding]:
     validate_sealed_system_runtime()
-    with tempfile.TemporaryFile(mode="w+b", dir="/private/tmp") as archive:
+    with tempfile.TemporaryFile(mode="w+b", dir=PRIVATE_TEMP_ROOT) as archive:
         write_pinned_installer_archive(archive)
         archive.flush()
         os.fsync(archive.fileno())
@@ -449,7 +450,7 @@ def command_environment(*, attribute_source: str | None = None) -> dict[str, str
         "HOME": account.pw_dir,
         "USER": account.pw_name,
         "LOGNAME": account.pw_name,
-        "TMPDIR": "/private/tmp",
+        "TMPDIR": str(PRIVATE_TEMP_ROOT),
         "LANG": "C",
         "LC_ALL": "C",
         "GIT_CONFIG_NOSYSTEM": "1",
