@@ -40,6 +40,7 @@ service = [
 
 [project.scripts]
 agentic-task = "agentic_task.cli:main"
+agentic-continuity = "agentic_task.continuity:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]

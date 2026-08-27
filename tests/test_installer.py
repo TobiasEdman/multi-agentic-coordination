@@ -155,7 +155,9 @@ def test_v1_install_upgrades_atomically_and_uninit_restores_originals(
 
     apply_plan(preview)
     manifest = json.loads((agents_dir / "install-manifest.json").read_text())
-    assert manifest["installer_version"] == "2"
+    assert manifest["installer_version"] == "3"
+    assert (agents_dir / "handoff-schema.json").is_file()
+    assert (agents_dir / "handoffs/.gitkeep").is_file()
     assert (agents_dir / "README.md").read_bytes() == files("agentic_task.resources").joinpath(
         "agents-readme.md"
     ).read_bytes()
@@ -172,6 +174,21 @@ def test_v1_install_upgrades_atomically_and_uninit_restores_originals(
     assert (repo / "AGENTS.md").read_text() == original_agents
     assert (agents_dir / "README.md").read_bytes() == v1_readme
     assert (agents_dir / "schema.json").read_bytes() == v1_schema
+
+
+def test_v2_install_upgrades_to_handoff_profile_and_keeps_rollback(repo: Path) -> None:
+    before = _snapshot(repo)
+    _install_version_fixture(repo, "2")
+
+    apply_plan(plan_init(repo))
+
+    manifest = json.loads((repo / ".agents/install-manifest.json").read_text())
+    assert manifest["installer_version"] == "3"
+    assert (repo / ".agents/handoff-schema.json").is_file()
+    assert (repo / ".agents/handoffs/.gitkeep").is_file()
+
+    apply_plan(installer.plan_uninit(repo))
+    assert _snapshot(repo) == before
 
 
 def test_v1_upgrade_stale_unchanged_artifact_causes_zero_installer_writes(
@@ -684,16 +701,21 @@ def test_review_resources_are_available_via_package_api() -> None:
     for name in (
         "agents-block.md",
         "agents-block-installer-v1.md",
+        "agents-block-installer-v2.md",
         "claude-block.md",
         "claude-block-installer-v1.md",
+        "claude-block-installer-v2.md",
         "agents-readme.md",
         "agents-readme-installer-v1.md",
+        "agents-readme-installer-v2.md",
         "agents-readme-legacy-v1.md",
         "agents-readme-legacy-v2.md",
         "agents-readme-legacy-v3.md",
         "schema.json",
         "schema-installer-v1.json",
         "tasks.gitkeep",
+        "handoff-schema.json",
+        "handoffs.gitkeep",
         "pragmatic-reviewer.md",
         "security-reviewer.md",
         "docs-reviewer.md",
@@ -724,13 +746,17 @@ def test_installer_v1_snapshots_match_published_rollout_bytes() -> None:
 
 
 def _install_v1_fixture(repo: Path) -> None:
+    _install_version_fixture(repo, "1")
+
+
+def _install_version_fixture(repo: Path, version: str) -> None:
     artifacts: list[dict[str, object]] = []
     changes: list[installer.Change] = []
-    for relative, block in installer._instruction_blocks("1").items():
+    for relative, block in installer._instruction_blocks(version).items():
         change, artifact = installer._plan_managed_block(repo, relative, block)
         changes.append(change)
         artifacts.append(artifact)
-    for relative, content in installer._profile_resources("coordination", "1").items():
+    for relative, content in installer._profile_resources("coordination", version).items():
         file_changes, artifact = installer._plan_file(repo, relative, content)
         changes.extend(file_changes)
         artifacts.append(artifact)
@@ -747,12 +773,12 @@ def _install_v1_fixture(repo: Path) -> None:
 
     manifest = {
         "schema_version": "1",
-        "installer_version": "1",
+        "installer_version": version,
         "profile": "coordination",
         "created_directories": [path.as_posix() for path in created],
         "artifacts": artifacts,
     }
-    installer._validate_manifest(manifest, Path("<v1 fixture>"))
+    installer._validate_manifest(manifest, Path(f"<v{version} fixture>"))
     manifest_bytes = installer._canonical_json(manifest)
     (repo / installer.MANIFEST_PATH).write_bytes(manifest_bytes)
 

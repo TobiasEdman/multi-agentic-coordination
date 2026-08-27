@@ -17,8 +17,8 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-INSTALLER_VERSION = "2"
-SUPPORTED_INSTALLER_VERSIONS = {"1", INSTALLER_VERSION}
+INSTALLER_VERSION = "3"
+SUPPORTED_INSTALLER_VERSIONS = {"1", "2", INSTALLER_VERSION}
 MANIFEST_PATH = Path(".agents/install-manifest.json")
 PROFILES = {"coordination", "review"}
 BLOCK_START = "<!-- agentic-task:coordination:start -->"
@@ -28,6 +28,8 @@ _COORDINATION_RESOURCES = {
     Path(".agents/README.md"): "agents-readme.md",
     Path(".agents/schema.json"): "schema.json",
     Path(".agents/tasks/.gitkeep"): "tasks.gitkeep",
+    Path(".agents/handoff-schema.json"): "handoff-schema.json",
+    Path(".agents/handoffs/.gitkeep"): "handoffs.gitkeep",
 }
 _REVIEW_RESOURCES = {
     Path(".agents/prompts/pragmatic-reviewer.md"): "pragmatic-reviewer.md",
@@ -45,21 +47,32 @@ _V1_RESOURCE_OVERRIDES = {
     Path(".agents/README.md"): "agents-readme-installer-v1.md",
     Path(".agents/schema.json"): "schema-installer-v1.json",
 }
+_V2_RESOURCE_OVERRIDES = {
+    Path("AGENTS.md"): "agents-block-installer-v2.md",
+    Path("CLAUDE.md"): "claude-block-installer-v2.md",
+    Path(".agents/README.md"): "agents-readme-installer-v2.md",
+}
+_V3_ONLY_RESOURCES = {
+    Path(".agents/handoff-schema.json"),
+    Path(".agents/handoffs/.gitkeep"),
+}
 _LEGACY_RESOURCE_MIGRATIONS = {
     Path(".agents/README.md"): (
         "agents-readme-legacy-v1.md",
         "agents-readme-legacy-v2.md",
         "agents-readme-legacy-v3.md",
         "agents-readme-installer-v1.md",
+        "agents-readme-installer-v2.md",
     ),
     Path(".agents/schema.json"): ("schema-installer-v1.json",),
 }
 _COORDINATION_PATHS = {path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES}
 _REVIEW_PATHS = {path.as_posix() for path in _REVIEW_RESOURCES}
-_COORDINATION_DIRECTORIES = {".agents", ".agents/tasks"}
+_COORDINATION_DIRECTORIES = {".agents", ".agents/tasks", ".agents/handoffs"}
 _REVIEW_DIRECTORIES = {
     ".agents",
     ".agents/tasks",
+    ".agents/handoffs",
     ".agents/prompts",
     ".github",
     ".github/workflows",
@@ -281,78 +294,122 @@ def _plan_upgrade(
     old_receipt_metadata: FileMetadata,
     trusted_created_directories: tuple[Path, ...],
 ) -> InstallPlan:
-    """Upgrade a verified v1 install while preserving its original rollback."""
-    if old_manifest["installer_version"] != "1":
+    """Upgrade a verified earlier install without moving its rollback boundary."""
+    old_version = str(old_manifest["installer_version"])
+    if old_version not in {"1", "2"}:
         raise InstallerError("unsupported installer upgrade path")
 
     profile = str(old_manifest["profile"])
     blocks = _instruction_blocks()
     resources = _profile_resources(profile)
+    old_artifacts = {
+        _artifact_path(item["path"]): item for item in old_manifest["artifacts"]
+    }
     changes: list[Change] = []
     actions: list[dict[str, Any]] = []
     artifacts: list[dict[str, Any]] = []
 
-    for old_artifact in old_manifest["artifacts"]:
-        relative = _artifact_path(old_artifact["path"])
-        before, metadata = _read_file(repo, relative)
-        artifact = dict(old_artifact)
-
-        if relative in blocks:
-            block = blocks[relative]
-            if old_artifact["owned"]:
-                after = _managed_fragment("", block).encode()
-                artifact = {
-                    "path": relative.as_posix(),
-                    "kind": "file",
-                    "owned": True,
-                    "before_sha256": None,
-                    "after_sha256": _sha256(after),
-                }
-            else:
-                old_fragment = old_artifact["fragment"].encode()
-                original = before[: -len(old_fragment)]
-                try:
-                    original_text = original.decode("utf-8")
-                except UnicodeDecodeError as exc:  # pragma: no cover - v1 validated
-                    raise InstallerError(
-                        f"managed instruction file is not UTF-8: {relative}"
-                    ) from exc
-                fragment = _managed_fragment(original_text, block)
-                after = original + fragment.encode()
-                artifact = {
-                    "path": relative.as_posix(),
-                    "kind": "block",
-                    "owned": False,
-                    "before_sha256": old_artifact["before_sha256"],
-                    "after_sha256": _sha256(after),
-                    "fragment": fragment,
-                }
-        else:
-            after = resources[relative]
-            artifact["after_sha256"] = _sha256(after)
-            if before != after and not old_artifact["owned"] and old_artifact["kind"] == "file":
-                before_resource = _V1_RESOURCE_OVERRIDES.get(relative)
-                if before_resource is None or before != _resource_bytes(before_resource):
-                    raise InstallerError(
-                        f"cannot preserve adopted v1 resource during upgrade: {relative}"
-                    )
-                artifact["kind"] = "replace"
-                artifact["before_resource"] = before_resource
-
-        if before != after:
-            change = Change(
-                relative,
-                before,
-                after,
-                "upgrade",
-                before_metadata=metadata,
-                after_metadata=metadata,
-            )
+    for relative, block in blocks.items():
+        old_artifact = old_artifacts.get(relative)
+        if old_artifact is None:  # pragma: no cover - every supported version has both blocks
+            change, artifact = _plan_managed_block(repo, relative, block)
             changes.append(change)
             actions.append(_action(relative, [change], artifact))
+            artifacts.append(artifact)
+            continue
+        before, metadata = _read_file(repo, relative)
+        if old_artifact["owned"]:
+            after = _managed_fragment("", block).encode()
+            artifact = {
+                "path": relative.as_posix(),
+                "kind": "file",
+                "owned": True,
+                "before_sha256": None,
+                "after_sha256": _sha256(after),
+            }
         else:
-            actions.append(_action(relative, [], artifact))
+            old_fragment = old_artifact["fragment"].encode()
+            original = before[: -len(old_fragment)]
+            try:
+                original_text = original.decode("utf-8")
+            except UnicodeDecodeError as exc:  # pragma: no cover - prior manifest verified
+                raise InstallerError(
+                    f"managed instruction file is not UTF-8: {relative}"
+                ) from exc
+            fragment = _managed_fragment(original_text, block)
+            after = original + fragment.encode()
+            artifact = {
+                "path": relative.as_posix(),
+                "kind": "block",
+                "owned": False,
+                "before_sha256": old_artifact["before_sha256"],
+                "after_sha256": _sha256(after),
+                "fragment": fragment,
+            }
+        path_changes: list[Change] = []
+        if before != after:
+            path_changes.append(
+                Change(
+                    relative,
+                    before,
+                    after,
+                    "upgrade",
+                    before_metadata=metadata,
+                    after_metadata=metadata,
+                )
+            )
+            changes.extend(path_changes)
+        actions.append(_action(relative, path_changes, artifact))
         artifacts.append(artifact)
+
+    for relative, after in resources.items():
+        old_artifact = old_artifacts.get(relative)
+        if old_artifact is None:
+            path_changes, artifact = _plan_file(repo, relative, after)
+            changes.extend(path_changes)
+            actions.append(_action(relative, path_changes, artifact))
+            artifacts.append(artifact)
+            continue
+        before, metadata = _read_file(repo, relative)
+        artifact = dict(old_artifact)
+        artifact["after_sha256"] = _sha256(after)
+        if before != after and not old_artifact["owned"] and old_artifact["kind"] == "file":
+            legacy_resource = _matching_legacy_resource(relative, before)
+            if legacy_resource is None:
+                version_overrides = (
+                    _V1_RESOURCE_OVERRIDES if old_version == "1" else _V2_RESOURCE_OVERRIDES
+                )
+                legacy_resource = version_overrides.get(relative)
+            if legacy_resource is None or before != _resource_bytes(legacy_resource):
+                raise InstallerError(
+                    f"cannot preserve adopted v{old_version} resource during upgrade: {relative}"
+                )
+            artifact["kind"] = "replace"
+            artifact["before_resource"] = legacy_resource
+        path_changes = []
+        if before != after:
+            path_changes.append(
+                Change(
+                    relative,
+                    before,
+                    after,
+                    "upgrade",
+                    before_metadata=metadata,
+                    after_metadata=metadata,
+                )
+            )
+            changes.extend(path_changes)
+        actions.append(_action(relative, path_changes, artifact))
+        artifacts.append(artifact)
+
+    new_paths = [path for path in set(blocks) | set(resources) if path not in old_artifacts]
+    added_directories = _missing_parent_directories(repo, new_paths)
+    created_directories = tuple(
+        dict.fromkeys(
+            [Path(value) for value in old_manifest["created_directories"]]
+            + list(added_directories)
+        )
+    )
 
     preconditions = _unchanged_preconditions(repo, artifacts, changes)
 
@@ -360,7 +417,7 @@ def _plan_upgrade(
         "schema_version": "1",
         "installer_version": INSTALLER_VERSION,
         "profile": profile,
-        "created_directories": list(old_manifest["created_directories"]),
+        "created_directories": [path.as_posix() for path in created_directories],
         "artifacts": artifacts,
     }
     _validate_manifest(manifest, Path("<planned upgrade manifest>"))
@@ -411,6 +468,11 @@ def _plan_upgrade(
             after=receipt_bytes,
         )
     )
+    repo_directories = tuple(DirectoryRef(path) for path in added_directories)
+    directory_actions = [
+        _operation_action(directory.path, "create directory", "repo", repo)
+        for directory in repo_directories
+    ]
     return InstallPlan(
         "init",
         repo,
@@ -418,7 +480,8 @@ def _plan_upgrade(
         profile,
         "planned",
         tuple(changes),
-        tuple(actions),
+        tuple(directory_actions + actions),
+        create_directories=repo_directories,
         preconditions=preconditions,
     )
 
@@ -743,6 +806,8 @@ def _instruction_blocks(
     for relative, resource_name in _INSTRUCTION_RESOURCES.items():
         if installer_version == "1":
             resource_name = _V1_RESOURCE_OVERRIDES.get(relative, resource_name)
+        elif installer_version == "2":
+            resource_name = _V2_RESOURCE_OVERRIDES.get(relative, resource_name)
         content = _resource_bytes(resource_name)
         try:
             result[relative] = content.decode("utf-8")
@@ -761,6 +826,13 @@ def _profile_resources(
         mapping = {
             path: _V1_RESOURCE_OVERRIDES.get(path, resource_name)
             for path, resource_name in mapping.items()
+            if path not in _V3_ONLY_RESOURCES
+        }
+    elif installer_version == "2":
+        mapping = {
+            path: _V2_RESOURCE_OVERRIDES.get(path, resource_name)
+            for path, resource_name in mapping.items()
+            if path not in _V3_ONLY_RESOURCES
         }
     return {path: _resource_bytes(name) for path, name in mapping.items()}
 
@@ -801,10 +873,12 @@ def _validate_manifest(manifest: object, path: Path) -> None:
     artifacts = manifest["artifacts"]
     if not isinstance(artifacts, list):
         raise InstallerError(f"invalid artifacts in install manifest: {path}")
-    allowed_paths = _COORDINATION_PATHS | (_REVIEW_PATHS if profile == "review" else set())
     artifact_paths: list[str] = []
     blocks = _instruction_blocks(installer_version)
     resources = _profile_resources(profile, installer_version)
+    allowed_paths = {
+        path.as_posix() for path in set(blocks) | set(resources)
+    }
     for artifact in artifacts:
         if not isinstance(artifact, dict):
             raise InstallerError(f"invalid artifact in install manifest: {path}")
@@ -840,6 +914,8 @@ def _validate_manifest(manifest: object, path: Path) -> None:
     ):
         raise InstallerError(f"invalid created directory list: {path}")
     allowed_directories = _REVIEW_DIRECTORIES if profile == "review" else _COORDINATION_DIRECTORIES
+    if installer_version in {"1", "2"}:
+        allowed_directories = allowed_directories - {".agents/handoffs"}
     if len(directories) != len(set(directories)):
         raise InstallerError(f"duplicate created directory in manifest: {path}")
     for value in directories:

@@ -56,7 +56,7 @@ Multi-user agent setups need explicit access control on memory, config, and secr
 
 **The unifying claim:** memory and secrets need explicit tiering and access control. Personal context should not leak into team context.
 
-**How this toolkit applies it:** AGENTS.md is the team substrate (committed, vendor-neutral); per-runtime `CLAUDE.md` / `CODEX.md` / `MISTRAL.md` are addenda; personal continuity (skills, checkpoints) lives outside the repo at `~/.claude/` and stays personal. Cross-vendor shared context is reached via MCP, not by reading each other's filesystems (spec §D).
+**How this toolkit applies it:** AGENTS.md is the team substrate (committed, vendor-neutral); per-runtime `CLAUDE.md` / `CODEX.md` / `MISTRAL.md` are addenda; personal continuity (skills, checkpoints, inbox, active sessions, and active-job locks) lives outside the repo at `~/.agents/continuity/` and stays personal. Runtime adapters and MCP expose that one local source without making it team-committed state (spec §D).
 
 ---
 

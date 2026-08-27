@@ -18,6 +18,9 @@
 - Checkpoints and session coordination use the configured Codex governance
   roots. Runtime paths are implementation details and must not be copied into
   vendor-neutral prompts or policies.
+- The configured root is the shared `~/.agents/continuity/` store. The
+  corresponding `~/.codex/` directories are read-only migration sources after
+  rollout.
 - Use Codex collaboration tools only when the user or applicable instructions
   authorize delegation. The shared policy does not itself grant that authority.
 
@@ -25,4 +28,3 @@
 
 Use the same repository commands documented in `AGENTS.md`. Runtime-specific
 tool names do not alter the required verification artifact.
-

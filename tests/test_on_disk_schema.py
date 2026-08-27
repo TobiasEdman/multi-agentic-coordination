@@ -20,10 +20,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from agentic_task.schema import TASK_SCHEMA
+from agentic_task.schema import HANDOFF_SCHEMA, TASK_SCHEMA
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _ON_DISK = _REPO_ROOT / ".agents" / "schema.json"
+_HANDOFF_ON_DISK = _REPO_ROOT / ".agents" / "handoff-schema.json"
 
 
 def test_on_disk_schema_matches_python_source() -> None:
@@ -45,3 +46,9 @@ def test_on_disk_schema_is_pretty_printed() -> None:
         ".agents/schema.json formatting drifted (indent=2, trailing newline). "
         "Regen with the command in test_on_disk_schema's docstring."
     )
+
+
+def test_on_disk_handoff_schema_matches_python_source() -> None:
+    text = _HANDOFF_ON_DISK.read_text()
+    assert json.loads(text) == HANDOFF_SCHEMA
+    assert text == json.dumps(HANDOFF_SCHEMA, indent=2) + "\n"

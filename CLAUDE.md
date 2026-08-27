@@ -14,6 +14,9 @@
   `~/.claude/skills/`.
 - Project-scoped hooks may enforce shared controls, but hook names and Claude
   state paths are runtime details rather than portable policy.
+- Claude checkpoints, snapshots and live inbox messages use the shared
+  `~/.agents/continuity/` store. The corresponding `~/.claude/` directories
+  are read-only migration sources after rollout.
 - Claude worktree hooks are registered by [`.claude/settings.json`](.claude/settings.json)
   and implemented by [`hooks/worktree-create.sh`](hooks/worktree-create.sh) and
   [`hooks/worktree-remove.sh`](hooks/worktree-remove.sh).

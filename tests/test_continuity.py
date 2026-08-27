@@ -1,0 +1,558 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import threading
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from agentic_task.continuity import (
+    ContinuityError,
+    _last_user_turn,
+    hook_active_jobs,
+    hook_concurrent,
+    hook_cadence,
+    hook_inbox,
+    hook_pre_compact,
+    hook_snapshot,
+    migration_plan,
+    recall,
+    register_active_job,
+    repository_identity,
+    send_message,
+    validate_handoff,
+    write_checkpoint,
+    write_handoff,
+)
+from agentic_task.schema import validate_handoff as validate_handoff_schema
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    root = tmp_path / "demo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.name", "Test"], check=True)
+    subprocess.run(["git", "-C", str(root), "config", "user.email", "test@example.com"], check=True)
+    (root / "README.md").write_text("# demo\n")
+    subprocess.run(["git", "-C", str(root), "add", "README.md"], check=True)
+    subprocess.run(["git", "-C", str(root), "commit", "-qm", "init"], check=True)
+    return root
+
+
+def test_repository_identity_is_shared_by_worktrees(repo: Path, tmp_path: Path) -> None:
+    worktree = tmp_path / "worktree"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-qb", "other", str(worktree)],
+        check=True,
+    )
+
+    assert repository_identity(repo)["key"] == repository_identity(worktree)["key"]
+
+
+def test_concurrent_warning_only_applies_to_same_working_tree(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    worktree = tmp_path / "worktree"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-qb", "other", str(worktree)],
+        check=True,
+    )
+    hook_cadence({"session_id": "first", "cwd": str(repo)}, "claude", root=root)
+
+    isolated = hook_concurrent({"session_id": "second", "cwd": str(worktree)}, "codex", root=root)
+    colliding = hook_concurrent({"session_id": "third", "cwd": str(repo)}, "codex", root=root)
+
+    assert isolated is None
+    assert colliding is not None
+    output = colliding["hookSpecificOutput"]
+    assert output["permissionDecision"] == "ask"
+    assert "working tree" in output["permissionDecisionReason"]
+
+
+def test_checkpoint_and_recall_cross_runtime(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    first = write_checkpoint(
+        repo,
+        "claude",
+        "claude-session",
+        "shared-migration",
+        "milestone",
+        "**Active goal:** shared state\n",
+        root=root,
+    )
+    second = write_checkpoint(
+        repo,
+        "codex",
+        "codex-session",
+        "verify-shared",
+        "drift",
+        "**Active goal:** verify shared state\n",
+        root=root,
+    )
+
+    result = recall(repo, root=root, limit=5)
+
+    assert {item["path"] for item in result["checkpoints"]} == {
+        first["path"],
+        second["path"],
+    }
+    bodies = "\n".join(item["content"] for item in result["checkpoints"])
+    assert "runtime: claude" in bodies
+    assert "runtime: codex" in bodies
+
+
+def test_inbox_crosses_runtime_and_deduplicates(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    sent = send_message(repo, "claude", "sender", "stay off src/a.py", root=root)
+    payload = {
+        "session_id": "receiver",
+        "cwd": str(repo),
+        "hook_event_name": "PreToolUse",
+    }
+
+    first = hook_inbox(payload, "codex", root=root)
+    second = hook_inbox(payload, "codex", root=root)
+
+    assert sent["message"]["from_runtime"] == "claude"
+    assert first is not None
+    assert "stay off src/a.py" in first["hookSpecificOutput"]["additionalContext"]
+    assert second is None
+
+
+def test_expired_inbox_message_is_not_delivered_to_future_session(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "continuity"
+    sent = send_message(repo, "claude", "sender", "temporary warning", root=root)
+    inbox = Path(sent["path"])
+    record = json.loads(inbox.read_text())
+    record["expires_at"] = (
+        (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+    )
+    inbox.write_text(json.dumps(record) + "\n")
+
+    result = hook_inbox(
+        {"session_id": "future", "cwd": str(repo)},
+        "codex",
+        root=root,
+    )
+
+    assert result is None
+
+
+def test_snapshot_is_runtime_tagged_and_visible_to_recall(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    result = hook_snapshot(
+        {"session_id": "s1", "cwd": str(repo), "hook_event_name": "SessionEnd"},
+        "codex",
+        root=root,
+    )
+
+    assert result is not None
+    snapshot = Path(result["snapshot"])
+    assert "/codex/" in snapshot.as_posix()
+    text = snapshot.read_text()
+    assert "**Runtime:** `codex`" in text
+    assert repository_identity(repo)["key"] in text
+    assert recall(repo, root=root)["newer_snapshots"][0]["path"] == str(snapshot)
+
+
+def _handoff(repo: Path) -> dict[str, object]:
+    return {
+        "task_id": "0001",
+        "source_runtime": "claude",
+        "source_session": "session-a",
+        "target": "codex",
+        "active_goal": "finish migration",
+        "current_state": "core implemented",
+        "changed_paths": ["src/agentic_task/continuity.py"],
+        "off_limits": ["running/job.py"],
+        "next_steps": ["run tests"],
+        "blockers": [],
+        "active_rules": ["[user-stated 2026-08-27] migrate everywhere"],
+        "commit": subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip(),
+        "verification": "pytest passed",
+    }
+
+
+def test_handoff_is_immutable_schema_valid_and_task_scoped(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 8, 27, 12, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(continuity, "datetime", FixedDateTime)
+    result = write_handoff(repo, _handoff(repo))
+    path = Path(result["path"])
+
+    assert path.parent == repo / ".agents" / "handoffs" / "0001"
+    record = json.loads(path.read_text())
+    validate_handoff_schema(record)
+    assert record["source_runtime"] == "claude"
+    assert "transcript" not in record
+
+    with pytest.raises(ContinuityError, match="already exists"):
+        write_handoff(repo, _handoff(repo))
+
+
+def test_concurrent_handoff_writers_cannot_overwrite(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 8, 27, 12, 0, 0, tzinfo=tz)
+
+    monkeypatch.setattr(continuity, "datetime", FixedDateTime)
+    original = continuity._exclusive_write
+    barrier = threading.Barrier(2)
+
+    def synchronized(path, content, *, mode=0o600):
+        barrier.wait(timeout=5)
+        return original(path, content, mode=mode)
+
+    monkeypatch.setattr(continuity, "_exclusive_write", synchronized)
+    results: list[str] = []
+
+    def writer() -> None:
+        try:
+            write_handoff(repo, _handoff(repo))
+            results.append("written")
+        except ContinuityError:
+            results.append("blocked")
+
+    threads = [threading.Thread(target=writer) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert sorted(results) == ["blocked", "written"]
+    assert len(list((repo / ".agents" / "handoffs" / "0001").glob("*.json"))) == 1
+
+
+def test_handoff_rejects_symlinked_parent(repo: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (repo / ".agents").mkdir()
+    (repo / ".agents" / "handoffs").symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ContinuityError, match="symlinked"):
+        write_handoff(repo, _handoff(repo))
+
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("bad_path", ["../secret", "/tmp/file", "src/../secret"])
+def test_handoff_rejects_unsafe_paths(repo: Path, bad_path: str) -> None:
+    value = _handoff(repo)
+    value["changed_paths"] = [bad_path]
+
+    with pytest.raises(ContinuityError):
+        validate_handoff(value, repo)
+
+
+def test_handoff_rejects_blank_next_step(repo: Path) -> None:
+    value = _handoff(repo)
+    value["next_steps"] = [""]
+
+    with pytest.raises(ContinuityError, match="next_steps"):
+        validate_handoff(value, repo)
+
+
+def test_migration_is_copy_only_collision_safe_and_idempotent(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    claude = home / ".claude" / "checkpoints" / "demo"
+    codex_upper = home / ".Codex" / "checkpoints" / "demo"
+    claude.mkdir(parents=True)
+    codex_upper.mkdir(parents=True)
+    (claude / "same.md").write_text("claude\n")
+    (codex_upper / "same.md").write_text("codex-upper\n")
+
+    first = migration_plan(home, apply=True)
+    second = migration_plan(home, apply=True)
+
+    targets = [Path(item["target"]) for item in first["entries"]]
+    assert len(targets) == 2
+    assert len({path.name for path in targets}) == 2
+    assert {path.read_text() for path in targets} == {
+        "claude\n",
+        "codex-upper\n",
+    }
+    assert (claude / "same.md").read_text() == "claude\n"
+    assert (codex_upper / "same.md").read_text() == "codex-upper\n"
+    assert first["legacy_sources_deleted"] is False
+    assert all(item["status"].startswith("deduplicated") for item in second["entries"])
+    assert Path(first["manifest"]).is_file()
+    assert second.get("manifest") is None
+    assert first["verified_entries"] == 2
+    assert all(item["verified"] for item in first["entries"])
+    assert all(path.name.startswith(("claude--", "codex--")) for path in targets)
+    assert (home / ".agents" / "continuity" / "checkpoints" / "README.md").is_file()
+    assert (home / ".agents" / "continuity" / "checkpoints" / "TEMPLATE.md").is_file()
+
+
+@pytest.mark.parametrize("cwd", ["**cwd:** {repo}", "**cwd:** `{repo}`"])
+def test_migrated_legacy_snapshot_is_recalled_by_cwd(repo: Path, tmp_path: Path, cwd: str) -> None:
+    home = tmp_path / "home"
+    snapshot = home / ".claude" / "session-snapshots" / "legacy.md"
+    snapshot.parent.mkdir(parents=True)
+    snapshot.write_text(f"## Snapshot\n\n{cwd.format(repo=repo)}\n")
+
+    migration_plan(home, apply=True)
+    result = recall(repo, root=home / ".agents" / "continuity")
+
+    assert len(result["newer_snapshots"]) == 1
+    assert result["newer_snapshots"][0]["path"].endswith("claude/legacy.md")
+
+
+def test_codex_transcript_counts_one_canonical_record_per_turn(tmp_path: Path) -> None:
+    transcript = tmp_path / "codex.jsonl"
+    fixture = Path(__file__).parent / "fixtures" / "codex-transcript.jsonl"
+    transcript.write_bytes(fixture.read_bytes())
+
+    assert _last_user_turn(transcript) == (2, "second")
+
+
+def test_codex_pre_compact_state_uses_shared_root(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    transcript = tmp_path / "codex-usage.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "model_context_window": 100,
+                        "last_token_usage": {"total_tokens": 90},
+                    },
+                },
+            }
+        )
+        + "\n"
+    )
+
+    result = hook_pre_compact(
+        {
+            "session_id": "codex-session",
+            "cwd": str(repo),
+            "transcript_path": str(transcript),
+            "hook_event_name": "PreToolUse",
+        },
+        "codex",
+        root=root,
+    )
+
+    assert result is not None
+    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
+    states = list((root / "active-sessions").glob("*.compact.json"))
+    assert len(states) == 1
+    assert not (tmp_path / ".codex" / "active-sessions").exists()
+
+
+def test_claude_pre_compact_self_calibrates_after_compaction(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    transcript = tmp_path / "claude.jsonl"
+    events = [
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-sonnet",
+                "usage": {"input_tokens": 100_000},
+            },
+        },
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": ("This session is being continued from a previous conversation"),
+            },
+        },
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-sonnet",
+                "usage": {"input_tokens": 80_000},
+            },
+        },
+    ]
+    transcript.write_text("\n".join(json.dumps(event) for event in events) + "\n")
+
+    result = hook_pre_compact(
+        {
+            "session_id": "claude-session",
+            "cwd": str(repo),
+            "transcript_path": str(transcript),
+            "hook_event_name": "PreToolUse",
+        },
+        "claude",
+        root=root,
+    )
+
+    assert result is not None
+    output = result["hookSpecificOutput"]
+    assert "80,000/100,000 tokens" in output["additionalContext"]
+    assert "permissionDecision" not in output
+
+
+def test_auto_mode_downgrades_only_advisory_hooks(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    root.mkdir()
+    (root / "auto-mode.json").write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "scope": ["cadence", "compact"],
+                "until": (datetime.now(timezone.utc) + timedelta(hours=1))
+                .isoformat()
+                .replace("+00:00", "Z"),
+            }
+        )
+    )
+    cadence_transcript = tmp_path / "cadence.jsonl"
+    cadence_transcript.write_text(
+        "\n".join(
+            json.dumps({"type": "user", "message": {"role": "user", "content": f"turn {i}"}})
+            for i in range(50)
+        )
+        + "\n"
+    )
+    cadence = hook_cadence(
+        {
+            "session_id": "cadence-session",
+            "cwd": str(repo),
+            "transcript_path": str(cadence_transcript),
+            "hook_event_name": "PreToolUse",
+        },
+        "claude",
+        root=root,
+    )
+    compact_transcript = tmp_path / "compact.jsonl"
+    compact_transcript.write_text(
+        json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "model_context_window": 100,
+                        "last_token_usage": {"total_tokens": 90},
+                    },
+                },
+            }
+        )
+        + "\n"
+    )
+    compact = hook_pre_compact(
+        {
+            "session_id": "compact-session",
+            "cwd": str(repo),
+            "transcript_path": str(compact_transcript),
+            "hook_event_name": "PreToolUse",
+        },
+        "codex",
+        root=root,
+    )
+
+    assert cadence is not None and compact is not None
+    assert "permissionDecision" not in cadence["hookSpecificOutput"]
+    assert "permissionDecision" not in compact["hookSpecificOutput"]
+    assert "Auto-mode" in cadence["hookSpecificOutput"]["additionalContext"]
+    assert "Auto-mode" in compact["hookSpecificOutput"]["additionalContext"]
+
+
+def test_auto_mode_without_expiry_fails_closed(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    root.mkdir()
+    (root / "auto-mode.json").write_text(json.dumps({"enabled": True, "scope": ["compact"]}))
+    transcript = tmp_path / "compact.jsonl"
+    transcript.write_text(
+        json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "model_context_window": 100,
+                        "last_token_usage": {"total_tokens": 90},
+                    },
+                },
+            }
+        )
+        + "\n"
+    )
+
+    result = hook_pre_compact(
+        {
+            "session_id": "compact-session",
+            "cwd": str(repo),
+            "transcript_path": str(transcript),
+            "hook_event_name": "PreToolUse",
+        },
+        "codex",
+        root=root,
+    )
+
+    assert result is not None
+    assert result["hookSpecificOutput"]["permissionDecision"] == "ask"
+
+
+def test_active_job_guard_is_shared_and_honors_expiry(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    target = repo / "running.py"
+    register_active_job(
+        "training",
+        "live training",
+        [str(target)],
+        root=root,
+        ttl_seconds=60,
+    )
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": str(target)},
+        "hook_event_name": "PreToolUse",
+    }
+
+    assert hook_active_jobs(payload, root=root)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    lock = root / "active-jobs" / "training.json"
+    value = json.loads(lock.read_text())
+    value["expires_at"] = "2000-01-01T00:00:00Z"
+    lock.write_text(json.dumps(value))
+    assert hook_active_jobs(payload, root=root) is None
+
+
+def test_cli_hook_fails_open_on_bad_payload(tmp_path: Path) -> None:
+    env = {**os.environ, "AGENT_CONTINUITY_HOME": str(tmp_path / "state")}
+    result = subprocess.run(
+        [
+            os.fspath(Path(__file__).parents[1] / ".venv" / "bin" / "python"),
+            "-m",
+            "agentic_task.continuity",
+            "hook",
+            "--runtime",
+            "codex",
+            "snapshot",
+        ],
+        input="not-json",
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert "hook failed open" in result.stderr
