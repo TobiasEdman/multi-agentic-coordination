@@ -17,7 +17,6 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import Optional
 
 FEATURE_NAMES = [
     "n_added",
@@ -57,9 +56,9 @@ def featurize(patch_text: str) -> list[float]:
         float(len(removed)),
         float(len(files)),
         1.0 if any(_TEST_FILE.search(f) for f in files) else 0.0,
-        float(sum(1 for l in added if l.strip().startswith("#"))),
-        float(sum(len(_DIGIT_RUN.findall(l)) for l in added)),
-        float(sum(len(_DIGIT_RUN.findall(l)) for l in removed)),
+        float(sum(1 for line in added if line.strip().startswith("#"))),
+        float(sum(len(_DIGIT_RUN.findall(line)) for line in added)),
+        float(sum(len(_DIGIT_RUN.findall(line)) for line in removed)),
         float(added_text.count("return")),
         float(added_text.count("assert")),
         float(added_text.count("==") + added_text.count("!=")),
