@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -539,7 +540,7 @@ def test_cli_hook_fails_open_on_bad_payload(tmp_path: Path) -> None:
     env = {**os.environ, "AGENT_CONTINUITY_HOME": str(tmp_path / "state")}
     result = subprocess.run(
         [
-            os.fspath(Path(__file__).parents[1] / ".venv" / "bin" / "python"),
+            sys.executable,
             "-m",
             "agentic_task.continuity",
             "hook",
