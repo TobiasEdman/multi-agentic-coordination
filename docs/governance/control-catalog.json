@@ -1,7 +1,7 @@
 {
   "schema_version": 2,
   "catalog_kind": "operational-snapshot",
-  "catalog_version": "2026-08-21.1",
+  "catalog_version": "2026-08-27.1",
   "promotion_direction": "lessons-repo -> multi-agentic",
   "principles": {
     "observation_is_not_enforcement": true,
@@ -19,6 +19,11 @@
       "id": "continuous-analysis",
       "source_repository": "lessons-repo",
       "source_path": "docs/lessons/continuous_analysis.md"
+    },
+    {
+      "id": "multimodel-continuity-2026-08-27",
+      "source_repository": "lessons-repo",
+      "source_path": "docs/evidence/multimodel-continuity-2026-08-27.md"
     },
     {
       "id": "misunderstandings",
@@ -86,7 +91,8 @@
       "mechanism": "policy+hook",
       "policy": "Treat code used by a running job, server or fetch as read-only until the user explicitly directs a change. Questions about running code receive answers, not edits.",
       "evidence": [
-        "pitfalls"
+        "pitfalls",
+        "multimodel-continuity-2026-08-27"
       ],
       "runtimes": [
         "claude",
@@ -113,7 +119,7 @@
       "id": "checkpoint-resume",
       "status": "graduated",
       "mechanism": "skill+hook",
-      "policy": "Checkpoint long sessions and milestones, recall existing history without asking permission, and fold context before destructive compaction. Include active goal, next steps and provenance-tagged rules.",
+      "policy": "Use one runtime-neutral personal store for checkpoints and mechanical session state. Checkpoint long sessions and milestones, recall existing history without asking permission, and fold context before destructive compaction. Include active goal, next steps and provenance-tagged rules.",
       "skills": [
         "checkpoint",
         "recall",
@@ -121,7 +127,8 @@
       ],
       "evidence": [
         "post-rework-evidence",
-        "sessions-2026-07-03"
+        "sessions-2026-07-03",
+        "multimodel-continuity-2026-08-27"
       ],
       "runtimes": [
         "claude",
@@ -204,14 +211,16 @@
     {
       "id": "concurrent-session-isolation",
       "status": "graduated",
-      "mechanism": "policy+skill",
-      "policy": "Do not let concurrent writing sessions share one branch and working tree. Isolate work with a worktree and communicate short-lived collision warnings through the session inbox.",
+      "mechanism": "policy+skill+hook",
+      "policy": "Do not let concurrent writing sessions share one branch and working tree. Isolate work with a worktree, communicate short-lived collision warnings through the shared multimodel inbox, and use immutable task-scoped handoffs when ownership moves between runtimes or machines.",
       "skills": [
         "worktree",
-        "tell"
+        "tell",
+        "handoff"
       ],
       "evidence": [
-        "concurrent-sessions"
+        "concurrent-sessions",
+        "multimodel-continuity-2026-08-27"
       ],
       "runtimes": [
         "claude",
@@ -282,6 +291,11 @@
       "default_install": true
     },
     {
+      "name": "handoff",
+      "tier": "coordination",
+      "default_install": true
+    },
+    {
       "name": "team-loop",
       "tier": "conditional",
       "default_install": true
@@ -298,5 +312,5 @@
     }
   ],
   "source_repository": "lessons-repo",
-  "source_catalog_version": "2026-08-21.1"
+  "source_catalog_version": "2026-08-27.1"
 }
