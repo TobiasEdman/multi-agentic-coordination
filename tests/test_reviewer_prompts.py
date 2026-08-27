@@ -16,6 +16,12 @@ from pathlib import Path
 import pytest
 
 _PROMPTS_DIR = Path(__file__).resolve().parent.parent / ".agents" / "prompts"
+_WORKFLOW = (
+    Path(__file__).resolve().parent.parent
+    / ".github"
+    / "workflows"
+    / "agent-review.yml"
+)
 _REQUIRED_SECTIONS = (
     "## Capabilities required",
     "## In-scope",
@@ -75,3 +81,20 @@ def test_no_vendor_specific_tool_names_in_prompts() -> None:
             assert bad not in text, (
                 f"{prompt.name} contains vendor-specific token {bad!r}"
             )
+
+
+def test_review_workflow_handles_unconfigured_provider_credentials() -> None:
+    text = _WORKFLOW.read_text(encoding="utf-8")
+
+    assert "id: credentials" in text
+    assert 'echo "available=true" >> "$GITHUB_OUTPUT"' in text
+    assert 'echo "available=false" >> "$GITHUB_OUTPUT"' in text
+    assert "steps.credentials.outputs.available == 'true'" in text
+    assert "credential is not configured" in text
+    assert '[ -n "$v" ] &&' not in text
+    for mapping in (
+        'claude) value="${CLAUDE_CODE_OAUTH_TOKEN:-}" ;;',
+        'codex) value="${OPENAI_API_KEY:-}" ;;',
+        'mistral) value="${MISTRAL_API_KEY:-}" ;;',
+    ):
+        assert mapping in text

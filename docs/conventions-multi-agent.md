@@ -66,11 +66,24 @@ Reserved prefixes for **fully autonomous PRs** (cloud sessions, scheduled tasks)
 
 ## <a id="file-locks"></a>4. File locks — `.agents/tasks/`
 
-Repo-committed JSON, one file per task, with git push as the atomic-lock mechanism (Anthropic C-compiler pattern, scaled to multi-vendor). Single-agent repos don't need this — there's no contention to resolve.
+Repo-committed JSON, one file per task. The deterministic remote ref
+`refs/heads/agentic-task/claims/<task-id>` is the authoritative lock and is
+updated with an exact compare-and-swap. Different feature branches therefore
+cannot both acquire the same task. Local-only repositories use an atomic
+common-directory ref. Claims are task-level and do not infer path ownership.
+Each remote task commits the credential-free `sha256:…` identity printed by
+`agentic-task authority <repo> --remote <name>` as `coordination_authority`.
+This prevents different forks from becoming independent authorities without
+committing transport credentials. Relative URLs, URL rewrites, and differing
+fetch/push targets are rejected.
 
 Spec: [`.agents/README.md`](../.agents/README.md). Schema: [`.agents/schema.json`](../.agents/schema.json), generated from [`agentic_task.schema.TASK_SCHEMA`](../src/agentic_task/schema.py).
 
-Reference implementation: the `agentic-task` CLI in this repo (`agentic-task claim|list|complete <repo-path>`). Other runtimes are expected to call it via their shell-tool equivalent rather than reimplement the protocol.
+Reference implementation: the `agentic-task` CLI in this repo (`agentic-task
+authority|claim|list|complete <repo-path>`). Mutations require `AGENT_ID`,
+`AGENT_RUNTIME`, and an explicit canonical `--remote` whenever the repository
+has remotes. Other runtimes call it via their shell-tool equivalent rather than
+reimplementing the protocol.
 
 The earlier v1 phrasing of "file-lock convention via `.agents/<agent-id>.json`" (per-agent file) was rejected in plan v2 in favour of the per-task model — it scales to multi-vendor and matches the C-compiler pattern.
 
@@ -111,4 +124,9 @@ The rag-repo MCP server (lives in `lessons-repo/`) is the canonical shared knowl
 Extends base §10. Base lists "no DOCX/PDF in `.agents/`" and "no secrets in commits". Multi-agent-specific non-goals:
 
 - **No vendor-specific tool names in shared prompts.** If a tool is Claude-only, name the *capability* in the prompt and let the per-runtime adapter map to the actual tool (see [`.agents/prompts/`](../.agents/prompts/) and the `agent-review.yml` workflow).
-- **No "smart" auto-resolving of merge conflicts on `.agents/tasks/*.json`.** If two agents claim the same task and both push, one push fails — the loser rebases and picks again. Don't try to merge conflicting `claimed_by` fields.
+- **No "smart" auto-resolving of task claims.** If two agents claim the same
+  task, the exact authority-ref compare-and-swap permits one winner. A loser
+  keeps its local metadata commit and reconciles explicitly from its exclusively
+  owned clean worktree. Ambiguous transport outcomes are resolved by rereading
+  the authority ref and otherwise fail closed. Never reset or rebase a caller's
+  working tree automatically, and do not merge conflicting `claimed_by` fields.

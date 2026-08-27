@@ -1,0 +1,1 @@
+"""Packaged installer resources."""

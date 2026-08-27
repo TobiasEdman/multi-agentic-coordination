@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from agentic_task.auth import CredentialError, CredentialIssuer, CredentialVerifier
+from agentic_task.auth import (
+    ISSUED_AT_LEEWAY_SECONDS,
+    CredentialError,
+    CredentialIssuer,
+    CredentialVerifier,
+)
 
 
 KEY = b"pilot-test-signing-key-with-at-least-32-bytes"
@@ -123,3 +128,25 @@ def test_credential_is_exactly_scoped_to_organization() -> None:
             organization_id="foreign-org",
             project_id=PROJECT_ID,
         )
+
+
+def test_issuer_clock_slightly_ahead_of_verifier_is_tolerated() -> None:
+    # Credentials are minted from the database clock and verified against
+    # the service host clock; small positive skew must not reject them.
+    now = [1000.0]
+    token = _token(now)
+    verifier = CredentialVerifier(KEY, clock=lambda: now[0] - ISSUED_AT_LEEWAY_SECONDS)
+    claims = verifier.verify(
+        token, organization_id=ORGANIZATION_ID, project_id=PROJECT_ID
+    )
+    assert claims.credential_id == "credential-1"
+
+
+def test_issuer_clock_beyond_leeway_is_rejected() -> None:
+    now = [1000.0]
+    token = _token(now)
+    verifier = CredentialVerifier(
+        KEY, clock=lambda: now[0] - ISSUED_AT_LEEWAY_SECONDS - 1
+    )
+    with pytest.raises(CredentialError, match="invalid credential lifetime"):
+        verifier.verify(token, organization_id=ORGANIZATION_ID, project_id=PROJECT_ID)

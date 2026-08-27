@@ -26,10 +26,10 @@ Spec source: [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com
 ## Lock protocol (from plan §A.1)
 
 1. **Claim.** Agent picks a `pending` task, writes `status=claimed`, `claimed_by`, `runtime` (`claude|codex|mistral`), `claimed_at`. Commits, pushes.
-2. **Push wins → lock acquired.** Push fails with non-fast-forward → another agent got there first. Run `git pull --rebase` and pick a different task.
+2. **Push wins → lock acquired.** If push does not confirm success, the CLI exits non-zero and retains the local metadata commit plus its SHA and Git diagnostic. Reconcile explicitly from the agent's dedicated clean worktree; never reset or rebase a caller's working tree automatically.
 3. **Complete.** When the work lands (PR merged), set `status=completed`, `completed_at`, `updated_at`. Commit, push.
 
-The reference implementation is the `agentic-task` CLI in this repo (`agentic-task claim|list|complete <repo-path>`). Other runtimes are expected to call it via their shell-tool equivalent rather than reimplement the protocol.
+The reference implementation is the `agentic-task` CLI in this repo (`agentic-task claim|list|complete <repo-path>`). Mutation commands require an exclusively owned clean worktree, serialize cooperating local CLI processes through the repository's shared Git directory, reject task content that changes before commit, and commit only the selected task path. The lock cannot protect against an unrelated editor or process that ignores the protocol in the same worktree; one writing session per worktree is therefore mandatory. Other runtimes are expected to call the CLI via their shell-tool equivalent rather than reimplement the protocol.
 
 ## Cleanup
 

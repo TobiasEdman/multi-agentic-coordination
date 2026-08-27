@@ -131,6 +131,12 @@ class CredentialIssuer:
         return f"agv1.{body}.{signature}"
 
 
+# Credentials are minted from the database clock (clock_timestamp()) but
+# verified against the service host's clock; a small positive skew must
+# not reject a freshly issued credential. Expiry stays strict.
+ISSUED_AT_LEEWAY_SECONDS = 30
+
+
 class CredentialVerifier:
     def __init__(
         self,
@@ -205,7 +211,11 @@ class CredentialVerifier:
         issued_at = payload["iat"]
         expires_at = payload["exp"]
         assert isinstance(issued_at, int) and isinstance(expires_at, int)
-        if issued_at > now or expires_at <= issued_at or expires_at - issued_at > 3600:
+        if (
+            issued_at > now + ISSUED_AT_LEEWAY_SECONDS
+            or expires_at <= issued_at
+            or expires_at - issued_at > 3600
+        ):
             raise CredentialError("invalid credential lifetime")
         if expires_at <= now:
             raise CredentialError("credential expired")

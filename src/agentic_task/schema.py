@@ -38,6 +38,11 @@ TASK_SCHEMA: dict[str, Any] = {
             "description": "agent identity, e.g. 'te-claude' or 'te-codex'",
         },
         "runtime": {"enum": ["claude", "codex", "mistral", None]},
+        "coordination_authority": {
+            "type": ["string", "null"],
+            "pattern": "^sha256:[0-9a-f]{64}$",
+            "description": "credential-free canonical remote identity from agentic-task authority",
+        },
         "claimed_at": {"type": ["string", "null"], "format": "date-time"},
         "completed_at": {"type": ["string", "null"], "format": "date-time"},
         "blocked_by": {"type": "array", "items": {"type": "string"}},

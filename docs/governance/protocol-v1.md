@@ -1,8 +1,9 @@
 # Autonomous coordination protocol v1
 
 Protocol version `1.0` is the first remote, multi-user coordination contract.
-Existing Git-backed `agentic-task claim|list|complete` behavior remains local
-and unchanged. Runtime adapters select a backend; they do not reinterpret an
+Git-backed `agentic-task claim|list|complete` remains a standalone coordination
+profile with per-task Git authority refs. It is distinct from this governance
+backend. Runtime adapters select a backend; they do not reinterpret an
 operation.
 
 ## Canonical operations

@@ -1,0 +1,23 @@
+name: Agent review configuration
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-review-resources:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify reviewer prompts
+        run: |
+          test -s .agents/prompts/pragmatic-reviewer.md
+          test -s .agents/prompts/security-reviewer.md
+          test -s .agents/prompts/docs-reviewer.md
+      - name: Explain execution boundary
+        run: |
+          echo "Reviewer prompts are installed and ready."
+          echo "Connect an approved review runner before making this check required."
