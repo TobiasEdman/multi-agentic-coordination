@@ -43,6 +43,7 @@ from agentic_task.installer import (
     apply_plan,
     format_human,
     plan_init,
+    plan_materialize_receipt,
     plan_uninit,
 )
 from agentic_task.schema import validate_task
@@ -78,6 +79,13 @@ app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
 )
+receipt_app = typer.Typer(
+    name="receipt",
+    help="Manage machine-local installer trust receipts.",
+    no_args_is_help=True,
+    add_completion=False,
+)
+app.add_typer(receipt_app, name="receipt")
 register_governance_cli(app)
 
 
@@ -378,6 +386,44 @@ def uninit_repo(
         result = apply_plan(plan) if apply_changes else plan.result(applied=False)
     except InstallerError as exc:
         _installer_failure("uninit", repo, json_output, exc)
+    if json_output:
+        typer.echo(json.dumps(result, sort_keys=True))
+    else:
+        typer.echo(format_human(plan, applied=apply_changes))
+
+
+@receipt_app.command("materialize")
+def materialize_receipt(
+    repo: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        resolve_path=True,
+        help="Clean Git repository root that already contains the installation.",
+    ),
+    source_receipt: Path = typer.Option(
+        ...,
+        "--from-receipt",
+        exists=True,
+        file_okay=True,
+        dir_okay=False,
+        resolve_path=False,
+        help="Absolute trusted receipt under the target Git common directory.",
+    ),
+    apply_changes: bool = typer.Option(
+        False,
+        "--apply",
+        help="Apply the plan. Without this flag, materialization is a dry-run.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit stable JSON output."),
+) -> None:
+    """Bind an authenticated installation receipt to another worktree path."""
+    try:
+        plan = plan_materialize_receipt(repo, source_receipt)
+        result = apply_plan(plan) if apply_changes else plan.result(applied=False)
+    except InstallerError as exc:
+        _installer_failure("receipt materialize", repo, json_output, exc)
     if json_output:
         typer.echo(json.dumps(result, sort_keys=True))
     else:

@@ -83,6 +83,10 @@ class InstallerError(RuntimeError):
     """A safe, user-facing installer failure."""
 
 
+class _MutationAppliedError(InstallerError):
+    """A write failed after its atomic filesystem mutation completed."""
+
+
 @dataclass(frozen=True)
 class FileMetadata:
     mode: int
@@ -119,6 +123,13 @@ class FilePrecondition:
 
 
 @dataclass(frozen=True)
+class RepositoryPrecondition:
+    repo: Path
+    head: str
+    trusted_root: Path
+
+
+@dataclass(frozen=True)
 class InstallPlan:
     command: str
     repo: Path
@@ -130,6 +141,7 @@ class InstallPlan:
     create_directories: tuple[DirectoryRef, ...] = ()
     remove_directories: tuple[DirectoryRef, ...] = ()
     preconditions: tuple[FilePrecondition, ...] = ()
+    repository_preconditions: tuple[RepositoryPrecondition, ...] = ()
 
     def result(self, *, applied: bool) -> dict[str, Any]:
         return {
@@ -302,9 +314,7 @@ def _plan_upgrade(
     profile = str(old_manifest["profile"])
     blocks = _instruction_blocks()
     resources = _profile_resources(profile)
-    old_artifacts = {
-        _artifact_path(item["path"]): item for item in old_manifest["artifacts"]
-    }
+    old_artifacts = {_artifact_path(item["path"]): item for item in old_manifest["artifacts"]}
     changes: list[Change] = []
     actions: list[dict[str, Any]] = []
     artifacts: list[dict[str, Any]] = []
@@ -333,9 +343,7 @@ def _plan_upgrade(
             try:
                 original_text = original.decode("utf-8")
             except UnicodeDecodeError as exc:  # pragma: no cover - prior manifest verified
-                raise InstallerError(
-                    f"managed instruction file is not UTF-8: {relative}"
-                ) from exc
+                raise InstallerError(f"managed instruction file is not UTF-8: {relative}") from exc
             fragment = _managed_fragment(original_text, block)
             after = original + fragment.encode()
             artifact = {
@@ -406,8 +414,7 @@ def _plan_upgrade(
     added_directories = _missing_parent_directories(repo, new_paths)
     created_directories = tuple(
         dict.fromkeys(
-            [Path(value) for value in old_manifest["created_directories"]]
-            + list(added_directories)
+            [Path(value) for value in old_manifest["created_directories"]] + list(added_directories)
         )
     )
 
@@ -483,6 +490,126 @@ def _plan_upgrade(
         tuple(directory_actions + actions),
         create_directories=repo_directories,
         preconditions=preconditions,
+    )
+
+
+def plan_materialize_receipt(repo: Path, source_receipt: Path) -> InstallPlan:
+    """Authenticate an installed manifest and bind its receipt to ``repo``.
+
+    The source receipt remains intact. This lets an operator verify the new
+    binding before separately retiring a rollout worktree or its historical
+    receipt.
+    """
+    repo = _repository_root(repo)
+    trusted_root = _git_common_dir(repo)
+    manifest_file = repo / MANIFEST_PATH
+    if not _path_exists(manifest_file):
+        raise InstallerError("repository install manifest is missing")
+
+    _require_clean_except(repo, set())
+    repository_precondition = _repository_precondition(repo)
+    manifest_bytes, manifest_metadata = _read_file(repo, MANIFEST_PATH)
+    manifest = _load_manifest(manifest_bytes, manifest_file)
+    _verify_manifest(repo, manifest)
+    _require_installation_tracked_at_head(repo, manifest, manifest_bytes)
+
+    source_relative = _trusted_receipt_relative(trusted_root, source_receipt)
+    target_relative = _receipt_path(repo)
+    if source_relative == target_relative:
+        raise InstallerError("source receipt already belongs to the target repository path")
+
+    (
+        source_bytes,
+        source_metadata,
+        source_repository,
+        trusted_created_directories,
+    ) = _read_trusted_receipt(trusted_root, source_relative)
+    expected_source = _canonical_json(
+        _receipt_document(
+            source_repository,
+            manifest,
+            manifest_bytes,
+            trusted_created_directories,
+        )
+    )
+    if source_bytes != expected_source:
+        raise InstallerError(
+            "source trusted receipt does not authenticate the target install manifest"
+        )
+
+    artifact_preconditions = _unchanged_preconditions(repo, manifest["artifacts"], ())
+    preconditions = (
+        FilePrecondition(MANIFEST_PATH, manifest_bytes, manifest_metadata),
+        *artifact_preconditions,
+        FilePrecondition(
+            source_relative,
+            source_bytes,
+            source_metadata,
+            scope="trusted",
+        ),
+    )
+    if _path_exists(trusted_root / target_relative):
+        target_bytes, target_metadata, _ = _require_trusted_receipt(
+            repo,
+            trusted_root,
+            target_relative,
+            manifest,
+            manifest_bytes,
+        )
+        return InstallPlan(
+            "receipt materialize",
+            repo,
+            trusted_root,
+            str(manifest["profile"]),
+            "unchanged",
+            (),
+            (),
+            preconditions=(
+                *preconditions,
+                FilePrecondition(
+                    target_relative,
+                    target_bytes,
+                    target_metadata,
+                    scope="trusted",
+                ),
+            ),
+            repository_preconditions=(repository_precondition,),
+        )
+
+    target_bytes = _canonical_json(
+        _receipt_document(
+            repo,
+            manifest,
+            manifest_bytes,
+            trusted_created_directories,
+        )
+    )
+    receipt_change = Change(
+        target_relative,
+        None,
+        target_bytes,
+        "materialize trusted receipt",
+        scope="trusted",
+        after_metadata=_default_metadata(0o600),
+    )
+    action = _operation_action(
+        target_relative,
+        "materialize trusted receipt",
+        "trusted",
+        trusted_root,
+        before=None,
+        after=target_bytes,
+    )
+    return InstallPlan(
+        "receipt materialize",
+        repo,
+        trusted_root,
+        str(manifest["profile"]),
+        "planned",
+        (receipt_change,),
+        (action,),
+        preconditions=preconditions,
+        repository_preconditions=(repository_precondition,),
     )
 
 
@@ -631,14 +758,21 @@ def apply_plan(plan: InstallPlan) -> dict[str, Any]:
             created_directories.append(directory)
         for change in plan.changes:
             if change.path == MANIFEST_PATH or change.scope == "trusted":
+                _preflight_repository_preconditions(plan)
                 _preflight_preconditions(plan)
             _preflight_change(plan, change)
-            completed.append(change)
-            _replace(
-                _target(plan, change.path, change.scope),
-                change.after,
-                change.after_metadata,
-            )
+            try:
+                _replace(
+                    _target(plan, change.path, change.scope),
+                    change.after,
+                    change.after_metadata,
+                    create_only=change.before is None,
+                )
+            except _MutationAppliedError:
+                completed.append(change)
+                raise
+            else:
+                completed.append(change)
         for directory in plan.remove_directories:
             _remove_directory(plan, directory)
             removed_directories.append(directory)
@@ -876,9 +1010,7 @@ def _validate_manifest(manifest: object, path: Path) -> None:
     artifact_paths: list[str] = []
     blocks = _instruction_blocks(installer_version)
     resources = _profile_resources(profile, installer_version)
-    allowed_paths = {
-        path.as_posix() for path in set(blocks) | set(resources)
-    }
+    allowed_paths = {path.as_posix() for path in set(blocks) | set(resources)}
     for artifact in artifacts:
         if not isinstance(artifact, dict):
             raise InstallerError(f"invalid artifact in install manifest: {path}")
@@ -1030,24 +1162,14 @@ def _require_trusted_receipt(
         raise InstallerError(
             "trusted installer receipt is missing; refuse to trust repository-owned manifest"
         )
-    receipt_bytes, metadata = _read_file(trusted_root, receipt_relative)
-    try:
-        receipt = json.loads(receipt_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise InstallerError("trusted installer receipt is invalid") from exc
-    if not isinstance(receipt, dict):
-        raise InstallerError("trusted installer receipt is invalid")
-    trusted_values = receipt.get("trusted_created_directories")
-    if not isinstance(trusted_values, list) or not all(
-        isinstance(value, str) for value in trusted_values
-    ):
-        raise InstallerError("trusted installer receipt directory journal is invalid")
-    trusted_directories = tuple(_artifact_path(value) for value in trusted_values)
-    allowed_directories = {Path("agentic-task"), Path("agentic-task/receipts")}
-    if len(trusted_directories) != len(set(trusted_directories)) or not set(
-        trusted_directories
-    ).issubset(allowed_directories):
-        raise InstallerError("trusted installer receipt directory journal is invalid")
+    receipt_bytes, metadata, receipt_repository, trusted_directories = _read_trusted_receipt(
+        trusted_root,
+        receipt_relative,
+    )
+    if receipt_repository != repo:
+        raise InstallerError(
+            "trusted installer receipt does not match repository manifest; refusing rollback"
+        )
     expected = _canonical_json(
         _receipt_document(
             repo,
@@ -1061,6 +1183,89 @@ def _require_trusted_receipt(
             "trusted installer receipt does not match repository manifest; refusing rollback"
         )
     return receipt_bytes, metadata, trusted_directories
+
+
+def _trusted_receipt_relative(trusted_root: Path, receipt: Path) -> Path:
+    if not receipt.is_absolute():
+        raise InstallerError("source trusted receipt path must be absolute")
+    normalized = Path(os.path.normpath(str(receipt)))
+    if normalized != receipt:
+        raise InstallerError("source trusted receipt path must be normalized")
+    receipt_directory = trusted_root / "agentic-task" / "receipts"
+    if receipt.parent != receipt_directory:
+        raise InstallerError(
+            "source trusted receipt must be directly inside the target Git common directory"
+        )
+    try:
+        return receipt.relative_to(trusted_root)
+    except ValueError as exc:  # pragma: no cover - guarded by the parent equality
+        raise InstallerError(
+            "source trusted receipt must be inside the target Git common directory"
+        ) from exc
+
+
+def _read_trusted_receipt(
+    trusted_root: Path,
+    receipt_relative: Path,
+) -> tuple[bytes, FileMetadata, Path, tuple[Path, ...]]:
+    receipt_bytes, metadata = _read_file(trusted_root, receipt_relative)
+    if metadata.mode != 0o600:
+        raise InstallerError("trusted installer receipt must have mode 0600")
+    try:
+        receipt = json.loads(receipt_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise InstallerError("trusted installer receipt is invalid") from exc
+    if not isinstance(receipt, dict):
+        raise InstallerError("trusted installer receipt is invalid")
+    repository_value = receipt.get("repository")
+    if not isinstance(repository_value, str):
+        raise InstallerError("trusted installer receipt repository identity is invalid")
+    receipt_repository = Path(repository_value)
+    if (
+        not receipt_repository.is_absolute()
+        or str(receipt_repository) != repository_value
+        or Path(os.path.normpath(repository_value)) != receipt_repository
+    ):
+        raise InstallerError("trusted installer receipt repository identity is invalid")
+    if _receipt_path(receipt_repository) != receipt_relative:
+        raise InstallerError("trusted installer receipt filename does not match its identity")
+    trusted_values = receipt.get("trusted_created_directories")
+    if not isinstance(trusted_values, list) or not all(
+        isinstance(value, str) for value in trusted_values
+    ):
+        raise InstallerError("trusted installer receipt directory journal is invalid")
+    trusted_directories = tuple(_artifact_path(value) for value in trusted_values)
+    allowed_directories = {Path("agentic-task"), Path("agentic-task/receipts")}
+    if len(trusted_directories) != len(set(trusted_directories)) or not set(
+        trusted_directories
+    ).issubset(allowed_directories):
+        raise InstallerError("trusted installer receipt directory journal is invalid")
+    return receipt_bytes, metadata, receipt_repository, trusted_directories
+
+
+def _require_installation_tracked_at_head(
+    repo: Path,
+    manifest: Mapping[str, Any],
+    manifest_bytes: bytes,
+) -> None:
+    expected = {MANIFEST_PATH.as_posix(): manifest_bytes}
+    for artifact in manifest["artifacts"]:
+        relative = _artifact_path(artifact["path"])
+        content, _ = _read_file(repo, relative)
+        expected[relative.as_posix()] = content
+    for path, content in expected.items():
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(repo), "show", f"HEAD:{path}"],
+                capture_output=True,
+                check=False,
+            )
+        except OSError as exc:
+            raise InstallerError("could not verify installed artifacts at HEAD") from exc
+        if result.returncode != 0:
+            raise InstallerError(f"installed artifact is not tracked at HEAD: {path}")
+        if result.stdout != content:
+            raise InstallerError(f"installed artifact differs from HEAD: {path}")
 
 
 def _manifest_paths(manifest: Mapping[str, Any]) -> set[str]:
@@ -1122,6 +1327,29 @@ def _git_common_dir(repo: Path) -> Path:
     return Path(result.stdout.strip()).resolve()
 
 
+def _head_commit(repo: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise InstallerError("could not inspect repository HEAD") from exc
+    if result.returncode != 0:
+        raise InstallerError("could not inspect repository HEAD")
+    return result.stdout.strip()
+
+
+def _repository_precondition(repo: Path) -> RepositoryPrecondition:
+    return RepositoryPrecondition(
+        repo=repo,
+        head=_head_commit(repo),
+        trusted_root=_git_common_dir(repo),
+    )
+
+
 def _receipt_path(repo: Path) -> Path:
     repository_id = _sha256(str(repo).encode())
     return Path("agentic-task/receipts") / f"{repository_id}.json"
@@ -1174,6 +1402,7 @@ def _porcelain_entries(output: bytes) -> list[tuple[str, str]]:
 
 
 def _preflight_plan(plan: InstallPlan) -> None:
+    _preflight_repository_preconditions(plan)
     _preflight_preconditions(plan)
     for change in plan.changes:
         _preflight_change(plan, change)
@@ -1189,6 +1418,17 @@ def _preflight_plan(plan: InstallPlan) -> None:
         if not _path_exists(target) or not stat.S_ISDIR(target.lstat().st_mode):
             raise InstallerError(f"managed directory missing: {directory.path}")
         _require_directory_empty_after_plan(plan, directory)
+
+
+def _preflight_repository_preconditions(plan: InstallPlan) -> None:
+    for precondition in plan.repository_preconditions:
+        if _repository_root(precondition.repo) != precondition.repo:
+            raise InstallerError("repository path changed after planning")
+        if _git_common_dir(precondition.repo) != precondition.trusted_root:
+            raise InstallerError("trusted Git metadata directory changed after planning")
+        if _head_commit(precondition.repo) != precondition.head:
+            raise InstallerError("repository HEAD changed after planning")
+        _require_clean_except(precondition.repo, set())
 
 
 def _preflight_preconditions(plan: InstallPlan) -> None:
@@ -1515,15 +1755,26 @@ def _remove_directory(plan: InstallPlan, directory: DirectoryRef) -> None:
         raise InstallerError(f"could not remove managed directory: {directory.path}") from exc
 
 
-def _replace(target: Path, content: bytes | None, metadata: FileMetadata | None) -> None:
+def _replace(
+    target: Path,
+    content: bytes | None,
+    metadata: FileMetadata | None,
+    *,
+    create_only: bool = False,
+) -> None:
+    mutated = False
     if content is None:
         try:
             target.unlink()
+            mutated = True
             _fsync_directory(target.parent)
         except FileNotFoundError:
             return
         except OSError as exc:
-            raise InstallerError(f"could not remove managed artifact: {target}") from exc
+            error = InstallerError(f"could not remove managed artifact: {target}")
+            if mutated:
+                raise _MutationAppliedError(str(error)) from exc
+            raise error from exc
         return
     if metadata is None:
         raise InstallerError(f"missing metadata for managed artifact: {target}")
@@ -1545,11 +1796,23 @@ def _replace(target: Path, content: bytes | None, metadata: FileMetadata | None)
                 follow_symlinks=False,
             )
         _write_extended_attributes(Path(temporary), metadata.xattrs)
-        os.replace(temporary, target)
+        if create_only:
+            try:
+                os.link(temporary, target, follow_symlinks=False)
+            except FileExistsError as exc:
+                raise InstallerError(f"target changed after planning: {target}") from exc
+            mutated = True
+            os.unlink(temporary)
+        else:
+            os.replace(temporary, target)
+            mutated = True
         temporary = None
         _fsync_directory(target.parent)
     except OSError as exc:
-        raise InstallerError(f"could not write managed artifact: {target}") from exc
+        error = InstallerError(f"could not write managed artifact: {target}")
+        if mutated:
+            raise _MutationAppliedError(str(error)) from exc
+        raise error from exc
     finally:
         if descriptor is not None:
             os.close(descriptor)

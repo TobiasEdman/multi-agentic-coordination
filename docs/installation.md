@@ -111,6 +111,46 @@ Profiles are immutable for one installation. To move from `coordination` to
 `review`, run a verified `uninit --apply` and then a new `init --profile review
 --apply`.
 
+## Materialize trust after worktree integration
+
+The receipt is bound to the absolute worktree path where installation ran. A
+fast-forward that carries the committed installation into another worktree
+does not silently authorize that second path. Ordinary `init` and `uninit`
+continue to fail closed there.
+
+After the integrated target and rollout source are clean and point at the same
+verified commit, explicitly materialize a target receipt from the exact trusted
+source receipt:
+
+```bash
+agentic-task receipt materialize /absolute/path/to/primary \
+  --from-receipt /absolute/path/to/primary/.git/agentic-task/receipts/<source>.json
+agentic-task receipt materialize /absolute/path/to/primary \
+  --from-receipt /absolute/path/to/primary/.git/agentic-task/receipts/<source>.json \
+  --apply
+```
+
+The command accepts only a mode-`0600` regular receipt directly inside the
+target Git common directory. Its filename, embedded source identity, canonical
+bytes, manifest digest, rollback data, and every installed target artifact
+must agree. The target installation must be clean and tracked at `HEAD`.
+Materialization creates only the new machine-local receipt; it does not edit
+the repository, delete the source receipt, change refs, or remove a worktree.
+
+Verify the new binding before cleanup:
+
+```bash
+agentic-task init /absolute/path/to/primary --json
+agentic-task uninit /absolute/path/to/primary --json
+```
+
+Expected results are `unchanged` and a planned rollback. Retain the source
+receipt until those checks pass and the integrated commit is preserved. Source
+receipt retirement and rollout-worktree removal are separate, explicitly
+reviewed operations. An absent original worktree is acceptable because the
+trusted receipt authenticates the exact manifest; automatic receipt scanning
+or selection is never performed.
+
 These local protections are the baseline layer. The fail-closed online write
 guard, signed policy, GitHub App, and worker identities are activated
 separately for governed autonomous sessions; see `deploy/README.md`.

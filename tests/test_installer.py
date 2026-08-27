@@ -206,10 +206,12 @@ def test_v1_upgrade_stale_unchanged_artifact_causes_zero_installer_writes(
         target: Path,
         content: bytes | None,
         metadata: installer.FileMetadata | None,
+        *,
+        create_only: bool = False,
     ) -> None:
         nonlocal writes
         writes += 1
-        original(target, content, metadata)
+        original(target, content, metadata, create_only=create_only)
 
     monkeypatch.setattr(installer, "_replace", count_writes)
 
@@ -272,10 +274,12 @@ def test_v1_upgrade_receipt_failure_rolls_back_repo_and_trusted_receipt(
         target: Path,
         content: bytes | None,
         metadata: installer.FileMetadata | None,
+        *,
+        create_only: bool = False,
     ) -> None:
         if target == trusted_root / receipt_relative and content != before_receipt[0]:
             raise OSError("injected trusted-receipt failure")
-        original(target, content, metadata)
+        original(target, content, metadata, create_only=create_only)
 
     monkeypatch.setattr(installer, "_replace", fail_on_receipt)
 
@@ -356,12 +360,14 @@ def test_apply_failure_restores_all_original_bytes(
         target: Path,
         content: bytes | None,
         metadata: installer.FileMetadata | None,
+        *,
+        create_only: bool = False,
     ) -> None:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise OSError("injected write failure")
-        original(target, content, metadata)
+        original(target, content, metadata, create_only=create_only)
 
     monkeypatch.setattr(installer, "_replace", fail_once)
 
@@ -377,23 +383,19 @@ def test_failure_after_atomic_replace_still_rolls_back_changed_target(
 ) -> None:
     plan = plan_init(repo)
     before = _snapshot(repo)
-    original = installer._replace
+    original = installer._fsync_directory
     calls = 0
 
-    def fail_after_replace(
-        target: Path,
-        content: bytes | None,
-        metadata: installer.FileMetadata | None,
-    ) -> None:
+    def fail_after_replace(directory: Path) -> None:
         nonlocal calls
         calls += 1
-        original(target, content, metadata)
         if calls == 2:
             raise OSError("injected post-replace failure")
+        original(directory)
 
-    monkeypatch.setattr(installer, "_replace", fail_after_replace)
+    monkeypatch.setattr(installer, "_fsync_directory", fail_after_replace)
 
-    with pytest.raises(InstallerError, match="rolled back"):
+    with pytest.raises(InstallerError, match="could not write managed artifact"):
         apply_plan(plan)
 
     assert _snapshot(repo) == before
@@ -413,8 +415,10 @@ def test_stale_late_target_causes_zero_installer_writes(
         target: Path,
         content: bytes | None,
         metadata: installer.FileMetadata | None,
+        *,
+        create_only: bool = False,
     ) -> None:
-        del target, content, metadata
+        del target, content, metadata, create_only
         nonlocal writes
         writes += 1
 
