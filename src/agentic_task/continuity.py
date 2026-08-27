@@ -10,6 +10,7 @@ store.  Legacy runtime stores are migrated by copy and remain untouched.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import fnmatch
 import hashlib
 import json
@@ -20,9 +21,10 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 
 SCHEMA_VERSION = "1"
@@ -752,15 +754,130 @@ def hook_snapshot(
         "_Mechanical multimodel snapshot; not a substitute for a checkpoint._",
     ]
     _atomic_write(target, ("\n".join(lines) + "\n").encode())
-    _prune(base / "session-snapshots", suffix=".md", days=14)
+    try:
+        with _migration_lock(base, blocking=False):
+            retained = _retained_migration_targets(base, kind="session-snapshots")
+            if retained is not None:
+                _prune(
+                    base / "session-snapshots",
+                    suffix=".md",
+                    days=14,
+                    protected=retained,
+                )
+    except OSError:
+        pass
+    if event == "SessionEnd":
+        _clear_session_state(base, runtime, session_id)
     return {"snapshot": str(target)}
 
 
-def _prune(base: Path, *, suffix: str, days: int) -> None:
+def _clear_session_state(base: Path, runtime: str, session_id: str) -> None:
+    """Remove ephemeral liveness state after a terminal session snapshot."""
+    component = _session_component(runtime, session_id)
+    for path in (
+        base / "active-sessions" / f"{component}.json",
+        base / "active-sessions" / f"{component}.compact.json",
+    ):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
+
+
+@contextmanager
+def _migration_lock(root: Path, *, blocking: bool = True) -> Iterator[None]:
+    """Serialize migration publication with retention-aware pruning."""
+    lock_path = root / "migration" / ".lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with lock_path.open("a+b") as lock_file:
+        operation = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
+        fcntl.flock(lock_file.fileno(), operation)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _retained_migration_targets(root: Path, *, kind: str) -> set[Path] | None:
+    """Return retained copies, or ``None`` when a complete safe scan is impossible."""
+    root = Path(os.path.abspath(root))
+    target_roots = {
+        "checkpoints": root / "checkpoints",
+        "session-snapshots": root / "session-snapshots",
+        "session-inbox": root / "legacy" / "session-inbox",
+        "active-sessions": root / "legacy" / "active-sessions",
+        "active-jobs": root / "active-jobs",
+    }
+    if kind not in target_roots:
+        return None
+    retained: set[Path] = set()
+    manifest_root = root / "migration" / "manifests"
+    try:
+        manifests = sorted(manifest_root.glob("*.json"))
+    except OSError:
+        return None
+    for manifest in manifests:
+        try:
+            value = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        if (
+            not isinstance(value, dict)
+            or value.get("schema_version") != SCHEMA_VERSION
+            or value.get("mode") != "apply"
+            or value.get("canonical_root") != str(root)
+            or value.get("legacy_sources_deleted") is not False
+            or "entries" not in value
+        ):
+            return None
+        entries = value["entries"]
+        if not isinstance(entries, list):
+            return None
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return None
+            entry_kind = entry.get("kind")
+            if not isinstance(entry_kind, str) or entry_kind not in target_roots:
+                return None
+            raw_target = entry.get("target")
+            if (
+                not isinstance(raw_target, str)
+                or not raw_target
+                or not Path(raw_target).is_absolute()
+                or entry.get("verified") is not True
+            ):
+                return None
+            target = Path(os.path.abspath(raw_target))
+            if raw_target != str(target):
+                return None
+            try:
+                relative = target.relative_to(root)
+                layout_relative = target.relative_to(target_roots[entry_kind])
+            except ValueError:
+                return None
+            if not layout_relative.parts or ".." in relative.parts:
+                return None
+            if entry_kind == kind:
+                retained.add(target)
+    return retained
+
+
+def _prune(
+    base: Path,
+    *,
+    suffix: str,
+    days: int,
+    protected: set[Path] | None = None,
+) -> None:
     cutoff = time.time() - days * 86400
+    protected = protected or set()
     try:
         for path in base.glob(f"**/*{suffix}"):
-            if path.is_file() and path.stat().st_mtime < cutoff:
+            if (
+                path.is_file()
+                and Path(os.path.abspath(path)) not in protected
+                and path.stat().st_mtime < cutoff
+            ):
                 path.unlink()
     except OSError:
         return
@@ -1284,6 +1401,13 @@ def _copy_preserving_collision(source: Path, target: Path, runtime: str) -> tupl
 def migration_plan(home: Path | None = None, *, apply: bool = False) -> dict[str, Any]:
     home = (home or Path.home()).expanduser().resolve()
     root = continuity_root(home)
+    if apply:
+        with _migration_lock(root):
+            return _migration_plan_unlocked(home, root, apply=True)
+    return _migration_plan_unlocked(home, root, apply=False)
+
+
+def _migration_plan_unlocked(home: Path, root: Path, *, apply: bool) -> dict[str, Any]:
     legacy = (
         ("claude", home / ".claude"),
         ("codex", home / ".Codex"),
