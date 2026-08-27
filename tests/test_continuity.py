@@ -160,6 +160,29 @@ def test_snapshot_is_runtime_tagged_and_visible_to_recall(repo: Path, tmp_path: 
     assert recall(repo, root=root)["newer_snapshots"][0]["path"] == str(snapshot)
 
 
+def test_session_end_clears_only_its_ephemeral_liveness_state(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "continuity"
+    hook_cadence({"session_id": "ended", "cwd": str(repo)}, "claude", root=root)
+    state = next((root / "active-sessions").glob("*.json"))
+    compact = state.with_name(f"{state.stem}.compact.json")
+    compact.write_text("{}\n")
+    other = root / "active-sessions" / "claude-other.json"
+    other.write_text("{}\n")
+
+    result = hook_snapshot(
+        {"session_id": "ended", "cwd": str(repo), "hook_event_name": "SessionEnd"},
+        "claude",
+        root=root,
+    )
+
+    assert result is not None
+    assert not state.exists()
+    assert not compact.exists()
+    assert other.is_file()
+
+
 def _handoff(repo: Path) -> dict[str, object]:
     return {
         "task_id": "0001",
@@ -318,6 +341,204 @@ def test_migrated_legacy_snapshot_is_recalled_by_cwd(repo: Path, tmp_path: Path,
 
     assert len(result["newer_snapshots"]) == 1
     assert result["newer_snapshots"][0]["path"].endswith("claude/legacy.md")
+
+
+def test_snapshot_prune_retains_manifested_migration_copy(
+    repo: Path, tmp_path: Path
+) -> None:
+    home = tmp_path / "home"
+    legacy = home / ".claude" / "session-snapshots" / "legacy.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(f"## Snapshot\n\n**cwd:** `{repo}`\n")
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).timestamp()
+    os.utime(legacy, (old, old))
+
+    migration = migration_plan(home, apply=True)
+    migrated = Path(
+        next(
+            entry["target"]
+            for entry in migration["entries"]
+            if entry["kind"] == "session-snapshots"
+        )
+    )
+    stale_live = (
+        home
+        / ".agents"
+        / "continuity"
+        / "session-snapshots"
+        / "claude"
+        / "stale-live.md"
+    )
+    stale_live.write_text("stale\n")
+    os.utime(stale_live, (old, old))
+
+    hook_snapshot(
+        {"session_id": "fresh", "cwd": str(repo), "hook_event_name": "SessionEnd"},
+        "claude",
+        root=home / ".agents" / "continuity",
+    )
+
+    assert migrated.is_file()
+    assert migrated.read_bytes() == legacy.read_bytes()
+    assert not stale_live.exists()
+
+
+@pytest.mark.parametrize(
+    "manifest_case",
+    ["invalid-json", "empty-object", "missing-kind", "mismatched-layout"],
+)
+def test_snapshot_prune_is_skipped_when_migration_manifest_is_invalid(
+    repo: Path, tmp_path: Path, manifest_case: str
+) -> None:
+    root = tmp_path / "continuity"
+    stale = root / "session-snapshots" / "claude" / "stale.md"
+    stale.parent.mkdir(parents=True)
+    stale.write_text("retain when uncertain\n")
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).timestamp()
+    os.utime(stale, (old, old))
+    manifests = root / "migration" / "manifests"
+    manifests.mkdir(parents=True)
+    if manifest_case == "invalid-json":
+        manifest = "{not-json\n"
+    elif manifest_case == "empty-object":
+        manifest = "{}\n"
+    else:
+        entry = {
+            "runtime": "claude",
+            "source": str(tmp_path / "legacy.md"),
+            "target": str(stale),
+            "sha256": "0" * 64,
+            "status": "copied",
+            "target_sha256": "0" * 64,
+            "verified": True,
+        }
+        if manifest_case == "mismatched-layout":
+            entry["kind"] = "active-jobs"
+        manifest = json.dumps(
+            {
+                "schema_version": "1",
+                "mode": "apply",
+                "canonical_root": str(root),
+                "legacy_sources_deleted": False,
+                "entries": [entry],
+            }
+        )
+    (manifests / "invalid.json").write_text(manifest)
+
+    hook_snapshot(
+        {"session_id": "fresh", "cwd": str(repo), "hook_event_name": "SessionEnd"},
+        "claude",
+        root=root,
+    )
+
+    assert stale.is_file()
+
+
+def test_snapshot_prune_protects_migration_copy_with_relative_root(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    home = Path("home")
+    legacy = home / ".claude" / "session-snapshots" / "legacy.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(f"## Snapshot\n\n**cwd:** `{repo}`\n")
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).timestamp()
+    os.utime(legacy, (old, old))
+    migration = migration_plan(home, apply=True)
+    migrated = Path(
+        next(
+            entry["target"]
+            for entry in migration["entries"]
+            if entry["kind"] == "session-snapshots"
+        )
+    )
+    stale_live = migrated.with_name("stale-live.md")
+    stale_live.write_text("stale\n")
+    os.utime(stale_live, (old, old))
+
+    hook_snapshot(
+        {"session_id": "fresh", "cwd": str(repo), "hook_event_name": "SessionEnd"},
+        "claude",
+        root=home / ".agents" / "continuity",
+    )
+
+    assert migrated.is_file()
+    assert not stale_live.exists()
+
+
+def test_snapshot_prune_skips_while_migration_manifest_is_pending(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    home = tmp_path / "home"
+    root = home / ".agents" / "continuity"
+    legacy = home / ".claude" / "session-snapshots" / "legacy.md"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(f"## Snapshot\n\n**cwd:** `{repo}`\n")
+    old = (datetime.now(timezone.utc) - timedelta(days=30)).timestamp()
+    os.utime(legacy, (old, old))
+
+    manifest_started = threading.Event()
+    publish_manifest = threading.Event()
+    hook_entered = threading.Event()
+    scan_started = threading.Event()
+    original_write = continuity._atomic_write
+    original_scan = continuity._retained_migration_targets
+
+    def paused_write(path: Path, content: bytes, *, mode: int = 0o600) -> None:
+        if path.parent == root / "migration" / "manifests":
+            manifest_started.set()
+            assert publish_manifest.wait(timeout=5)
+        original_write(path, content, mode=mode)
+
+    def observed_scan(path: Path, *, kind: str) -> set[Path] | None:
+        scan_started.set()
+        return original_scan(path, kind=kind)
+
+    monkeypatch.setattr(continuity, "_atomic_write", paused_write)
+    monkeypatch.setattr(continuity, "_retained_migration_targets", observed_scan)
+    migration_result: list[dict[str, object]] = []
+
+    def migrate() -> None:
+        migration_result.append(migration_plan(home, apply=True))
+
+    def snapshot() -> None:
+        hook_entered.set()
+        hook_snapshot(
+            {"session_id": "fresh", "cwd": str(repo), "hook_event_name": "SessionEnd"},
+            "claude",
+            root=root,
+        )
+
+    migration_thread = threading.Thread(target=migrate)
+    migration_thread.start()
+    assert manifest_started.wait(timeout=5)
+    snapshot_thread = threading.Thread(target=snapshot)
+    snapshot_thread.start()
+    assert hook_entered.wait(timeout=5)
+    snapshot_thread.join(timeout=5)
+    assert not snapshot_thread.is_alive()
+    assert not scan_started.is_set()
+
+    publish_manifest.set()
+    migration_thread.join(timeout=5)
+
+    assert not migration_thread.is_alive()
+    hook_snapshot(
+        {"session_id": "later", "cwd": str(repo), "hook_event_name": "Stop"},
+        "claude",
+        root=root,
+    )
+    assert scan_started.is_set()
+    migrated = Path(
+        next(
+            entry["target"]
+            for entry in migration_result[0]["entries"]
+            if entry["kind"] == "session-snapshots"
+        )
+    )
+    assert migrated.is_file()
 
 
 def test_codex_transcript_counts_one_canonical_record_per_turn(tmp_path: Path) -> None:
