@@ -28,8 +28,8 @@ sys.modules[SPEC.name] = rollout
 SPEC.loader.exec_module(rollout)
 
 V3_INSTALLER_FILES = {
-    "agentic_task/__init__.py": "e9516080351cfa3ea2a93d71293de0530e36c0c6eb62c3a19db2c8f8512bb368",
-    "agentic_task/installer.py": "f404b4b3e515f859d10fbe85f760185f32f29c2ecacf0914c2a32fabafe9a2a0",
+    "agentic_task/__init__.py": "1056196571b1369bef672958c427ea2688156e28f81eff981072747daf42f8b5",
+    "agentic_task/installer.py": "a862df37b7c001628e9424fa9ddcdc41b6bfcf58206466e317bdf014b09f69f7",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
     "agentic_task/resources/agent-review.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
     "agentic_task/resources/agents-block-installer-v1.md": "39c3f991db927ee97924d391fed3be6596032d021c0cb889c18a18c3901d1a26",
