@@ -20,7 +20,7 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
-    "ruff>=0.5",
+    "ruff>=0.15,<0.16",
 ]
 
 # Opt-in observability — wire OpenTelemetry only when OTEL_EXPORTER_OTLP_ENDPOINT
