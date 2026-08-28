@@ -16,12 +16,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
 import tempfile
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Mapping, Sequence
@@ -62,6 +64,68 @@ AUTO_MODE_CATEGORIES = frozenset({"cadence", "compact"})
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
 _TASK_ID = re.compile(r"[0-9]{4}")
 _SHA = re.compile(r"[0-9a-f]{40}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_MIGRATION_ENTRY_FIELDS = {
+    "kind",
+    "runtime",
+    "sha256",
+    "source",
+    "status",
+    "target",
+    "target_sha256",
+    "verified",
+}
+_MIGRATION_MANIFEST_FIELDS = {
+    "canonical_root",
+    "changed",
+    "entries",
+    "legacy_sources_deleted",
+    "manifest",
+    "mode",
+    "schema_version",
+    "verified_entries",
+}
+_MIGRATION_BASE_STATUSES = frozenset({"copied", "deduplicated"})
+_MIGRATION_COLLISION_STATUSES = frozenset({"copied-collision", "deduplicated-collision"})
+_SEALED_INSTALL_RECEIPT_FIELDS = {
+    "actions",
+    "applied_at",
+    "evidence_protocol",
+    "home",
+    "legacy_sources_deleted",
+    "migration_evidence",
+    "schema_version",
+    "source",
+    "source_head",
+    "transaction",
+    "transaction_sha256",
+}
+_COMPLETE_TRANSACTION_FIELDS = {
+    "actions",
+    "completed_at",
+    "copy_only_migration",
+    "evidence_protocol",
+    "home",
+    "migration_evidence_sha256",
+    "receipt",
+    "schema_version",
+    "started_at",
+    "status",
+    "transaction",
+}
+_EVIDENCE_FIELDS = {"captured_at_ns", "manifests", "schema_version"}
+_EVIDENCE_MANIFEST_FIELDS = {"entries", "manifest", "manifest_sha256"}
+_EVIDENCE_ENTRY_FIELDS = {
+    "kind",
+    "runtime",
+    "sha256",
+    "source",
+    "source_stat",
+    "target",
+}
+_SOURCE_STAT_FIELDS = {"ctime_ns", "dev", "ino", "mtime_ns", "size"}
+_EVIDENCE_PROTOCOL = "migration-evidence-v2"
+_PROVISIONAL_EVIDENCE_TOKEN = object()
 _FORBIDDEN_HANDOFF_KEYS = {
     "chain_of_thought",
     "credential",
@@ -79,6 +143,15 @@ _FORBIDDEN_HANDOFF_KEYS = {
 
 class ContinuityError(RuntimeError):
     """A safe, user-facing continuity error."""
+
+
+@dataclass(frozen=True)
+class _ProvisionalMigrationEvidence:
+    """Process-local evidence; never serialized as provisional authority."""
+
+    home: Path
+    value: dict[str, Any]
+    token: object
 
 
 def utc_now() -> str:
@@ -787,77 +860,891 @@ def _clear_session_state(base: Path, runtime: str, session_id: str) -> None:
 @contextmanager
 def _migration_lock(root: Path, *, blocking: bool = True) -> Iterator[None]:
     """Serialize migration publication with retention-aware pruning."""
-    lock_path = root / "migration" / ".lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with lock_path.open("a+b") as lock_file:
+    lock_path = Path(os.path.abspath(root)) / "migration" / ".lock"
+    directory_fd = _open_migration_directory_fd(lock_path.parent, create=True)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        lock_fd = os.open(lock_path.name, flags, 0o600, dir_fd=directory_fd)
+    except Exception:
+        os.close(directory_fd)
+        raise
+    os.close(directory_fd)
+    try:
+        marker = os.fstat(lock_fd)
+        if not stat.S_ISREG(marker.st_mode):
+            raise OSError(f"migration lock is not a regular file: {lock_path}")
         operation = fcntl.LOCK_EX if blocking else fcntl.LOCK_EX | fcntl.LOCK_NB
-        fcntl.flock(lock_file.fileno(), operation)
+        fcntl.flock(lock_fd, operation)
         try:
             yield
         finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
 
 
-def _retained_migration_targets(root: Path, *, kind: str) -> set[Path] | None:
-    """Return retained copies, or ``None`` when a complete safe scan is impossible."""
+def _migration_directory_flags() -> int:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_DIRECTORY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    return flags
+
+
+def _open_migration_directory_fd(path: Path, *, create: bool = False) -> int:
+    """Open an absolute directory by walking every component with ``openat``."""
+    absolute = Path(os.path.abspath(path))
+    if not absolute.is_absolute():  # pragma: no cover - os.path.abspath guarantees this
+        raise OSError(f"migration directory is not absolute: {path}")
+    descriptor = os.open(os.sep, _migration_directory_flags())
+    try:
+        for component in absolute.parts[1:]:
+            if create:
+                try:
+                    os.mkdir(component, mode=0o700, dir_fd=descriptor)
+                except FileExistsError:
+                    pass
+            child = os.open(component, _migration_directory_flags(), dir_fd=descriptor)
+            marker = os.fstat(child)
+            if not stat.S_ISDIR(marker.st_mode):  # pragma: no cover - O_DIRECTORY enforces this
+                os.close(child)
+                raise OSError(f"unsafe migration directory: {absolute}")
+            os.close(descriptor)
+            descriptor = child
+        return descriptor
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _read_regular_file_record_at(
+    directory_fd: int, name: str, *, display: Path
+) -> tuple[bytes, os.stat_result]:
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(name, flags, dir_fd=directory_fd)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise OSError(f"migration path is not a regular file: {display}") from exc
+    try:
+        before = os.fstat(descriptor)
+        if not stat.S_ISREG(before.st_mode):
+            raise OSError(f"migration path is not a regular file: {display}")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                after = os.fstat(descriptor)
+                if _source_stat_identity(before) != _source_stat_identity(after):
+                    raise OSError(f"migration file changed while reading: {display}")
+                return b"".join(chunks), after
+            chunks.append(chunk)
+    finally:
+        os.close(descriptor)
+
+
+def _read_regular_file_at(directory_fd: int, name: str, *, display: Path) -> bytes:
+    return _read_regular_file_record_at(directory_fd, name, display=display)[0]
+
+
+def _read_regular_migration_file(path: Path) -> bytes:
+    """Read a file through a held, non-symlinked parent descriptor."""
+    absolute = Path(os.path.abspath(path))
+    directory_fd = _open_migration_directory_fd(absolute.parent)
+    try:
+        return _read_regular_file_at(directory_fd, absolute.name, display=absolute)
+    finally:
+        os.close(directory_fd)
+
+
+def _read_regular_migration_file_record(path: Path) -> tuple[bytes, os.stat_result]:
+    absolute = Path(os.path.abspath(path))
+    directory_fd = _open_migration_directory_fd(absolute.parent)
+    try:
+        return _read_regular_file_record_at(directory_fd, absolute.name, display=absolute)
+    finally:
+        os.close(directory_fd)
+
+
+def _source_stat_identity(marker: os.stat_result) -> dict[str, int]:
+    return {
+        "dev": marker.st_dev,
+        "ino": marker.st_ino,
+        "size": marker.st_size,
+        "mtime_ns": marker.st_mtime_ns,
+        "ctime_ns": marker.st_ctime_ns,
+    }
+
+
+def _temporary_migration_name(name: str) -> str:
+    return f".{name}.{os.getpid()}.{secrets.token_hex(8)}.tmp"
+
+
+def _write_migration_file_at(
+    directory_fd: int,
+    name: str,
+    content: bytes,
+    *,
+    mode: int,
+    replace: bool,
+    timestamps_ns: tuple[int, int] | None = None,
+) -> bool:
+    """Publish bytes atomically under one already secured directory fd."""
+    temporary = _temporary_migration_name(name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    descriptor = os.open(temporary, flags, mode, dir_fd=directory_fd)
+    try:
+        os.fchmod(descriptor, mode)
+        with os.fdopen(descriptor, "wb", closefd=False) as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(descriptor)
+        if timestamps_ns is not None:
+            os.utime(descriptor, ns=timestamps_ns)
+        if replace:
+            try:
+                leaf = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                leaf = None
+            if leaf is not None and not stat.S_ISREG(leaf.st_mode):
+                raise OSError(f"migration destination is not a regular file: {name}")
+            os.rename(
+                temporary,
+                name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+            )
+        else:
+            os.link(
+                temporary,
+                name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+            os.unlink(temporary, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+        return True
+    finally:
+        os.close(descriptor)
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _atomic_write_migration_file(
+    path: Path,
+    content: bytes,
+    *,
+    mode: int = 0o600,
+    timestamps_ns: tuple[int, int] | None = None,
+) -> None:
+    absolute = Path(os.path.abspath(path))
+    directory_fd = _open_migration_directory_fd(absolute.parent, create=True)
+    try:
+        _write_migration_file_at(
+            directory_fd,
+            absolute.name,
+            content,
+            mode=mode,
+            replace=True,
+            timestamps_ns=timestamps_ns,
+        )
+    finally:
+        os.close(directory_fd)
+
+
+def _atomic_write_trusted_migration_file(path: Path, content: bytes, *, mode: int = 0o600) -> None:
+    """Replace a record under the same fd whose store metadata is trusted."""
+    absolute = Path(os.path.abspath(path))
+    directory_fd = _open_migration_directory_fd(absolute.parent, create=True)
+    try:
+        _require_trusted_migration_store_metadata(
+            absolute.parent,
+            os.fstat(directory_fd),
+        )
+        _write_migration_file_at(
+            directory_fd,
+            absolute.name,
+            content,
+            mode=mode,
+            replace=True,
+        )
+    finally:
+        os.close(directory_fd)
+
+
+def _exclusive_write_migration_file(path: Path, content: bytes, *, mode: int = 0o400) -> None:
+    absolute = Path(os.path.abspath(path))
+    directory_fd = _open_migration_directory_fd(absolute.parent, create=True)
+    try:
+        _require_trusted_migration_store_metadata(
+            absolute.parent,
+            os.fstat(directory_fd),
+        )
+        _write_migration_file_at(
+            directory_fd,
+            absolute.name,
+            content,
+            mode=mode,
+            replace=False,
+        )
+    finally:
+        os.close(directory_fd)
+
+
+def _require_trusted_migration_store_metadata(path: Path, marker: os.stat_result) -> None:
+    if (
+        not stat.S_ISDIR(marker.st_mode)
+        or marker.st_uid != os.geteuid()
+        or stat.S_IMODE(marker.st_mode) != 0o700
+    ):
+        raise OSError(f"unsafe migration store metadata: {path}")
+
+
+def _require_trusted_migration_store(path: Path, *, create: bool = False) -> None:
+    descriptor = _open_migration_directory_fd(path, create=create)
+    try:
+        _require_trusted_migration_store_metadata(path, os.fstat(descriptor))
+    finally:
+        os.close(descriptor)
+
+
+def _require_trusted_record_metadata(
+    path: Path,
+    marker: os.stat_result,
+    *,
+    allowed_modes: frozenset[int],
+) -> int:
+    mode = stat.S_IMODE(marker.st_mode)
+    if (
+        not stat.S_ISREG(marker.st_mode)
+        or marker.st_uid != os.geteuid()
+        or marker.st_nlink != 1
+        or mode not in allowed_modes
+    ):
+        raise OSError(f"unsafe migration record metadata: {path}")
+    return mode
+
+
+def _harden_legacy_manifest(
+    path: Path, expected_content: bytes, expected_marker: os.stat_result
+) -> None:
+    absolute = Path(os.path.abspath(path))
+    directory_fd = _open_migration_directory_fd(absolute.parent)
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(absolute.name, flags, dir_fd=directory_fd)
+        try:
+            marker = os.fstat(descriptor)
+            _require_trusted_record_metadata(absolute, marker, allowed_modes=frozenset({0o600}))
+            if _source_stat_identity(marker) != _source_stat_identity(expected_marker):
+                raise OSError(f"legacy migration manifest changed: {absolute}")
+            chunks: list[bytes] = []
+            while True:
+                chunk = os.read(descriptor, 1024 * 1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            if b"".join(chunks) != expected_content:
+                raise OSError(f"legacy migration manifest changed: {absolute}")
+            os.fchmod(descriptor, 0o400)
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _unlink_migration_file(path: Path, *, missing_ok: bool = False) -> None:
+    absolute = Path(os.path.abspath(path))
+    try:
+        directory_fd = _open_migration_directory_fd(absolute.parent)
+    except FileNotFoundError:
+        if missing_ok:
+            return
+        raise
+    try:
+        try:
+            marker = os.stat(absolute.name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            if missing_ok:
+                return
+            raise
+        if not stat.S_ISREG(marker.st_mode):
+            raise OSError(f"migration path is not a regular file: {absolute}")
+        os.unlink(absolute.name, dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
+
+
+def _read_or_create_migration_target(
+    path: Path,
+    content: bytes,
+    *,
+    timestamps_ns: tuple[int, int],
+) -> tuple[bytes, bool]:
+    """Read an existing regular target or create it without clobbering races."""
+    absolute = Path(os.path.abspath(path))
+    directory_fd = _open_migration_directory_fd(absolute.parent, create=True)
+    try:
+        try:
+            return (
+                _read_regular_file_at(directory_fd, absolute.name, display=absolute),
+                False,
+            )
+        except FileNotFoundError:
+            pass
+        try:
+            _write_migration_file_at(
+                directory_fd,
+                absolute.name,
+                content,
+                mode=0o600,
+                replace=False,
+                timestamps_ns=timestamps_ns,
+            )
+            return content, True
+        except FileExistsError:
+            return (
+                _read_regular_file_at(directory_fd, absolute.name, display=absolute),
+                False,
+            )
+    finally:
+        os.close(directory_fd)
+
+
+def _migration_target_roots(root: Path) -> dict[str, Path]:
     root = Path(os.path.abspath(root))
-    target_roots = {
+    return {
         "checkpoints": root / "checkpoints",
         "session-snapshots": root / "session-snapshots",
         "session-inbox": root / "legacy" / "session-inbox",
         "active-sessions": root / "legacy" / "active-sessions",
         "active-jobs": root / "active-jobs",
     }
+
+
+def _normalized_absolute_path(value: object, *, field: str) -> Path:
+    if not isinstance(value, str) or not value or not Path(value).is_absolute():
+        raise ValueError(f"{field} is not an absolute path")
+    normalized = Path(os.path.abspath(value))
+    if value != str(normalized):
+        raise ValueError(f"{field} is not normalized")
+    return normalized
+
+
+def _migration_home(root: Path) -> Path:
+    if root.name != CONTINUITY_DIR or root.parent.name != ".agents":
+        raise ValueError("canonical migration root does not identify its home")
+    return root.parent.parent
+
+
+def _migration_source_relative(root: Path, source: Path, *, runtime: str, kind: str) -> Path:
+    """Return the sole legacy-layout relative path accepted by the migrator."""
+    home = _migration_home(root)
+    runtime_roots = {
+        "claude": (home / ".claude",),
+        "codex": (home / ".Codex", home / ".codex"),
+    }
+    if runtime not in runtime_roots or kind not in _migration_target_roots(root):
+        raise ValueError("migration source runtime or kind is invalid")
+    for runtime_root in runtime_roots[runtime]:
+        try:
+            relative = source.relative_to(runtime_root / kind)
+        except ValueError:
+            continue
+        if relative.parts and ".." not in relative.parts:
+            return relative
+    raise ValueError("migration source leaves its runtime layout")
+
+
+def _migration_base_target(root: Path, source: Path, *, runtime: str, kind: str) -> Path:
+    """Derive the deterministic canonical target for one legacy source."""
+    relative = _migration_source_relative(root, source, runtime=runtime, kind=kind)
+    target_base = _migration_target_roots(root)[kind]
+    if kind in {"checkpoints", "active-jobs"}:
+        return target_base / relative.parent / f"{runtime}--{relative.name}"
+    if kind in {"session-snapshots", "session-inbox", "active-sessions"}:
+        return target_base / runtime / relative
+    raise ValueError("migration kind has no target derivation")  # pragma: no cover
+
+
+def _migration_collision_target(target: Path, runtime: str, digest: str) -> Path:
+    return target.with_name(f"{target.stem}__from-{runtime}-{digest[:8]}{target.suffix}")
+
+
+def _derived_migration_target(
+    root: Path,
+    source: Path,
+    *,
+    runtime: str,
+    kind: str,
+    digest: str,
+    status: str,
+) -> Path:
+    target = _migration_base_target(root, source, runtime=runtime, kind=kind)
+    if status in _MIGRATION_BASE_STATUSES:
+        return target
+    if status in _MIGRATION_COLLISION_STATUSES:
+        return _migration_collision_target(target, runtime, digest)
+    raise ValueError("migration entry status is invalid")
+
+
+def _validated_migration_entries(
+    root: Path, value: object, *, manifest_path: Path
+) -> list[tuple[dict[str, Any], Path, Path]]:
+    """Validate one apply manifest before any entry is trusted as evidence."""
+    root = Path(os.path.abspath(root))
+    manifest_path = Path(os.path.abspath(manifest_path))
+    expected_manifest_root = root / "migration" / "manifests"
+    if (
+        not isinstance(value, dict)
+        or set(value) != _MIGRATION_MANIFEST_FIELDS
+        or value.get("schema_version") != SCHEMA_VERSION
+        or value.get("mode") != "apply"
+        or value.get("canonical_root") != str(root)
+        or value.get("legacy_sources_deleted") is not False
+        or value.get("manifest") != str(manifest_path)
+        or manifest_path.parent != expected_manifest_root
+        or manifest_path.suffix != ".json"
+        or value.get("changed") is not True
+    ):
+        raise ValueError("migration manifest metadata is invalid")
+    entries = value["entries"]
+    if not isinstance(entries, list):
+        raise ValueError("entries is not a list")
+    verified_entries = value.get("verified_entries")
+    if (
+        not isinstance(verified_entries, int)
+        or isinstance(verified_entries, bool)
+        or verified_entries != len(entries)
+    ):
+        raise ValueError("migration manifest verified_entries is invalid")
+
+    validated: list[tuple[dict[str, Any], Path, Path]] = []
+    seen_sources: set[Path] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != _MIGRATION_ENTRY_FIELDS:
+            raise ValueError("non-object migration entry")
+        kind = entry.get("kind")
+        if not isinstance(kind, str) or kind not in _migration_target_roots(root):
+            raise ValueError("migration entry kind is invalid")
+        runtime_value = entry.get("runtime")
+        if not isinstance(runtime_value, str) or runtime_value not in {
+            "claude",
+            "codex",
+        }:
+            raise ValueError("migration entry runtime is invalid")
+        status = entry.get("status")
+        if not isinstance(status, str) or status not in (
+            _MIGRATION_BASE_STATUSES | _MIGRATION_COLLISION_STATUSES
+        ):
+            raise ValueError("migration entry status is invalid")
+        expected = entry.get("sha256")
+        target_expected = entry.get("target_sha256")
+        if (
+            not isinstance(expected, str)
+            or _SHA256.fullmatch(expected) is None
+            or target_expected != expected
+            or entry.get("verified") is not True
+        ):
+            raise ValueError("migration entry verification fields are invalid")
+
+        source = _normalized_absolute_path(entry.get("source"), field="source")
+        target = _normalized_absolute_path(entry.get("target"), field="target")
+        runtime = runtime_value
+        derived = _derived_migration_target(
+            root,
+            source,
+            runtime=runtime,
+            kind=kind,
+            digest=expected,
+            status=status,
+        )
+        if target != derived:
+            raise ValueError("migration target is not producible from its source")
+        if source in seen_sources:
+            raise ValueError("duplicate migration source")
+        seen_sources.add(source)
+        validated.append((entry, source, target))
+    return validated
+
+
+def _migration_evidence_identity(
+    runtime: str, kind: str, source: Path, target: Path, digest: str
+) -> tuple[str, str, Path, Path, str]:
+    return runtime, kind, source, target, digest
+
+
+def _migration_evidence_bytes(value: Mapping[str, Any]) -> bytes:
+    return _json_bytes(value)
+
+
+def _prepare_migration_evidence_stores(home: Path) -> None:
+    root = continuity_root(home)
+    for store in (
+        root / "migration" / "manifests",
+        root / "migration" / "install-manifests",
+        root / "migration" / "transactions",
+    ):
+        _require_trusted_migration_store(store, create=True)
+
+
+def _capture_provisional_migration_evidence(
+    home: Path, *, seal_legacy_manifests: bool
+) -> _ProvisionalMigrationEvidence:
+    home = home.expanduser().resolve()
+    root = continuity_root(home)
+    _prepare_migration_evidence_stores(home)
+    manifest_root = root / "migration" / "manifests"
+    records = _read_migration_store(manifest_root)
+    parsed: list[
+        tuple[
+            Path,
+            bytes,
+            os.stat_result,
+            list[tuple[dict[str, Any], Path, Path]],
+        ]
+    ] = []
+    for path, content, marker in records:
+        value = json.loads(content.decode("utf-8"))
+        entries = _validated_migration_entries(root, value, manifest_path=path)
+        parsed.append((path, content, marker, entries))
+    if seal_legacy_manifests:
+        for path, content, marker, _entries in parsed:
+            if stat.S_IMODE(marker.st_mode) == 0o600:
+                _harden_legacy_manifest(path, content, marker)
+        records = _read_migration_store(manifest_root, allowed_modes=frozenset({0o400}))
+        parsed = []
+        for path, content, marker in records:
+            value = json.loads(content.decode("utf-8"))
+            entries = _validated_migration_entries(root, value, manifest_path=path)
+            parsed.append((path, content, marker, entries))
+
+    captured_at_ns = time.time_ns()
+    evidence_manifests: list[dict[str, Any]] = []
+    for path, content, _marker, entries in parsed:
+        evidence_entries: list[dict[str, Any]] = []
+        for entry, source, target in entries:
+            source_content, source_marker = _read_regular_migration_file_record(source)
+            digest = str(entry["sha256"])
+            if hashlib.sha256(source_content).hexdigest() != digest:
+                raise ValueError(f"hash mismatch: {source}")
+            source_stat = _source_stat_identity(source_marker)
+            if source_stat["mtime_ns"] > captured_at_ns or source_stat["ctime_ns"] > captured_at_ns:
+                raise ValueError(f"migration source is postdated: {source}")
+            evidence_entries.append(
+                {
+                    "runtime": str(entry["runtime"]),
+                    "kind": str(entry["kind"]),
+                    "source": str(source),
+                    "target": str(target),
+                    "sha256": digest,
+                    "source_stat": source_stat,
+                }
+            )
+        evidence_manifests.append(
+            {
+                "manifest": str(path),
+                "manifest_sha256": hashlib.sha256(content).hexdigest(),
+                "entries": evidence_entries,
+            }
+        )
+    value = {
+        "schema_version": SCHEMA_VERSION,
+        "captured_at_ns": captured_at_ns,
+        "manifests": evidence_manifests,
+    }
+    return _ProvisionalMigrationEvidence(
+        home=home,
+        value=value,
+        token=_PROVISIONAL_EVIDENCE_TOKEN,
+    )
+
+
+def _validate_migration_evidence(
+    root: Path,
+    value: object,
+    manifest_info: Mapping[
+        Path,
+        tuple[
+            bytes,
+            os.stat_result,
+            list[tuple[dict[str, Any], Path, Path]],
+        ],
+    ],
+) -> dict[tuple[str, str, Path, Path, str], dict[str, int]]:
+    if not isinstance(value, dict) or set(value) != _EVIDENCE_FIELDS:
+        raise ValueError("migration evidence schema is invalid")
+    captured_at_ns = value.get("captured_at_ns")
+    manifests = value.get("manifests")
+    if (
+        not isinstance(captured_at_ns, int)
+        or isinstance(captured_at_ns, bool)
+        or captured_at_ns <= 0
+        or not isinstance(manifests, list)
+    ):
+        raise ValueError("migration evidence metadata is invalid")
+    paths: list[Path] = []
+    trusted: dict[tuple[str, str, Path, Path, str], dict[str, int]] = {}
+    for manifest_record in manifests:
+        if (
+            not isinstance(manifest_record, dict)
+            or set(manifest_record) != _EVIDENCE_MANIFEST_FIELDS
+        ):
+            raise ValueError("migration evidence manifest is invalid")
+        manifest = _normalized_absolute_path(manifest_record.get("manifest"), field="manifest")
+        if manifest.parent != root / "migration" / "manifests":
+            raise ValueError("migration evidence manifest leaves its store")
+        info = manifest_info.get(manifest)
+        if info is None:
+            raise ValueError(f"missing evidenced migration manifest: {manifest}")
+        content, marker, actual_entries = info
+        _require_trusted_record_metadata(manifest, marker, allowed_modes=frozenset({0o400}))
+        manifest_digest = manifest_record.get("manifest_sha256")
+        if (
+            not isinstance(manifest_digest, str)
+            or _SHA256.fullmatch(manifest_digest) is None
+            or manifest_digest != hashlib.sha256(content).hexdigest()
+        ):
+            raise ValueError("migration evidence manifest digest mismatch")
+        evidence_entries = manifest_record.get("entries")
+        if not isinstance(evidence_entries, list) or len(evidence_entries) != len(actual_entries):
+            raise ValueError("migration evidence entries are incomplete")
+        for evidence_entry, (entry, source, target) in zip(
+            evidence_entries, actual_entries, strict=True
+        ):
+            if (
+                not isinstance(evidence_entry, dict)
+                or set(evidence_entry) != _EVIDENCE_ENTRY_FIELDS
+            ):
+                raise ValueError("migration evidence entry is invalid")
+            runtime = entry["runtime"]
+            kind = entry["kind"]
+            digest = entry["sha256"]
+            if evidence_entry != {
+                "runtime": runtime,
+                "kind": kind,
+                "source": str(source),
+                "target": str(target),
+                "sha256": digest,
+                "source_stat": evidence_entry.get("source_stat"),
+            }:
+                raise ValueError("migration evidence entry does not match manifest")
+            source_stat = evidence_entry["source_stat"]
+            if (
+                not isinstance(source_stat, dict)
+                or set(source_stat) != _SOURCE_STAT_FIELDS
+                or not all(
+                    isinstance(item, int) and not isinstance(item, bool)
+                    for item in source_stat.values()
+                )
+                or source_stat["mtime_ns"] > captured_at_ns
+                or source_stat["ctime_ns"] > captured_at_ns
+            ):
+                raise ValueError("migration evidence source stat is invalid")
+            identity = _migration_evidence_identity(runtime, kind, source, target, digest)
+            previous = trusted.setdefault(identity, dict(source_stat))
+            if previous != source_stat:
+                raise ValueError("conflicting migration source evidence")
+        paths.append(manifest)
+    if paths != sorted(paths) or len(paths) != len(set(paths)):
+        raise ValueError("migration evidence manifests are not canonical")
+    if set(paths) != set(manifest_info):
+        raise ValueError("migration evidence does not cover every manifest")
+    return trusted
+
+
+def _require_iso_timestamp(value: object, *, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} is not an ISO-8601 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{field} is not an ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"{field} is not timezone-aware")
+    return value
+
+
+def _validate_legacy_install_receipt(
+    root: Path,
+    value: Mapping[str, Any],
+    manifest_info: Mapping[
+        Path,
+        tuple[
+            bytes,
+            os.stat_result,
+            list[tuple[dict[str, Any], Path, Path]],
+        ],
+    ],
+) -> None:
+    """Validate old references without granting ephemeral-target authority."""
+    reference = value.get("migration_manifest")
+    digest = value.get("migration_manifest_sha256")
+    if reference is None:
+        if digest is not None:
+            raise ValueError("null migration manifest has a digest")
+        return
+    manifest = _normalized_absolute_path(reference, field="migration_manifest")
+    if manifest.parent != root / "migration" / "manifests" or manifest.suffix != ".json":
+        raise ValueError("migration manifest reference leaves its store")
+    info = manifest_info.get(manifest)
+    if info is None:
+        raise ValueError(f"missing referenced migration manifest: {manifest}")
+    if digest is not None:
+        if (
+            not isinstance(digest, str)
+            or _SHA256.fullmatch(digest) is None
+            or digest != hashlib.sha256(info[0]).hexdigest()
+        ):
+            raise ValueError("migration manifest receipt digest mismatch")
+
+
+def _validate_sealed_install_receipt(
+    home: Path,
+    root: Path,
+    receipt_path: Path,
+    receipt_content: bytes,
+    receipt_marker: os.stat_result,
+    receipt: object,
+    manifest_info: Mapping[
+        Path,
+        tuple[
+            bytes,
+            os.stat_result,
+            list[tuple[dict[str, Any], Path, Path]],
+        ],
+    ],
+    transaction_info: Mapping[Path, tuple[bytes, os.stat_result, object]],
+) -> dict[tuple[str, str, Path, Path, str], dict[str, int]]:
+    """Validate the newest write-once receipt and its exact complete transaction."""
+    del receipt_content  # The store reader already held and stabilized these exact bytes.
+    _require_trusted_record_metadata(receipt_path, receipt_marker, allowed_modes=frozenset({0o400}))
+    if (
+        not isinstance(receipt, dict)
+        or set(receipt) != _SEALED_INSTALL_RECEIPT_FIELDS
+        or receipt.get("schema_version") != SCHEMA_VERSION
+        or receipt.get("evidence_protocol") != _EVIDENCE_PROTOCOL
+        or receipt.get("home") != str(home)
+        or receipt.get("legacy_sources_deleted") is not False
+        or not isinstance(receipt.get("source"), str)
+        or not receipt.get("source")
+        or (
+            receipt.get("source_head") is not None
+            and not isinstance(receipt.get("source_head"), str)
+        )
+        or not isinstance(receipt.get("actions"), list)
+    ):
+        raise ValueError("sealed install receipt metadata is invalid")
+    _require_iso_timestamp(receipt.get("applied_at"), field="applied_at")
+    transaction_path = _normalized_absolute_path(receipt.get("transaction"), field="transaction")
+    if (
+        transaction_path.parent != root / "migration" / "transactions"
+        or transaction_path.suffix != ".json"
+    ):
+        raise ValueError("transaction reference leaves its store")
+    transaction_record = transaction_info.get(transaction_path)
+    if transaction_record is None:
+        raise ValueError(f"missing referenced transaction: {transaction_path}")
+    transaction_content, transaction_marker, transaction = transaction_record
+    _require_trusted_record_metadata(
+        transaction_path,
+        transaction_marker,
+        allowed_modes=frozenset({0o400}),
+    )
+    transaction_digest = receipt.get("transaction_sha256")
+    if (
+        not isinstance(transaction_digest, str)
+        or _SHA256.fullmatch(transaction_digest) is None
+        or transaction_digest != hashlib.sha256(transaction_content).hexdigest()
+    ):
+        raise ValueError("complete transaction digest mismatch")
+    evidence = receipt.get("migration_evidence")
+    evidence_digest = hashlib.sha256(_migration_evidence_bytes(evidence)).hexdigest()
+    if (
+        not isinstance(transaction, dict)
+        or set(transaction) != _COMPLETE_TRANSACTION_FIELDS
+        or transaction.get("schema_version") != SCHEMA_VERSION
+        or transaction.get("evidence_protocol") != _EVIDENCE_PROTOCOL
+        or transaction.get("status") != "complete"
+        or transaction.get("home") != str(home)
+        or transaction.get("transaction") != str(transaction_path)
+        or transaction.get("receipt") != str(receipt_path)
+        or transaction.get("migration_evidence_sha256") != evidence_digest
+        or transaction.get("actions") != receipt.get("actions")
+        or not isinstance(transaction.get("copy_only_migration"), dict)
+    ):
+        raise ValueError("complete transaction metadata is invalid")
+    _require_iso_timestamp(transaction.get("started_at"), field="started_at")
+    _require_iso_timestamp(transaction.get("completed_at"), field="completed_at")
+    return _validate_migration_evidence(root, evidence, manifest_info)
+
+
+def _require_regular_migration_directory(path: Path) -> None:
+    """Require every directory component to exist without symlinks."""
+    descriptor = _open_migration_directory_fd(path)
+    os.close(descriptor)
+
+
+def _read_migration_store(
+    store: Path, *, allowed_modes: frozenset[int] = frozenset({0o400, 0o600})
+) -> list[tuple[Path, bytes, os.stat_result]]:
+    """Read every JSON record while holding the verified store descriptor."""
+    absolute = Path(os.path.abspath(store))
+    directory_fd = _open_migration_directory_fd(absolute)
+    try:
+        _require_trusted_migration_store_metadata(
+            absolute,
+            os.fstat(directory_fd),
+        )
+        records: list[tuple[Path, bytes, os.stat_result]] = []
+        for name in sorted(os.listdir(directory_fd)):
+            if not name.endswith(".json"):
+                continue
+            path = absolute / name
+            content, marker = _read_regular_file_record_at(directory_fd, name, display=path)
+            _require_trusted_record_metadata(path, marker, allowed_modes=allowed_modes)
+            records.append((path, content, marker))
+        return records
+    finally:
+        os.close(directory_fd)
+
+
+def _retained_migration_targets(root: Path, *, kind: str) -> set[Path] | None:
+    """Return retained copies, or ``None`` when a complete safe scan is impossible."""
+    root = Path(os.path.abspath(root))
+    target_roots = _migration_target_roots(root)
     if kind not in target_roots:
         return None
     retained: set[Path] = set()
     manifest_root = root / "migration" / "manifests"
     try:
-        manifests = sorted(manifest_root.glob("*.json"))
+        manifests = _read_migration_store(manifest_root)
     except OSError:
         return None
-    for manifest in manifests:
+    for manifest, content, _marker in manifests:
         try:
-            value = json.loads(manifest.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None
-        if (
-            not isinstance(value, dict)
-            or value.get("schema_version") != SCHEMA_VERSION
-            or value.get("mode") != "apply"
-            or value.get("canonical_root") != str(root)
-            or value.get("legacy_sources_deleted") is not False
-            or "entries" not in value
+            value = json.loads(content.decode("utf-8"))
+            entries = _validated_migration_entries(root, value, manifest_path=manifest)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            ValueError,
         ):
             return None
-        entries = value["entries"]
-        if not isinstance(entries, list):
-            return None
-        for entry in entries:
-            if not isinstance(entry, dict):
-                return None
-            entry_kind = entry.get("kind")
-            if not isinstance(entry_kind, str) or entry_kind not in target_roots:
-                return None
-            raw_target = entry.get("target")
-            if (
-                not isinstance(raw_target, str)
-                or not raw_target
-                or not Path(raw_target).is_absolute()
-                or entry.get("verified") is not True
-            ):
-                return None
-            target = Path(os.path.abspath(raw_target))
-            if raw_target != str(target):
-                return None
-            try:
-                relative = target.relative_to(root)
-                layout_relative = target.relative_to(target_roots[entry_kind])
-            except ValueError:
-                return None
-            if not layout_relative.parts or ".." in relative.parts:
-                return None
-            if entry_kind == kind:
+        for entry, _source, target in entries:
+            if entry["kind"] == kind:
                 retained.add(target)
     return retained
 
@@ -1381,21 +2268,70 @@ def write_handoff(repo: Path, value: Mapping[str, Any]) -> dict[str, Any]:
     return {"path": str(path), "handoff": record}
 
 
-def _copy_preserving_collision(source: Path, target: Path, runtime: str) -> tuple[Path, str]:
-    content = source.read_bytes()
+def _scan_regular_migration_files(
+    source_base: Path,
+) -> list[tuple[Path, bytes, os.stat_result]]:
+    """Enumerate a legacy tree without resolving any pathname symlink."""
+    absolute = Path(os.path.abspath(source_base))
+    root_fd = _open_migration_directory_fd(absolute)
+    result: list[tuple[Path, bytes, os.stat_result]] = []
+
+    def scan(directory_fd: int, relative: Path) -> None:
+        for name in sorted(os.listdir(directory_fd)):
+            display = absolute / relative / name
+            try:
+                marker = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+            except OSError as exc:
+                raise ContinuityError(f"unreadable legacy migration path: {display}") from exc
+            child_relative = relative / name
+            if stat.S_ISDIR(marker.st_mode):
+                try:
+                    child_fd = os.open(name, _migration_directory_flags(), dir_fd=directory_fd)
+                except OSError as exc:
+                    raise ContinuityError(f"unsafe legacy migration source: {display}") from exc
+                try:
+                    scan(child_fd, child_relative)
+                finally:
+                    os.close(child_fd)
+                continue
+            if stat.S_ISLNK(marker.st_mode) or not stat.S_ISREG(marker.st_mode):
+                raise ContinuityError(f"unsafe legacy migration source: {display}")
+            try:
+                content, opened = _read_regular_file_record_at(directory_fd, name, display=display)
+            except OSError as exc:
+                raise ContinuityError(f"unsafe legacy migration source: {display}") from exc
+            result.append((child_relative, content, opened))
+
+    try:
+        scan(root_fd, Path())
+    finally:
+        os.close(root_fd)
+    return result
+
+
+def _copy_preserving_collision(
+    content: bytes,
+    target: Path,
+    runtime: str,
+    *,
+    source_marker: os.stat_result,
+) -> tuple[Path, str]:
     digest = hashlib.sha256(content).hexdigest()
-    candidate = target
-    if candidate.exists():
-        if candidate.is_file() and hashlib.sha256(candidate.read_bytes()).hexdigest() == digest:
-            return candidate, "deduplicated"
-        candidate = target.with_name(f"{target.stem}__from-{runtime}-{digest[:8]}{target.suffix}")
-        if candidate.exists():
-            if hashlib.sha256(candidate.read_bytes()).hexdigest() == digest:
-                return candidate, "deduplicated-collision"
-            raise ContinuityError(f"unresolved migration collision: {candidate}")
-    _atomic_write(candidate, content)
-    os.utime(candidate, ns=(source.stat().st_atime_ns, source.stat().st_mtime_ns))
-    return candidate, "copied"
+    timestamps = (source_marker.st_atime_ns, source_marker.st_mtime_ns)
+    existing, created = _read_or_create_migration_target(target, content, timestamps_ns=timestamps)
+    if hashlib.sha256(existing).hexdigest() == digest:
+        return target, "copied" if created else "deduplicated"
+
+    collision = _migration_collision_target(target, runtime, digest)
+    existing, created = _read_or_create_migration_target(
+        collision, content, timestamps_ns=timestamps
+    )
+    if hashlib.sha256(existing).hexdigest() != digest:
+        raise ContinuityError(f"unresolved migration collision: {collision}")
+    return (
+        collision,
+        "copied-collision" if created else "deduplicated-collision",
+    )
 
 
 def migration_plan(home: Path | None = None, *, apply: bool = False) -> dict[str, Any]:
@@ -1415,53 +2351,73 @@ def _migration_plan_unlocked(home: Path, root: Path, *, apply: bool) -> dict[str
     )
     entries: list[dict[str, Any]] = []
     seen_sources: set[tuple[int, int]] = set()
-    mappings = (
-        ("checkpoints", root / "checkpoints"),
-        ("session-snapshots", root / "session-snapshots"),
-        ("session-inbox", root / "legacy" / "session-inbox"),
-        ("active-sessions", root / "legacy" / "active-sessions"),
-        ("active-jobs", root / "active-jobs"),
-    )
+    kinds = tuple(_migration_target_roots(root))
+    planned: list[tuple[str, str, Path, Path, bytes, os.stat_result]] = []
     for runtime, runtime_root in legacy:
         try:
-            marker = runtime_root.stat()
-        except OSError:
+            runtime_fd = _open_migration_directory_fd(runtime_root)
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            raise ContinuityError(f"unsafe legacy runtime root: {runtime_root}") from exc
+        try:
+            marker = os.fstat(runtime_fd)
+        finally:
+            os.close(runtime_fd)
         identity = (marker.st_dev, marker.st_ino)
         if identity in seen_sources:
             continue
         seen_sources.add(identity)
-        for relative_name, target_base in mappings:
+        for relative_name in kinds:
             source_base = runtime_root / relative_name
-            if not source_base.is_dir():
+            try:
+                sources = _scan_regular_migration_files(source_base)
+            except FileNotFoundError:
                 continue
-            for source in sorted(path for path in source_base.rglob("*") if path.is_file()):
-                relative = source.relative_to(source_base)
-                if relative_name == "checkpoints":
-                    target = target_base / relative.parent / f"{runtime}--{relative.name}"
-                elif relative_name in {"session-snapshots", "session-inbox", "active-sessions"}:
-                    target = target_base / runtime / relative
-                elif relative_name == "active-jobs":
-                    target = target_base / relative.parent / f"{runtime}--{relative.name}"
-                else:
-                    target = target_base / relative
-                record = {
-                    "runtime": runtime,
-                    "kind": relative_name,
-                    "source": str(source),
-                    "target": str(target),
-                    "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
-                    "status": "planned",
-                }
-                if apply:
-                    actual, status = _copy_preserving_collision(source, target, runtime)
-                    record["target"] = str(actual)
-                    record["status"] = status
-                    record["target_sha256"] = hashlib.sha256(actual.read_bytes()).hexdigest()
-                    record["verified"] = record["target_sha256"] == record["sha256"]
-                    if not record["verified"]:
-                        raise ContinuityError(f"migration hash mismatch: {actual}")
-                entries.append(record)
+            except ContinuityError:
+                raise
+            except OSError as exc:
+                raise ContinuityError(f"unsafe legacy migration root: {source_base}") from exc
+            for relative, source_content, source_marker in sources:
+                source = Path(os.path.abspath(source_base / relative))
+                target = _migration_base_target(root, source, runtime=runtime, kind=relative_name)
+                planned.append(
+                    (
+                        runtime,
+                        relative_name,
+                        source,
+                        target,
+                        source_content,
+                        source_marker,
+                    )
+                )
+
+    for runtime, relative_name, source, target, source_content, source_marker in planned:
+        source_hash = hashlib.sha256(source_content).hexdigest()
+        record = {
+            "runtime": runtime,
+            "kind": relative_name,
+            "source": str(source),
+            "target": str(target),
+            "sha256": source_hash,
+            "status": "planned",
+        }
+        if apply:
+            actual, status = _copy_preserving_collision(
+                source_content,
+                target,
+                runtime,
+                source_marker=source_marker,
+            )
+            record["target"] = str(actual)
+            record["status"] = status
+            record["target_sha256"] = hashlib.sha256(
+                _read_regular_migration_file(actual)
+            ).hexdigest()
+            record["verified"] = record["target_sha256"] == record["sha256"]
+            if not record["verified"]:
+                raise ContinuityError(f"migration hash mismatch: {actual}")
+        entries.append(record)
     result: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "mode": "apply" if apply else "dry-run",
@@ -1473,11 +2429,19 @@ def _migration_plan_unlocked(home: Path, root: Path, *, apply: bool) -> dict[str
         template = root / "checkpoints" / "TEMPLATE.md"
         readme = root / "checkpoints" / "README.md"
         metadata_changed = False
-        if not template.exists() or template.read_bytes() != CHECKPOINT_TEMPLATE.encode():
-            _atomic_write(template, CHECKPOINT_TEMPLATE.encode())
+        try:
+            template_current = _read_regular_migration_file(template)
+        except FileNotFoundError:
+            template_current = None
+        if template_current != CHECKPOINT_TEMPLATE.encode():
+            _atomic_write_migration_file(template, CHECKPOINT_TEMPLATE.encode())
             metadata_changed = True
-        if not readme.exists() or readme.read_bytes() != CHECKPOINT_README.encode():
-            _atomic_write(readme, CHECKPOINT_README.encode())
+        try:
+            readme_current = _read_regular_migration_file(readme)
+        except FileNotFoundError:
+            readme_current = None
+        if readme_current != CHECKPOINT_README.encode():
+            _atomic_write_migration_file(readme, CHECKPOINT_README.encode())
             metadata_changed = True
         changed = metadata_changed or any(
             entry["status"] not in {"deduplicated", "deduplicated-collision"} for entry in entries
@@ -1492,11 +2456,16 @@ def _migration_plan_unlocked(home: Path, root: Path, *, apply: bool) -> dict[str
                 / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ") + ".json")
             )
             result["manifest"] = str(manifest)
-            _atomic_write(manifest, _json_bytes(result))
+            _require_trusted_migration_store(manifest.parent, create=True)
+            _exclusive_write_migration_file(manifest, _json_bytes(result), mode=0o400)
     return result
 
 
-def verify_install(home: Path | None = None) -> dict[str, Any]:
+def verify_install(
+    home: Path | None = None,
+    *,
+    provisional_evidence: _ProvisionalMigrationEvidence | None = None,
+) -> dict[str, Any]:
     home = (home or Path.home()).expanduser().resolve()
     root = continuity_root(home)
     required = [
@@ -1532,56 +2501,191 @@ def verify_install(home: Path | None = None) -> dict[str, Any]:
     migration_errors: list[str] = []
     verified_migration_entries = 0
     manifest_root = root / "migration" / "manifests"
-    manifests = sorted(manifest_root.glob("*.json"))
-    install_manifests = sorted((root / "migration" / "install-manifests").glob("*.json"))
-    for install_manifest in install_manifests:
-        try:
-            install_record = json.loads(install_manifest.read_text(encoding="utf-8"))
-            if not isinstance(install_record, dict):
-                raise ValueError("install manifest is not an object")
-            reference = install_record.get("migration_manifest")
-            if reference is None:
-                continue
-            if not isinstance(reference, str) or not reference:
-                raise ValueError("migration_manifest is not a path or null")
-            referenced = Path(reference)
-            if (
-                not referenced.is_absolute()
-                or referenced.parent != manifest_root
-                or referenced.suffix != ".json"
-                or ".." in referenced.parts
-            ):
-                raise ValueError("migration manifest reference leaves its store")
-            if referenced.is_symlink() or not referenced.is_file():
-                migration_errors.append(f"missing referenced migration manifest: {referenced}")
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
-            migration_errors.append(f"invalid install manifest {install_manifest}: {exc}")
+    install_manifest_root = root / "migration" / "install-manifests"
+    transaction_root = root / "migration" / "transactions"
+    try:
+        manifest_records = _read_migration_store(manifest_root)
+    except OSError as exc:
+        manifest_records = []
+        migration_errors.append(f"invalid migration manifest store {manifest_root}: {exc}")
+    try:
+        install_manifest_records = _read_migration_store(install_manifest_root)
+    except OSError as exc:
+        install_manifest_records = []
+        migration_errors.append(f"invalid install manifest store {install_manifest_root}: {exc}")
+    try:
+        transaction_records = _read_migration_store(transaction_root)
+    except OSError as exc:
+        transaction_records = []
+        migration_errors.append(f"invalid transaction store {transaction_root}: {exc}")
 
-    for manifest in manifests:
+    manifest_info: dict[
+        Path,
+        tuple[
+            bytes,
+            os.stat_result,
+            list[tuple[dict[str, Any], Path, Path]],
+        ],
+    ] = {}
+    for manifest, manifest_content, manifest_marker in manifest_records:
         try:
-            migration = json.loads(manifest.read_text(encoding="utf-8"))
-            entries = migration.get("entries", []) if isinstance(migration, dict) else []
-            if not isinstance(entries, list):
-                raise ValueError("entries is not a list")
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    migration_errors.append("non-object migration entry")
-                    continue
-                source = Path(str(entry.get("source", "")))
-                target = Path(str(entry.get("target", "")))
-                expected = entry.get("sha256")
-                try:
-                    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
-                    target_hash = hashlib.sha256(target.read_bytes()).hexdigest()
-                except OSError as exc:
-                    migration_errors.append(f"{target}: {exc}")
-                    continue
-                if expected != source_hash or expected != target_hash:
-                    migration_errors.append(f"hash mismatch: {target}")
-                    continue
-                verified_migration_entries += 1
-        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            migration = json.loads(manifest_content.decode("utf-8"))
+            entries = _validated_migration_entries(root, migration, manifest_path=manifest)
+            manifest_info[manifest] = (manifest_content, manifest_marker, entries)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            ValueError,
+        ) as exc:
             migration_errors.append(f"invalid migration manifest {manifest}: {exc}")
+
+    transaction_info: dict[Path, tuple[bytes, os.stat_result, object]] = {}
+    for transaction_path, transaction_content, transaction_marker in transaction_records:
+        try:
+            transaction = json.loads(transaction_content.decode("utf-8"))
+            if not isinstance(transaction, dict):
+                raise ValueError("transaction is not an object")
+            transaction_info[transaction_path] = (
+                transaction_content,
+                transaction_marker,
+                transaction,
+            )
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            ValueError,
+        ) as exc:
+            migration_errors.append(f"invalid transaction {transaction_path}: {exc}")
+
+    receipt_info: list[tuple[Path, bytes, os.stat_result, dict[str, Any]]] = []
+    for receipt_path, receipt_content, receipt_marker in install_manifest_records:
+        try:
+            receipt = json.loads(receipt_content.decode("utf-8"))
+            if not isinstance(receipt, dict):
+                raise ValueError("install manifest is not an object")
+            receipt_info.append((receipt_path, receipt_content, receipt_marker, receipt))
+        except (
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            RecursionError,
+            ValueError,
+        ) as exc:
+            migration_errors.append(f"invalid install manifest {receipt_path}: {exc}")
+
+    trusted_source_stats: dict[tuple[str, str, Path, Path, str], dict[str, int]] = {}
+    sealed_migration_evidence = False
+    if provisional_evidence is not None:
+        try:
+            if (
+                not isinstance(provisional_evidence, _ProvisionalMigrationEvidence)
+                or provisional_evidence.token is not _PROVISIONAL_EVIDENCE_TOKEN
+                or provisional_evidence.home != home
+            ):
+                raise ValueError("provisional migration evidence is not process-bound")
+            trusted_source_stats = _validate_migration_evidence(
+                root,
+                provisional_evidence.value,
+                manifest_info,
+            )
+        except (OSError, TypeError, ValueError) as exc:
+            migration_errors.append(f"invalid provisional migration evidence: {exc}")
+    else:
+        sealed_receipts = [
+            record
+            for record in receipt_info
+            if (
+                record[3].get("evidence_protocol") == _EVIDENCE_PROTOCOL
+                or "migration_evidence" in record[3]
+                or "transaction_sha256" in record[3]
+            )
+        ]
+        if sealed_receipts:
+            receipt_path, receipt_content, receipt_marker, receipt = max(
+                sealed_receipts, key=lambda record: record[0]
+            )
+            try:
+                trusted_source_stats = _validate_sealed_install_receipt(
+                    home,
+                    root,
+                    receipt_path,
+                    receipt_content,
+                    receipt_marker,
+                    receipt,
+                    manifest_info,
+                    transaction_info,
+                )
+                sealed_migration_evidence = True
+            except (
+                OSError,
+                TypeError,
+                UnicodeDecodeError,
+                RecursionError,
+                ValueError,
+            ) as exc:
+                migration_errors.append(f"invalid sealed install receipt {receipt_path}: {exc}")
+        else:
+            for receipt_path, _content, _marker, receipt in receipt_info:
+                try:
+                    _validate_legacy_install_receipt(root, receipt, manifest_info)
+                except (OSError, TypeError, RecursionError, ValueError) as exc:
+                    migration_errors.append(f"invalid install manifest {receipt_path}: {exc}")
+
+    for _manifest, (_content, _marker, entries) in manifest_info.items():
+        for entry, source, target in entries:
+            expected = str(entry["sha256"])
+            try:
+                source_content, source_marker = _read_regular_migration_file_record(source)
+                source_hash = hashlib.sha256(source_content).hexdigest()
+            except OSError as exc:
+                migration_errors.append(f"{source}: {exc}")
+                continue
+            if expected != source_hash:
+                migration_errors.append(f"hash mismatch: {source}")
+                continue
+            identity = _migration_evidence_identity(
+                str(entry["runtime"]),
+                str(entry["kind"]),
+                source,
+                target,
+                expected,
+            )
+            trusted_stat = trusted_source_stats.get(identity)
+            if trusted_stat is not None and _source_stat_identity(source_marker) != trusted_stat:
+                migration_errors.append(f"source identity drift: {source}")
+                continue
+            try:
+                target_content = _read_regular_migration_file(target)
+            except FileNotFoundError as exc:
+                try:
+                    _require_regular_migration_directory(target.parent)
+                    missing_leaf = True
+                except OSError:
+                    missing_leaf = False
+                if missing_leaf and trusted_stat is not None and entry["kind"] == "active-jobs":
+                    try:
+                        source_record = json.loads(source_content.decode("utf-8"))
+                    except (
+                        UnicodeDecodeError,
+                        json.JSONDecodeError,
+                        RecursionError,
+                    ):
+                        source_record = None
+                    if isinstance(source_record, dict) and _active_job_expired(source_record):
+                        verified_migration_entries += 1
+                        continue
+                migration_errors.append(f"{target}: {exc}")
+                continue
+            except OSError as exc:
+                migration_errors.append(f"{target}: {exc}")
+                continue
+            target_hash = hashlib.sha256(target_content).hexdigest()
+            if expected != target_hash:
+                migration_errors.append(f"hash mismatch: {target}")
+                continue
+            verified_migration_entries += 1
     return {
         "ok": not missing and not split and executable_ok and not migration_errors,
         "canonical_root": str(root),
@@ -1591,6 +2695,7 @@ def verify_install(home: Path | None = None) -> dict[str, Any]:
         "executable_ok": executable_ok,
         "migration_errors": migration_errors,
         "verified_migration_entries": verified_migration_entries,
+        "sealed_migration_evidence": sealed_migration_evidence,
     }
 
 
