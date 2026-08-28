@@ -11,13 +11,23 @@ import re
 import shlex
 import shutil
 import stat
-import tempfile
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from agentic_task.continuity import migration_plan, verify_install
+from agentic_task.continuity import (
+    _atomic_write_migration_file,
+    _atomic_write_trusted_migration_file,
+    _capture_provisional_migration_evidence,
+    _exclusive_write_migration_file,
+    _migration_evidence_bytes,
+    _prepare_migration_evidence_stores,
+    _read_regular_migration_file,
+    _unlink_migration_file,
+    migration_plan,
+    verify_install,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -79,18 +89,7 @@ def _sha256(content: bytes) -> str:
 
 
 def _atomic_write(path: Path, content: bytes, *, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
-    try:
-        os.fchmod(descriptor, mode)
-        with os.fdopen(descriptor, "wb") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    _atomic_write_migration_file(path, content, mode=mode)
 
 
 def _managed_block(content: str) -> str:
@@ -508,10 +507,36 @@ def _restore(path: Path, backup: dict[str, str] | None) -> None:
         shutil.copy2(source, path)
 
 
-def _journal_write(path: Path, value: dict[str, Any]) -> None:
-    _atomic_write(
+def _journal_write(path: Path, value: dict[str, Any], *, mode: int = 0o600) -> None:
+    _atomic_write_trusted_migration_file(
         path,
         (json.dumps(value, indent=2, sort_keys=True) + "\n").encode(),
+        mode=mode,
+    )
+
+
+def _revoke_complete_transaction(
+    path: Path,
+    *,
+    home: Path,
+    receipt: Path,
+    error: BaseException,
+) -> None:
+    """Persist revocation without sharing the mutable journal write path."""
+    value = {
+        "schema_version": "1",
+        "evidence_protocol": "migration-evidence-v2",
+        "status": "finalization_failed",
+        "home": str(home),
+        "transaction": str(path),
+        "receipt": str(receipt),
+        "invalidated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "error": str(error),
+    }
+    _atomic_write_trusted_migration_file(
+        path,
+        (json.dumps(value, indent=2, sort_keys=True) + "\n").encode(),
+        mode=0o400,
     )
 
 
@@ -562,48 +587,53 @@ def apply(home: Path) -> dict[str, Any]:
     desired = _desired_files(home)
     _preflight_install(home, desired)
     preview = plan(home)
+    _prepare_migration_evidence_stores(home)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     backup_root = home / ".agents" / "continuity" / "migration" / "backups" / stamp
     transaction_path = (
         home / ".agents" / "continuity" / "migration" / "transactions" / f"{stamp}.json"
     )
+    manifest_path = (
+        home / ".agents" / "continuity" / "migration" / "install-manifests" / f"{stamp}.json"
+    )
     journal: list[dict[str, Any]] = []
     has_install_actions = bool(preview["actions"])
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     transaction: dict[str, Any] = {
         "schema_version": "1",
         "status": "in_progress",
-        "started_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "started_at": started_at,
         "home": str(home),
         "actions": journal,
     }
     _journal_write(transaction_path, transaction)
     migration: dict[str, Any] = {}
     migration_started = False
+    transaction_sealed = False
+    finalizing = False
     try:
         migration_started = True
         migration = migration_plan(home, apply=True)
-        transaction["copy_only_migration"] = {
+        copy_only_migration = {
             "status": "retained",
             "changed": bool(migration.get("changed", False)),
             "manifest": migration.get("manifest"),
             "entries": len(migration.get("entries", [])),
         }
+        transaction["copy_only_migration"] = copy_only_migration
         _journal_write(transaction_path, transaction)
         if not has_install_actions and not migration.get("changed", False):
             verified = verify(home)
-            if not verified["ok"]:
-                raise SyncError(
-                    "no-op verification failed: " + json.dumps(verified, sort_keys=True)
-                )
-            transaction_path.unlink()
-            return {
-                **preview,
-                "mode": "apply",
-                "status": "unchanged",
-                "install_manifest": None,
-                "migration_manifest": None,
-                "verification": verified,
-            }
+            if verified["ok"] and verified.get("sealed_migration_evidence") is True:
+                _unlink_migration_file(transaction_path)
+                return {
+                    **preview,
+                    "mode": "apply",
+                    "status": "unchanged",
+                    "install_manifest": None,
+                    "migration_manifest": None,
+                    "verification": verified,
+                }
 
         for path, (content, mode) in desired.items():
             if _same_file(path, content, mode):
@@ -649,12 +679,87 @@ def apply(home: Path) -> dict[str, Any]:
             entry["status"] = "applied"
             _journal_write(transaction_path, transaction)
 
+        finalizing = True
+        evidence = _capture_provisional_migration_evidence(
+            home,
+            seal_legacy_manifests=True,
+        )
+        provisional = verify(home, provisional_evidence=evidence)
+        if not provisional["ok"]:
+            raise SyncError(
+                "provisional post-install verification failed: "
+                + json.dumps(provisional, sort_keys=True)
+            )
+
+        complete_transaction = {
+            "schema_version": "1",
+            "evidence_protocol": "migration-evidence-v2",
+            "status": "complete",
+            "started_at": started_at,
+            "completed_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "home": str(home),
+            "actions": journal,
+            "copy_only_migration": copy_only_migration,
+            "transaction": str(transaction_path),
+            "receipt": str(manifest_path),
+            "migration_evidence_sha256": _sha256(_migration_evidence_bytes(evidence.value)),
+        }
+        _journal_write(transaction_path, complete_transaction, mode=0o400)
+        transaction_sealed = True
+        transaction_content = _read_regular_migration_file(transaction_path)
+        receipt = {
+            "schema_version": "1",
+            "evidence_protocol": "migration-evidence-v2",
+            "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "home": str(home),
+            "source": str(REPO_ROOT),
+            "source_head": _git_head(REPO_ROOT),
+            "legacy_sources_deleted": False,
+            "actions": journal,
+            "transaction": str(transaction_path),
+            "transaction_sha256": _sha256(transaction_content),
+            "migration_evidence": evidence.value,
+        }
+        _exclusive_write_migration_file(
+            manifest_path,
+            (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode(),
+            mode=0o400,
+        )
+
         verified = verify(home)
         if not verified["ok"]:
             raise SyncError(
                 "post-install verification failed: " + json.dumps(verified, sort_keys=True)
             )
     except Exception as exc:
+        invalidation_error: str | None = None
+        transaction_revoked = not transaction_sealed
+        receipt_absent = not transaction_sealed
+        if transaction_sealed:
+            try:
+                _revoke_complete_transaction(
+                    transaction_path,
+                    home=home,
+                    receipt=manifest_path,
+                    error=exc,
+                )
+                transaction_revoked = True
+            except OSError as invalidation_exc:  # pragma: no cover - catastrophic IO
+                invalidation_error = str(invalidation_exc)
+            try:
+                _unlink_migration_file(manifest_path, missing_ok=True)
+                receipt_absent = True
+            except OSError as unlink_exc:
+                if invalidation_error is None:
+                    invalidation_error = f"receipt unlink failed: {unlink_exc}"
+                else:
+                    invalidation_error += f"; receipt unlink failed: {unlink_exc}"
+        if transaction_sealed and not (transaction_revoked or receipt_absent):
+            raise SyncError(
+                "installation finalization entered an indeterminate state; "
+                "the sealed receipt could not be durably revoked, so managed "
+                f"actions were retained: {exc}; revocation errors: {invalidation_error}"
+            ) from exc
         rollback_errors = []
         for entry in reversed(journal):
             try:
@@ -673,6 +778,8 @@ def apply(home: Path) -> dict[str, Any]:
         )
         transaction["error"] = str(exc)
         transaction["rollback_errors"] = rollback_errors
+        if invalidation_error is not None:
+            transaction["invalidation_error"] = invalidation_error
         try:
             _journal_write(transaction_path, transaction)
         except OSError:
@@ -682,60 +789,13 @@ def apply(home: Path) -> dict[str, Any]:
                 f"installation failed ({exc}); rollback also failed: " + "; ".join(rollback_errors)
             ) from exc
         retained = "; copy-only migration artifacts were retained" if migration_retained else ""
+        if finalizing:
+            raise SyncError(
+                "installation finalization failed and managed actions were rolled back"
+                f"{retained}: {exc}"
+            ) from exc
         raise SyncError(
             f"installation failed and managed actions were rolled back{retained}: {exc}"
-        ) from exc
-
-    manifest = {
-        "schema_version": "1",
-        "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "home": str(home),
-        "source": str(REPO_ROOT),
-        "source_head": _git_head(REPO_ROOT),
-        "migration_manifest": migration.get("manifest"),
-        "legacy_sources_deleted": False,
-        "actions": journal,
-        "transaction": str(transaction_path),
-    }
-    manifest_path = (
-        home / ".agents" / "continuity" / "migration" / "install-manifests" / f"{stamp}.json"
-    )
-    try:
-        _atomic_write(
-            manifest_path,
-            (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode(),
-        )
-        transaction["status"] = "complete"
-        transaction["completed_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        _journal_write(transaction_path, transaction)
-    except Exception as exc:
-        rollback_errors = []
-        for entry in reversed(journal):
-            try:
-                _restore(Path(entry["path"]), entry.get("backup"))
-            except Exception as rollback_exc:  # pragma: no cover - catastrophic IO
-                rollback_errors.append(f"{entry['path']}: {rollback_exc}")
-        _remove_path(manifest_path)
-        migration_retained = bool(migration.get("changed", False))
-        transaction["status"] = (
-            "rollback_failed"
-            if rollback_errors
-            else (
-                "managed_actions_rolled_back_migration_retained"
-                if migration_retained
-                else "rolled_back"
-            )
-        )
-        transaction["error"] = str(exc)
-        transaction["rollback_errors"] = rollback_errors
-        try:
-            _journal_write(transaction_path, transaction)
-        except OSError:
-            pass
-        raise SyncError(
-            "installation finalization failed and managed actions were rolled back"
-            + ("; copy-only migration artifacts were retained" if migration_retained else "")
-            + (": " + "; ".join(rollback_errors) if rollback_errors else "")
         ) from exc
     return {
         **preview,
@@ -759,9 +819,13 @@ def _git_head(repo: Path) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
-def verify(home: Path) -> dict[str, Any]:
+def verify(
+    home: Path,
+    *,
+    provisional_evidence: object | None = None,
+) -> dict[str, Any]:
     home = home.expanduser().resolve()
-    result = verify_install(home)
+    result = verify_install(home, provisional_evidence=provisional_evidence)
     desired_mismatches: list[str] = []
     try:
         desired = _desired_files(home)

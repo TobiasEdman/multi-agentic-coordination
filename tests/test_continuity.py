@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -160,9 +161,7 @@ def test_snapshot_is_runtime_tagged_and_visible_to_recall(repo: Path, tmp_path: 
     assert recall(repo, root=root)["newer_snapshots"][0]["path"] == str(snapshot)
 
 
-def test_session_end_clears_only_its_ephemeral_liveness_state(
-    repo: Path, tmp_path: Path
-) -> None:
+def test_session_end_clears_only_its_ephemeral_liveness_state(repo: Path, tmp_path: Path) -> None:
     root = tmp_path / "continuity"
     hook_cadence({"session_id": "ended", "cwd": str(repo)}, "claude", root=root)
     state = next((root / "active-sessions").glob("*.json"))
@@ -325,8 +324,31 @@ def test_migration_is_copy_only_collision_safe_and_idempotent(tmp_path: Path) ->
     assert first["verified_entries"] == 2
     assert all(item["verified"] for item in first["entries"])
     assert all(path.name.startswith(("claude--", "codex--")) for path in targets)
+    assert {item["status"] for item in first["entries"]} == {"copied"}
     assert (home / ".agents" / "continuity" / "checkpoints" / "README.md").is_file()
     assert (home / ".agents" / "continuity" / "checkpoints" / "TEMPLATE.md").is_file()
+
+
+def test_migration_collision_name_and_status_are_deterministic(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    source = home / ".claude" / "checkpoints" / "demo" / "same.md"
+    source.parent.mkdir(parents=True)
+    source.write_text("legacy\n")
+    canonical = home / ".agents" / "continuity" / "checkpoints" / "demo" / "claude--same.md"
+    canonical.parent.mkdir(parents=True)
+    canonical.write_text("pre-existing\n")
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    first = migration_plan(home, apply=True)
+    second = migration_plan(home, apply=True)
+
+    first_entry = first["entries"][0]
+    second_entry = second["entries"][0]
+    expected = canonical.with_name(f"claude--same__from-claude-{digest[:8]}.md")
+    assert first_entry["target"] == str(expected)
+    assert first_entry["status"] == "copied-collision"
+    assert second_entry["target"] == str(expected)
+    assert second_entry["status"] == "deduplicated-collision"
 
 
 @pytest.mark.parametrize("cwd", ["**cwd:** {repo}", "**cwd:** `{repo}`"])
@@ -343,9 +365,7 @@ def test_migrated_legacy_snapshot_is_recalled_by_cwd(repo: Path, tmp_path: Path,
     assert result["newer_snapshots"][0]["path"].endswith("claude/legacy.md")
 
 
-def test_snapshot_prune_retains_manifested_migration_copy(
-    repo: Path, tmp_path: Path
-) -> None:
+def test_snapshot_prune_retains_manifested_migration_copy(repo: Path, tmp_path: Path) -> None:
     home = tmp_path / "home"
     legacy = home / ".claude" / "session-snapshots" / "legacy.md"
     legacy.parent.mkdir(parents=True)
@@ -361,14 +381,7 @@ def test_snapshot_prune_retains_manifested_migration_copy(
             if entry["kind"] == "session-snapshots"
         )
     )
-    stale_live = (
-        home
-        / ".agents"
-        / "continuity"
-        / "session-snapshots"
-        / "claude"
-        / "stale-live.md"
-    )
+    stale_live = home / ".agents" / "continuity" / "session-snapshots" / "claude" / "stale-live.md"
     stale_live.write_text("stale\n")
     os.utime(stale_live, (old, old))
 
@@ -483,10 +496,10 @@ def test_snapshot_prune_skips_while_migration_manifest_is_pending(
     publish_manifest = threading.Event()
     hook_entered = threading.Event()
     scan_started = threading.Event()
-    original_write = continuity._atomic_write
+    original_write = continuity._exclusive_write_migration_file
     original_scan = continuity._retained_migration_targets
 
-    def paused_write(path: Path, content: bytes, *, mode: int = 0o600) -> None:
+    def paused_write(path: Path, content: bytes, *, mode: int = 0o400) -> None:
         if path.parent == root / "migration" / "manifests":
             manifest_started.set()
             assert publish_manifest.wait(timeout=5)
@@ -496,7 +509,7 @@ def test_snapshot_prune_skips_while_migration_manifest_is_pending(
         scan_started.set()
         return original_scan(path, kind=kind)
 
-    monkeypatch.setattr(continuity, "_atomic_write", paused_write)
+    monkeypatch.setattr(continuity, "_exclusive_write_migration_file", paused_write)
     monkeypatch.setattr(continuity, "_retained_migration_targets", observed_scan)
     migration_result: list[dict[str, object]] = []
 
@@ -778,3 +791,145 @@ def test_cli_hook_fails_open_on_bad_payload(tmp_path: Path) -> None:
     assert result.returncode == 0
     assert result.stdout == ""
     assert "hook failed open" in result.stderr
+
+
+def test_dirfd_read_does_not_follow_parent_swapped_to_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    parent = tmp_path / "safe-parent"
+    moved = tmp_path / "moved-parent"
+    outside = tmp_path / "outside"
+    parent.mkdir()
+    outside.mkdir()
+    (parent / "payload.json").write_text("trusted\n")
+    (outside / "payload.json").write_text("attacker\n")
+    original_open = continuity.os.open
+    swapped = False
+
+    def swap_before_leaf_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if path == "payload.json" and dir_fd is not None and not swapped:
+            parent.rename(moved)
+            parent.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        if dir_fd is None:
+            return original_open(path, flags, mode)
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(continuity.os, "open", swap_before_leaf_open)
+
+    content = continuity._read_regular_migration_file(parent / "payload.json")
+
+    assert swapped is True
+    assert content == b"trusted\n"
+    assert (outside / "payload.json").read_text() == "attacker\n"
+
+
+def test_dirfd_write_does_not_publish_through_parent_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    parent = tmp_path / "safe-parent"
+    moved = tmp_path / "moved-parent"
+    outside = tmp_path / "outside"
+    parent.mkdir()
+    outside.mkdir()
+    original_open = continuity.os.open
+    swapped = False
+
+    def swap_before_temporary_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        if (
+            isinstance(path, str)
+            and path.startswith(".payload.json.")
+            and dir_fd is not None
+            and not swapped
+        ):
+            parent.rename(moved)
+            parent.symlink_to(outside, target_is_directory=True)
+            swapped = True
+        if dir_fd is None:
+            return original_open(path, flags, mode)
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(continuity.os, "open", swap_before_temporary_open)
+
+    continuity._atomic_write_migration_file(parent / "payload.json", b"trusted\n")
+
+    assert swapped is True
+    assert (moved / "payload.json").read_bytes() == b"trusted\n"
+    assert list(outside.iterdir()) == []
+
+
+def test_trusted_store_read_keeps_the_validated_directory_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    store = tmp_path / "store"
+    moved = tmp_path / "moved-store"
+    outside = tmp_path / "outside"
+    store.mkdir(mode=0o700)
+    outside.mkdir()
+    record = store / "record.json"
+    record.write_text('{"trusted":true}\n')
+    record.chmod(0o400)
+    (outside / "record.json").write_text('{"attacker":true}\n')
+    original_validate = continuity._require_trusted_migration_store_metadata
+    swapped = False
+
+    def swap_after_validation(path: Path, marker: os.stat_result) -> None:
+        nonlocal swapped
+        original_validate(path, marker)
+        if not swapped:
+            store.rename(moved)
+            store.symlink_to(outside, target_is_directory=True)
+            swapped = True
+
+    monkeypatch.setattr(
+        continuity,
+        "_require_trusted_migration_store_metadata",
+        swap_after_validation,
+    )
+
+    records = continuity._read_migration_store(store)
+
+    assert swapped is True
+    assert records[0][1] == b'{"trusted":true}\n'
+
+
+def test_trusted_store_write_keeps_the_validated_directory_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    store = tmp_path / "store"
+    moved = tmp_path / "moved-store"
+    outside = tmp_path / "outside"
+    store.mkdir(mode=0o700)
+    outside.mkdir()
+    original_validate = continuity._require_trusted_migration_store_metadata
+    swapped = False
+
+    def swap_after_validation(path: Path, marker: os.stat_result) -> None:
+        nonlocal swapped
+        original_validate(path, marker)
+        if not swapped:
+            store.rename(moved)
+            store.symlink_to(outside, target_is_directory=True)
+            swapped = True
+
+    monkeypatch.setattr(
+        continuity,
+        "_require_trusted_migration_store_metadata",
+        swap_after_validation,
+    )
+
+    continuity._exclusive_write_migration_file(store / "record.json", b"trusted\n")
+
+    assert swapped is True
+    assert (moved / "record.json").read_bytes() == b"trusted\n"
+    assert list(outside.iterdir()) == []
