@@ -50,15 +50,17 @@ jobs:
         run: |
           ruff check .
 
+      - name: Prepare private test temp root
+        # The hardened path checks refuse the runner's world-writable /tmp
+        # and the ACL-carrying /home prefix — both correctly. Give pytest a
+        # private 0700 root directly under /, whose ancestors are plain
+        # root-owned directories, matching production temp provisioning.
+        run: sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0700 /pytest-tmp
+
       - name: Run tests
         env:
-          # The hardened path checks correctly refuse the runner's
-          # world-writable /tmp; give pytest a private 0700 temp root, which
-          # matches how every production profile provisions its temp dirs.
-          TMPDIR: ${{ runner.temp }}/pytest-private
+          TMPDIR: /pytest-tmp
         run: |
-          mkdir -p "$TMPDIR"
-          chmod 700 "$TMPDIR"
           # Skip pytest if no tests collectable (per lessons-repo W2.1 fix)
           if find tests -name "test_*.py" 2>/dev/null | grep -q .; then
               PYTHONPATH=.:src python -m pytest tests/ -v
