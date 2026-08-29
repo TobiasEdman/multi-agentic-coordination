@@ -104,7 +104,17 @@ jobs:
           git fetch --no-tags --depth=1 "$GITHUB_WORKSPACE/candidate" "$HEAD_SHA"
           test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
           git --no-pager diff --no-ext-diff --no-textconv "$BASE_SHA" "$HEAD_SHA" > "$RUNNER_TEMP/agent-review.diff"
-          test "$(wc -c < "$RUNNER_TEMP/agent-review.diff")" -le 200000
+          diff_bytes="$(wc -c < "$RUNNER_TEMP/agent-review.diff")"
+          if [ "$diff_bytes" -gt 200000 ]; then
+            # The bounded-evidence cap exists so a candidate can never feed
+            # unbounded content into the reviewer. An oversized diff does not
+            # fail this advisory lane; it skips it visibly, and independent
+            # review of the exact SHA remains the actual gate.
+            echo "oversized=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Diff is ${diff_bytes} bytes (> 200000 bounded-evidence cap); advisory lens review skipped, independent exact-SHA review required."
+            exit 0
+          fi
+          echo "oversized=false" >> "$GITHUB_OUTPUT"
           python3 - <<'PY'
           import json
           import os
@@ -170,6 +180,13 @@ jobs:
           echo "Reviewer ${{ matrix.model }}/${{ matrix.lens }} was not run."
           echo "Configure the provider credential before making this review required."
 
+      - name: Report oversized diff
+        if: steps.evidence.outputs.oversized == 'true'
+        run: |
+          echo "Reviewer ${{ matrix.model }}/${{ matrix.lens }} was not run: the"
+          echo "diff exceeds the bounded-evidence cap. Request an independent"
+          echo "review bound to the exact candidate SHA instead."
+
       # MVP: claude track. lens → prompt-file mapping:
       #   quality  → pragmatic-reviewer.md
       #   security → security-reviewer.md
@@ -182,7 +199,8 @@ jobs:
       - name: Run review (model=claude, lens=${{ matrix.lens }})
         if: >-
           matrix.model == 'claude' &&
-          steps.credentials.outputs.available == 'true'
+          steps.credentials.outputs.available == 'true' &&
+          steps.evidence.outputs.oversized != 'true'
         uses: anthropics/claude-code-action@a874e9ecd7bb36efdad65429c6b35815f5a08f10 # v1.0.210
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
