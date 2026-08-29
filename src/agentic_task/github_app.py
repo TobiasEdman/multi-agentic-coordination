@@ -28,6 +28,12 @@ INSTALLATION_PERMISSIONS: Mapping[str, str] = {
     "statuses": "write",
     "checks": "write",
     "metadata": "read",
+    "pull_requests": "read",
+}
+POLICY_VERIFIER_PERMISSIONS: Mapping[str, str] = {
+    "administration": "read",
+    "contents": "read",
+    "metadata": "read",
 }
 
 _MAX_JWT_LIFETIME_SECONDS = 10 * 60
@@ -103,6 +109,7 @@ class GitHubAppTransport:
         refresh_seconds: int = _DEFAULT_REFRESH_SECONDS,
         timeout: float = _DEFAULT_TIMEOUT_SECONDS,
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+        access_profile: str = "integration",
     ) -> None:
         if not _REPOSITORY_COMPONENT.fullmatch(owner):
             raise ValueError("invalid GitHub repository owner")
@@ -140,6 +147,8 @@ class GitHubAppTransport:
             raise ValueError("timeout is outside the safe range")
         if not 1024 <= max_response_bytes <= _DEFAULT_MAX_RESPONSE_BYTES:
             raise ValueError("max_response_bytes is outside the safe range")
+        if access_profile not in {"integration", "policy-verifier"}:
+            raise ValueError("GitHub App access profile is unsupported")
 
         parsed_api = urlsplit(api_url)
         if (
@@ -175,6 +184,7 @@ class GitHubAppTransport:
         self._refresh_seconds = refresh_seconds
         self._timeout = timeout
         self._max_response_bytes = max_response_bytes
+        self._access_profile = access_profile
         self._cached_token: _CachedToken | None = None
         self._token_lock = threading.Lock()
 
@@ -209,6 +219,7 @@ class GitHubAppTransport:
         ``beforeOid`` are all service-controlled.
         """
 
+        self._require_integration_profile()
         if (
             not isinstance(before_sha, str)
             or not re.fullmatch(_SHA_PATTERN, before_sha)
@@ -246,6 +257,8 @@ class GitHubAppTransport:
         )
         if response.get("errors") is not None:
             raise GitHubError("github_compare_and_swap_failed")
+        if set(response) != {"data"}:
+            raise GitHubError("invalid_pull_request_subject")
         data = response.get("data")
         update = data.get("updateRefs") if isinstance(data, Mapping) else None
         if not isinstance(update, Mapping) or update.get("clientMutationId") != client_mutation_id:
@@ -262,6 +275,160 @@ class GitHubAppTransport:
         if observed_sha != after_sha:
             raise GitHubError("git_host_returned_unexpected_merge_sha")
         return after_sha
+
+    def resolve_pull_request(
+        self,
+        *,
+        head_sha: str,
+        base_sha: str,
+        target_branch: str,
+    ) -> Mapping[str, Any]:
+        """Resolve one exact open PR without trusting a client-supplied number."""
+
+        self._require_integration_profile()
+        if (
+            not isinstance(head_sha, str)
+            or re.fullmatch(_SHA_PATTERN, head_sha) is None
+            or not isinstance(base_sha, str)
+            or re.fullmatch(_SHA_PATTERN, base_sha) is None
+            or target_branch != self._protected_branch
+        ):
+            raise GitHubError("github_request_not_allowed")
+        credential = self._installation_credentials()
+        response = self._send_json(
+            "POST",
+            "/graphql",
+            authorization=f"Bearer {credential.value}",
+            body={
+                "query": (
+                    "query AgenticPullRequest($owner:String!,$name:String!,$base:String!){"
+                    "repository(owner:$owner,name:$name){databaseId pullRequests("
+                    "first:50,states:OPEN,baseRefName:$base){pageInfo{hasNextPage}nodes{"
+                    "number id state headRefOid baseRefOid baseRefName}}}}"
+                ),
+                "variables": {
+                    "owner": self._owner,
+                    "name": self._repository,
+                    "base": self._protected_branch,
+                },
+            },
+        )
+        if set(response) != {"data"}:
+            raise GitHubError("invalid_pull_request_subject")
+        data = response.get("data")
+        repository = data.get("repository") if isinstance(data, Mapping) else None
+        pulls = repository.get("pullRequests") if isinstance(repository, Mapping) else None
+        page_info = pulls.get("pageInfo") if isinstance(pulls, Mapping) else None
+        nodes = pulls.get("nodes") if isinstance(pulls, Mapping) else None
+        if (
+            not isinstance(repository, Mapping)
+            or repository.get("databaseId") != self._repository_id
+            or not isinstance(page_info, Mapping)
+            or page_info.get("hasNextPage") is not False
+            or not isinstance(nodes, list)
+        ):
+            raise GitHubError("invalid_pull_request_subject")
+        matches = [
+            node
+            for node in nodes
+            if isinstance(node, Mapping)
+            and node.get("state") == "OPEN"
+            and node.get("headRefOid") == head_sha
+            and node.get("baseRefOid") == base_sha
+            and node.get("baseRefName") == target_branch
+        ]
+        if len(matches) != 1:
+            raise GitHubError("pull_request_subject_not_unique")
+        pull = matches[0]
+        number = pull.get("number")
+        node_id = pull.get("id")
+        if (
+            not isinstance(number, int)
+            or isinstance(number, bool)
+            or number <= 0
+            or not isinstance(node_id, str)
+            or not node_id
+        ):
+            raise GitHubError("invalid_pull_request_subject")
+        return {
+            "number": number,
+            "node_id": node_id,
+            "state": "OPEN",
+            "head_sha": head_sha,
+            "base_sha": base_sha,
+            "target_branch": target_branch,
+        }
+
+    def resolve_merged_pull_request(
+        self,
+        *,
+        head_sha: str,
+        target_branch: str,
+        pull_request_number: int,
+        pull_request_node_id: str,
+        merge_commit_sha: str,
+    ) -> Mapping[str, Any]:
+        """Resolve one exact merged PR for post-CAS response reconciliation."""
+
+        self._require_integration_profile()
+        if (
+            not isinstance(head_sha, str)
+            or re.fullmatch(_SHA_PATTERN, head_sha) is None
+            or target_branch != self._protected_branch
+            or not isinstance(pull_request_number, int)
+            or isinstance(pull_request_number, bool)
+            or pull_request_number <= 0
+            or not isinstance(pull_request_node_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9_=-]{4,128}", pull_request_node_id)
+            or not isinstance(merge_commit_sha, str)
+            or re.fullmatch(_SHA_PATTERN, merge_commit_sha) is None
+        ):
+            raise GitHubError("github_request_not_allowed")
+        credential = self._installation_credentials()
+        response = self._send_json(
+            "POST",
+            "/graphql",
+            authorization=f"Bearer {credential.value}",
+            body={
+                "query": (
+                    "query AgenticMergedPullRequest($owner:String!,$name:String!,$number:Int!){"
+                    "repository(owner:$owner,name:$name){databaseId pullRequest(number:$number){"
+                    "number id state headRefOid baseRefName mergeCommit{oid}}}}"
+                ),
+                "variables": {
+                    "owner": self._owner,
+                    "name": self._repository,
+                    "number": pull_request_number,
+                },
+            },
+        )
+        if set(response) != {"data"}:
+            raise GitHubError("invalid_pull_request_subject")
+        data = response.get("data")
+        repository = data.get("repository") if isinstance(data, Mapping) else None
+        pull = repository.get("pullRequest") if isinstance(repository, Mapping) else None
+        merge_commit = pull.get("mergeCommit") if isinstance(pull, Mapping) else None
+        if (
+            not isinstance(repository, Mapping)
+            or repository.get("databaseId") != self._repository_id
+            or not isinstance(pull, Mapping)
+            or pull.get("number") != pull_request_number
+            or pull.get("id") != pull_request_node_id
+            or pull.get("state") != "MERGED"
+            or pull.get("headRefOid") != head_sha
+            or pull.get("baseRefName") != target_branch
+            or not isinstance(merge_commit, Mapping)
+            or merge_commit.get("oid") != merge_commit_sha
+        ):
+            raise GitHubError("invalid_pull_request_subject")
+        return {
+            "number": pull_request_number,
+            "node_id": pull_request_node_id,
+            "state": "MERGED",
+            "head_sha": head_sha,
+            "target_branch": target_branch,
+            "merge_commit_sha": merge_commit_sha,
+        }
 
     def _installation_token(self) -> str:
         return self._installation_credentials().value
@@ -301,7 +468,7 @@ class GitHubAppTransport:
             authorization=f"Bearer {jwt_value}",
             body={
                 "repository_ids": [self._repository_id],
-                "permissions": dict(INSTALLATION_PERMISSIONS),
+                "permissions": dict(self._installation_permissions()),
             },
         )
         return self._verify_installation_token_response(response, now)
@@ -333,7 +500,7 @@ class GitHubAppTransport:
 
         permissions = response.get("permissions")
         if not isinstance(permissions, Mapping) or dict(permissions) != dict(
-            INSTALLATION_PERMISSIONS
+            self._installation_permissions()
         ):
             raise GitHubError("installation_token_permission_mismatch")
 
@@ -368,6 +535,24 @@ class GitHubAppTransport:
             raise GitHubError("github_request_not_allowed")
 
         repo_prefix = f"/repos/{self._owner}/{self._repository}"
+        if self._access_profile == "policy-verifier":
+            policy_rules = (
+                re.compile(re.escape(repo_prefix)),
+                re.compile(
+                    rf"{re.escape(repo_prefix)}/branches/{re.escape(self._protected_branch)}"
+                ),
+                re.compile(
+                    rf"{re.escape(repo_prefix)}/branches/{re.escape(self._protected_branch)}/protection"
+                ),
+                re.compile(
+                    rf"{re.escape(repo_prefix)}/contents/\.agents/agent-governance\.json\?ref={_SHA_PATTERN}"
+                ),
+            )
+            if method != "GET" or body is not None or not any(
+                rule.fullmatch(path) for rule in policy_rules
+            ):
+                raise GitHubError("github_request_not_allowed")
+            return
         target = quote(self._protected_branch, safe="")
         staging = r"agentic-integration%2F[A-Za-z0-9._-]+"
         checks_query = r"\?filter=latest&per_page=100"
@@ -388,6 +573,12 @@ class GitHubAppTransport:
                     rf"{re.escape(repo_prefix)}/compare/{_SHA_PATTERN}\.\.\.{_SHA_PATTERN}{compare_query}"
                 ),
             ),
+            (
+                "GET",
+                re.compile(
+                    rf"{re.escape(repo_prefix)}/contents/\.agents/tasks/[0-9]{{4}}\.json\?ref={_SHA_PATTERN}"
+                ),
+            ),
             ("POST", re.compile(rf"{re.escape(repo_prefix)}/git/refs")),
             ("POST", re.compile(rf"{re.escape(repo_prefix)}/merges")),
             ("POST", re.compile(rf"{re.escape(repo_prefix)}/check-runs")),
@@ -397,6 +588,17 @@ class GitHubAppTransport:
         if not any(candidate == method and pattern.fullmatch(path) for candidate, pattern in rules):
             raise GitHubError("github_request_not_allowed")
         self._validate_request_body(method, path, body)
+
+    def _installation_permissions(self) -> Mapping[str, str]:
+        return (
+            POLICY_VERIFIER_PERMISSIONS
+            if self._access_profile == "policy-verifier"
+            else INSTALLATION_PERMISSIONS
+        )
+
+    def _require_integration_profile(self) -> None:
+        if self._access_profile != "integration":
+            raise GitHubError("github_request_not_allowed")
 
     def _validate_request_body(
         self, method: str, path: str, body: Mapping[str, Any] | None

@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from typer.testing import CliRunner
 from agentic_task import installer
 from agentic_task.cli import app
 from agentic_task.installer import InstallerError, apply_plan, plan_init
-from agentic_task.schema import TASK_SCHEMA
+from agentic_task.schema import TASK_SCHEMA, validate_task
 
 runner = CliRunner()
 
@@ -58,6 +59,7 @@ def test_init_apply_is_idempotent_and_uninit_round_trips(repo: Path) -> None:
     manifest = json.loads((repo / ".agents/install-manifest.json").read_text())
     assert manifest["profile"] == "coordination"
     assert "agentic-task:coordination:start" in (repo / "AGENTS.md").read_text()
+    assert "@AGENTS.md" in (repo / "CLAUDE.md").read_text().splitlines()
 
     installed = _snapshot(repo)
     second = runner.invoke(app, ["init", str(repo), "--apply"])
@@ -131,6 +133,134 @@ def test_existing_instruction_files_are_preserved_by_managed_blocks(repo: Path) 
     assert (repo / "CLAUDE.md").read_text() == claude
 
 
+@pytest.mark.parametrize("relative", [Path("AGENTS.md"), Path("CLAUDE.md")])
+def test_init_rejects_oversized_sparse_instruction_without_mutation(
+    repo: Path, relative: Path
+) -> None:
+    target = repo / relative
+    with target.open("wb") as handle:
+        handle.truncate(installer.MAX_MANAGED_ARTIFACT_BYTES + 1)
+    _commit_all(repo, f"seed oversized {relative.name}")
+
+    with pytest.raises(InstallerError, match="managed artifact exceeds"):
+        plan_init(repo)
+
+    assert target.stat().st_size == installer.MAX_MANAGED_ARTIFACT_BYTES + 1
+    assert not (repo / ".agents").exists()
+    other = repo / ("CLAUDE.md" if relative.name == "AGENTS.md" else "AGENTS.md")
+    assert not other.exists()
+
+
+@pytest.mark.parametrize("legacy_version", [None, "3"])
+def test_init_and_upgrade_kill_unbounded_git_status_before_mutation(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    legacy_version: str | None,
+) -> None:
+    if legacy_version is not None:
+        _install_version_fixture(repo, legacy_version)
+    before = _snapshot(repo)
+    real_git = Path(shutil.which("git") or "/usr/bin/git").resolve()
+    fake_git = repo.parent / f"bounded-git-{repo.name}"
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        "case \" $* \" in\n"
+        "  *\" status \"*) while :; do printf '?? output-flood-xxxxxxxxxxxxxxxx\\000'; done ;;\n"
+        f"  *) exec {real_git} \"$@\" ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("AGENTIC_GIT_EXECUTABLE", str(fake_git))
+    monkeypatch.setattr(installer, "MAX_INSTALLER_GIT_OUTPUT_BYTES", 4096)
+
+    with pytest.raises(InstallerError, match="bounded installer Git query failed"):
+        plan_init(repo)
+
+    assert _snapshot(repo) == before
+
+
+def test_installed_artifact_sparse_growth_is_rejected_without_mutation(repo: Path) -> None:
+    installed = runner.invoke(app, ["init", str(repo), "--apply"])
+    assert installed.exit_code == 0, installed.output
+    _commit_all(repo, "install coordination")
+    managed = repo / ".agents/README.md"
+    with managed.open("wb") as handle:
+        handle.truncate(installer.MAX_MANAGED_ARTIFACT_BYTES + 1)
+    _commit_all(repo, "seed oversized managed artifact")
+    manifest_before = (repo / installer.MANIFEST_PATH).read_bytes()
+
+    with pytest.raises(InstallerError, match="managed artifact exceeds"):
+        plan_init(repo)
+
+    assert managed.stat().st_size == installer.MAX_MANAGED_ARTIFACT_BYTES + 1
+    assert (repo / installer.MANIFEST_PATH).read_bytes() == manifest_before
+    assert _status(repo) == ""
+
+
+def test_apply_rejects_oversized_total_plan_before_any_write(repo: Path) -> None:
+    payload = b"x" * installer.MAX_MANAGED_ARTIFACT_BYTES
+    changes = tuple(
+        installer.Change(Path(f"generated-{index}.txt"), None, payload, "create")
+        for index in range(installer.MAX_MANAGED_PLAN_BYTES // len(payload) + 1)
+    )
+    plan = installer.InstallPlan(
+        "init",
+        repo,
+        repo / ".git",
+        "coordination",
+        "planned",
+        changes,
+        (),
+    )
+
+    with pytest.raises(InstallerError, match="managed plan exceeds"):
+        apply_plan(plan)
+
+    assert not any(repo.glob("generated-*.txt"))
+    assert _status(repo) == ""
+
+
+def test_planning_read_refuses_parent_swap_without_reading_external_file(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    installed = runner.invoke(app, ["init", str(repo), "--apply"])
+    assert installed.exit_code == 0, installed.output
+    managed_parent = repo / ".agents"
+    held_parent = repo / ".agents-held"
+    managed_before = (managed_parent / "README.md").read_bytes()
+    external_parent = repo.parent / f"{repo.name}-external-agents"
+    external_parent.mkdir()
+    external_sentinel = b"external sentinel must never become installer input\n"
+    (external_parent / "README.md").write_bytes(external_sentinel)
+    real_stat = os.stat
+    swapped = False
+
+    def racing_stat(path: object, *args: object, **kwargs: object) -> os.stat_result:
+        nonlocal swapped
+        result = real_stat(path, *args, **kwargs)
+        if path == ".agents" and kwargs.get("dir_fd") is not None and not swapped:
+            swapped = True
+            managed_parent.rename(held_parent)
+            managed_parent.symlink_to(external_parent, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(installer.os, "stat", racing_stat)
+    try:
+        with pytest.raises(InstallerError, match="could not read managed artifact"):
+            installer._read_file(repo, Path(".agents/README.md"))
+    finally:
+        monkeypatch.setattr(installer.os, "stat", real_stat)
+        if managed_parent.is_symlink():
+            managed_parent.unlink()
+        if held_parent.exists():
+            held_parent.rename(managed_parent)
+
+    assert swapped is True
+    assert (managed_parent / "README.md").read_bytes() == managed_before
+    assert (external_parent / "README.md").read_bytes() == external_sentinel
+
+
 def test_v1_install_upgrades_atomically_and_uninit_restores_originals(
     repo: Path,
 ) -> None:
@@ -155,7 +285,7 @@ def test_v1_install_upgrades_atomically_and_uninit_restores_originals(
 
     apply_plan(preview)
     manifest = json.loads((agents_dir / "install-manifest.json").read_text())
-    assert manifest["installer_version"] == "3"
+    assert manifest["installer_version"] == "4"
     assert (agents_dir / "handoff-schema.json").is_file()
     assert (agents_dir / "handoffs/.gitkeep").is_file()
     assert (agents_dir / "README.md").read_bytes() == files("agentic_task.resources").joinpath(
@@ -183,12 +313,64 @@ def test_v2_install_upgrades_to_handoff_profile_and_keeps_rollback(repo: Path) -
     apply_plan(plan_init(repo))
 
     manifest = json.loads((repo / ".agents/install-manifest.json").read_text())
-    assert manifest["installer_version"] == "3"
+    assert manifest["installer_version"] == "4"
     assert (repo / ".agents/handoff-schema.json").is_file()
     assert (repo / ".agents/handoffs/.gitkeep").is_file()
 
     apply_plan(installer.plan_uninit(repo))
     assert _snapshot(repo) == before
+
+
+def test_v3_install_upgrades_to_hardened_v4_and_keeps_rollback(repo: Path) -> None:
+    before = _snapshot(repo)
+    _install_version_fixture(repo, "3")
+
+    preview = plan_init(repo)
+    assert preview.status == "planned"
+    apply_plan(preview)
+
+    manifest = json.loads((repo / ".agents/install-manifest.json").read_text())
+    assert manifest["installer_version"] == "4"
+    assert (repo / ".agents/toolchain-lock.json").is_file()
+    assert not (repo / ".agents/verified-toolchain.py").exists()
+    assert "@AGENTS.md" in (repo / "CLAUDE.md").read_text()
+
+    apply_plan(installer.plan_uninit(repo))
+    assert _snapshot(repo) == before
+
+
+@pytest.mark.parametrize("version", ["1", "2", "3"])
+@pytest.mark.parametrize("status", ["blocked", "abandoned"])
+def test_legacy_terminal_tasks_survive_v4_upgrade(
+    repo: Path, version: str, status: str
+) -> None:
+    _install_version_fixture(repo, version)
+    task = {
+        "id": "0001",
+        "subject": "legacy paused work",
+        "status": status,
+        "created_at": "2026-04-27T13:00:00Z",
+        "updated_at": "2026-04-27T13:01:00Z",
+    }
+    if status == "abandoned":
+        task.update(
+            {
+                "claimed_by": "te-claude",
+                "runtime": "claude",
+                "claimed_at": "2026-04-27T13:00:30Z",
+            }
+        )
+    task_path = repo / ".agents/tasks/0001.json"
+    task_path.parent.mkdir(parents=True, exist_ok=True)
+    task_bytes = (json.dumps(task, indent=2) + "\n").encode()
+    task_path.write_bytes(task_bytes)
+    _commit_all(repo, f"seed v{version} {status} task")
+
+    apply_plan(plan_init(repo))
+
+    assert task_path.read_bytes() == task_bytes
+    validate_task(json.loads(task_path.read_text()))
+    assert json.loads((repo / ".agents/schema.json").read_text()) == TASK_SCHEMA
 
 
 def test_v1_upgrade_stale_unchanged_artifact_causes_zero_installer_writes(
@@ -200,20 +382,29 @@ def test_v1_upgrade_stale_unchanged_artifact_causes_zero_installer_writes(
     unchanged.write_text("concurrent change\n")
     before_apply = _snapshot(repo)
     writes = 0
-    original = installer._replace
+    original = installer._replace_at
 
     def count_writes(
-        target: Path,
+        root: installer._BoundRoot,
+        relative: Path,
         content: bytes | None,
         metadata: installer.FileMetadata | None,
         *,
+        expected: installer._FilesystemMarker | None,
         create_only: bool = False,
-    ) -> None:
+    ) -> installer._FilesystemMarker | None:
         nonlocal writes
         writes += 1
-        original(target, content, metadata, create_only=create_only)
+        return original(
+            root,
+            relative,
+            content,
+            metadata,
+            expected=expected,
+            create_only=create_only,
+        )
 
-    monkeypatch.setattr(installer, "_replace", count_writes)
+    monkeypatch.setattr(installer, "_replace_at", count_writes)
 
     with pytest.raises(InstallerError, match="unchanged managed artifact changed"):
         apply_plan(plan)
@@ -268,20 +459,29 @@ def test_v1_upgrade_receipt_failure_rolls_back_repo_and_trusted_receipt(
     receipt_relative = installer._receipt_path(repo)
     before_receipt = installer._read_file(trusted_root, receipt_relative)
     plan = plan_init(repo)
-    original = installer._replace
+    original = installer._replace_at
 
     def fail_on_receipt(
-        target: Path,
+        root: installer._BoundRoot,
+        relative: Path,
         content: bytes | None,
         metadata: installer.FileMetadata | None,
         *,
+        expected: installer._FilesystemMarker | None,
         create_only: bool = False,
-    ) -> None:
-        if target == trusted_root / receipt_relative and content != before_receipt[0]:
+    ) -> installer._FilesystemMarker | None:
+        if root.path / relative == trusted_root / receipt_relative and content != before_receipt[0]:
             raise OSError("injected trusted-receipt failure")
-        original(target, content, metadata, create_only=create_only)
+        return original(
+            root,
+            relative,
+            content,
+            metadata,
+            expected=expected,
+            create_only=create_only,
+        )
 
-    monkeypatch.setattr(installer, "_replace", fail_on_receipt)
+    monkeypatch.setattr(installer, "_replace_at", fail_on_receipt)
 
     with pytest.raises(InstallerError, match="rolled back"):
         apply_plan(plan)
@@ -353,23 +553,32 @@ def test_apply_failure_restores_all_original_bytes(
 ) -> None:
     plan = plan_init(repo)
     before = _snapshot(repo)
-    original = installer._replace
+    original = installer._replace_at
     calls = 0
 
     def fail_once(
-        target: Path,
+        root: installer._BoundRoot,
+        relative: Path,
         content: bytes | None,
         metadata: installer.FileMetadata | None,
         *,
+        expected: installer._FilesystemMarker | None,
         create_only: bool = False,
-    ) -> None:
+    ) -> installer._FilesystemMarker | None:
         nonlocal calls
         calls += 1
         if calls == 2:
             raise OSError("injected write failure")
-        original(target, content, metadata, create_only=create_only)
+        return original(
+            root,
+            relative,
+            content,
+            metadata,
+            expected=expected,
+            create_only=create_only,
+        )
 
-    monkeypatch.setattr(installer, "_replace", fail_once)
+    monkeypatch.setattr(installer, "_replace_at", fail_once)
 
     with pytest.raises(InstallerError, match="rolled back"):
         apply_plan(plan)
@@ -383,17 +592,18 @@ def test_failure_after_atomic_replace_still_rolls_back_changed_target(
 ) -> None:
     plan = plan_init(repo)
     before = _snapshot(repo)
-    original = installer._fsync_directory
+    original = installer._fsync_directory_fd
     calls = 0
+    failure_call = len(plan.create_directories) + 2
 
-    def fail_after_replace(directory: Path) -> None:
+    def fail_after_replace(descriptor: int) -> None:
         nonlocal calls
         calls += 1
-        if calls == 2:
+        if calls == failure_call:
             raise OSError("injected post-replace failure")
-        original(directory)
+        original(descriptor)
 
-    monkeypatch.setattr(installer, "_fsync_directory", fail_after_replace)
+    monkeypatch.setattr(installer, "_fsync_directory_fd", fail_after_replace)
 
     with pytest.raises(InstallerError, match="could not write managed artifact"):
         apply_plan(plan)
@@ -412,23 +622,132 @@ def test_stale_late_target_causes_zero_installer_writes(
     writes = 0
 
     def count_write(
-        target: Path,
+        root: installer._BoundRoot,
+        relative: Path,
         content: bytes | None,
         metadata: installer.FileMetadata | None,
         *,
+        expected: installer._FilesystemMarker | None,
         create_only: bool = False,
-    ) -> None:
-        del target, content, metadata, create_only
+    ) -> installer._FilesystemMarker | None:
+        del root, relative, content, metadata, expected, create_only
         nonlocal writes
         writes += 1
+        return None
 
-    monkeypatch.setattr(installer, "_replace", count_write)
+    monkeypatch.setattr(installer, "_replace_at", count_write)
 
     with pytest.raises(InstallerError, match="changed after planning"):
         apply_plan(plan)
 
     assert writes == 0
     assert _snapshot(repo) == before_apply
+
+
+def test_apply_rejects_managed_parent_swap_without_writing_outside_repo(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plan = plan_init(repo)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    original = installer._replace_at
+    swapped = False
+    held = repo / ".agents-held"
+
+    def swap_parent_then_write(
+        root: installer._BoundRoot,
+        relative: Path,
+        content: bytes | None,
+        metadata: installer.FileMetadata | None,
+        *,
+        expected: installer._FilesystemMarker | None,
+        create_only: bool = False,
+    ) -> installer._FilesystemMarker | None:
+        nonlocal swapped
+        if not swapped:
+            swapped = True
+            (repo / ".agents").rename(held)
+            (repo / ".agents").symlink_to(outside, target_is_directory=True)
+        return original(
+            root,
+            relative,
+            content,
+            metadata,
+            expected=expected,
+            create_only=create_only,
+        )
+
+    monkeypatch.setattr(installer, "_replace_at", swap_parent_then_write)
+
+    with pytest.raises(InstallerError, match="managed parent|rolled back"):
+        apply_plan(plan)
+
+    assert list(outside.iterdir()) == []
+    assert (repo / ".agents").is_symlink()
+
+
+def test_apply_rejects_head_change_after_planning_before_any_installer_write(
+    repo: Path,
+) -> None:
+    plan = plan_init(repo)
+    (repo / "concurrent.txt").write_text("concurrent\n")
+    _commit_all(repo, "concurrent head")
+    before = _snapshot(repo)
+
+    with pytest.raises(InstallerError, match="HEAD changed after planning"):
+        apply_plan(plan)
+
+    assert _snapshot(repo) == before
+    assert not (repo / "AGENTS.md").exists()
+
+
+def test_apply_rejects_git_config_change_after_planning(
+    repo: Path,
+) -> None:
+    plan = plan_init(repo)
+    subprocess.run(
+        ["git", "-C", str(repo), "config", "installer.concurrent", "changed"],
+        check=True,
+    )
+    before = _snapshot(repo)
+
+    with pytest.raises(InstallerError, match="repository metadata changed"):
+        apply_plan(plan)
+
+    assert _snapshot(repo) == before
+    assert not (repo / "AGENTS.md").exists()
+
+
+@pytest.mark.parametrize("bind_trusted_root", [False, True])
+def test_root_binding_rejects_ancestor_swap_between_stat_and_open(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bind_trusted_root: bool,
+) -> None:
+    anchor = tmp_path / "anchor"
+    nested_repo = anchor / "repo"
+    nested_repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(nested_repo)], check=True)
+    target = installer._git_common_dir(nested_repo) if bind_trusted_root else nested_repo
+    outside = tmp_path / "outside-anchor"
+    outside.mkdir()
+    held = tmp_path / "anchor-held"
+    original_open = installer.os.open
+    swapped = False
+
+    def racing_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+        nonlocal swapped
+        if path == "anchor" and kwargs.get("dir_fd") is not None and not swapped:
+            swapped = True
+            anchor.rename(held)
+            anchor.symlink_to(outside, target_is_directory=True)
+        return original_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(installer.os, "open", racing_open)
+    with pytest.raises(InstallerError, match="could not bind managed root"):
+        installer._bind_mutation_root(target)
+
+    assert list(outside.iterdir()) == []
 
 
 def test_uninit_refuses_drift_and_preserves_user_change(repo: Path) -> None:
@@ -641,8 +960,13 @@ def test_review_profile_adds_only_explicit_review_artifacts(repo: Path) -> None:
         ".agents/prompts/pragmatic-reviewer.md",
         ".agents/prompts/security-reviewer.md",
         ".agents/prompts/docs-reviewer.md",
+        ".agents/prompts/reviewer-system-contract.md",
+        ".agents/review-resource-check.py",
+        ".agents/review-resources.json",
         ".github/workflows/agent-review.yml",
     } <= review_paths
+    assert ".agents/toolchain-lock.json" in coordination_paths
+    assert ".agents/verified-toolchain.py" not in coordination_paths
 
 
 def test_json_output_is_machine_parseable_and_silent_on_stderr(repo: Path) -> None:
@@ -706,24 +1030,37 @@ def test_review_resources_are_available_via_package_api() -> None:
         "agents-block.md",
         "agents-block-installer-v1.md",
         "agents-block-installer-v2.md",
+        "agents-block-installer-v3.md",
         "claude-block.md",
         "claude-block-installer-v1.md",
         "claude-block-installer-v2.md",
+        "claude-block-installer-v3.md",
         "agents-readme.md",
         "agents-readme-installer-v1.md",
         "agents-readme-installer-v2.md",
+        "agents-readme-installer-v3.md",
         "agents-readme-legacy-v1.md",
         "agents-readme-legacy-v2.md",
         "agents-readme-legacy-v3.md",
         "schema.json",
         "schema-installer-v1.json",
+        "schema-installer-v3.json",
         "tasks.gitkeep",
         "handoff-schema.json",
+        "handoff-schema-installer-v3.json",
         "handoffs.gitkeep",
         "pragmatic-reviewer.md",
+        "pragmatic-reviewer-installer-v3.md",
         "security-reviewer.md",
+        "security-reviewer-installer-v3.md",
         "docs-reviewer.md",
+        "docs-reviewer-installer-v3.md",
+        "reviewer-system-contract.md",
+        "review-resource-check.py",
+        "review-resources.json",
+        "toolchain-lock.json",
         "agent-review.yml",
+        "agent-review-installer-v3.yml",
     ):
         assert root.joinpath(name).is_file()
     assert json.loads(root.joinpath("schema.json").read_text()) == TASK_SCHEMA
@@ -747,6 +1084,87 @@ def test_installer_v1_snapshots_match_published_rollout_bytes() -> None:
     }
     for name, expected in published.items():
         assert hashlib.sha256(root.joinpath(name).read_bytes()).hexdigest() == expected
+
+
+def test_installer_v3_snapshots_match_published_rollout_bytes() -> None:
+    root = files("agentic_task.resources")
+    published = {
+        "agents-block-installer-v3.md": "6eb06e0e96bd70d759a7985b8560351f0fe3dd4cde0edb3a80befab0b6bb8822",
+        "claude-block-installer-v3.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
+        "agents-readme-installer-v3.md": "59ef92bba167614695916aa46c252194d39e6c869f250907ee01673bbc852068",
+        "schema-installer-v3.json": "3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f",
+        "handoff-schema-installer-v3.json": "4b04d30517d769c67039b2ae006dc9ec16c2dc186334f6525a8ce946f115eb43",
+        "agent-review-installer-v3.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
+        "pragmatic-reviewer-installer-v3.md": "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968",
+        "security-reviewer-installer-v3.md": "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20",
+        "docs-reviewer-installer-v3.md": "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e",
+    }
+    for name, expected in published.items():
+        assert hashlib.sha256(root.joinpath(name).read_bytes()).hexdigest() == expected
+
+
+def test_published_v2_review_install_uses_historical_bytes() -> None:
+    """Do not synthesize a v2 receipt from whichever v4 resources exist today."""
+
+    expected = {
+        "AGENTS.md": "ef274e0ac0349ea70197916b06288e4685ee2965f3bc29b1e48f6337c9d1f7ef",
+        "CLAUDE.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
+        ".agents/README.md": (
+            "6838c4f7586b753a9161fa880d8c87167502bdbcfa12d5db626a155c721a1d85"
+        ),
+        ".agents/schema.json": (
+            "3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f"
+        ),
+        ".agents/tasks/.gitkeep": (
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        ),
+        ".agents/prompts/pragmatic-reviewer.md": (
+            "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968"
+        ),
+        ".agents/prompts/security-reviewer.md": (
+            "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20"
+        ),
+        ".agents/prompts/docs-reviewer.md": (
+            "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e"
+        ),
+        ".github/workflows/agent-review.yml": (
+            "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6"
+        ),
+    }
+    actual = {
+        path.as_posix(): hashlib.sha256(content.encode("utf-8")).hexdigest()
+        for path, content in (
+            installer._instruction_blocks("2")
+            | {
+                path: content.decode("utf-8")
+                for path, content in installer._profile_resources("review", "2").items()
+            }
+        ).items()
+    }
+    assert actual == expected
+
+
+def test_published_v1_review_install_uses_historical_review_bytes() -> None:
+    expected_review = {
+        ".agents/prompts/pragmatic-reviewer.md": (
+            "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968"
+        ),
+        ".agents/prompts/security-reviewer.md": (
+            "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20"
+        ),
+        ".agents/prompts/docs-reviewer.md": (
+            "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e"
+        ),
+        ".github/workflows/agent-review.yml": (
+            "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6"
+        ),
+    }
+    resources = installer._profile_resources("review", "1")
+    actual = {
+        path.as_posix(): hashlib.sha256(resources[path]).hexdigest()
+        for path in map(Path, expected_review)
+    }
+    assert actual == expected_review
 
 
 def _install_v1_fixture(repo: Path) -> None:

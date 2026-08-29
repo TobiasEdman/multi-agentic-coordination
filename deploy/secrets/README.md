@@ -5,19 +5,27 @@ build context. Compose mounts each value as a read-only Docker secret. Never
 put secret values in `compose.yaml`, an env file, the registration template,
 or the worker catalog.
 
-Before a local deployment, create distinct migration-owner and restricted-
-runtime database passwords, four owner-readable service secrets, plus an empty
-owner-only placeholder for the inactive GitHub App mount:
+Before a deployment, create distinct migration-owner and restricted-runtime
+database passwords and the service secrets under the external owner-only root
+named by the rendered Compose environment. Nothing under this repository's
+`deploy/secrets/` directory is an authority input. The policy-evidence key is
+the exact same external release-root file used by `agentic-policy-verify`:
 
 ```bash
 umask 077
-openssl rand -base64 36 > deploy/secrets/postgres_migration_password
-openssl rand -base64 36 > deploy/secrets/postgres_runtime_password
-openssl rand -base64 48 > deploy/secrets/service_signing_key
-openssl rand -base64 48 > deploy/secrets/selection_secret
-openssl rand -base64 48 > deploy/secrets/policy_evidence_key
-openssl rand -base64 48 > deploy/secrets/worker_attestation_key
-install -m 600 /dev/null deploy/secrets/github_app_private_key.pem
+test -n "$AGENTIC_DEPLOY_ROOT"
+test -n "$OPERATOR_RELEASE_ROOT"
+install -d -m 0700 "$AGENTIC_DEPLOY_ROOT/secrets" "$OPERATOR_RELEASE_ROOT"
+(set -o noclobber; openssl rand -base64 36 > "$AGENTIC_POSTGRES_MIGRATION_PASSWORD_FILE")
+(set -o noclobber; openssl rand -base64 36 > "$AGENTIC_POSTGRES_RUNTIME_PASSWORD_FILE")
+(set -o noclobber; openssl rand -base64 48 > "$AGENTIC_SIGNING_KEY_FILE")
+(set -o noclobber; openssl rand -base64 48 > "$AGENTIC_SELECTION_SECRET_FILE")
+(set -o noclobber; openssl rand -base64 48 > "$AGENTIC_POLICY_EVIDENCE_KEY_FILE")
+(set -o noclobber; openssl rand -base64 48 > "$AGENTIC_WORKER_ATTESTATION_KEY_FILE")
+(set -o noclobber; : > "$AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE")
+chmod 0600 "$AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"
+test "$AGENTIC_POLICY_EVIDENCE_KEY_FILE" = \
+  "$OPERATOR_RELEASE_ROOT/policy-evidence.key"
 ```
 
 Activation requires replacing that empty placeholder with the existing private
@@ -25,7 +33,7 @@ key downloaded for the dedicated repository-scoped GitHub App. Keep it
 owner-only; do not generate or substitute another key locally:
 
 ```bash
-chmod 600 deploy/secrets/github_app_private_key.pem
+chmod 0600 "$AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"
 ```
 
 The two database passwords and the signing, selection, policy-evidence, and

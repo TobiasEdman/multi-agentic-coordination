@@ -121,6 +121,58 @@ def test_security_substring_in_filename_is_not_full(tmp_path: Path) -> None:
     assert out["tier"] == "trivial"
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".agents/schema.json",
+        ".agents/toolchain-lock.json",
+        ".github/scripts/classify-pr.sh",
+        ".github/workflows/ci.yml",
+        "deploy/service.yml",
+        "Dockerfile",
+        "pyproject.toml",
+        "requirements-ci.txt",
+        "uv.lock",
+        "scripts/provision_pilot_identity.py",
+        "scripts/run_pilot_service.py",
+        "scripts/run_pilot_worker.py",
+        "scripts/sign_pilot_operator_authorization.py",
+        "src/agentic_task/approval.py",
+        "src/agentic_task/github_app.py",
+        "src/agentic_task/github_integration.py",
+        "src/agentic_task/goal_contract.py",
+        "src/agentic_task/governance_client.py",
+        "src/agentic_task/installer.py",
+        "src/agentic_task/model_provider.py",
+        "src/agentic_task/prewrite.py",
+        "src/agentic_task/protected_paths.py",
+        "src/agentic_task/reviewer_policy.py",
+        "src/agentic_task/schema.py",
+        "src/agentic_task/vendor_identity.py",
+        "src/agentic_task/verified_context.py",
+        "src/agentic_task/verified_toolchain.py",
+        "src/agentic_task/worker.py",
+        "src/agentic_task/resources/review-resources.json",
+        "src/agentic_task/resources/toolchain-lock.json",
+    ],
+)
+def test_governance_and_supply_chain_paths_force_full(
+    tmp_path: Path, path: str
+) -> None:
+    """Tiny control-plane edits must always receive the security lens."""
+    repo = _init_repo(tmp_path)
+    target = repo / path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("x\n")
+    _git(repo, "add", path)
+    _git(repo, "commit", "-q", "-m", "tiny control-plane tweak")
+
+    out = _classify(repo)
+
+    assert out["tier"] == "full", f"{path} should force full tier"
+    assert out["lenses"] == '["quality","security","docs"]'
+
+
 # --- Output schema ----------------------------------------------------------
 
 

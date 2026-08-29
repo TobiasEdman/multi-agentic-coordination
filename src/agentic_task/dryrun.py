@@ -35,9 +35,11 @@ import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+import os
 from typing import Optional, Union
 
 from agentic_task.surrogate import Surrogate
+from agentic_task.verified_context import require_verified_repo
 
 TAIL_LINES = 40
 DATASET_SCHEMA_VERSION = 1
@@ -59,8 +61,9 @@ class DryRunResult:
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+    require_verified_repo(repo)
     return subprocess.run(
-        ["git", "-C", str(repo), *args],
+        [os.environ.get("AGENTIC_GIT_EXECUTABLE", "git"), "-C", str(repo), *args],
         capture_output=True,
         text=True,
         check=check,
@@ -135,7 +138,7 @@ def dry_run(
     command. ``min_changed_lines`` skips (treats as pass) diffs smaller than the
     threshold. When ``log_path`` is given, append a ``(change -> outcome)`` row.
     """
-    repo = Path(repo).resolve()
+    repo = require_verified_repo(Path(repo))
     sha = _git(repo, "rev-parse", base).stdout.strip()
 
     if patch is None:

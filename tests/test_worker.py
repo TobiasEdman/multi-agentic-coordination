@@ -22,6 +22,10 @@ from agentic_task.worker import (
     WorkerController,
     WorkerError,
 )
+from agentic_task.reviewer_policy import (
+    REVIEWER_SYSTEM_POLICY_SHA256,
+    REVIEWER_SYSTEM_POLICY_VERSION,
+)
 
 
 def _hash(value: object) -> str:
@@ -29,7 +33,9 @@ def _hash(value: object) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _work(*, role: str = "correctness", purpose: str = "primary_review") -> dict[str, Any]:
+def _work(
+    *, role: str = "correctness", purpose: str = "primary_review", goal: bool = False
+) -> dict[str, Any]:
     bundle = {
         "schema_version": "1",
         "assignment": {
@@ -67,6 +73,25 @@ def _work(*, role: str = "correctness", purpose: str = "primary_review") -> dict
             "value": ["tests pass", "no protected-path bypass"],
         },
     }
+    if goal:
+        bundle["goal_contract"] = {
+            "sha256": "sha256:" + "1" * 64,
+            "value": {
+                "schema_version": "1",
+                "objective": "Ship the exact reviewed change.",
+                "scope": ["README.md"],
+                "acceptance_criteria": ["Required checks pass."],
+                "non_goals": [],
+                "constraints": [],
+            },
+            "writer_acknowledgement": {"verdict": "ACKNOWLEDGED"},
+            "pull_request": {"number": 42, "node_id": "PR_node_42"},
+        }
+        bundle["required_ci"] = {
+            "sha256": "2" * 64,
+            "required": [["required/ci", "github-app:ci"]],
+            "successful": [["required/ci", "github-app:ci", "b" * 40, "success"]],
+        }
     assignment = {
         "assignment_id": "assignment-1",
         "submission_id": "submission-1",
@@ -119,8 +144,12 @@ class ScopedBackend:
                             "prospective_merge_sha": "c" * 40,
                             "prospective_tree_sha": "d" * 40,
                             "staging_ref": f"refs/heads/agentic-integration/{assignment_id}",
-                            "checks": [],
+                            "checks": ["required/ci"],
                             "evidence": [],
+                            "check_app_ids": [["required/ci", "github-app:ci"]],
+                            "check_results": [
+                                ["required/ci", "github-app:ci", "c" * 40, "success"]
+                            ],
                         },
                     }
                 return {
@@ -144,6 +173,20 @@ class Adapter:
     def evaluate(self, context: Any) -> Any:
         self.contexts.append(context)
         return self.decision
+
+
+def _goal_decision(verdict: str, **kwargs: Any) -> ReviewDecision:
+    return ReviewDecision(
+        verdict,
+        goal_attestation={
+            "goal_sha256": "sha256:" + "1" * 64,
+            "reviewed_sha": "b" * 40,
+            "verdict": "PASS" if verdict == "approve" else "NEEDS_CHANGES",
+            "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+            "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+        },
+        **kwargs,
+    )
 
 
 def _controller(
@@ -207,11 +250,84 @@ def test_worker_materializes_assignment_before_adapter() -> None:
         scoped,
         OrderedAdapter(ReviewDecision("approve")),
         submission_fetcher=materialize,
+        candidate_fetcher=lambda _repository, _candidate: None,
         allow_preloaded_repository=False,
     )
 
     assert controller.run_once().operation == "record_review"
     assert calls == ["materialize", "adapter"]
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected"),
+    [("approve", "PASS"), ("reject", "NEEDS_CHANGES")],
+)
+def test_worker_derives_goal_review_acknowledgement_from_immutable_bundle(
+    verdict: str, expected: str
+) -> None:
+    polling = PollingBackend(_work(goal=True))
+    scoped = ScopedBackend()
+    findings = (
+        ({"finding_id": "finding-1", "summary": "Needs a fix", "blocking": True},)
+        if verdict == "reject"
+        else ()
+    )
+    controller = _controller(
+        polling,
+        scoped,
+        Adapter(_goal_decision(verdict, findings=findings)),
+    )
+
+    assert controller.run_once().operation == "record_review"
+    payload = scoped.calls[0][1]
+    assert payload["goal_acknowledgement"] == {
+        "goal_sha256": "sha256:" + "1" * 64,
+        "reviewed_sha": "b" * 40,
+        "policy_version": "1",
+        "policy_commit": "c" * 40,
+        "policy_hash": "d" * 64,
+        "required_ci_sha256": "2" * 64,
+        "verdict": expected,
+        "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+        "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+    }
+
+
+def test_worker_routes_goal_escalation_without_synthesizing_pass() -> None:
+    polling = PollingBackend(_work(goal=True))
+    scoped = ScopedBackend()
+    controller = _controller(
+        polling,
+        scoped,
+        Adapter(
+            ReviewDecision(
+                "approve",
+                evidence=("ambiguous external obligation",),
+                escalation_reasons=("security_or_legal",),
+            )
+        ),
+    )
+
+    assert controller.run_once().operation == "record_review"
+    payload = scoped.calls[0][1]
+    assert payload["verdict"] == "approve"
+    assert payload["escalation_reasons"] == ["security_or_legal"]
+    assert "goal_acknowledgement" not in payload
+
+
+def test_worker_rejects_stale_goal_bundle_before_review_mutation() -> None:
+    work = _work(goal=True)
+    work["input_bundle"]["goal_contract"]["sha256"] = None
+    work["assignment"]["input_bundle_hash"] = _hash(work["input_bundle"])
+    scoped = ScopedBackend()
+    controller = _controller(
+        PollingBackend(work), scoped, Adapter(_goal_decision("approve"))
+    )
+    with pytest.raises(
+        WorkerError, match="reviewer omitted or contradicted the exact goal attestation"
+    ):
+        controller.run_once()
+    assert scoped.calls == []
 
 
 def test_review_worker_validates_bundle_and_never_returns_credential() -> None:
@@ -603,12 +719,20 @@ def test_candidate_fetcher_accepts_only_exact_service_ref(tmp_path: Path) -> Non
     assert "http.sslVerify=true" in remote_fetch
     remote_environment = next(kwargs["env"] for command, kwargs in calls if remote in command)
     assert remote_environment == {
-        "PATH": "/usr/local/bin:/usr/bin:/bin",
+        "PATH": "/usr/bin:/bin",
         "HOME": "/nonexistent",
+        "XDG_CONFIG_HOME": "/nonexistent",
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_GRAFT_FILE": "/dev/null",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_PROTOCOL_FROM_USER": "0",
     }
+    assert all(command[0] == "/usr/bin/git" for command, _ in calls)
+    assert all("--no-replace-objects" in command for command, _ in calls)
     local_fetch = next(
         command
         for command, _ in calls

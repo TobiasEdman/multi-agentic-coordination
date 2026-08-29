@@ -1,0 +1,1749 @@
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import platform
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import tomllib
+import zipfile
+from copy import deepcopy
+from importlib.resources import files
+from pathlib import Path
+
+import pytest
+import typer
+
+from agentic_task import cli
+from agentic_task import verified_context
+from agentic_task import verified_toolchain as toolchain
+from agentic_task.verified_context import (
+    VerifiedContextError,
+    open_verified_active_binding_output_root,
+    open_verified_governance_credential_root,
+    require_verified_repo,
+)
+
+RESOURCE_ROOT = files("agentic_task.resources")
+PROMPTS = (
+    "docs-reviewer.md",
+    "pragmatic-reviewer.md",
+    "reviewer-system-contract.md",
+    "security-reviewer.md",
+)
+
+
+def _materialize_review_resources(root: Path) -> None:
+    prompts = root / ".agents/prompts"
+    prompts.mkdir(parents=True)
+    for name in PROMPTS:
+        (prompts / name).write_bytes(RESOURCE_ROOT.joinpath(name).read_bytes())
+    for name in ("review-resource-check.py", "review-resources.json"):
+        (root / ".agents" / name).write_bytes(RESOURCE_ROOT.joinpath(name).read_bytes())
+
+
+def _run_review_check(root: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, "-I", "-S", str(root / ".agents/review-resource-check.py")],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_non_gating_review_resource_check_is_exact_and_fail_closed(tmp_path: Path) -> None:
+    _materialize_review_resources(tmp_path)
+    valid = _run_review_check(tmp_path)
+    assert valid.returncode == 0, valid.stderr
+    assert "no reviewer ran" in valid.stdout
+
+    prompt = tmp_path / ".agents/prompts/security-reviewer.md"
+    prompt.write_text("tampered\n")
+    tampered = _run_review_check(tmp_path)
+    assert tampered.returncode == 1
+    assert "digest mismatch" in tampered.stderr
+
+    manifest_path = tmp_path / ".agents/review-resources.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["files"][".agents/prompts/security-reviewer.md"] = hashlib.sha256(
+        prompt.read_bytes()
+    ).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+    rehashed_tamper = _run_review_check(tmp_path)
+    assert rehashed_tamper.returncode == 1
+    assert "manifest digest mismatch" in rehashed_tamper.stderr
+
+
+def test_review_resource_check_rejects_symlink_without_reading_target(tmp_path: Path) -> None:
+    _materialize_review_resources(tmp_path)
+    target = tmp_path / "secret.txt"
+    secret = "do-not-disclose"
+    target.write_text(secret)
+    prompt = tmp_path / ".agents/prompts/docs-reviewer.md"
+    prompt.unlink()
+    prompt.symlink_to(target)
+
+    result = _run_review_check(tmp_path)
+
+    assert result.returncode == 1
+    assert secret not in result.stderr
+
+
+def test_packaged_review_workflow_is_explicitly_non_gating_and_pinned() -> None:
+    workflow = RESOURCE_ROOT.joinpath("agent-review.yml").read_text()
+    checker = RESOURCE_ROOT.joinpath("review-resource-check.py").read_bytes()
+    manifest_bytes = RESOURCE_ROOT.joinpath("review-resources.json").read_bytes()
+    assert "Review resource setup (non-gating)" in workflow
+    assert "Validate resources only (no reviewer)" in workflow
+    assert "No reviewer ran" in workflow
+    assert "timeout-minutes: 5" in workflow
+    assert "persist-credentials: false" in workflow
+    assert "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683" in workflow
+    assert "ref: ${{ github.event.pull_request.head.sha }}" in workflow
+    assert "actions/checkout@v" not in workflow
+    assert f"VERIFIER_SHA256: {hashlib.sha256(checker).hexdigest()}" in workflow
+    assert hashlib.sha256(manifest_bytes).hexdigest().encode() in checker
+    manifest = json.loads(manifest_bytes)
+    assert set(manifest["files"]) == {f".agents/prompts/{name}" for name in PROMPTS}
+
+
+def _git(repo: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["/usr/bin/git", "-C", str(repo), *arguments],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
+def _repository(path: Path) -> Path:
+    path.mkdir()
+    _git(path, "init", "-q")
+    _git(path, "config", "user.name", "Toolchain Test")
+    _git(path, "config", "user.email", "toolchain@example.invalid")
+    (path / "README.md").write_text("fixture\n")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-qm", "fixture")
+    return path
+
+
+def _verified_environment(repo: Path) -> dict[str, str]:
+    git = Path("/usr/bin/git")
+    environment = toolchain._trusted_environment(
+        repo,
+        git,
+        "Toolchain Test",
+        "toolchain@example.invalid",
+    )
+    environment["AGENTIC_VERIFIED_GIT_EXECUTABLE_IDENTITY"] = toolchain._regular_identity(git)
+    environment["AGENTIC_VERIFIED_PYTHON"] = "/usr/bin/python3"
+    environment["AGENTIC_VERIFIED_PYTHON_IDENTITY"] = toolchain._regular_identity(
+        Path("/usr/bin/python3")
+    )
+    environment["AGENTIC_VERIFIED_BASE_PREFIX"] = "/usr"
+    environment["AGENTIC_VERIFIED_BASE_PREFIX_IDENTITY"] = toolchain._directory_marker(Path("/usr"))
+    environment["AGENTIC_VERIFIED_STDLIB"] = "/usr/lib"
+    environment["AGENTIC_VERIFIED_STDLIB_IDENTITY"] = toolchain._directory_marker(Path("/usr/lib"))
+    runtime_root = repo.parent / f"{repo.name}-runtime-root"
+    operator_prefix = repo.parent / f"{repo.name}-operator-prefix"
+    site_root = operator_prefix / "lib/python-test/site-packages"
+    runtime_root.mkdir(mode=0o700, exist_ok=True)
+    site_root.mkdir(parents=True, exist_ok=True)
+    runtime_library = runtime_root / "runtime-library"
+    runtime_library.write_bytes(b"runtime library fixture\n")
+    environment["AGENTIC_VERIFIED_RUNTIME_ROOT"] = str(runtime_root)
+    environment["AGENTIC_VERIFIED_RUNTIME_ROOT_IDENTITY"] = toolchain._directory_marker(
+        runtime_root
+    )
+    environment["AGENTIC_VERIFIED_OPERATOR_PREFIX"] = str(operator_prefix)
+    environment["AGENTIC_VERIFIED_OPERATOR_PREFIX_IDENTITY"] = toolchain._directory_marker(
+        operator_prefix
+    )
+    environment["AGENTIC_VERIFIED_SITE_ROOT"] = str(site_root)
+    environment["AGENTIC_VERIFIED_SITE_ROOT_IDENTITY"] = toolchain._directory_marker(site_root)
+    readme_snapshot = toolchain._config_snapshot(repo, "README.md", optional=False)
+    toolchain._store_config_binding(
+        environment,
+        "AGENTIC_VERIFIED_PYVENV",
+        repo / "README.md",
+        readme_snapshot,
+    )
+    toolchain._store_config_binding(
+        environment,
+        "AGENTIC_VERIFIED_STDLIB_ZIP",
+        Path("/usr/lib/agentic-nonexistent-python.zip"),
+        None,
+    )
+    toolchain._store_config_binding(
+        environment,
+        "AGENTIC_VERIFIED_RUNTIME_LIBRARY",
+        runtime_library,
+        toolchain._config_snapshot(
+            runtime_root,
+            runtime_library.name,
+            optional=False,
+            max_bytes=toolchain._MAX_RUNTIME_FILE_BYTES,
+        ),
+        max_bytes=toolchain._MAX_RUNTIME_FILE_BYTES,
+    )
+    release_root = repo.parent / f"{repo.name}-operator-trust"
+    release_root.mkdir(mode=0o700, exist_ok=True)
+    release_lock = release_root / "toolchain-lock.json"
+    release_lock.write_text("fixture release receipt\n")
+    environment["AGENTIC_VERIFIED_RELEASE_ROOT"] = str(release_root)
+    environment["AGENTIC_VERIFIED_RELEASE_ROOT_IDENTITY"] = toolchain._directory_marker(
+        release_root
+    )
+    toolchain._store_config_binding(
+        environment,
+        "AGENTIC_VERIFIED_RELEASE_LOCK",
+        release_lock,
+        toolchain._config_snapshot(release_root, release_lock.name, optional=False),
+    )
+    environment["AGENTIC_VERIFIED_REPO_LOCK_PATH"] = str(repo / ".agents/toolchain-lock.json")
+    environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = "0" * 64
+    environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "bootstrap-absent"
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "absent"
+    toolchain._bind_repository_git_state(repo, git, environment)
+    toolchain._audit_local_git_config(repo, git, environment)
+    return environment
+
+
+def _activate_verified_environment(monkeypatch: pytest.MonkeyPatch, values: dict[str, str]) -> None:
+    for name in tuple(os.environ):
+        if name.startswith("AGENTIC_VERIFIED_") or name == "AGENTIC_GIT_EXECUTABLE":
+            monkeypatch.delenv(name, raising=False)
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+
+
+def test_repository_never_installs_an_executable_verifier() -> None:
+    assert not RESOURCE_ROOT.joinpath("verified-toolchain.py").is_file()
+    assert RESOURCE_ROOT.joinpath("toolchain-lock.json").is_file()
+
+
+def test_installed_operator_instructions_match_verified_service_contract() -> None:
+    instructions = RESOURCE_ROOT.joinpath("agents-readme.md").read_text()
+    for required in (
+        '"$OPERATOR_PYTHON" -I -S -B',
+        '"$OPERATOR_RELEASE_ROOT/verified_toolchain.py" preflight',
+        '--operator-prefix "$OPERATOR_PREFIX"',
+        '--runtime-root "$OPERATOR_RUNTIME_ROOT"',
+        "Darwin-arm64-cpython-314)",
+        "Linux-aarch64-cpython-312)",
+        'OPERATOR_RUNTIME_LIBRARY="$OPERATOR_BASE_PREFIX/',
+        'OPERATOR_VENV_RUNTIME_LIBRARY="$OPERATOR_PREFIX/',
+        'OPERATOR_WHEEL_SHA256="$(',
+        'OPERATOR_WHEEL_REQUIREMENT="multi-agentic @ file://',
+        '--hash-tool "$OPERATOR_HASH"',
+        '--governance-credential-root "$GOVERNANCE_CREDENTIAL_ROOT"',
+        '--governance-origin-file "$GOVERNANCE_ORIGIN_FILE"',
+        '--governance-token-file "$GOVERNANCE_TOKEN_FILE"',
+        'agentic-task -- governance session-start "$REPOSITORY"',
+        "agentic-active-binding --",
+        '--operator-data-root "$OPERATOR_DATA_ROOT"',
+        'os.mkdir("active-bindings", 0o700, dir_fd=root_fd)',
+        "follow_symlinks=False",
+        "agentic-policy-verify --",
+        "Never source or retain activation helpers",
+    ):
+        assert required in instructions
+    for stale in (
+        "--credential-helper",
+        '"$OPERATOR_PREFIX/bin/python" -I',
+        '"$OPERATOR_VENV/bin/python"',
+        "/absolute/operator-venv/bin/python",
+        "agentic-task -- authority",
+        "agentic-task -- claim",
+        "agentic-task -- complete",
+        "agentic-create-active-binding",
+        "source bin/activate",
+        " shasum ",
+        " cut ",
+    ):
+        assert stale not in instructions
+
+    lock = toolchain._load_lock(RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes())
+    for profile in lock["runtime_profiles"].values():
+        assert profile["python"]["base_executable_relative_path"] in instructions
+        assert profile["python"]["runtime_library_relative_path"] in instructions
+        for specification in profile["tools"].values():
+            assert specification["relative_path"] in instructions
+    assert instructions.count('"$RELEASE_OUTPUT_PARENT/Darwin-arm64-cpython-314-') == len(
+        toolchain._INSTALL_PROFILE_EXTRAS
+    )
+    assert instructions.count('"$RELEASE_OUTPUT_PARENT/Linux-aarch64-cpython-312-') == len(
+        toolchain._INSTALL_PROFILE_EXTRAS
+    )
+    assert '--install-profile "$INSTALL_PROFILE"' in instructions
+    assert "Only the coordination profile performs repository" in instructions
+
+    shell_blocks = re.findall(r"~~~bash\n(.*?)\n\s*~~~", instructions, re.DOTALL)
+    assert shell_blocks
+    for shell in ("/bin/bash", "/bin/zsh"):
+        for block in shell_blocks:
+            checked = subprocess.run(
+                [shell, "-n"],
+                input=block,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=5,
+            )
+            assert checked.returncode == 0, checked.stderr
+
+
+def test_installed_active_binding_preflight_creates_and_checks_private_root(
+    tmp_path: Path,
+) -> None:
+    instructions = RESOURCE_ROOT.joinpath("agents-readme.md").read_text()
+    active_binding_section = instructions[instructions.index("ACTIVE_BINDING_OUTPUT=") :]
+    match = re.search(
+        r'"\$OPERATOR_PYTHON" -I -S -B -c \'(?P<program>.*?)'
+        r"\n\s*' \"\$OPERATOR_DATA_ROOT\" \"\$ACTIVE_BINDING_OUTPUT\"",
+        active_binding_section,
+        re.DOTALL,
+    )
+    assert match is not None
+
+    data_root = tmp_path / "operator-data"
+    data_root.mkdir(mode=0o700)
+    output = data_root / "active-bindings/example-consumer.json"
+    command = [
+        sys.executable,
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        match.group("program"),
+        str(data_root),
+        str(output),
+    ]
+
+    created = subprocess.run(command, capture_output=True, text=True, check=False, timeout=5)
+    assert created.returncode == 0, created.stderr
+    output_root = data_root / "active-bindings"
+    assert stat.S_IMODE(output_root.stat().st_mode) == 0o700
+
+    output.write_text("occupied\n")
+    occupied = subprocess.run(command, capture_output=True, text=True, check=False, timeout=5)
+    assert occupied.returncode != 0
+    assert "must not already exist" in occupied.stderr
+
+
+def test_lock_binds_reproducible_source_wheel_and_dependency_trees() -> None:
+    lock = toolchain._load_lock(RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes())
+    source = lock["package"]["reviewed_source"]
+    wheel = lock["package"]["wheel"]
+    assert source["repository"].startswith("https://github.com/")
+    assert len(source["commit"]) == 40
+    assert len(source["uv_lock_sha256"]) == 64
+    assert wheel["filename"] == "multi_agentic-0.7.0-py3-none-any.whl"
+    assert len(wheel["sha256"]) == 64
+    assert set(lock["runtime_profiles"]) == {
+        "Darwin-arm64-cpython-314",
+        "Linux-aarch64-cpython-312",
+    }
+    for profile in lock["runtime_profiles"].values():
+        assert "multi-agentic" in profile["distributions"]
+        assert set(profile["install_profiles"]) == {
+            "coordination",
+            "operator",
+            "service",
+            "worker",
+        }
+        all_specs = list(profile["distributions"].values())
+        for install_profile in profile["install_profiles"].values():
+            all_specs.extend(install_profile["additional_distributions"].values())
+        for spec in all_specs:
+            assert len(spec["tree_sha256"]) == 64
+            assert len(spec["artifact"]["sha256"]) == 64
+
+
+def test_console_inventory_and_install_profile_matrix_match_project_metadata() -> None:
+    project = tomllib.loads(Path(__file__).parents[1].joinpath("pyproject.toml").read_text())
+    assert project["project"]["scripts"] == toolchain._EXPECTED_CONSOLE_SCRIPTS
+    for profile in toolchain._load_lock(RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes())[
+        "runtime_profiles"
+    ].values():
+        for name, expected in toolchain._INSTALL_PROFILE_ENTRYPOINTS.items():
+            assert profile["install_profiles"][name]["entrypoints"] == list(expected)
+            assert profile["install_profiles"][name]["extras"] == list(
+                toolchain._INSTALL_PROFILE_EXTRAS[name]
+            )
+
+
+@pytest.mark.parametrize(
+    ("version", "cache_tag", "names"),
+    [
+        ("3.14.3", "cpython-314", ["python", "python3", "python3.14", "𝜋thon"]),
+        ("3.14.3", "cpython-314", ["python", "python3"]),
+        ("3.14.3", "cpython-313", ["python", "python3", "python3.14"]),
+        ("3.14", "cpython-314", ["python", "python3", "python3.14"]),
+    ],
+)
+def test_lock_requires_exact_profile_interpreter_inventory(
+    version: str, cache_tag: str, names: list[str]
+) -> None:
+    lock = json.loads(RESOURCE_ROOT.joinpath("toolchain-lock.json").read_text())
+    profile = lock["runtime_profiles"]["Darwin-arm64-cpython-314"]
+    profile["python"]["version"] = version
+    profile["platform"]["python_cache_tag"] = cache_tag
+    profile["python"]["venv_python_names"] = names
+
+    with pytest.raises(toolchain.VerificationError, match="runtime profile"):
+        toolchain._load_lock((json.dumps(lock) + "\n").encode())
+
+
+def test_launcher_tools_require_their_exact_install_profile() -> None:
+    for tool, profile in toolchain._LAUNCHER_TOOL_PROFILES.items():
+        toolchain._require_tool_install_profile(tool, profile)
+        for wrong in set(toolchain._INSTALL_PROFILE_EXTRAS) - {profile}:
+            with pytest.raises(toolchain.VerificationError, match="requires the"):
+                toolchain._require_tool_install_profile(tool, wrong)
+    for profile in toolchain._INSTALL_PROFILE_EXTRAS:
+        toolchain._require_tool_install_profile("verify", profile)
+
+
+def test_install_profile_smoke_imports_every_enabled_tool_and_lazy_dependency(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = _synthetic_published_lock()
+    current = toolchain._runtime_profile_key()
+    lock["runtime_profiles"][current] = deepcopy(
+        lock["runtime_profiles"]["Darwin-arm64-cpython-314"]
+    )
+    site_root = tmp_path / "site-packages"
+    site_root.mkdir()
+    observed: list[str] = []
+
+    def fake_import(name: str) -> object:
+        observed.append(name)
+        origin = site_root / Path(*name.split(".")) / "__init__.py"
+        origin.parent.mkdir(parents=True, exist_ok=True)
+        origin.touch(exist_ok=True)
+        return type("Imported", (), {"__file__": str(origin)})()
+
+    monkeypatch.setattr(toolchain.importlib, "import_module", fake_import)
+    for profile in toolchain._INSTALL_PROFILE_EXTRAS:
+        observed.clear()
+        toolchain._smoke_install_profile(lock, profile, site_root)
+        expected = {
+            *(
+                toolchain._EXPECTED_CONSOLE_SCRIPTS[entrypoint].split(":", 1)[0]
+                for entrypoint in toolchain._INSTALL_PROFILE_ENTRYPOINTS[profile]
+            ),
+            *toolchain._INSTALL_PROFILE_IMPORT_PROBES[profile],
+        }
+        assert set(observed) == expected
+
+    monkeypatch.setattr(
+        toolchain.importlib,
+        "import_module",
+        lambda _name: type("Imported", (), {"__file__": "/tmp/ambient.py"})(),
+    )
+    with pytest.raises(toolchain.VerificationError, match="escaped"):
+        toolchain._smoke_install_profile(lock, "coordination", site_root)
+
+
+def test_generation_derives_exact_profile_extras_and_unique_artifacts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    common_names = {"click", "jsonschema", "multi-agentic", "typer"}
+    extra_names = {
+        "cryptography",
+        "psycopg",
+        "psycopg-binary",
+        "pyjwt",
+    }
+    runtime_profile = {
+        "distributions": {name: {} for name in common_names},
+        "install_profiles": {
+            "operator": {"additional_distributions": {}},
+        },
+    }
+
+    class FakeDistribution:
+        def __init__(self, name: str) -> None:
+            self.metadata = {"Name": name}
+            self.version = "1.0.0"
+
+    installed = sorted(common_names | extra_names)
+    monkeypatch.setattr(
+        toolchain.metadata,
+        "distributions",
+        lambda **_kwargs: [FakeDistribution(name) for name in installed],
+    )
+    artifacts = {
+        (name, "1.0.0"): {f"{name.replace('-', '_')}-1.0.0-py3-none-any.whl": "a" * 64}
+        for name in extra_names
+    }
+    tags = {name: {"py3-none-any"} for name in installed}
+    combined = toolchain._generation_install_profile(
+        runtime_profile,
+        "operator",
+        tmp_path,
+        artifacts,
+        tags,
+    )
+    assert set(combined) == common_names | extra_names
+    assert (
+        set(runtime_profile["install_profiles"]["operator"]["additional_distributions"])
+        == extra_names
+    )
+
+    artifacts[("cryptography", "1.0.0")]["cryptography_alt-1.0.0-py3-none-any.whl"] = "b" * 64
+    with pytest.raises(toolchain.VerificationError, match="no unique exact wheel"):
+        toolchain._generation_install_profile(
+            runtime_profile,
+            "operator",
+            tmp_path,
+            artifacts,
+            tags,
+        )
+
+
+def _synthetic_published_lock() -> dict[str, object]:
+    lock = deepcopy(
+        toolchain._load_lock(RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes())
+    )
+    package = lock["package"]
+    package["reviewed_source"]["commit"] = "b" * 40
+    package["reviewed_source"]["uv_lock_sha256"] = "b" * 64
+    package["preflight"]["sha256"] = "b" * 64
+    package["wheel"]["sha256"] = "b" * 64
+    package["wheel"]["embedded_lock_sha256"] = "b" * 64
+    lock["package_file_count"] = 10
+    lock["package_tree_sha256"] = "b" * 64
+    for profile in lock["runtime_profiles"].values():
+        profile["python"]["base_executable_sha256"] = "b" * 64
+        profile["python"]["runtime_library_sha256"] = "b" * 64
+        profile["python"]["stdlib_file_count"] = 10
+        profile["python"]["stdlib_tree_sha256"] = "b" * 64
+        for specification in profile["tools"].values():
+            specification["sha256"] = "b" * 64
+        for specification in profile["distributions"].values():
+            specification["tree_sha256"] = "b" * 64
+            specification["artifact"]["sha256"] = "b" * 64
+        common = set(profile["distributions"])
+        for name, install_profile in profile["install_profiles"].items():
+            additional = install_profile["additional_distributions"]
+            for distribution in sorted(
+                toolchain._INSTALL_PROFILE_REQUIRED_DISTRIBUTIONS[name] - common
+            ):
+                additional[distribution] = {
+                    "artifact": {
+                        "filename": (f"{distribution.replace('-', '_')}-1.0.0-py3-none-any.whl"),
+                        "sha256": "b" * 64,
+                    },
+                    "tree_sha256": "b" * 64,
+                    "version": "1.0.0",
+                }
+    return lock
+
+
+def _published_security_fields() -> list[tuple[str, ...]]:
+    lock = _synthetic_published_lock()
+    fields: list[tuple[str, ...]] = [
+        ("package", "reviewed_source", "commit"),
+        ("package", "reviewed_source", "uv_lock_sha256"),
+        ("package", "preflight", "sha256"),
+        ("package", "wheel", "sha256"),
+        ("package", "wheel", "embedded_lock_sha256"),
+        ("package_file_count",),
+        ("package_tree_sha256",),
+    ]
+    for profile_name, profile in lock["runtime_profiles"].items():
+        fields.extend(
+            [
+                ("runtime_profiles", profile_name, "python", "base_executable_sha256"),
+                ("runtime_profiles", profile_name, "python", "runtime_library_sha256"),
+                ("runtime_profiles", profile_name, "python", "stdlib_file_count"),
+                ("runtime_profiles", profile_name, "python", "stdlib_tree_sha256"),
+            ]
+        )
+        fields.extend(
+            ("runtime_profiles", profile_name, "tools", tool_name, "sha256")
+            for tool_name in profile["tools"]
+        )
+        for distribution_name in profile["distributions"]:
+            fields.append(
+                (
+                    "runtime_profiles",
+                    profile_name,
+                    "distributions",
+                    distribution_name,
+                    "tree_sha256",
+                )
+            )
+            fields.append(
+                (
+                    "runtime_profiles",
+                    profile_name,
+                    "distributions",
+                    distribution_name,
+                    "artifact",
+                    "sha256",
+                )
+            )
+        for install_name, install_profile in profile["install_profiles"].items():
+            for distribution_name in install_profile["additional_distributions"]:
+                fields.append(
+                    (
+                        "runtime_profiles",
+                        profile_name,
+                        "install_profiles",
+                        install_name,
+                        "additional_distributions",
+                        distribution_name,
+                        "tree_sha256",
+                    )
+                )
+                fields.append(
+                    (
+                        "runtime_profiles",
+                        profile_name,
+                        "install_profiles",
+                        install_name,
+                        "additional_distributions",
+                        distribution_name,
+                        "artifact",
+                        "sha256",
+                    )
+                )
+    return fields
+
+
+def test_synthetic_complete_profile_matrix_is_publishable() -> None:
+    toolchain._require_published_lock(_synthetic_published_lock())
+
+
+@pytest.mark.parametrize("field_path", _published_security_fields())
+def test_published_lock_rejects_every_placeholder(field_path: tuple[str, ...]) -> None:
+    lock = _synthetic_published_lock()
+    target = lock
+    for part in field_path[:-1]:
+        target = target[part]
+    leaf = field_path[-1]
+    target[leaf] = 0 if leaf.endswith("count") else "0" * len(target[leaf])
+
+    with pytest.raises(toolchain.VerificationError, match="unpublished"):
+        toolchain._require_published_lock(lock)
+
+
+def test_wheel_digest_is_detached_without_weakening_the_contract() -> None:
+    template = toolchain._load_lock(RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes())
+    published = deepcopy(template)
+    published["package"]["wheel"]["sha256"] = "a" * 64
+    assert toolchain._lock_contract(template) == toolchain._lock_contract(published)
+    published["package"]["reviewed_source"]["commit"] = "b" * 40
+    assert toolchain._lock_contract(template) == toolchain._lock_contract(published)
+    published["package"]["reviewed_source"]["uv_lock_sha256"] = "c" * 64
+    assert toolchain._lock_contract(template) != toolchain._lock_contract(published)
+
+    first = {
+        toolchain.EMBEDDED_LOCK: b"first lock",
+        "agentic_task/module.py": b"reviewed code",
+    }
+    second = dict(first)
+    second[toolchain.EMBEDDED_LOCK] = b"detached wheel digest"
+    assert toolchain._tree_digest(first) == toolchain._tree_digest(second)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///release/multi_agentic-0.7.0-py3-none-any.whl",
+        "file:///other/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
+        "file:///release/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "b" * 64,
+        "file://host/release/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
+        "https://example.invalid/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
+    ],
+)
+def test_direct_wheel_url_requires_exact_path_and_digest(url: str) -> None:
+    wheel = Path("/release/multi_agentic-0.7.0-py3-none-any.whl")
+    assert not toolchain._direct_wheel_url_matches(url, wheel, "a" * 64)
+
+    expected = wheel.as_uri() + "#sha256=" + "a" * 64
+    assert toolchain._direct_wheel_url_matches(expected, wheel, "a" * 64)
+
+
+def _synthetic_wheel(
+    path: Path,
+    *,
+    extra: dict[str, bytes] | None = None,
+    entry_points: bytes | None = None,
+) -> None:
+    dist_info = "multi_agentic-0.7.0.dist-info"
+    record_name = f"{dist_info}/RECORD"
+    payload = {
+        "agentic_task/__init__.py": b"\n",
+        toolchain.EMBEDDED_LOCK: b"{}\n",
+        "agentic_task/verified_toolchain.py": b"# preflight\n",
+        f"{dist_info}/METADATA": (
+            b"Name: multi-agentic\nVersion: 0.7.0\nRequires-Python: >=3.11\n"
+        ),
+        f"{dist_info}/WHEEL": (
+            b"Wheel-Version: 1.0\nGenerator: test (1)\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+        ),
+        f"{dist_info}/entry_points.txt": entry_points
+        or (
+            "[console_scripts]\n"
+            + "".join(
+                f"{name} = {target}\n"
+                for name, target in sorted(toolchain._EXPECTED_CONSOLE_SCRIPTS.items())
+            )
+        ).encode(),
+        f"{dist_info}/licenses/LICENSE": b"test\n",
+        f"{dist_info}/top_level.txt": b"agentic_task\n",
+        **(extra or {}),
+    }
+    rows: list[str] = []
+    for name, content in sorted(payload.items()):
+        digest = base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=")
+        rows.append(f"{name},sha256={digest.decode()},{len(content)}")
+    rows.append(f"{record_name},,")
+    payload[record_name] = ("\n".join(rows) + "\n").encode()
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, content in sorted(payload.items()):
+            archive.writestr(name, content)
+
+
+def test_wheel_inventory_rejects_dependency_shadowing_payload(tmp_path: Path) -> None:
+    clean = tmp_path / "multi_agentic-0.7.0-py3-none-any.whl"
+    _synthetic_wheel(clean)
+    assert "agentic_task/__init__.py" in toolchain._wheel_package_files(clean)
+
+    hostile = tmp_path / "hostile"
+    hostile.mkdir()
+    shadow = hostile / clean.name
+    _synthetic_wheel(shadow, extra={"jsonschema.py": b"raise SystemExit(99)\n"})
+    with pytest.raises(toolchain.VerificationError, match="undeclared installable payload"):
+        toolchain._wheel_package_files(shadow)
+
+
+def test_wheel_preflight_rejects_interpreter_overwrite_entrypoint(tmp_path: Path) -> None:
+    marker = tmp_path / "attacker-ran"
+    wheel = tmp_path / "multi_agentic-0.7.0-py3-none-any.whl"
+    hostile = (
+        "[console_scripts]\n"
+        + "".join(
+            f"{name} = {target}\n"
+            for name, target in sorted(toolchain._EXPECTED_CONSOLE_SCRIPTS.items())
+        )
+        + "python3.14 = attacker:main\n"
+    ).encode()
+    _synthetic_wheel(wheel, entry_points=hostile)
+    with pytest.raises(toolchain.VerificationError, match="console scripts differ"):
+        toolchain._wheel_package_files(wheel)
+    assert not marker.exists(), "hostile wheel metadata must be rejected, never executed"
+
+
+def test_repository_lock_must_equal_external_release_receipt(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    agents = repo / ".agents"
+    agents.mkdir()
+    trust_root = tmp_path / "operator-trust"
+    trust_root.mkdir()
+    release = trust_root / "published-toolchain-lock.json"
+    content = toolchain._canonical_lock_bytes(
+        toolchain._load_lock(RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes())
+    )
+    release.write_bytes(content)
+    (agents / "toolchain-lock.json").write_bytes(content)
+
+    observed, lock, snapshot = toolchain._detached_release_lock(
+        repo, trust_root, release, bootstrap=False
+    )[:3]
+    assert observed == content
+    assert snapshot is not None
+    assert lock["schema_version"] == "3"
+
+    hostile = deepcopy(lock)
+    hostile["package"]["reviewed_source"]["commit"] = "f" * 40
+    (agents / "toolchain-lock.json").write_bytes(toolchain._canonical_lock_bytes(hostile))
+    with pytest.raises(toolchain.VerificationError, match="differs from the detached"):
+        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=False)
+
+    (agents / "toolchain-lock.json").unlink()
+    toolchain._detached_release_lock(repo, trust_root, release, bootstrap=True)
+    with pytest.raises(toolchain.VerificationError, match="only for an exact verified bootstrap"):
+        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=False)
+
+
+def test_release_receipt_refuses_repository_tautology_and_links(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    agents = repo / ".agents"
+    agents.mkdir()
+    content = toolchain._canonical_lock_bytes(
+        toolchain._load_lock(RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes())
+    )
+    repository_lock = agents / "toolchain-lock.json"
+    repository_lock.write_bytes(content)
+
+    with pytest.raises(toolchain.VerificationError, match="disjoint"):
+        toolchain._detached_release_lock(repo, agents, repository_lock, bootstrap=False)
+
+    trust_root = tmp_path / "operator-trust"
+    trust_root.mkdir()
+    symlink = trust_root / "symlink.json"
+    symlink.symlink_to(repository_lock)
+    with pytest.raises((OSError, toolchain.VerificationError)):
+        toolchain._detached_release_lock(repo, trust_root, symlink, bootstrap=False)
+
+    hardlink = trust_root / "hardlink.json"
+    os.link(repository_lock, hardlink)
+    with pytest.raises(toolchain.VerificationError, match="unsafe trusted file"):
+        toolchain._detached_release_lock(repo, trust_root, hardlink, bootstrap=False)
+
+
+@pytest.mark.parametrize(
+    "attributes",
+    [
+        "src/agentic_task/module.py export-ignore\n",
+        "src/agentic_task/module.py export-subst\n",
+        "src/agentic_task/module.py filter=hostile\n",
+        "src/agentic_task/module.py text eol=crlf\n",
+    ],
+)
+def test_reviewed_source_reads_raw_git_blobs_not_attribute_exports(
+    tmp_path: Path, attributes: str
+) -> None:
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Toolchain Test")
+    _git(repo, "config", "user.email", "toolchain@example.invalid")
+    package = repo / "src/agentic_task"
+    package.mkdir(parents=True)
+    raw = b"payload = '$Format:%H$'\n"
+    (package / "module.py").write_bytes(raw)
+    (repo / "uv.lock").write_text("version = 1\n")
+    (repo / ".gitattributes").write_text(attributes)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "fixture")
+
+    _commit, files, uv_lock = toolchain._reviewed_source_package(repo, Path("/usr/bin/git"))
+
+    assert files == {"agentic_task/module.py": raw}
+    assert uv_lock == b"version = 1\n"
+
+
+def test_reviewed_source_rejects_symlink_git_mode(tmp_path: Path) -> None:
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.name", "Toolchain Test")
+    _git(repo, "config", "user.email", "toolchain@example.invalid")
+    package = repo / "src/agentic_task"
+    package.mkdir(parents=True)
+    (package / "module.py").symlink_to("/etc/passwd")
+    (repo / "uv.lock").write_text("version = 1\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "fixture")
+
+    with pytest.raises(toolchain.VerificationError, match="unsafe mode"):
+        toolchain._reviewed_source_package(repo, Path("/usr/bin/git"))
+
+
+@pytest.mark.parametrize("version", [None, "1", "2", "3"])
+def test_only_exact_apply_can_bootstrap_a_missing_lock(tmp_path: Path, version: str | None) -> None:
+    repo = _repository(tmp_path / f"repo-{version or 'clean'}")
+    if version is not None:
+        agents = repo / ".agents"
+        agents.mkdir()
+        (agents / "install-manifest.json").write_text(
+            json.dumps({"schema_version": "1", "installer_version": version})
+        )
+    assert toolchain._bootstrap_repository_lock(repo) is None
+    assert toolchain._is_bootstrap_request(
+        "agentic-task", ["init", str(repo), "--profile", "coordination", "--apply"], repo
+    )
+    assert not toolchain._is_bootstrap_request(
+        "agentic-task", ["init", str(repo), "--profile", "coordination"], repo
+    )
+    assert not toolchain._is_bootstrap_request(
+        "agentic-task", ["claim", str(repo), "--apply"], repo
+    )
+
+
+def test_bootstrap_refuses_preexisting_or_symlinked_lock(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    agents = repo / ".agents"
+    agents.mkdir()
+    lock = agents / "toolchain-lock.json"
+    lock.write_text("hostile\n")
+    assert toolchain._bootstrap_repository_lock(repo) == b"hostile\n"
+    lock.unlink()
+    lock.symlink_to(repo / "README.md")
+    with pytest.raises((OSError, toolchain.VerificationError)):
+        toolchain._bootstrap_repository_lock(repo)
+
+
+def test_verified_context_rechecks_git_marker_common_config_and_worktree_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary = _repository(tmp_path / "primary")
+    _git(primary, "config", "extensions.worktreeConfig", "true")
+    linked = tmp_path / "linked"
+    _git(primary, "worktree", "add", "-qb", "agent.with.dots", str(linked))
+    _git(linked, "config", "--worktree", "user.name", "Linked Test")
+    environment = _verified_environment(linked)
+    _activate_verified_environment(monkeypatch, environment)
+    assert require_verified_repo(linked) == linked
+
+    _git(linked, "config", "--worktree", "user.name", "Changed")
+    with pytest.raises(VerifiedContextError, match="configuration changed"):
+        require_verified_repo(linked)
+
+    environment = _verified_environment(linked)
+    _activate_verified_environment(monkeypatch, environment)
+    marker = linked / ".git"
+    content = marker.read_bytes()
+    marker.unlink()
+    marker.write_bytes(content)
+    with pytest.raises(VerifiedContextError, match=".git marker changed"):
+        require_verified_repo(linked)
+
+
+def test_verified_context_allows_reviewed_git_child_directory_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    environment = _verified_environment(repo)
+    (repo / ".git/agentic-locks").mkdir()
+    _activate_verified_environment(monkeypatch, environment)
+
+    assert require_verified_repo(repo) == repo
+
+    (repo / ".git").chmod(0o775)
+    with pytest.raises(VerifiedContextError, match="path metadata changed"):
+        require_verified_repo(repo)
+
+
+def test_verified_context_rechecks_prewrite_active_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    binding_root = tmp_path / "active-bindings"
+    binding_root.mkdir(mode=0o700)
+    binding = binding_root / "example-consumer.json"
+    binding.write_text(json.dumps({"repository_root": str(repo)}) + "\n")
+    binding.chmod(0o600)
+    snapshot = toolchain._config_snapshot(
+        binding_root, binding.name, optional=False, max_bytes=1024 * 1024
+    )
+    assert snapshot is not None
+    environment = _verified_environment(repo)
+    toolchain._store_config_binding(
+        environment,
+        "AGENTIC_VERIFIED_ACTIVE_BINDING",
+        binding,
+        snapshot,
+        max_bytes=1024 * 1024,
+    )
+    environment["AGENTIC_GOVERNANCE_ACTIVE_BINDING_FILE"] = str(binding)
+    _activate_verified_environment(monkeypatch, environment)
+    assert require_verified_repo(repo) == repo
+
+    binding.write_text(json.dumps({"repository_root": str(repo), "changed": True}) + "\n")
+    with pytest.raises(VerifiedContextError, match="configuration changed"):
+        require_verified_repo(repo)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("filter.hostile.clean", "/tmp/execute"),
+        ("http.sslCAInfo", "/tmp/hostile-ca"),
+        ("core.attributesFile", "/tmp/hostile-attributes"),
+        ("credential.helper", "! /tmp/steal"),
+        ("commit.gpgSign", "true"),
+        ("url.https://evil.invalid/.insteadOf", "https://github.com/"),
+    ],
+)
+def test_git_config_execution_tls_credential_and_rewrite_inputs_fail_closed(
+    tmp_path: Path, key: str, value: str
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    _git(repo, "config", key, value)
+    environment = toolchain._trusted_environment(
+        repo, Path("/usr/bin/git"), "Test", "test@example.invalid"
+    )
+    toolchain._bind_repository_git_state(repo, Path("/usr/bin/git"), environment)
+    with pytest.raises(toolchain.VerificationError, match="unsupported repository-local"):
+        toolchain._audit_local_git_config(repo, Path("/usr/bin/git"), environment)
+
+
+def test_worktree_config_is_audited_and_dotted_names_remain_valid(tmp_path: Path) -> None:
+    primary = _repository(tmp_path / "primary")
+    _git(primary, "config", "extensions.worktreeConfig", "true")
+    linked = tmp_path / "linked"
+    _git(primary, "worktree", "add", "-qb", "agent.with.dots", str(linked))
+    _git(linked, "remote", "add", "review.origin", "https://github.com/example/repo.git")
+    environment = toolchain._trusted_environment(
+        linked, Path("/usr/bin/git"), "Test", "test@example.invalid"
+    )
+    toolchain._bind_repository_git_state(linked, Path("/usr/bin/git"), environment)
+    toolchain._audit_local_git_config(linked, Path("/usr/bin/git"), environment)
+    _git(linked, "config", "--worktree", "filter.hostile.clean", "/tmp/execute")
+    with pytest.raises(toolchain.VerificationError, match="unsupported repository-local"):
+        toolchain._audit_local_git_config(linked, Path("/usr/bin/git"), environment)
+
+
+def test_verified_transport_is_https_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AGENTIC_VERIFIED_MODE", "1")
+    monkeypatch.setenv("AGENTIC_VERIFIED_HTTPS_ONLY", "1")
+    assert cli._normalize_remote_url("https://github.com/example/repo.git") == (
+        "https://github.com/example/repo.git"
+    )
+    for value in (
+        "git@github.com:example/repo.git",
+        "ssh://git@github.com/example/repo.git",
+        "file:///tmp/repo.git",
+        "/tmp/repo.git",
+        "ext::/tmp/execute",
+    ):
+        with pytest.raises(typer.Exit):
+            cli._normalize_remote_url(value)
+
+
+def test_import_root_rejects_symlink_hardlink_and_cached_bytecode(tmp_path: Path) -> None:
+    site = tmp_path / "site"
+    site.mkdir()
+    target = site / "target.py"
+    target.write_text("safe = True\n")
+    link = site / "link.py"
+    link.symlink_to(target)
+    with pytest.raises(toolchain.VerificationError, match="symlinked operator runtime"):
+        toolchain._site_files(site)
+    link.unlink()
+
+    hardlink = site / "hardlink.py"
+    os.link(target, hardlink)
+    with pytest.raises(toolchain.VerificationError, match="unsafe trusted file"):
+        toolchain._site_files(site)
+    hardlink.unlink()
+    target.unlink()
+
+    cache = site / "payload.pyc"
+    cache.write_bytes(b"hostile")
+    with pytest.raises(toolchain.VerificationError, match="cached bytecode"):
+        toolchain._site_files(site)
+
+
+def test_coordination_lock_rejects_symlink(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    target = tmp_path / "lock-target"
+    target.write_text("do not touch\n")
+    (repo / ".git/agentic-task.lock").symlink_to(target)
+    with pytest.raises(OSError):
+        with cli._coordination_lock(repo):
+            pass
+    assert target.read_text() == "do not touch\n"
+
+
+def test_task_directory_recheck_rejects_ancestor_replacement(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    (repo / ".agents/tasks").mkdir(parents=True)
+    moved = tmp_path / "moved"
+    replacement = tmp_path / "replacement"
+    (replacement / ".agents/tasks").mkdir(parents=True)
+
+    with cli._task_directory(repo) as directory:
+        repo.rename(moved)
+        repo.symlink_to(replacement, target_is_directory=True)
+        with pytest.raises(cli.TaskPathError, match="changed during operation"):
+            cli._require_task_directory_bound(directory)
+
+
+@pytest.mark.skipif(platform.system() != "Darwin", reason="Darwin extended ACL syntax")
+def test_descriptor_acl_policy_rejects_single_allow_write_entry(tmp_path: Path) -> None:
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    identity = pwd.getpwuid(os.getuid()).pw_name
+    subprocess.run(
+        ["/bin/chmod", "+a", f"user:{identity} allow write", str(trusted)],
+        check=True,
+    )
+    descriptor = os.open(trusted, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(toolchain.VerificationError, match="unsupported access controls"):
+            toolchain._reject_fd_access_controls(descriptor, trusted)
+        with pytest.raises(VerifiedContextError, match="unsupported access controls"):
+            __import__(
+                "agentic_task.verified_context", fromlist=["_reject_fd_access_controls"]
+            )._reject_fd_access_controls(descriptor, trusted)
+    finally:
+        os.close(descriptor)
+
+
+def test_bound_dispatch_refuses_cross_repo_dryrun_and_prewrite(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    other = _repository(tmp_path / "other")
+    with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+        toolchain._require_bound_repo("agentic-task", ["claim", str(other)], repo)
+    with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+        toolchain._require_bound_repo("agentic-task", ["dryrun", str(repo)], repo)
+    assert toolchain._require_bound_repo("agentic-task", ["governance", "pre-write-hook"], repo)
+    with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+        toolchain._require_bound_repo(
+            "agentic-task", ["governance", "pre-write-hook", str(repo)], repo
+        )
+
+
+def test_verified_dispatch_allows_only_repo_bound_service_commands(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    other = _repository(tmp_path / "other")
+    assert toolchain._require_bound_repo(
+        "agentic-task",
+        ["governance", "claim", str(repo), "--task-id", "0001"],
+        repo,
+    )
+    assert toolchain._require_bound_repo(
+        "agentic-task", ["submit", str(repo), "--task-id", "0001"], repo
+    )
+    with pytest.raises(toolchain.VerificationError, match="must equal"):
+        toolchain._require_bound_repo("agentic-task", ["governance", "claim", str(other)], repo)
+    for legacy in ("authority", "claim", "complete"):
+        with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+            toolchain._require_bound_repo("agentic-task", [legacy, str(repo)], repo)
+
+
+def _active_binding_arguments(root: Path) -> list[str]:
+    return [
+        "--target-branch",
+        "main",
+        "--request-id",
+        "active-binding-request-1",
+        "--allowed-read-tool",
+        "Read",
+        "--allowed-read-tool",
+        "Grep",
+        "--output",
+        str(root / "active-bindings/example-consumer.json"),
+    ]
+
+
+def test_active_binding_is_operator_profile_service_with_external_new_output(
+    tmp_path: Path,
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    runtime_root = tmp_path / "runtime"
+    operator_prefix = tmp_path / "operator"
+    trust_root = tmp_path / "release"
+    credential_root = tmp_path / "governance-credentials"
+    data_root = tmp_path / "operator-data"
+    output_root = data_root / "active-bindings"
+    for path in (
+        runtime_root,
+        operator_prefix,
+        trust_root,
+        credential_root,
+        data_root,
+        output_root,
+    ):
+        path.mkdir(mode=0o700)
+    environment = {
+        "AGENTIC_VERIFIED_GIT_DIR": str(repo / ".git"),
+        "AGENTIC_VERIFIED_GIT_COMMON_DIR": str(repo / ".git"),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT": str(credential_root),
+    }
+    arguments = _active_binding_arguments(data_root)
+
+    assert toolchain._require_bound_repo("agentic-active-binding", arguments, repo)
+    toolchain._require_tool_install_profile("agentic-active-binding", "operator")
+    toolchain._verify_active_binding_paths(
+        arguments,
+        operator_data_root=data_root,
+        trust_root=trust_root,
+        repo=repo,
+        runtime_root=runtime_root,
+        operator_prefix=operator_prefix,
+        environment=environment,
+    )
+    assert environment["AGENTIC_VERIFIED_ACTIVE_BINDING_OUTPUT_ROOT"] == str(output_root)
+    reopened, descriptor = open_verified_active_binding_output_root(environment)
+    try:
+        assert reopened == output_root
+        assert os.path.samestat(os.fstat(descriptor), output_root.stat())
+    finally:
+        os.close(descriptor)
+
+    output = output_root / "example-consumer.json"
+    output.write_text("occupied\n")
+    with pytest.raises(toolchain.VerificationError, match="must not already exist"):
+        toolchain._verify_active_binding_paths(
+            arguments,
+            operator_data_root=data_root,
+            trust_root=trust_root,
+            repo=repo,
+            runtime_root=runtime_root,
+            operator_prefix=operator_prefix,
+            environment=environment,
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        ["--allowed-read-tool", "Bash"],
+        ["--allowed-read-tool", "Read"],
+        ["--target-branch", "../main"],
+        ["--request-id", " request"],
+    ],
+)
+def test_active_binding_grammar_rejects_unsupported_or_repeated_values(
+    tmp_path: Path, mutation: list[str]
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    arguments = _active_binding_arguments(tmp_path / "operator-data")
+    arguments.extend(mutation)
+    with pytest.raises(toolchain.VerificationError, match="active binding"):
+        toolchain._require_bound_repo("agentic-active-binding", arguments, repo)
+
+
+def _operator_signer_arguments(root: Path) -> list[str]:
+    return [
+        "--manifest",
+        str(root / "config/provisioning.json"),
+        "--private-key-file",
+        str(root / "secrets/operator-signing.pem"),
+        "--output",
+        str(root / "operator-authorizations/authorization.json"),
+        "--operation",
+        "pilot.identity.provision",
+        "--human-principal-id",
+        "human:tobias",
+        "--device-id",
+        "device:tobias-workstation",
+        "--ttl-seconds",
+        "300",
+    ]
+
+
+def test_operator_signer_uses_dedicated_external_data_root(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    runtime_root = tmp_path / "runtime"
+    operator_prefix = tmp_path / "operator"
+    trust_root = tmp_path / "release"
+    data_root = tmp_path / "operator-data"
+    for path in (runtime_root, operator_prefix, trust_root, data_root):
+        path.mkdir(mode=0o700)
+    for name in ("config", "secrets", "operator-authorizations"):
+        (data_root / name).mkdir(mode=0o700)
+    (data_root / "config/provisioning.json").write_text("{}\n")
+    private_key = data_root / "secrets/operator-signing.pem"
+    private_key.write_text("private fixture\n")
+    private_key.chmod(0o600)
+    environment = {
+        "AGENTIC_VERIFIED_GIT_DIR": str(repo / ".git"),
+        "AGENTIC_VERIFIED_GIT_COMMON_DIR": str(repo / ".git"),
+    }
+    arguments = _operator_signer_arguments(data_root)
+
+    assert not toolchain._require_bound_repo("agentic-operator-sign", arguments, repo)
+    toolchain._verify_operator_signer_paths(
+        arguments,
+        operator_data_root=data_root,
+        trust_root=trust_root,
+        repo=repo,
+        runtime_root=runtime_root,
+        operator_prefix=operator_prefix,
+        environment=environment,
+    )
+
+    (data_root / "operator-authorizations/authorization.json").write_text("occupied\n")
+    with pytest.raises(toolchain.VerificationError, match="must not already exist"):
+        toolchain._verify_operator_signer_paths(
+            arguments,
+            operator_data_root=data_root,
+            trust_root=trust_root,
+            repo=repo,
+            runtime_root=runtime_root,
+            operator_prefix=operator_prefix,
+            environment=environment,
+        )
+
+
+def test_operator_signer_rejects_unreviewed_principal_and_overlapping_root(
+    tmp_path: Path,
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    arguments = _operator_signer_arguments(tmp_path / "operator-data")
+    arguments[arguments.index("human:tobias")] = "human:attacker"
+    with pytest.raises(toolchain.VerificationError, match="reviewed operator"):
+        toolchain._require_bound_repo("agentic-operator-sign", arguments, repo)
+
+    release_root = tmp_path / "deploy/release"
+    runtime_root = tmp_path / "deploy/runtime"
+    operator_prefix = tmp_path / "deploy/operator"
+    for path in (release_root, runtime_root, operator_prefix):
+        path.mkdir(mode=0o700, parents=True)
+    deploy_root = tmp_path / "deploy"
+    deploy_root.chmod(0o700)
+    with pytest.raises(toolchain.VerificationError, match="must be disjoint"):
+        toolchain._verify_operator_signer_paths(
+            _operator_signer_arguments(deploy_root),
+            operator_data_root=deploy_root,
+            trust_root=release_root,
+            repo=repo,
+            runtime_root=runtime_root,
+            operator_prefix=operator_prefix,
+            environment={
+                "AGENTIC_VERIFIED_GIT_DIR": str(repo / ".git"),
+                "AGENTIC_VERIFIED_GIT_COMMON_DIR": str(repo / ".git"),
+            },
+        )
+
+
+def test_pilot_worker_environment_binds_profile_docker_and_governance(
+    tmp_path: Path,
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    runtime_root = tmp_path / "runtime"
+    docker = runtime_root / "tools/docker"
+    docker.parent.mkdir(parents=True)
+    docker.write_bytes(b"reviewed docker fixture\n")
+    docker.chmod(0o755)
+    operator_prefix = tmp_path / "operator"
+    trust_root = tmp_path / "release"
+    credential_root = tmp_path / "governance-credentials"
+    worker_data = tmp_path / "worker-data"
+    temporary_root = tmp_path / "worker-tmp"
+    for path in (
+        operator_prefix,
+        trust_root,
+        credential_root,
+        worker_data,
+        temporary_root,
+    ):
+        path.mkdir(mode=0o700)
+    token_file = credential_root / "governance.token"
+    token_file.write_text("agv1.fixture.signature\n")
+    token_file.chmod(0o600)
+
+    lock = _synthetic_published_lock()
+    current_profile = toolchain._runtime_profile_key()
+    lock["runtime_profiles"][current_profile] = deepcopy(
+        lock["runtime_profiles"]["Darwin-arm64-cpython-314"]
+    )
+    profile = toolchain._runtime_profile(lock)
+    profile["tools"]["docker"] = {
+        "relative_path": "tools/docker",
+        "sha256": hashlib.sha256(docker.read_bytes()).hexdigest(),
+    }
+    environment = {
+        "AGENTIC_GIT_EXECUTABLE": "/usr/bin/git",
+        "GIT_AUTHOR_EMAIL": "correctness-a@example.invalid",
+        "GIT_AUTHOR_NAME": "Correctness A",
+        "AGENTIC_GOVERNANCE_TOKEN_FILE": str(token_file),
+        "AGENTIC_GOVERNANCE_URL": "https://governance.example.invalid",
+        "AGENTIC_VERIFIED_GIT_DIR": str(repo / ".git"),
+        "AGENTIC_VERIFIED_GIT_COMMON_DIR": str(repo / ".git"),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT": str(credential_root),
+        "TMPDIR": str(temporary_root),
+    }
+    values = {
+        "AGENTIC_DOCKER_EXECUTABLE": str(docker),
+        "AGENTIC_DOCKER_SHA256": profile["tools"]["docker"]["sha256"],
+        "AGENTIC_GIT_EXECUTABLE": environment["AGENTIC_GIT_EXECUTABLE"],
+        "AGENTIC_GIT_READ_TOKEN_FILE": str(worker_data / "git-read.token"),
+        "AGENTIC_GIT_SHA256": profile["tools"]["git"]["sha256"],
+        "AGENTIC_GOVERNANCE_TOKEN_FILE": str(token_file),
+        "AGENTIC_GOVERNANCE_URL": environment["AGENTIC_GOVERNANCE_URL"],
+        "AGENTIC_MODEL_API_KEY_FILE": str(worker_data / "model-api.key"),
+        "AGENTIC_MODEL_USAGE_LEDGER_FILE": str(worker_data / "usage.jsonl"),
+        "AGENTIC_POLICY_BUNDLE_FILE": str(worker_data / "policy.json"),
+        "AGENTIC_POLICY_EVIDENCE_KEY_FILE": str(worker_data / "policy.key"),
+        "AGENTIC_WORKER_ATTESTATION_KEY_FILE": str(worker_data / "attestation.key"),
+        "AGENTIC_WORKER_AUTHOR_EMAIL": environment["GIT_AUTHOR_EMAIL"],
+        "AGENTIC_WORKER_AUTHOR_NAME": environment["GIT_AUTHOR_NAME"],
+        "AGENTIC_WORKER_CATALOG_FILE": str(worker_data / "catalog.json"),
+        "AGENTIC_WORKER_LOCK_FILE": str(worker_data / "worker.lock"),
+        "AGENTIC_WORKER_PRINCIPAL_ID": "principal:correctness-a",
+        "AGENTIC_WORKER_REPOSITORY": str(repo),
+        "AGENTIC_WORKER_ROLE": "correctness",
+        "AGENTIC_WORKER_VERIFICATION_COMMAND_JSON": '["pytest","-q"]',
+        "AGENTIC_WORKER_VERIFICATION_IMAGE": "python@sha256:" + "a" * 64,
+    }
+    worker_file = credential_root / "worker.env"
+    worker_file.write_text(
+        "# comments and blank lines are accepted deterministically\n\n"
+        + "".join(f"{key}={value}\n" for key, value in sorted(values.items()))
+    )
+    worker_file.chmod(0o600)
+    arguments = ["--environment-file", str(worker_file)]
+
+    assert toolchain._require_bound_repo("agentic-pilot-worker", arguments, repo)
+    toolchain._configure_worker_environment(
+        arguments,
+        repo=repo,
+        runtime_root=runtime_root,
+        operator_prefix=operator_prefix,
+        trust_root=trust_root,
+        lock=lock,
+        environment=environment,
+    )
+    assert environment["AGENTIC_DOCKER_EXECUTABLE"] == str(docker)
+    assert environment["AGENTIC_DOCKER_SHA256"] == values["AGENTIC_DOCKER_SHA256"]
+
+    worker_file.write_text(
+        worker_file.read_text().replace(values["AGENTIC_DOCKER_SHA256"], "f" * 64)
+    )
+    worker_file.chmod(0o600)
+    with pytest.raises(toolchain.VerificationError, match="differs from launcher bindings"):
+        toolchain._configure_worker_environment(
+            arguments,
+            repo=repo,
+            runtime_root=runtime_root,
+            operator_prefix=operator_prefix,
+            trust_root=trust_root,
+            lock=lock,
+            environment=environment,
+        )
+
+
+def test_checked_in_worker_environment_is_the_descriptor_parsed_startup_source(
+    tmp_path: Path,
+) -> None:
+    credential_root = tmp_path / "worker-credentials"
+    credential_root.mkdir(mode=0o700)
+    worker_file = credential_root / "worker.env"
+    worker_file.write_bytes(
+        Path(__file__).parents[1].joinpath("deploy/worker.env.example").read_bytes()
+    )
+    worker_file.chmod(0o600)
+
+    values = toolchain._read_worker_environment(worker_file, credential_root)
+
+    assert set(values) == (
+        toolchain._WORKER_ENVIRONMENT_KEYS - toolchain._OPTIONAL_WORKER_ENVIRONMENT_KEYS
+    )
+    assert values["AGENTIC_WORKER_AUTHOR_NAME"].startswith("replace-")
+    assert values["AGENTIC_WORKER_AUTHOR_EMAIL"].startswith("replace-")
+
+
+def test_governance_service_uses_external_locked_origin_and_owner_token(
+    tmp_path: Path,
+) -> None:
+    trust_root = tmp_path / "operator-trust"
+    trust_root.mkdir(mode=0o700)
+    credential_root = tmp_path / "governance-credentials"
+    credential_root.mkdir(mode=0o700)
+    runtime_root = tmp_path / "runtime-root"
+    runtime_root.mkdir()
+    operator_prefix = tmp_path / "operator-prefix"
+    operator_prefix.mkdir()
+    repo = _repository(tmp_path / "repo")
+    origin_file = credential_root / "governance-origin.txt"
+    origin_file.write_text("https://governance.example.invalid\n")
+    token_file = credential_root / "governance.token"
+    token_file.write_text("agv1.fixture.signature\n")
+    token_file.chmod(0o600)
+    base_environment: dict[str, str] = {
+        "AGENTIC_VERIFIED_GIT_DIR": str(repo / ".git"),
+        "AGENTIC_VERIFIED_GIT_COMMON_DIR": str(repo / ".git"),
+    }
+    environment = dict(base_environment)
+    toolchain._configure_governance_service(
+        environment,
+        service_command=True,
+        trust_root=trust_root,
+        runtime_root=runtime_root,
+        operator_prefix=operator_prefix,
+        repo=repo,
+        governance_url="https://governance.example.invalid",
+        credential_root=credential_root,
+        origin_file=origin_file,
+        token_file=token_file,
+    )
+    assert environment["AGENTIC_GOVERNANCE_URL"] == "https://governance.example.invalid"
+    assert environment["AGENTIC_GOVERNANCE_TOKEN_FILE"] == str(token_file)
+    assert environment["AGENTIC_VERIFIED_GOVERNANCE_TOKEN_STATE"] == "present"
+
+    token_file.chmod(0o644)
+    with pytest.raises(toolchain.VerificationError, match="owner-only"):
+        toolchain._configure_governance_service(
+            dict(base_environment),
+            service_command=True,
+            trust_root=trust_root,
+            runtime_root=runtime_root,
+            operator_prefix=operator_prefix,
+            repo=repo,
+            governance_url="https://governance.example.invalid",
+            credential_root=credential_root,
+            origin_file=origin_file,
+            token_file=token_file,
+        )
+    with pytest.raises(toolchain.VerificationError, match="only for service commands"):
+        toolchain._configure_governance_service(
+            dict(base_environment),
+            service_command=False,
+            trust_root=trust_root,
+            runtime_root=runtime_root,
+            operator_prefix=operator_prefix,
+            repo=repo,
+            governance_url="https://governance.example.invalid",
+            credential_root=credential_root,
+            origin_file=origin_file,
+            token_file=token_file,
+        )
+
+
+def test_prewrite_binding_is_external_exact_and_descriptor_bound(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    trust_root = tmp_path / "release"
+    runtime_root = tmp_path / "runtime"
+    operator_prefix = tmp_path / "operator"
+    credential_root = tmp_path / "governance-credentials"
+    binding_root = tmp_path / "active-bindings"
+    for path in (
+        trust_root,
+        runtime_root,
+        operator_prefix,
+        credential_root,
+        binding_root,
+    ):
+        path.mkdir(mode=0o700)
+    binding = binding_root / "example-consumer.json"
+    binding.write_text(json.dumps({"repository_root": str(repo)}) + "\n")
+    binding.chmod(0o600)
+    environment = {
+        "AGENTIC_VERIFIED_GIT_DIR": str(repo / ".git"),
+        "AGENTIC_VERIFIED_GIT_COMMON_DIR": str(repo / ".git"),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT": str(credential_root),
+    }
+    toolchain._configure_prewrite_binding(
+        environment,
+        enabled=True,
+        active_binding_file=binding,
+        session_id="session-1",
+        task_id="0007",
+        fencing_token=9,
+        repo=repo,
+        trust_root=trust_root,
+        runtime_root=runtime_root,
+        operator_prefix=operator_prefix,
+    )
+    assert environment["AGENTIC_GOVERNANCE_ACTIVE_BINDING_FILE"] == str(binding)
+    assert environment["AGENTIC_VERIFIED_ACTIVE_BINDING_STATE"] == "present"
+    assert environment["AGENTIC_GOVERNANCE_FENCING_TOKEN"] == "9"
+
+    binding.chmod(0o644)
+    with pytest.raises(toolchain.VerificationError, match="owner-only mode 0600"):
+        toolchain._configure_prewrite_binding(
+            dict(environment),
+            enabled=True,
+            active_binding_file=binding,
+            session_id="session-1",
+            task_id="0007",
+            fencing_token=9,
+            repo=repo,
+            trust_root=trust_root,
+            runtime_root=runtime_root,
+            operator_prefix=operator_prefix,
+        )
+
+
+def test_open_verified_governance_credential_root_rechecks_exact_binding(
+    tmp_path: Path,
+) -> None:
+    credential_root = tmp_path / "governance-credentials"
+    credential_root.mkdir(mode=0o700)
+    environment = {
+        "AGENTIC_GOVERNANCE_CREDENTIAL_ROOT": str(credential_root),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT": str(credential_root),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT_IDENTITY": toolchain._mutable_directory_marker(
+            credential_root.stat()
+        ),
+    }
+
+    path, descriptor = open_verified_governance_credential_root(environment)
+    try:
+        assert path == credential_root
+        assert os.path.samestat(os.fstat(descriptor), credential_root.stat())
+    finally:
+        os.close(descriptor)
+
+    (credential_root / "new-assignment.token").write_text("created after binding\n")
+    path, descriptor = open_verified_governance_credential_root(environment)
+    try:
+        assert path == credential_root
+    finally:
+        os.close(descriptor)
+
+    changed_public = dict(environment)
+    changed_public["AGENTIC_GOVERNANCE_CREDENTIAL_ROOT"] = str(tmp_path)
+    with pytest.raises(VerifiedContextError, match="binding is incomplete"):
+        open_verified_governance_credential_root(changed_public)
+
+    credential_root.chmod(0o755)
+    with pytest.raises(VerifiedContextError, match="path metadata changed|root changed"):
+        open_verified_governance_credential_root(environment)
+
+
+def test_verified_launcher_rejects_every_credential_helper_argument() -> None:
+    with pytest.raises(SystemExit):
+        toolchain._parser().parse_args(
+            [
+                "--repo",
+                "/tmp/repo",
+                "--operator-prefix",
+                "/tmp/operator",
+                "--runtime-root",
+                "/tmp/runtime",
+                "--git",
+                "/tmp/runtime/git",
+                "--author-name",
+                "Test",
+                "--author-email",
+                "test@example.invalid",
+                "--trust-root",
+                "/tmp/trust",
+                "--release-lock",
+                "/tmp/trust/lock",
+                "--wheel",
+                "/tmp/wheel",
+                "--credential-helper",
+                "/tmp/helper",
+                "verify",
+            ]
+        )
+
+
+def test_operator_bin_rejects_activation_and_console_script_drift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prefix = tmp_path / "operator"
+    bin_root = prefix / "bin"
+    site_root = prefix / "lib/python3.14/site-packages"
+    bin_root.mkdir(parents=True)
+    site_root.mkdir(parents=True)
+    interpreter = b"reviewed Python"
+    names = ["python", "python3", "python3.14"]
+    for name in names:
+        path = bin_root / name
+        path.write_bytes(interpreter)
+        path.chmod(0o755)
+    monkeypatch.setattr(
+        toolchain, "_console_scripts", lambda _root: dict(toolchain._EXPECTED_CONSOLE_SCRIPTS)
+    )
+    for name, target in toolchain._EXPECTED_CONSOLE_SCRIPTS.items():
+        path = bin_root / name
+        path.write_bytes(toolchain._console_script_bytes(prefix, target))
+        path.chmod(0o755)
+        assert path.read_bytes().startswith(f"#!{prefix}/bin/python\n".encode())
+    expected_python = {"venv_python_names": names}
+    digest = hashlib.sha256(interpreter).hexdigest()
+    toolchain._verify_operator_bin(prefix, site_root, expected_python, digest)
+
+    (bin_root / "activate").write_text("echo attacker\n")
+    with pytest.raises(toolchain.VerificationError, match="bin inventory differs"):
+        toolchain._verify_operator_bin(prefix, site_root, expected_python, digest)
+    (bin_root / "activate").unlink()
+    (bin_root / "agentic-task").write_text("#!/bin/sh\necho attacker\n")
+    (bin_root / "agentic-task").chmod(0o755)
+    with pytest.raises(toolchain.VerificationError, match="console script differs"):
+        toolchain._verify_operator_bin(prefix, site_root, expected_python, digest)
+
+
+def test_generated_venv_python_inventory_is_exact(tmp_path: Path) -> None:
+    prefix = tmp_path / "operator"
+    bin_root = prefix / "bin"
+    bin_root.mkdir(parents=True)
+    interpreter = b"reviewed Python"
+    names = [
+        "python",
+        f"python{sys.version_info.major}",
+        f"python{sys.version_info.major}.{sys.version_info.minor}",
+    ]
+    for name in [*names, "𝜋thon"]:
+        path = bin_root / name
+        path.write_bytes(interpreter)
+        path.chmod(0o755)
+    digest = hashlib.sha256(interpreter).hexdigest()
+
+    assert toolchain._generation_venv_python_names(prefix, digest) == names
+
+    (bin_root / names[-1]).write_bytes(b"substituted Python")
+    with pytest.raises(toolchain.VerificationError, match="interpreter differs"):
+        toolchain._generation_venv_python_names(prefix, digest)
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("agentic-continuity", ["recall", "--all"]),
+        ("agentic-continuity", ["active-job", "add", "name"]),
+        ("agentic-continuity", ["migrate", "--apply", "--home", "/tmp/other"]),
+        ("agentic-continuity", ["hook"]),
+        ("agentic-task", ["dryrun", "/tmp/repo"]),
+        ("agentic-task", ["future-command", "/tmp/repo"]),
+        ("verify", ["unexpected"]),
+    ],
+)
+def test_verified_dispatch_denies_global_and_future_commands(
+    tmp_path: Path, tool: str, arguments: list[str]
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    with pytest.raises(toolchain.VerificationError):
+        toolchain._require_bound_repo(tool, arguments, repo)
+
+
+@pytest.mark.parametrize(
+    ("command", "arguments"),
+    [
+        ("checkpoint", ["--repo"]),
+        ("recall", ["--repo"]),
+        ("tell", ["--repo"]),
+        ("handoff", ["--repo"]),
+        ("validate-handoff", ["--repo"]),
+    ],
+)
+def test_verified_continuity_grammar_requires_one_exact_repo(
+    tmp_path: Path, command: str, arguments: list[str]
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    toolchain._require_bound_repo("agentic-continuity", [command, *arguments, str(repo)], repo)
+    with pytest.raises(toolchain.VerificationError):
+        toolchain._require_bound_repo(
+            "agentic-continuity",
+            [command, *arguments, str(repo), *arguments, str(repo)],
+            repo,
+        )
+
+
+def test_bounded_subprocess_rejects_timeout_and_output() -> None:
+    with pytest.raises(toolchain.VerificationError, match="timed out"):
+        toolchain._run_bounded(
+            ["/bin/sh", "-c", "sleep 1"],
+            environment={"PATH": "/usr/bin:/bin"},
+            max_bytes=10,
+            timeout=0.01,
+        )
+    with pytest.raises(toolchain.VerificationError, match="output exceeded"):
+        toolchain._run_bounded(
+            ["/usr/bin/printf", "12345678901"],
+            environment={"PATH": "/usr/bin:/bin"},
+            max_bytes=10,
+            timeout=1,
+        )
+
+
+def test_bounded_subprocess_kills_live_output_floods() -> None:
+    with pytest.raises(toolchain.VerificationError, match="output exceeded"):
+        toolchain._run_bounded(
+            ["/usr/bin/yes"],
+            environment={"PATH": "/usr/bin:/bin"},
+            max_bytes=4096,
+            timeout=2,
+        )
+    with pytest.raises(VerifiedContextError, match="output limit"):
+        verified_context._run_git_bounded(["/usr/bin/yes"])

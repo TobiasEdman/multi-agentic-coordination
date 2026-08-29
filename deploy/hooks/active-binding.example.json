@@ -1,20 +1,36 @@
 {
   "schema_version": "1.0",
   "repository_root": "/absolute/path/to/example-consumer",
+  "organization_id": "REPLACE_WITH_SERVICE_ORGANIZATION_ID",
   "project_id": "example-consumer-pilot",
   "canonical_remote": "https://github.com/REPLACE_WITH_APPROVED_ORG/example-consumer.git",
   "git_host_repository_id": "1000000001",
+  "service_identity": "REPLACE_WITH_PROTECTED_SERVICE_IDENTITY",
   "target_branch": "main",
   "policy_version": "REPLACE_WITH_PROTECTED_POLICY_VERSION",
   "policy_commit": "REPLACE_WITH_40_LOWERCASE_HEX",
   "policy_hash": "REPLACE_WITH_64_LOWERCASE_HEX",
   "adapter_sha256": "REPLACE_WITH_INSTALLED_PREWRITE_PY_SHA256",
-  "agentic_task_executable": "/opt/multi-agentic-governance/sha256-REPLACE_WITH_REVIEWED_WHEEL_SHA256/bin/agentic-task",
+  "git_executable": "/absolute/reviewed-runtime/bin/git",
+  "git_sha256": "REPLACE_WITH_REVIEWED_GIT_SHA256",
   "allowed_read_tools": [
     "Read",
     "Glob",
     "Grep",
     "view_image",
     "update_plan"
-  ]
+  ],
+  "active_binding_id": "REPLACE_WITH_SERVICE_BINDING_ID",
+  "active_binding_sha256": "REPLACE_WITH_CANONICAL_BINDING_SHA256",
+  "active_binding_signature_algorithm": "hmac-sha256-v1",
+  "active_binding_signing_key_id": "REPLACE_WITH_SERVICE_KEY_ID",
+  "active_binding_signature": "REPLACE_WITH_OPAQUE_SERVICE_SIGNATURE",
+  "active_binding_registered_at": "2030-01-01T00:00:00Z",
+  "active_binding_expires_at": "2030-01-02T00:00:00Z",
+  "active_binding_status": "active",
+  "bound_agent_principal_id": "REPLACE_WITH_AGENT_PRINCIPAL_ID",
+  "bound_human_principal_id": "REPLACE_WITH_HUMAN_PRINCIPAL_ID",
+  "bound_delegation_root_id": "REPLACE_WITH_DELEGATION_ROOT_ID",
+  "bound_session_id": "REPLACE_WITH_SESSION_ID",
+  "bound_credential_id": "REPLACE_WITH_CREDENTIAL_ID"
 }

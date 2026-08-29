@@ -11,16 +11,23 @@ authorization.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-import shlex
+import stat
 import subprocess
 import sys
 from typing import Any, Callable, Mapping
 
+from agentic_task.active_binding_contract import (
+    ACTIVE_BINDING_RECEIPT_FIELDS,
+    ACTIVE_BINDING_SCHEMA_VERSION,
+    ACTIVE_BINDING_SIGNATURE_ALGORITHM,
+    active_binding_sha256,
+)
 from agentic_task.governance_client import (
     ActivatedRemote,
     GovernanceClientError,
@@ -35,6 +42,7 @@ from agentic_task.governance_policy import (
     validate_policy,
 )
 from agentic_task.remote import RemoteCoordinationError
+from agentic_task.verified_context import VerifiedContextError, require_verified_repo
 
 
 TARGET_BRANCH_ENV = "AGENTIC_GOVERNANCE_TARGET_BRANCH"
@@ -45,7 +53,16 @@ ACTIVE_BINDING_FILE_ENV = "AGENTIC_GOVERNANCE_ACTIVE_BINDING_FILE"
 
 # Subprocess queries must not consult the caller-controlled $PATH; the
 # sanitized launcher is not guaranteed to be the only invocation path.
-_PINNED_ENVIRONMENT = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
+_PINNED_ENVIRONMENT = {
+    "HOME": "/nonexistent",
+    "LANG": "C.UTF-8",
+    "LC_ALL": "C.UTF-8",
+    "PATH": "/nonexistent",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_GRAFT_FILE": "/dev/null",
+}
 
 _PATCH_PATH_PREFIXES = (
     "*** Add File: ",
@@ -53,25 +70,8 @@ _PATCH_PATH_PREFIXES = (
     "*** Update File: ",
     "*** Move to: ",
 )
-_SHELL_CONTROL = re.compile(r"[\n\r`$]")
 _FULL_SHA = re.compile(r"^[0-9a-f]{40}$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
-_ACTIVE_BINDING_FIELDS = frozenset(
-    {
-        "schema_version",
-        "repository_root",
-        "project_id",
-        "canonical_remote",
-        "git_host_repository_id",
-        "target_branch",
-        "policy_version",
-        "policy_commit",
-        "policy_hash",
-        "adapter_sha256",
-        "agentic_task_executable",
-        "allowed_read_tools",
-    }
-)
 _INTRINSIC_READ_TOOLS = frozenset({"Read", "Glob", "Grep", "view_image", "update_plan"})
 
 
@@ -89,6 +89,7 @@ class WriteContext:
 @dataclass(frozen=True, slots=True)
 class ActiveBinding:
     repository_root: Path
+    organization_id: str
     project_id: str
     canonical_remote: str
     git_host_repository_id: str
@@ -96,9 +97,24 @@ class ActiveBinding:
     policy_version: str
     policy_commit: str
     policy_hash: str
+    service_identity: str
     adapter_sha256: str
-    agentic_task_executable: Path
+    git_executable: Path
+    git_sha256: str
     allowed_read_tools: frozenset[str]
+    active_binding_id: str
+    active_binding_sha256: str
+    active_binding_signature_algorithm: str
+    active_binding_signing_key_id: str
+    active_binding_signature: str
+    active_binding_registered_at: str
+    active_binding_expires_at: str
+    active_binding_status: str
+    bound_agent_principal_id: str
+    bound_human_principal_id: str
+    bound_delegation_root_id: str
+    bound_session_id: str
+    bound_credential_id: str
 
 
 Activator = Callable[[Path, str | None], ActivatedRemote]
@@ -117,9 +133,9 @@ def _deny(reason: str) -> Mapping[str, Any]:
     }
 
 
-def _git_root(cwd: Path) -> Path | None:
+def _git_root(cwd: Path, git: Path) -> Path | None:
     result = subprocess.run(
-        ["git", "-C", str(cwd), "rev-parse", "--show-toplevel"],
+        [str(git), "-C", str(cwd), "rev-parse", "--show-toplevel"],
         capture_output=True,
         text=True,
         check=False,
@@ -141,8 +157,11 @@ def _repository_opt_in_boundary(repo: Path, explicit_branch: str | None) -> tupl
         validate_policy(policy)
         if branch not in policy["target_branches"]:
             return False, branch
+        git = Path(os.environ.get("AGENTIC_GIT_EXECUTABLE", ""))
+        if not git.is_absolute():
+            return False, branch
         result = subprocess.run(
-            ["git", "-C", str(repo), "remote", "get-url", "origin"],
+            [str(git), "-C", str(repo), "remote", "get-url", "origin"],
             capture_output=True,
             text=True,
             check=False,
@@ -187,55 +206,6 @@ def _patch_paths(repo: Path, cwd: Path, command: object) -> list[str]:
     return sorted(paths)
 
 
-def _paired_options(arguments: list[str], allowed: frozenset[str]) -> bool:
-    if len(arguments) % 2:
-        return False
-    return all(arguments[index] in allowed for index in range(0, len(arguments), 2))
-
-
-def _trusted_broker_command(arguments: list[str]) -> bool:
-    if arguments == ["governance", "workspace-status"]:
-        return True
-    if len(arguments) >= 4 and arguments[:2] == ["governance", "workspace-claim"]:
-        return _paired_options(
-            arguments[2:],
-            frozenset({"--task-id", "--path", "--lease-seconds", "--request-id"}),
-        ) and arguments[2:].count("--task-id") == 1
-    if len(arguments) >= 4 and arguments[:2] == ["governance", "workspace-publish"]:
-        return _paired_options(
-            arguments[2:], frozenset({"--subject", "--summary", "--request-id"})
-        ) and arguments[2:].count("--subject") == 1
-    return False
-
-
-def is_provably_read_only_shell(
-    command: object,
-    *,
-    agentic_task_executable: Path | None = None,
-) -> bool:
-    """Recognize only the exact, operator-pinned governance broker."""
-
-    if not isinstance(command, str) or not command or _SHELL_CONTROL.search(command):
-        return False
-    try:
-        lexer = shlex.shlex(command, posix=True, punctuation_chars="|&;()<>")
-        lexer.whitespace_split = True
-        tokens = list(lexer)
-    except ValueError:
-        return False
-    if not tokens or any(token and set(token) <= set("|&;()<>") for token in tokens):
-        return False
-    # Never consult $PATH: the broker must be named by the exact absolute
-    # path pinned in the active binding.
-    executable = Path(tokens[0])
-    if not executable.is_absolute():
-        return False
-    resolved_path = executable.resolve()
-    if agentic_task_executable is not None and resolved_path == agentic_task_executable:
-        return _trusted_broker_command(tokens[1:])
-    return False
-
-
 def _intrinsic_read_allowed(
     tool_name: str, tool_input: Mapping[str, Any], repo: Path, cwd: Path
 ) -> bool:
@@ -273,7 +243,10 @@ def _load_active_binding(repo: Path, environ: Mapping[str, str]) -> ActiveBindin
     if raw_path != raw_path.strip():
         raise PreWriteError(f"{ACTIVE_BINDING_FILE_ENV} is malformed")
     decoded = load_secret_json_file(Path(raw_path), label="active governance binding")
-    if set(decoded) != _ACTIVE_BINDING_FIELDS or decoded.get("schema_version") != "1.0":
+    if (
+        set(decoded) != ACTIVE_BINDING_RECEIPT_FIELDS
+        or decoded.get("schema_version") != ACTIVE_BINDING_SCHEMA_VERSION
+    ):
         raise PreWriteError("active governance binding has an unexpected schema")
     repository_root = Path(
         _normalized_binding_string(decoded.get("repository_root"), "repository_root")
@@ -290,13 +263,39 @@ def _load_active_binding(repo: Path, environ: Mapping[str, str]) -> ActiveBindin
         raise PreWriteError("active binding policy_commit is malformed")
     if not _SHA256.fullmatch(policy_hash) or not _SHA256.fullmatch(adapter_sha256):
         raise PreWriteError("active binding content hash is malformed")
-    executable = Path(
-        _normalized_binding_string(
-            decoded.get("agentic_task_executable"), "agentic_task_executable"
-        )
+    binding_sha256 = _normalized_binding_string(
+        decoded.get("active_binding_sha256"), "active_binding_sha256"
     )
-    if not executable.is_absolute() or not executable.is_file():
-        raise PreWriteError("active binding agentic_task_executable is unavailable")
+    if (
+        not _SHA256.fullmatch(binding_sha256)
+        or active_binding_sha256(decoded) != binding_sha256
+    ):
+        raise PreWriteError("active binding receipt does not cover its host binding")
+    if (
+        decoded.get("active_binding_signature_algorithm")
+        != ACTIVE_BINDING_SIGNATURE_ALGORITHM
+        or decoded.get("active_binding_status") != "active"
+    ):
+        raise PreWriteError("active binding receipt algorithm or state is invalid")
+    expires_at = _normalized_binding_string(
+        decoded.get("active_binding_expires_at"), "active_binding_expires_at"
+    )
+    try:
+        parsed_expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise PreWriteError("active binding receipt expiry is malformed") from exc
+    if (
+        parsed_expiry.tzinfo is None
+        or parsed_expiry.utcoffset() is None
+        or datetime.now(timezone.utc) >= parsed_expiry.astimezone(timezone.utc)
+    ):
+        raise PreWriteError("active binding receipt is expired")
+    git_executable = Path(
+        _normalized_binding_string(decoded.get("git_executable"), "git_executable")
+    )
+    git_sha256 = _normalized_binding_string(decoded.get("git_sha256"), "git_sha256")
+    if not git_executable.is_absolute() or not _SHA256.fullmatch(git_sha256):
+        raise PreWriteError("active binding Git executable is malformed")
     raw_tools = decoded.get("allowed_read_tools")
     if not isinstance(raw_tools, list) or not all(
         isinstance(item, str) and item in _INTRINSIC_READ_TOOLS for item in raw_tools
@@ -309,6 +308,9 @@ def _load_active_binding(repo: Path, environ: Mapping[str, str]) -> ActiveBindin
         raise PreWriteError("active governance adapter no longer matches its pinned hash")
     return ActiveBinding(
         repository_root=repository_root,
+        organization_id=_normalized_binding_string(
+            decoded.get("organization_id"), "organization_id"
+        ),
         project_id=_normalized_binding_string(decoded.get("project_id"), "project_id"),
         canonical_remote=normalize_remote(
             _normalized_binding_string(decoded.get("canonical_remote"), "canonical_remote")
@@ -320,20 +322,76 @@ def _load_active_binding(repo: Path, environ: Mapping[str, str]) -> ActiveBindin
         policy_version=_normalized_binding_string(decoded.get("policy_version"), "policy_version"),
         policy_commit=policy_commit,
         policy_hash=policy_hash,
+        service_identity=_normalized_binding_string(
+            decoded.get("service_identity"), "service_identity"
+        ),
         adapter_sha256=adapter_sha256,
-        agentic_task_executable=executable.resolve(),
+        git_executable=git_executable,
+        git_sha256=git_sha256,
         allowed_read_tools=frozenset(raw_tools),
+        active_binding_id=_normalized_binding_string(
+            decoded.get("active_binding_id"), "active_binding_id"
+        ),
+        active_binding_sha256=binding_sha256,
+        active_binding_signature_algorithm=ACTIVE_BINDING_SIGNATURE_ALGORITHM,
+        active_binding_signing_key_id=_normalized_binding_string(
+            decoded.get("active_binding_signing_key_id"),
+            "active_binding_signing_key_id",
+        ),
+        active_binding_signature=_normalized_binding_string(
+            decoded.get("active_binding_signature"), "active_binding_signature"
+        ),
+        active_binding_registered_at=_normalized_binding_string(
+            decoded.get("active_binding_registered_at"),
+            "active_binding_registered_at",
+        ),
+        active_binding_expires_at=expires_at,
+        active_binding_status="active",
+        bound_agent_principal_id=_normalized_binding_string(
+            decoded.get("bound_agent_principal_id"), "bound_agent_principal_id"
+        ),
+        bound_human_principal_id=_normalized_binding_string(
+            decoded.get("bound_human_principal_id"), "bound_human_principal_id"
+        ),
+        bound_delegation_root_id=_normalized_binding_string(
+            decoded.get("bound_delegation_root_id"), "bound_delegation_root_id"
+        ),
+        bound_session_id=_normalized_binding_string(
+            decoded.get("bound_session_id"), "bound_session_id"
+        ),
+        bound_credential_id=_normalized_binding_string(
+            decoded.get("bound_credential_id"), "bound_credential_id"
+        ),
     )
 
 
 def _verify_active_binding(repo: Path, binding: ActiveBinding) -> None:
     try:
+        require_verified_repo(repo)
+        metadata = binding.git_executable.lstat()
+        if (
+            binding.git_executable.is_symlink()
+            or not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_mode & 0o022
+            or metadata.st_nlink != 1
+        ):
+            raise PreWriteError("bound Git executable is not trusted")
+        with binding.git_executable.open("rb") as handle:
+            observed_git_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
+        if observed_git_sha256 != binding.git_sha256:
+            raise PreWriteError("bound Git executable changed after activation")
         policy = policy_from_protected_branch(repo, binding.target_branch)
         if policy is None:
             raise PreWriteError("protected policy disappeared after activation")
         validate_policy(policy)
         result = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", binding.target_branch],
+            [
+                str(binding.git_executable),
+                "-C",
+                str(repo),
+                "rev-parse",
+                binding.target_branch,
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -342,7 +400,14 @@ def _verify_active_binding(repo: Path, binding: ActiveBinding) -> None:
         if result.returncode != 0 or result.stdout.strip().lower() != binding.policy_commit:
             raise PreWriteError("protected policy commit moved after activation")
         remote = subprocess.run(
-            ["git", "-C", str(repo), "remote", "get-url", "origin"],
+            [
+                str(binding.git_executable),
+                "-C",
+                str(repo),
+                "remote",
+                "get-url",
+                "origin",
+            ],
             capture_output=True,
             text=True,
             check=False,
@@ -355,6 +420,7 @@ def _verify_active_binding(repo: Path, binding: ActiveBinding) -> None:
             raise PreWriteError("canonical origin changed after activation")
         expected = {
             "project_id": binding.project_id,
+            "service_identity": binding.service_identity,
             "canonical_remote": binding.canonical_remote,
             "git_host_repository_id": binding.git_host_repository_id,
             "target_branch": binding.target_branch,
@@ -364,6 +430,7 @@ def _verify_active_binding(repo: Path, binding: ActiveBinding) -> None:
         }
         actual = {
             "project_id": str(policy.get("project_id", "")),
+            "service_identity": str(policy.get("service_identity", "")),
             "canonical_remote": normalize_remote(
                 str(policy.get("repository", {}).get("canonical_remote", ""))
             ),
@@ -377,8 +444,11 @@ def _verify_active_binding(repo: Path, binding: ActiveBinding) -> None:
         }
         if actual != expected or binding.target_branch not in policy.get("target_branches", []):
             raise PreWriteError("protected policy no longer matches the active binding")
+        require_verified_repo(repo)
     except PreWriteError:
         raise
+    except VerifiedContextError as exc:
+        raise PreWriteError("verified repository changed after activation") from exc
     except Exception as exc:
         raise PreWriteError("active repository binding could not be revalidated") from exc
 
@@ -414,15 +484,7 @@ def _tool_paths(
     if tool_name in {"Edit", "Write", "MultiEdit", "NotebookEdit"}:
         return [_normalized_relative_path(repo, cwd, tool_input.get("file_path"))]
     if tool_name == "Bash":
-        command = tool_input.get("command", tool_input.get("cmd"))
-        if is_provably_read_only_shell(
-            command,
-            agentic_task_executable=binding.agentic_task_executable,
-        ):
-            return None
-        raise PreWriteError(
-            "active governance blocks shell execution outside the pinned workspace broker"
-        )
+        raise PreWriteError("active governance blocks every shell execution path")
     if isinstance(tool_name, str) and tool_name in binding.allowed_read_tools:
         if _intrinsic_read_allowed(tool_name, tool_input, repo, cwd):
             return None
@@ -445,7 +507,13 @@ def evaluate_prewrite(
     if not isinstance(raw_cwd, str) or not raw_cwd:
         return None
     cwd = Path(raw_cwd).resolve()
-    repo = _git_root(cwd)
+    raw_git = environ.get("AGENTIC_GIT_EXECUTABLE", "")
+    git = Path(raw_git)
+    if not git.is_absolute():
+        if environ.get(ACTIVE_BINDING_FILE_ENV):
+            return _deny("governed write denied: profile-bound Git is unavailable")
+        return None
+    repo = _git_root(cwd, git)
     if repo is None:
         if environ.get(ACTIVE_BINDING_FILE_ENV):
             return _deny("governed write denied: active repository root is unavailable")
@@ -464,6 +532,8 @@ def evaluate_prewrite(
         return _deny(
             f"governed write denied: {ACTIVE_BINDING_FILE_ENV} is required after repository opt-in"
         )
+    if binding.git_executable != git:
+        return _deny("governed write denied: profile-bound Git differs from active binding")
     branch = binding.target_branch
     try:
         binding_verifier(repo, binding)
@@ -472,15 +542,6 @@ def evaluate_prewrite(
 
     tool_name = payload.get("tool_name")
     tool_input = payload.get("tool_input")
-    if (
-        tool_name == "Bash"
-        and isinstance(tool_input, Mapping)
-        and is_provably_read_only_shell(
-            tool_input.get("command", tool_input.get("cmd")),
-            agentic_task_executable=binding.agentic_task_executable,
-        )
-    ):
-        return None
     if isinstance(tool_name, str) and tool_name in binding.allowed_read_tools:
         if isinstance(tool_input, Mapping):
             try:
@@ -503,6 +564,10 @@ def evaluate_prewrite(
         if paths is None:
             return None
         context = _write_context(environ)
+        if context.session_id != binding.bound_session_id:
+            raise PreWriteError(
+                "active binding belongs to another authenticated governance session"
+            )
         tool_use_id = payload.get("tool_use_id")
         if not isinstance(tool_use_id, str) or not tool_use_id:
             raise PreWriteError("tool invocation has no stable identifier")
@@ -510,6 +575,7 @@ def evaluate_prewrite(
             f"{context.session_id}\x00{tool_use_id}".encode("utf-8")
         ).hexdigest()
         request_id = f"prewrite:{request_fingerprint}"
+        require_verified_repo(repo)
         result = active.backend.authorize_write(
             {
                 "session_id": context.session_id,
@@ -518,6 +584,13 @@ def evaluate_prewrite(
                 "paths": paths,
                 "request_id": request_id,
                 "idempotency_key": request_id,
+                "active_binding_id": binding.active_binding_id,
+                "active_binding_sha256": binding.active_binding_sha256,
+                "active_binding_signature_algorithm": (
+                    binding.active_binding_signature_algorithm
+                ),
+                "active_binding_signing_key_id": binding.active_binding_signing_key_id,
+                "active_binding_signature": binding.active_binding_signature,
             }
         )
         if not isinstance(result, Mapping) or result.get("ok") is not True:
@@ -568,6 +641,5 @@ __all__ = [
     "TARGET_BRANCH_ENV",
     "TASK_ENV",
     "evaluate_prewrite",
-    "is_provably_read_only_shell",
     "main",
 ]

@@ -14,7 +14,7 @@
 #   models=["claude"]             # JSON array; MVP = ["claude"]
 #
 # Tiers:
-#   - paths under auth/ crypto/ secrets/ security/   → full (any size)
+#   - security, governance, CI, or supply-chain paths → full (any size)
 #   - LOC <=10 AND files <=5                         → trivial
 #   - LOC <=100 AND files <=20                       → lite
 #   - otherwise                                      → full
@@ -29,9 +29,11 @@ HEAD="${2:-${HEAD:-HEAD}}"
 # Sum insertions + deletions to get total touched LOC.
 LOC=$(git diff --shortstat "$BASE..$HEAD" | awk '{s+=$4+$6} END {print s+0}')
 FILES=$(git diff --name-only "$BASE..$HEAD" | awk 'NF{c++} END {print c+0}')
-PATHS=$(git diff --name-only "$BASE..$HEAD")
+SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
+PROTECTED=$(git diff --name-only -z "$BASE..$HEAD" \
+  | PYTHONPATH="$SCRIPT_ROOT/src" python3 -m agentic_task.protected_paths --null-input)
 
-if printf '%s\n' "$PATHS" | grep -qE '(^|/)(auth|crypto|secrets|security)/'; then
+if [ "$PROTECTED" = "true" ]; then
   TIER="full"
 elif [ "$LOC" -le 10 ] && [ "$FILES" -le 5 ]; then
   TIER="trivial"

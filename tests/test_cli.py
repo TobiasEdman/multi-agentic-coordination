@@ -10,6 +10,8 @@ Source spec: docs/specs/tier2_multi_agent.md §A.
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,10 @@ def _add_pending(repo: Path, task_id: str, **overrides: Any) -> None:
         "id": task_id,
         "subject": f"task {task_id}",
         "status": "pending",
+        "claimed_by": None,
+        "runtime": None,
+        "claimed_at": None,
+        "completed_at": None,
         "created_at": "2026-04-27T13:00:00Z",
         "updated_at": "2026-04-27T13:00:00Z",
     }
@@ -142,6 +148,46 @@ def test_claim_picks_lowest_id_pending(repo: Path, monkeypatch: pytest.MonkeyPat
     assert "Co-Authored-By: Claude <noreply@anthropic.com>" in trailers
 
 
+def test_claim_warns_when_goal_scope_overlaps_active_claim(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentic_task.goal_contract import goal_digest
+
+    def goal(scope: list[str]) -> dict[str, Any]:
+        return {
+            "schema_version": "1",
+            "objective": "touch shared files",
+            "scope": scope,
+            "acceptance_criteria": ["tests pass"],
+            "non_goals": [],
+            "constraints": [],
+        }
+
+    active_goal = goal(["src/shared/**"])
+    _add_pending(
+        repo,
+        "0001",
+        status="claimed",
+        claimed_by="te-codex",
+        runtime="codex",
+        claimed_at="2026-04-27T13:01:00Z",
+        goal=active_goal,
+        goal_sha256=goal_digest(active_goal),
+    )
+    pending_goal = goal(["src/shared/module.py"])
+    _add_pending(
+        repo, "0002", goal=pending_goal, goal_sha256=goal_digest(pending_goal)
+    )
+    _set_identity(monkeypatch, agent_id="te-claude", runtime="claude")
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 0, result.output
+    assert "may overlap active task 0001" in result.output
+    assert "te-codex" in result.output
+    assert _read_task(repo, "0002")["status"] == "claimed"
+
+
 def test_claim_requires_agent_id(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _add_pending(repo, "0001")
     monkeypatch.delenv("AGENT_ID", raising=False)
@@ -215,6 +261,123 @@ def test_claim_missing_agents_dir_exits_1(tmp_path: Path, monkeypatch: pytest.Mo
     result = runner.invoke(app, ["claim", str(tmp_path)])
     assert result.exit_code == 1
     assert ".agents/tasks" in result.output
+
+
+def test_claim_rejects_symlink_task_without_touching_target(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    target = tmp_path / "outside-task.json"
+    target.write_text((repo / ".agents/tasks/0001.json").read_text())
+    task = repo / ".agents/tasks/0001.json"
+    task.unlink()
+    task.symlink_to(target)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "symlink task"], check=True)
+    before = target.read_bytes()
+    head = _head_sha(repo)
+    _set_identity(monkeypatch)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 1
+    assert "unsafe task file" in result.output
+    assert target.read_bytes() == before
+    assert _head_sha(repo) == head
+
+
+def test_claim_rejects_symlinked_tasks_parent(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside-tasks"
+    outside.mkdir()
+    (outside / "0001.json").write_text(
+        json.dumps(
+            {
+                "id": "0001",
+                "subject": "outside",
+                "status": "pending",
+                "created_at": "2026-04-27T13:00:00Z",
+            }
+        )
+        + "\n"
+    )
+    tasks = repo / ".agents/tasks"
+    (tasks / ".gitkeep").unlink()
+    tasks.rmdir()
+    tasks.symlink_to(outside, target_is_directory=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "symlink tasks"], check=True)
+    _set_identity(monkeypatch)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 1
+    assert "unsafe task directory chain" in result.output
+    assert json.loads((outside / "0001.json").read_text())["status"] == "pending"
+
+
+def test_claim_rejects_symlinked_agents_parent(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = tmp_path / "outside-agents"
+    shutil.copytree(repo / ".agents", outside)
+    shutil.rmtree(repo / ".agents")
+    (repo / ".agents").symlink_to(outside, target_is_directory=True)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "symlink agents"], check=True)
+    _set_identity(monkeypatch)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 1
+    assert "unsafe task directory chain" in result.output
+
+
+def test_claim_rejects_hardlinked_or_world_writable_task(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    task = repo / ".agents/tasks/0001.json"
+    alias = repo.parent / "task-alias.json"
+    task.replace(alias)
+    task.hardlink_to(alias)
+    _set_identity(monkeypatch)
+
+    hardlink = runner.invoke(app, ["claim", str(repo)])
+
+    assert hardlink.exit_code == 1
+    assert "unsafe task file" in hardlink.output
+    assert json.loads(alias.read_text())["status"] == "pending"
+
+    task.unlink()
+    task.write_bytes(alias.read_bytes())
+    task.chmod(0o666)
+    writable = runner.invoke(app, ["claim", str(repo)])
+    assert writable.exit_code == 1
+    assert "unsafe task file" in writable.output
+
+
+def test_claim_rejects_fifo_swap_without_blocking(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    original_clean = cli._require_clean_worktree
+
+    def swap_after_clean(target: Path) -> None:
+        original_clean(target)
+        task = target / ".agents/tasks/0001.json"
+        task.unlink()
+        task.parent.joinpath("0001.json").unlink(missing_ok=True)
+        os.mkfifo(task)
+
+    monkeypatch.setattr(cli, "_require_clean_worktree", swap_after_clean)
+    _set_identity(monkeypatch)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 1
+    assert "unsafe task file" in result.output
 
 
 def test_claim_refuses_dirty_worktree_without_mutating_task(
@@ -445,6 +608,7 @@ def test_url_rewrite_with_credentials_is_rejected_without_leaking_secret(
         "ssh://user:password@example.invalid/x.git",
         "https://example.invalid/x.git?token=secret",
         "https://example.invalid/x.git#secret",
+        "ext::sh -c harmless-placeholder",
     ],
 )
 def test_direct_remote_credentials_and_suffixes_are_rejected_before_mutation(
@@ -565,8 +729,12 @@ def test_claim_commits_only_task_when_unrelated_work_appears_after_clean_check(
     monkeypatch.setenv("AGENT_RUNTIME", "codex")
     original_write = cli._write_task
 
-    def write_with_concurrent_user_work(path: Path, task: dict[str, Any]) -> str:
-        rendered = original_write(path, task)
+    def write_with_concurrent_user_work(
+        directory: cli.TaskDirectory,
+        record: cli.TaskRecord,
+        task: dict[str, Any],
+    ) -> str:
+        rendered = original_write(directory, record, task)
         unrelated = repo / "unrelated.txt"
         unrelated.write_text("user work\n")
         subprocess.run(
@@ -600,10 +768,15 @@ def test_claim_rejects_task_content_changed_before_commit(
     monkeypatch.setenv("AGENT_RUNTIME", "codex")
     original_write = cli._write_task
 
-    def write_then_change_task(path: Path, task: dict[str, Any]) -> str:
-        rendered = original_write(path, task)
+    def write_then_change_task(
+        directory: cli.TaskDirectory,
+        record: cli.TaskRecord,
+        task: dict[str, Any],
+    ) -> str:
+        rendered = original_write(directory, record, task)
         changed = json.loads(rendered)
         changed["subject"] = "concurrent edit"
+        path = repo / ".agents/tasks" / record.name
         path.write_text(json.dumps(changed, indent=2) + "\n")
         return rendered
 
@@ -615,6 +788,59 @@ def test_claim_rejects_task_content_changed_before_commit(
     assert "task changed concurrently before commit" in result.output
     assert _head_sha(repo) == before_head
     assert _read_task(repo, "0001")["subject"] == "concurrent edit"
+
+
+def test_claim_head_update_is_exact_compare_and_swap(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    before = _head_sha(repo)
+    monkeypatch.setenv("AGENT_ID", "te-codex")
+    monkeypatch.setenv("AGENT_RUNTIME", "codex")
+    original = cli._git_plumbing
+    advanced: str | None = None
+
+    def advance_before_cas(
+        target: Path,
+        *arguments: str,
+        input_data: bytes | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        nonlocal advanced
+        if arguments and arguments[0] == "update-ref" and advanced is None:
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(repo),
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-m",
+                    "concurrent head advance",
+                ],
+                check=True,
+            )
+            advanced = _head_sha(repo)
+        return original(target, *arguments, input_data=input_data)
+
+    monkeypatch.setattr(cli, "_git_plumbing", advance_before_cas)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 1
+    assert "HEAD changed concurrently" in result.output
+    assert advanced is not None and advanced != before
+    assert _head_sha(repo) == advanced
+    committed = json.loads(
+        subprocess.run(
+            ["git", "-C", str(repo), "show", "HEAD:.agents/tasks/0001.json"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    assert committed["status"] == "pending"
+    assert _read_task(repo, "0001")["status"] == "claimed"
 
 
 # --- list -------------------------------------------------------------------
@@ -670,6 +896,20 @@ def test_list_missing_agents_dir_exits_1(tmp_path: Path) -> None:
     assert result.exit_code == 1
 
 
+def test_list_rejects_symlink_task_without_disclosing_target(repo: Path, tmp_path: Path) -> None:
+    secret = "do-not-print-this-secret"
+    outside = tmp_path / "outside.json"
+    outside.write_text(secret)
+    task = repo / ".agents/tasks/0001.json"
+    task.symlink_to(outside)
+
+    result = runner.invoke(app, ["list", str(repo)])
+
+    assert result.exit_code == 1
+    assert "unsafe task file" in result.output
+    assert secret not in result.output
+
+
 # --- complete ---------------------------------------------------------------
 
 
@@ -699,6 +939,28 @@ def test_complete_unknown_id_exits_1(repo: Path, monkeypatch: pytest.MonkeyPatch
     result = runner.invoke(app, ["complete", str(repo), "9999"])
     assert result.exit_code == 1
     assert "9999" in result.output
+
+
+def test_complete_rejects_symlink_task_without_touching_target(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    task = repo / ".agents/tasks/0001.json"
+    outside = tmp_path / "claimed-outside.json"
+    outside.write_bytes(task.read_bytes())
+    task.unlink()
+    task.symlink_to(outside)
+    subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-qm", "symlink claimed task"], check=True)
+    before = outside.read_bytes()
+
+    result = runner.invoke(app, ["complete", str(repo), "0001"])
+
+    assert result.exit_code == 1
+    assert "unsafe task file" in result.output
+    assert outside.read_bytes() == before
 
 
 def test_complete_rejects_invalid_task_id_before_path_lookup(
@@ -906,6 +1168,38 @@ def test_stale_completion_cannot_overwrite_authoritative_remote_ref(
     assert "coordination ref did not confirm completion" in stale.output
     assert _remote_claim_sha(clone_b, "0001") == winner_sha
     assert _read_task(clone_b, "0001")["status"] == "completed"
+
+
+def test_claim_disables_repository_hooks_and_signing(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    marker = repo.parent / f"{repo.name}-untrusted-process-ran"
+    hooks = repo / "candidate-hooks"
+    hooks.mkdir()
+    hook = hooks / "pre-commit"
+    hook.write_text(f"#!/bin/sh\nprintf ran > {marker}\nexit 91\n")
+    hook.chmod(0o700)
+    signer = repo / "candidate-signer"
+    signer.write_text(f"#!/bin/sh\nprintf ran > {marker}\nexit 92\n")
+    signer.chmod(0o700)
+    subprocess.run(
+        ["git", "-C", str(repo), "add", "candidate-hooks/pre-commit", "candidate-signer"],
+        check=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "commit", "-q", "-m", "add hostile git programs"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(repo), "config", "core.hooksPath", str(hooks)], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "commit.gpgSign", "true"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "gpg.program", str(signer)], check=True)
+    _set_identity(monkeypatch)
+
+    result = runner.invoke(app, ["claim", str(repo)])
+
+    assert result.exit_code == 0, result.output
+    assert not marker.exists()
 
 
 def _remote_clones(repo: Path) -> tuple[Path, Path]:

@@ -5,13 +5,11 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import shutil
 import subprocess
-from dataclasses import dataclass
-from pathlib import Path
-import tarfile
 import tempfile
 import threading
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, Sequence
 from uuid import uuid4
 
@@ -27,14 +25,53 @@ class RunnerResult:
     timed_out: bool = False
     output_sha256: str = ""
     commit_sha: str | None = None
+    tree_sha256: str = ""
 
 
 _FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}\Z")
 _HOST_ENVIRONMENT = {"PATH": "/usr/local/bin:/usr/bin:/bin"}
-_MAX_ARCHIVE_MEMBERS = 20_000
-_MAX_ARCHIVE_BYTES = 512 * 1024 * 1024
+_MAX_TREE_MEMBERS = 20_000
+_MAX_TREE_BYTES = 512 * 1024 * 1024
 _MAX_LOG_BYTES = 20_000
+_MAX_GIT_OUTPUT_BYTES = 8 * 1024 * 1024
+_GIT_ENVIRONMENT = {
+    **_HOST_ENVIRONMENT,
+    "GIT_ATTR_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_SYSTEM": "/dev/null",
+    "GIT_GRAFT_FILE": "/dev/null",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "LC_ALL": "C",
+}
+_GIT_CONFIG = (
+    "-c",
+    "core.attributesFile=/dev/null",
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+    "-c",
+    "protocol.ext.allow=never",
+    "-c",
+    "protocol.file.allow=never",
+)
+
+
+def _require_resolved_executable(path: Path, label: str) -> None:
+    try:
+        resolved = path.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError(f"{label} must be an absolute resolved executable") from exc
+    if (
+        not path.is_absolute()
+        or resolved != path
+        or not path.is_file()
+        or not os.access(path, os.X_OK)
+    ):
+        raise ValueError(f"{label} must be an absolute resolved executable")
 
 
 class IsolatedRunner:
@@ -42,6 +79,8 @@ class IsolatedRunner:
         self,
         image: str,
         *,
+        git: Path,
+        docker: Path,
         run: Run = subprocess.run,
         memory: str = "2g",
         cpus: str = "2",
@@ -49,7 +88,11 @@ class IsolatedRunner:
     ) -> None:
         if not _IMAGE.fullmatch(image):
             raise ValueError("review image must be pinned by sha256 digest")
+        _require_resolved_executable(git, "review Git")
+        _require_resolved_executable(docker, "review Docker")
         self.image = image
+        self.git = git
+        self.docker = docker
         self._run = run
         self.memory = memory
         self.cpus = cpus
@@ -68,7 +111,7 @@ class IsolatedRunner:
             raise ValueError("verification command is required")
         script = "cp -R /submission/. /work/ && cd /work && exec " + _shell_join(verification)
         return [
-            "docker",
+            os.fspath(self.docker),
             "run",
             "--rm",
             "--name",
@@ -194,7 +237,7 @@ class IsolatedRunner:
 
     def _remove_container(self, container_name: str) -> None:
         subprocess.run(
-            ["docker", "rm", "--force", container_name],
+            [os.fspath(self.docker), "rm", "--force", container_name],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
@@ -216,9 +259,10 @@ class IsolatedRunner:
         normalized_sha = commit_sha.lower()
         if not repository.is_dir() or not _FULL_SHA.fullmatch(normalized_sha):
             raise ValueError("repository and full commit SHA are required")
-        resolved = subprocess.run(
+        resolved = _run_git_bounded(
             [
-                "git",
+                str(self.git),
+                *_GIT_CONFIG,
                 "-C",
                 str(repository),
                 "rev-parse",
@@ -226,37 +270,22 @@ class IsolatedRunner:
                 "--end-of-options",
                 f"{normalized_sha}^{{commit}}",
             ],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=_HOST_ENVIRONMENT,
+            maximum=4096,
         )
-        if resolved.returncode != 0 or resolved.stdout.strip().lower() != normalized_sha:
+        try:
+            resolved_commit = resolved.stdout.decode("ascii", "strict").strip().lower()
+        except UnicodeError as exc:
+            raise ValueError("commit SHA is not an exact commit in the repository") from exc
+        if resolved.returncode != 0 or resolved_commit != normalized_sha:
             raise ValueError("commit SHA is not an exact commit in the repository")
 
         with tempfile.TemporaryDirectory(prefix="agentic-immutable-") as temporary:
             root = Path(temporary)
-            archive_path = root / "submission.tar"
             checkout = root / "submission"
-            archived = subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(repository),
-                    "archive",
-                    "--format=tar",
-                    f"--output={archive_path}",
-                    normalized_sha,
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                env=_HOST_ENVIRONMENT,
-            )
-            if archived.returncode != 0:
-                raise RuntimeError("exact commit archive could not be materialized")
             checkout.mkdir(mode=0o755)
-            _extract_git_archive(archive_path, checkout)
+            tree_sha256 = _materialize_raw_git_tree(
+                self.git, repository, normalized_sha, checkout
+            )
             _make_read_only_tree(checkout)
             result = self._verify_materialized(
                 checkout, verification, timeout_seconds=timeout_seconds
@@ -268,43 +297,266 @@ class IsolatedRunner:
                 timed_out=result.timed_out,
                 output_sha256=result.output_sha256,
                 commit_sha=normalized_sha,
+                tree_sha256=tree_sha256,
             )
 
 
-def _extract_git_archive(archive_path: Path, destination: Path) -> None:
-    """Extract only bounded regular files/directories from a Git-owned tar."""
+def _git_command(git: Path, repository: Path, *arguments: str) -> list[str]:
+    return [
+        str(git),
+        *_GIT_CONFIG,
+        "-C",
+        str(repository),
+        *arguments,
+    ]
 
-    total_size = 0
-    with tarfile.open(archive_path, mode="r:") as archive:
-        members = archive.getmembers()
-        if len(members) > _MAX_ARCHIVE_MEMBERS:
-            raise RuntimeError("exact commit archive has too many entries")
-        for member in members:
-            path = Path(member.name)
-            if (
-                path.is_absolute()
-                or not path.parts
-                or any(part in {"", ".", ".."} for part in path.parts)
-                or member.issym()
-                or member.islnk()
-                or not (member.isdir() or member.isfile())
-            ):
-                raise RuntimeError("exact commit archive contains an unsafe entry")
-            total_size += member.size
-            if total_size > _MAX_ARCHIVE_BYTES:
-                raise RuntimeError("exact commit archive exceeds the size limit")
-            target = destination.joinpath(*path.parts)
-            if member.isdir():
-                target.mkdir(parents=True, exist_ok=True, mode=0o700)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            source = archive.extractfile(member)
-            if source is None:
-                raise RuntimeError("exact commit archive file is unreadable")
-            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
-            descriptor = os.open(target, flags, 0o700 if member.mode & 0o111 else 0o600)
-            with os.fdopen(descriptor, "wb") as output:
-                shutil.copyfileobj(source, output)
+
+def _run_git_bounded(
+    command: list[str], *, maximum: int = _MAX_GIT_OUTPUT_BYTES, timeout: int = 30
+) -> subprocess.CompletedProcess[bytes]:
+    """Run reviewed Git without allowing pipes or captured output to grow unbounded."""
+    if maximum < 1:
+        raise RuntimeError("exact Git output limit is invalid")
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=_GIT_ENVIRONMENT,
+    )
+    buffers = (bytearray(), bytearray())
+    exceeded = threading.Event()
+    reader_errors: list[BaseException] = []
+
+    def drain(stream: object, buffer: bytearray) -> None:
+        try:
+            while chunk := stream.read(65_536):  # type: ignore[attr-defined]
+                if len(buffer) + len(chunk) > maximum:
+                    exceeded.set()
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+                    continue
+                if not exceeded.is_set():
+                    buffer.extend(chunk)
+        except BaseException as exc:  # pragma: no cover - defensive OS boundary
+            reader_errors.append(exc)
+
+    assert process.stdout is not None and process.stderr is not None
+    readers = (
+        threading.Thread(target=drain, args=(process.stdout, buffers[0]), daemon=True),
+        threading.Thread(target=drain, args=(process.stderr, buffers[1]), daemon=True),
+    )
+    for reader in readers:
+        reader.start()
+    timed_out = False
+    try:
+        returncode = process.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        process.kill()
+        returncode = process.wait()
+    finally:
+        for reader in readers:
+            reader.join(timeout=5)
+    if any(reader.is_alive() for reader in readers) or reader_errors:
+        raise RuntimeError("exact Git command output failed")
+    if exceeded.is_set():
+        raise RuntimeError("exact Git command exceeded its output limit")
+    if timed_out:
+        raise RuntimeError("exact Git command timed out")
+    return subprocess.CompletedProcess(
+        command, returncode, bytes(buffers[0]), bytes(buffers[1])
+    )
+
+
+def _raw_tree_entries(
+    git: Path, repository: Path, commit_sha: str
+) -> list[tuple[str, str, str]]:
+    result = _run_git_bounded(
+        _git_command(git, repository, "ls-tree", "-r", "-z", "--full-tree", commit_sha),
+    )
+    if result.returncode != 0:
+        raise RuntimeError("exact commit tree could not be enumerated")
+    raw_entries = [entry for entry in result.stdout.split(b"\0") if entry]
+    if len(raw_entries) > _MAX_TREE_MEMBERS:
+        raise RuntimeError("exact commit tree has too many entries")
+    entries: list[tuple[str, str, str]] = []
+    observed: set[str] = set()
+    for raw_entry in raw_entries:
+        metadata, separator, raw_path = raw_entry.partition(b"\t")
+        parts = metadata.split(b" ")
+        if not separator or len(parts) != 3:
+            raise RuntimeError("exact commit tree contains an unsafe entry")
+        try:
+            mode, object_type, object_id = (value.decode("ascii") for value in parts)
+            path = raw_path.decode("utf-8", "strict")
+        except UnicodeError as exc:
+            raise RuntimeError("exact commit tree contains an unsafe entry") from exc
+        relative = Path(path)
+        if (
+            mode not in {"100644", "100755"}
+            or object_type != "blob"
+            or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", object_id) is None
+            or relative.is_absolute()
+            or not relative.parts
+            or any(part in {"", ".", ".."} for part in relative.parts)
+            or "\\" in path
+            or any(ord(character) < 32 or ord(character) == 127 for character in path)
+            or path in observed
+        ):
+            raise RuntimeError("exact commit tree contains an unsafe entry")
+        observed.add(path)
+        entries.append((mode, object_id, path))
+    return entries
+
+
+def _write_raw_blob(
+    git: Path,
+    repository: Path,
+    object_id: str,
+    target: Path,
+    *,
+    executable: bool,
+    remaining: int,
+) -> tuple[int, str]:
+    size_result = _run_git_bounded(
+        _git_command(git, repository, "cat-file", "-s", object_id),
+        maximum=128,
+    )
+    try:
+        expected_size = int(size_result.stdout.decode("ascii", "strict").strip())
+    except (UnicodeError, ValueError) as exc:
+        raise RuntimeError("exact commit blob size is invalid") from exc
+    if (
+        size_result.returncode != 0
+        or expected_size < 0
+        or expected_size > remaining
+    ):
+        raise RuntimeError("exact commit tree exceeds the size limit")
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0)
+    descriptor = os.open(target, flags, 0o700 if executable else 0o600)
+    size = 0
+    digest = hashlib.sha256()
+    object_digest = hashlib.sha1() if len(object_id) == 40 else hashlib.sha256()
+    object_digest.update(f"blob {expected_size}\0".encode())
+    try:
+        process = subprocess.Popen(
+            _git_command(git, repository, "cat-file", "blob", object_id),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=_GIT_ENVIRONMENT,
+        )
+        exceeded = threading.Event()
+        reader_errors: list[BaseException] = []
+
+        def copy_blob() -> None:
+            nonlocal size
+            try:
+                assert process.stdout is not None
+                while chunk := process.stdout.read(65_536):
+                    if size + len(chunk) > expected_size or size + len(chunk) > remaining:
+                        exceeded.set()
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
+                        continue
+                    view = memoryview(chunk)
+                    while view:
+                        written = os.write(descriptor, view)
+                        if written <= 0:
+                            raise RuntimeError("exact commit blob could not be materialized")
+                        view = view[written:]
+                    size += len(chunk)
+                    digest.update(chunk)
+                    object_digest.update(chunk)
+            except BaseException as exc:  # pragma: no cover - defensive OS boundary
+                reader_errors.append(exc)
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+
+        def drain_errors() -> None:
+            total = 0
+            try:
+                assert process.stderr is not None
+                while chunk := process.stderr.read(65_536):
+                    total += len(chunk)
+                    if total > _MAX_GIT_OUTPUT_BYTES:
+                        exceeded.set()
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
+            except BaseException as exc:  # pragma: no cover - defensive OS boundary
+                reader_errors.append(exc)
+
+        readers = (
+            threading.Thread(target=copy_blob, daemon=True),
+            threading.Thread(target=drain_errors, daemon=True),
+        )
+        for reader in readers:
+            reader.start()
+        timed_out = False
+        try:
+            returncode = process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            process.kill()
+            returncode = process.wait()
+        finally:
+            for reader in readers:
+                reader.join(timeout=5)
+        if any(reader.is_alive() for reader in readers) or reader_errors:
+            raise RuntimeError("exact commit blob output failed")
+        if timed_out:
+            raise RuntimeError("exact commit blob materialization timed out")
+        if exceeded.is_set():
+            raise RuntimeError("exact commit blob exceeded its output limit")
+        if returncode != 0 or size != expected_size or object_digest.hexdigest() != object_id:
+            raise RuntimeError("exact commit blob could not be materialized")
+        os.fsync(descriptor)
+    except BaseException:
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    finally:
+        os.close(descriptor)
+    return size, digest.hexdigest()
+
+
+def _materialize_raw_git_tree(
+    git: Path, repository: Path, commit_sha: str, destination: Path
+) -> str:
+    """Materialize raw 100644/100755 Git blobs, ignoring attributes and filters."""
+
+    entries = _raw_tree_entries(git, repository, commit_sha)
+    total = 0
+    inventory: dict[str, dict[str, str]] = {}
+    for mode, object_id, path in entries:
+        target = destination.joinpath(*Path(path).parts)
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        size, digest = _write_raw_blob(
+            git,
+            repository,
+            object_id,
+            target,
+            executable=mode == "100755",
+            remaining=_MAX_TREE_BYTES - total,
+        )
+        total += size
+        inventory[path] = {"mode": mode, "sha256": digest}
+    if entries != _raw_tree_entries(git, repository, commit_sha):
+        raise RuntimeError("exact commit tree changed while materializing")
+    serialized = "\n".join(
+        f"{path}\0{value['mode']}\0{value['sha256']}"
+        for path, value in sorted(inventory.items())
+    ).encode()
+    return hashlib.sha256(serialized).hexdigest()
 
 
 def _make_read_only_tree(root: Path) -> None:

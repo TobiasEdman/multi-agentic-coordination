@@ -19,7 +19,6 @@ from agentic_task.prewrite import (
     TASK_ENV,
     PreWriteError,
     evaluate_prewrite,
-    is_provably_read_only_shell,
     main,
 )
 
@@ -53,6 +52,7 @@ def _environment(**updates: str) -> dict[str, str]:
         SESSION_ENV: "session-1",
         TASK_ENV: "task-1",
         FENCING_TOKEN_ENV: "7",
+        "AGENTIC_GIT_EXECUTABLE": "/usr/bin/git",
     }
     result.update(updates)
     return result
@@ -75,6 +75,7 @@ def _opted_in(repo: Path, branch: str | None) -> tuple[bool, str | None]:
 def _binding(repo: Path = ROOT) -> ActiveBinding:
     return ActiveBinding(
         repository_root=repo,
+        organization_id="pilot-org",
         project_id="example-consumer-pilot",
         canonical_remote="https://github.com/example/example-consumer",
         git_host_repository_id="123",
@@ -82,9 +83,24 @@ def _binding(repo: Path = ROOT) -> ActiveBinding:
         policy_version="v1",
         policy_commit="a" * 40,
         policy_hash="b" * 64,
+        service_identity="governance-pilot",
         adapter_sha256="c" * 64,
-        agentic_task_executable=Path(sys.executable).resolve(),
+        git_executable=Path("/usr/bin/git"),
+        git_sha256=hashlib.sha256(Path("/usr/bin/git").read_bytes()).hexdigest(),
         allowed_read_tools=frozenset({"Read", "Glob", "Grep", "view_image", "update_plan"}),
+        active_binding_id="active-binding-1",
+        active_binding_sha256="d" * 64,
+        active_binding_signature_algorithm="hmac-sha256-v1",
+        active_binding_signing_key_id="active-binding-hmac-sha256:0123456789abcdef",
+        active_binding_signature="hmac-sha256:" + "e" * 64,
+        active_binding_registered_at="2026-08-29T00:00:00Z",
+        active_binding_expires_at="2099-08-29T00:00:00Z",
+        active_binding_status="active",
+        bound_agent_principal_id="agent-1",
+        bound_human_principal_id="human-1",
+        bound_delegation_root_id="delegation-1",
+        bound_session_id="session-1",
+        bound_credential_id="credential-1",
     )
 
 
@@ -181,6 +197,13 @@ def test_active_apply_patch_authorizes_all_paths_atomically() -> None:
             "paths": ["docs/new.md", "docs/obsolete.md", "src/new.py", "src/old.py"],
             "request_id": f"prewrite:{request_fingerprint}",
             "idempotency_key": f"prewrite:{request_fingerprint}",
+            "active_binding_id": "active-binding-1",
+            "active_binding_sha256": "d" * 64,
+            "active_binding_signature_algorithm": "hmac-sha256-v1",
+            "active_binding_signing_key_id": (
+                "active-binding-hmac-sha256:0123456789abcdef"
+            ),
+            "active_binding_signature": "hmac-sha256:" + "e" * 64,
         }
     ]
 
@@ -335,7 +358,6 @@ def test_unknown_local_or_mcp_tool_is_denied_after_latch() -> None:
     ],
 )
 def test_shell_default_denies_mutation_and_ambiguity(command: str) -> None:
-    assert is_provably_read_only_shell(command) is False
     result = _bound_evaluate(
         _payload("Bash", {"command": command}),
         environ=_environment(),
@@ -359,7 +381,6 @@ def test_generic_read_only_shell_is_denied_in_governed_sessions(command: str) ->
     # Git, file and rg can spawn helper processes or write through their
     # configuration, so no generic command is provably read-only; only the
     # exact pinned governance broker passes.
-    assert is_provably_read_only_shell(command) is False
     result = _bound_evaluate(
         _payload("Bash", {"cmd": command}),
         environ=_environment(),
@@ -368,40 +389,19 @@ def test_generic_read_only_shell_is_denied_in_governed_sessions(command: str) ->
     assert _decision(result) == "deny"
 
 
-def test_pinned_broker_commands_are_recognized_and_allowed() -> None:
-    broker = Path(sys.executable).resolve()
-    base = str(broker)
+def test_direct_console_broker_commands_are_always_denied() -> None:
+    base = str(Path(sys.executable).resolve())
     for command in (
         f"{base} governance workspace-status",
         f"{base} governance workspace-claim --task-id t1 --path src/x.py",
         f"{base} governance workspace-publish --subject done --summary ok",
     ):
-        assert is_provably_read_only_shell(command, agentic_task_executable=broker) is True
-    # The governed evaluation path lets the exact pinned broker through.
-    result = _bound_evaluate(
-        _payload("Bash", {"command": f"{base} governance workspace-status"}),
-        environ=_environment(),
-        activator=_active(FakeBackend()),
-    )
-    assert result is None
-
-
-@pytest.mark.parametrize(
-    "command_suffix",
-    [
-        "governance submit",
-        "governance workspace-claim --task-id a --task-id b",
-        "governance workspace-claim --task-id a --unknown x",
-        "governance workspace-claim --task-id",
-        "governance workspace-publish --summary only",
-    ],
-)
-def test_non_broker_or_malformed_broker_invocations_are_rejected(command_suffix: str) -> None:
-    broker = Path(sys.executable).resolve()
-    command = f"{broker} {command_suffix}"
-    assert is_provably_read_only_shell(command, agentic_task_executable=broker) is False
-    # Without the pinned executable, even a well-formed broker command fails.
-    assert is_provably_read_only_shell(f"{broker} governance workspace-status") is False
+        result = _bound_evaluate(
+            _payload("Bash", {"command": command}),
+            environ=_environment(),
+            activator=_active(FakeBackend()),
+        )
+        assert _decision(result) == "deny"
 
 
 def test_invalid_hook_json_emits_supported_deny_shape(monkeypatch: pytest.MonkeyPatch) -> None:

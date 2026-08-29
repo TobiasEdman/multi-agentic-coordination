@@ -26,6 +26,7 @@ from agentic_task.continuity import (
     repository_identity,
     send_message,
     validate_handoff,
+    validate_received_handoff,
     write_checkpoint,
     write_handoff,
 )
@@ -119,8 +120,75 @@ def test_inbox_crosses_runtime_and_deduplicates(repo: Path, tmp_path: Path) -> N
 
     assert sent["message"]["from_runtime"] == "claude"
     assert first is not None
-    assert "stay off src/a.py" in first["hookSpecificOutput"]["additionalContext"]
+    context = first["hookSpecificOutput"]["additionalContext"]
+    assert "stay off src/a.py" in context
+    assert "UNTRUSTED" in context
+    assert "never carries approval" in context
     assert second is None
+
+
+def test_inbox_rotation_archives_expired_lines_and_bounds_live_file(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    monkeypatch.setattr(continuity, "INBOX_ROTATE_BYTES", 1)
+    root = tmp_path / "continuity"
+    sent = send_message(repo, "claude", "sender", "old message", root=root)
+    inbox = Path(sent["path"])
+    record = json.loads(inbox.read_text())
+    record["expires_at"] = "2000-01-01T00:00:00Z"
+    inbox.write_text(json.dumps(record) + "\nnot-json-line\n")
+
+    send_message(repo, "claude", "sender", "fresh message", root=root)
+
+    live_lines = [line for line in inbox.read_text().splitlines() if line.strip()]
+    assert len(live_lines) == 1
+    assert json.loads(live_lines[0])["message"] == "fresh message"
+    archive = inbox.parent / f"{inbox.stem}.archive.jsonl"
+    archived = archive.read_text()
+    assert "old message" in archived
+    assert "not-json-line" in archived
+
+
+def test_inbox_hook_reads_only_the_bounded_tail(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    root = tmp_path / "continuity"
+    send_message(repo, "claude", "sender", "ancient history", root=root)
+    sent = send_message(repo, "claude", "sender", "recent message", root=root)
+    inbox = Path(sent["path"])
+    last_line_bytes = len(inbox.read_bytes().splitlines(keepends=True)[-1])
+    monkeypatch.setattr(continuity, "INBOX_TAIL_BYTES", last_line_bytes)
+
+    result = hook_inbox(
+        {"session_id": "receiver", "cwd": str(repo)}, "codex", root=root
+    )
+
+    context = result["hookSpecificOutput"]["additionalContext"]
+    assert "recent message" in context
+    assert "ancient history" not in context
+
+
+def test_inbox_seen_cursor_is_bounded_and_lock_protected(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.continuity as continuity
+
+    monkeypatch.setattr(continuity, "_SEEN_MAX_IDS", 2)
+    root = tmp_path / "continuity"
+    for index in range(4):
+        send_message(repo, "claude", "sender", f"message {index}", root=root)
+    hook_inbox({"session_id": "receiver", "cwd": str(repo)}, "codex", root=root)
+
+    seen_dir = root / "session-inbox" / ".seen"
+    seen_files = sorted(path.name for path in seen_dir.iterdir())
+    receiver = [name for name in seen_files if name.endswith(".json")]
+    locks = [name for name in seen_files if name.endswith(".lock")]
+    assert len(receiver) == 1 and len(locks) == 1
+    assert len(json.loads((seen_dir / receiver[0]).read_text())) == 2
 
 
 def test_expired_inbox_message_is_not_delivered_to_future_session(
@@ -279,13 +347,54 @@ def test_handoff_rejects_symlinked_parent(repo: Path, tmp_path: Path) -> None:
     assert list(outside.iterdir()) == []
 
 
-@pytest.mark.parametrize("bad_path", ["../secret", "/tmp/file", "src/../secret"])
+@pytest.mark.parametrize(
+    "bad_path",
+    [
+        "../secret",
+        "/tmp/file",
+        "src/../secret",
+        r"src\\secret",
+        "./src",
+        "src//secret",
+        "src/",
+    ],
+)
 def test_handoff_rejects_unsafe_paths(repo: Path, bad_path: str) -> None:
     value = _handoff(repo)
     value["changed_paths"] = [bad_path]
 
     with pytest.raises(ContinuityError):
         validate_handoff(value, repo)
+
+
+def test_handoff_rejects_existing_symlink_escape(repo: Path, tmp_path: Path) -> None:
+    outside = tmp_path / "outside.py"
+    outside.write_text("secret\n")
+    (repo / "src").mkdir()
+    (repo / "src/escape.py").symlink_to(outside)
+    value = _handoff(repo)
+    value["changed_paths"] = ["src/escape.py"]
+
+    with pytest.raises(ContinuityError, match="symlinked"):
+        validate_handoff(value, repo)
+
+
+def test_receiving_validation_rechecks_repository_and_path(repo: Path, tmp_path: Path) -> None:
+    (repo / "src").mkdir()
+    (repo / "src/safe.py").write_text("safe\n")
+    record = validate_handoff({**_handoff(repo), "changed_paths": ["src/safe.py"]}, repo)
+    assert validate_received_handoff(record, repo)["changed_paths"] == ["src/safe.py"]
+
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside\n")
+    (repo / "src/safe.py").unlink()
+    (repo / "src/safe.py").symlink_to(outside)
+    with pytest.raises(ContinuityError, match="symlinked"):
+        validate_received_handoff(record, repo)
+
+    wrong = {**record, "repository_key": "other--000000000000"}
+    with pytest.raises(ContinuityError, match="identity"):
+        validate_received_handoff(wrong, repo)
 
 
 def test_handoff_rejects_blank_next_step(repo: Path) -> None:
@@ -483,6 +592,7 @@ def test_snapshot_prune_skips_while_migration_manifest_is_pending(
     repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import agentic_task.continuity as continuity
+    import agentic_task.continuity_migration as continuity_migration
 
     home = tmp_path / "home"
     root = home / ".agents" / "continuity"
@@ -496,7 +606,7 @@ def test_snapshot_prune_skips_while_migration_manifest_is_pending(
     publish_manifest = threading.Event()
     hook_entered = threading.Event()
     scan_started = threading.Event()
-    original_write = continuity._exclusive_write_migration_file
+    original_write = continuity_migration._exclusive_write_migration_file
     original_scan = continuity._retained_migration_targets
 
     def paused_write(path: Path, content: bytes, *, mode: int = 0o400) -> None:
@@ -509,7 +619,7 @@ def test_snapshot_prune_skips_while_migration_manifest_is_pending(
         scan_started.set()
         return original_scan(path, kind=kind)
 
-    monkeypatch.setattr(continuity, "_exclusive_write_migration_file", paused_write)
+    monkeypatch.setattr(continuity_migration, "_exclusive_write_migration_file", paused_write)
     monkeypatch.setattr(continuity, "_retained_migration_targets", observed_scan)
     migration_result: list[dict[str, object]] = []
 
@@ -770,6 +880,81 @@ def test_active_job_guard_is_shared_and_honors_expiry(repo: Path, tmp_path: Path
     assert hook_active_jobs(payload, root=root) is None
 
 
+@pytest.mark.parametrize(
+    ("content", "marker"),
+    [
+        ("{not json", "JSONDecodeError"),
+        ('["a", "list"]', "not a JSON object"),
+        ('{"slug": "training", "note": "x", "paths": "not-a-list"}', "malformed paths"),
+        ('{"slug": "training", "note": "x", "paths": ["ok", 7]}', "malformed paths"),
+        ('{"slug": "training", "note": "x", "paths": ["ok", ""]}', "malformed paths"),
+    ],
+)
+def test_active_job_guard_blocks_mutation_on_corrupt_state(
+    repo: Path, tmp_path: Path, content: str, marker: str
+) -> None:
+    root = tmp_path / "continuity"
+    jobs = root / "active-jobs"
+    jobs.mkdir(parents=True)
+    (jobs / "broken.json").write_text(content)
+    payload = {
+        "tool_name": "Write",
+        "tool_input": {"file_path": str(repo / "anything.py")},
+        "hook_event_name": "PreToolUse",
+    }
+
+    result = hook_active_jobs(payload, root=root)
+
+    assert result is not None
+    output = result["hookSpecificOutput"]
+    assert output["permissionDecision"] == "ask"
+    assert "corrupt" in output["permissionDecisionReason"]
+    assert marker in output["permissionDecisionReason"]
+
+
+def test_active_job_guard_match_wins_over_other_corrupt_records(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "continuity"
+    target = repo / "running.py"
+    register_active_job("training", "live training", [str(target)], root=root)
+    (root / "active-jobs" / "broken.json").write_text("{not json")
+    payload = {
+        "tool_name": "Edit",
+        "tool_input": {"file_path": str(target)},
+        "hook_event_name": "PreToolUse",
+    }
+
+    reason = hook_active_jobs(payload, root=root)["hookSpecificOutput"][
+        "permissionDecisionReason"
+    ]
+    assert "training" in reason
+
+
+def test_cli_guard_hook_fails_closed_on_bad_payload(tmp_path: Path) -> None:
+    env = {**os.environ, "AGENT_CONTINUITY_HOME": str(tmp_path / "state")}
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agentic_task.continuity",
+            "hook",
+            "--runtime",
+            "codex",
+            "active-jobs",
+        ],
+        input="not-json",
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0
+    decision = json.loads(result.stdout)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "ask"
+    assert "failed closed" in decision["permissionDecisionReason"]
+
+
 def test_cli_hook_fails_open_on_bad_payload(tmp_path: Path) -> None:
     env = {**os.environ, "AGENT_CONTINUITY_HOME": str(tmp_path / "state")}
     result = subprocess.run(
@@ -797,6 +982,7 @@ def test_dirfd_read_does_not_follow_parent_swapped_to_symlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import agentic_task.continuity as continuity
+    import agentic_task.continuity_migration as continuity_migration
 
     parent = tmp_path / "safe-parent"
     moved = tmp_path / "moved-parent"
@@ -820,7 +1006,7 @@ def test_dirfd_read_does_not_follow_parent_swapped_to_symlink(
 
     monkeypatch.setattr(continuity.os, "open", swap_before_leaf_open)
 
-    content = continuity._read_regular_migration_file(parent / "payload.json")
+    content = continuity_migration._read_regular_migration_file(parent / "payload.json")
 
     assert swapped is True
     assert content == b"trusted\n"
@@ -831,6 +1017,7 @@ def test_dirfd_write_does_not_publish_through_parent_swap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import agentic_task.continuity as continuity
+    import agentic_task.continuity_migration as continuity_migration
 
     parent = tmp_path / "safe-parent"
     moved = tmp_path / "moved-parent"
@@ -857,7 +1044,7 @@ def test_dirfd_write_does_not_publish_through_parent_swap(
 
     monkeypatch.setattr(continuity.os, "open", swap_before_temporary_open)
 
-    continuity._atomic_write_migration_file(parent / "payload.json", b"trusted\n")
+    continuity_migration._atomic_write_migration_file(parent / "payload.json", b"trusted\n")
 
     assert swapped is True
     assert (moved / "payload.json").read_bytes() == b"trusted\n"
@@ -905,6 +1092,7 @@ def test_trusted_store_write_keeps_the_validated_directory_fd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import agentic_task.continuity as continuity
+    import agentic_task.continuity_migration as continuity_migration
 
     store = tmp_path / "store"
     moved = tmp_path / "moved-store"
@@ -928,7 +1116,7 @@ def test_trusted_store_write_keeps_the_validated_directory_fd(
         swap_after_validation,
     )
 
-    continuity._exclusive_write_migration_file(store / "record.json", b"trusted\n")
+    continuity_migration._exclusive_write_migration_file(store / "record.json", b"trusted\n")
 
     assert swapped is True
     assert (moved / "record.json").read_bytes() == b"trusted\n"

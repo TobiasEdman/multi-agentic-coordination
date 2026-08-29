@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -10,11 +11,14 @@ import pytest
 from typer.testing import CliRunner
 
 from agentic_task.cli import app
+from agentic_task import governance_client
+from agentic_task import governance_git
 from agentic_task.governance_client import (
     ActivatedRemote,
     GovernanceClientError,
     activate_remote,
     decode_bearer_credential,
+    load_json_input,
 )
 from agentic_task.governance_policy import POLICY_PATH, policy_content_hash
 
@@ -29,6 +33,89 @@ def _git(repo: Path, *args: str) -> str:
         text=True,
         check=True,
     ).stdout.strip()
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_governance_git_kills_output_flood_while_running(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    stream: str,
+) -> None:
+    fake_git = tmp_path / "fake-git"
+    redirect = "1>&2" if stream == "stderr" else ""
+    fake_git.write_text(
+        "#!/bin/sh\n"
+        f"while :; do printf '0123456789abcdef' {redirect}; done\n",
+        encoding="utf-8",
+    )
+    fake_git.chmod(0o755)
+    monkeypatch.setenv("AGENTIC_GIT_EXECUTABLE", str(fake_git))
+    monkeypatch.setattr(governance_git, "MAX_GIT_OUTPUT_BYTES", 4096)
+
+    with pytest.raises(RuntimeError, match="output exceeded"):
+        governance_git.run_governance_git(repo, "status", timeout=5)
+
+
+def test_json_path_input_uses_bounded_nofollow_file(tmp_path: Path) -> None:
+    source = tmp_path / "evidence.json"
+    source.write_text('{"verdict":"pass"}', encoding="utf-8")
+
+    assert load_json_input(f"@{source}", label="evidence", expected=dict) == {
+        "verdict": "pass"
+    }
+
+    alias = tmp_path / "alias.json"
+    alias.symlink_to(source)
+    with pytest.raises(GovernanceClientError, match="owner-controlled regular file"):
+        load_json_input(f"@{alias}", label="evidence", expected=dict)
+
+    hardlink = tmp_path / "hardlink.json"
+    os.link(source, hardlink)
+    with pytest.raises(GovernanceClientError, match="owner-controlled regular file"):
+        load_json_input(f"@{hardlink}", label="evidence", expected=dict)
+
+
+def test_json_path_input_rejects_sparse_file_before_read(tmp_path: Path) -> None:
+    source = tmp_path / "evidence.json"
+    with source.open("wb") as handle:
+        handle.truncate(governance_client.MAX_JSON_INPUT_BYTES + 1)
+
+    with pytest.raises(GovernanceClientError) as raised:
+        load_json_input(f"@{source}", label="evidence", expected=dict)
+
+    assert raised.value.code == "json_input_too_large"
+
+
+def test_json_path_input_detects_parent_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent = tmp_path / "input"
+    parent.mkdir()
+    source = parent / "evidence.json"
+    source.write_text('{"verdict":"pass"}', encoding="utf-8")
+    replacement = tmp_path / "replacement"
+    replacement.mkdir()
+    (replacement / "evidence.json").write_text(
+        '{"verdict":"attacker"}', encoding="utf-8"
+    )
+    parked = tmp_path / "parked"
+    real_open = governance_client.open_verified_directory
+    swapped = False
+
+    def swapping_open(path: Path, label: str) -> int:
+        nonlocal swapped
+        descriptor = real_open(path, label)
+        if path == parent and not swapped:
+            swapped = True
+            parent.rename(parked)
+            replacement.rename(parent)
+        return descriptor
+
+    monkeypatch.setattr(governance_client, "open_verified_directory", swapping_open)
+
+    with pytest.raises(GovernanceClientError, match="parent changed"):
+        load_json_input(f"@{source}", label="evidence", expected=dict)
 
 
 def _policy() -> dict[str, Any]:
@@ -166,7 +253,9 @@ def test_copied_policy_performs_no_env_lookup_or_network(repo: Path) -> None:
     assert environment.lookups == 0
 
 
-def test_active_bootstrap_uses_authenticated_exact_registration(repo: Path) -> None:
+def test_active_bootstrap_uses_authenticated_exact_registration(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     policy = _commit_policy(repo)
     commit = _git(repo, "rev-parse", "main")
     now = int(time.time())
@@ -175,12 +264,19 @@ def test_active_bootstrap_uses_authenticated_exact_registration(repo: Path) -> N
 
     token_body = base64.urlsafe_b64encode(body).rstrip(b"=").decode()
     token = f"agv1.{token_body}.signature"
-    token_file = repo / "polling-token"
+    credential_root = repo.parent / "governance-credentials"
+    root_values = _bind_credential_root(monkeypatch, credential_root)
+    token_file = credential_root / "polling-token"
     token_file.write_text(token + "\n")
     token_file.chmod(0o600)
     environment = {
         "AGENTIC_GOVERNANCE_URL": "https://coordination.example.invalid",
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN": (
+            "https://coordination.example.invalid"
+        ),
         "AGENTIC_GOVERNANCE_TOKEN_FILE": str(token_file),
+        "AGENTIC_VERIFIED_GOVERNANCE_TOKEN_PATH": str(token_file),
+        **root_values,
     }
     calls: list[tuple[str, str]] = []
     providers: list[Any] = []
@@ -266,6 +362,30 @@ def _activate_fake(monkeypatch: pytest.MonkeyPatch, backend: FakeBackend) -> Non
     )
 
 
+def _bind_credential_root(
+    monkeypatch: pytest.MonkeyPatch, root: Path
+) -> dict[str, str]:
+    root.mkdir(mode=0o700)
+    marker = root.stat()
+    identity = ":".join(
+        str(value)
+        for value in (
+            marker.st_dev,
+            marker.st_ino,
+            marker.st_mode & 0o7777,
+            marker.st_uid,
+        )
+    )
+    values = {
+        "AGENTIC_GOVERNANCE_CREDENTIAL_ROOT": str(root),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT": str(root),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT_IDENTITY": identity,
+    }
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    return values
+
+
 def _json_output(result: Any) -> Mapping[str, Any]:
     assert result.output.count("\n") == 1, result.output
     return json.loads(result.output)
@@ -276,7 +396,9 @@ def test_assignment_accept_maps_exact_method_and_idempotency(
 ) -> None:
     backend = FakeBackend()
     _activate_fake(monkeypatch, backend)
-    credential_file = repo / "assignment-token"
+    credential_root = repo.parent / "assignment-credentials"
+    _bind_credential_root(monkeypatch, credential_root)
+    credential_file = credential_root / "assignment-token"
 
     result = runner.invoke(
         app,
@@ -325,7 +447,9 @@ def test_assignment_accept_refuses_existing_secret_path_before_remote_call(
 ) -> None:
     backend = FakeBackend()
     _activate_fake(monkeypatch, backend)
-    credential_file = repo / "existing-token"
+    credential_root = repo.parent / "existing-credentials"
+    _bind_credential_root(monkeypatch, credential_root)
+    credential_file = credential_root / "existing-token"
     credential_file.write_text("must-not-change\n")
     credential_file.chmod(0o600)
 
@@ -351,6 +475,124 @@ def test_assignment_accept_refuses_existing_secret_path_before_remote_call(
     assert result.exit_code == 1
     assert _json_output(result)["error"]["code"] == "secret_file_exists"
     assert credential_file.read_text() == "must-not-change\n"
+    assert backend.calls == []
+
+
+def test_assignment_accept_refuses_output_outside_bound_credential_root(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = FakeBackend()
+    _activate_fake(monkeypatch, backend)
+    credential_root = repo.parent / "bound-credentials"
+    _bind_credential_root(monkeypatch, credential_root)
+    outside = repo.parent / "outside-token"
+
+    result = runner.invoke(
+        app,
+        [
+            "assignment",
+            "accept",
+            str(repo),
+            "--submission-id",
+            "submission-1",
+            "--assignment-id",
+            "assignment-1",
+            "--credential-file",
+            str(outside),
+            "--session",
+            "session-1",
+            "--target-branch",
+            "main",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert _json_output(result)["error"]["code"] == "invalid_secret_file"
+    assert not outside.exists()
+    assert backend.calls == []
+
+
+def test_assignment_accept_root_swap_is_caught_before_remote_mutation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import agentic_task.governance_cli as module
+
+    backend = FakeBackend()
+    credential_root = repo.parent / "swapped-credentials"
+    _bind_credential_root(monkeypatch, credential_root)
+    credential_file = credential_root / "assignment-token"
+    held_root = repo.parent / "held-credentials"
+    activation_calls = 0
+
+    def activate(repo_path: Path, target: str | None) -> ActivatedRemote:
+        nonlocal activation_calls
+        activation_calls += 1
+        if activation_calls == 2:
+            credential_root.rename(held_root)
+            credential_root.mkdir(mode=0o700)
+        return ActivatedRemote(backend, _policy(), target or "main")
+
+    monkeypatch.setattr(module, "activate_remote", activate)
+    result = runner.invoke(
+        app,
+        [
+            "assignment",
+            "accept",
+            str(repo),
+            "--submission-id",
+            "submission-1",
+            "--assignment-id",
+            "assignment-1",
+            "--credential-file",
+            str(credential_file),
+            "--session",
+            "session-1",
+            "--target-branch",
+            "main",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert _json_output(result)["error"]["code"] == "credential_unavailable"
+    assert backend.calls == []
+    assert not (held_root / "assignment-token").exists()
+    assert not credential_file.exists()
+
+
+def test_assignment_accept_refuses_hardlinked_output_before_remote_mutation(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backend = FakeBackend()
+    _activate_fake(monkeypatch, backend)
+    credential_root = repo.parent / "hardlink-credentials"
+    _bind_credential_root(monkeypatch, credential_root)
+    source = repo.parent / "source-token"
+    source.write_text("do-not-change\n")
+    credential_file = credential_root / "assignment-token"
+    os.link(source, credential_file)
+
+    result = runner.invoke(
+        app,
+        [
+            "assignment",
+            "accept",
+            str(repo),
+            "--submission-id",
+            "submission-1",
+            "--assignment-id",
+            "assignment-1",
+            "--credential-file",
+            str(credential_file),
+            "--session",
+            "session-1",
+            "--target-branch",
+            "main",
+        ],
+    )
+
+    assert result.exit_code == 1
+    assert _json_output(result)["error"]["code"] == "secret_file_exists"
+    assert source.read_text() == "do-not-change\n"
     assert backend.calls == []
 
 
@@ -409,7 +651,51 @@ def test_submit_derives_sha_paths_and_reads_evidence_file(
     assert request["policy_version"] == "2026-08-21.1"
     assert request["verification_evidence"]["results"]["passed"] is True
     assert request["revision_of_submission_id"] == "submission-previous"
+    assert request["submission_kind"] == "implementation"
     assert request["request_id"] == request["idempotency_key"] == "submit-1"
+
+
+def test_submit_prepare_marks_explicit_task_proposal(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _commit_policy(repo)
+    _git(repo, "switch", "-qc", "agent/task-proposal")
+    task = repo / ".agents" / "tasks" / "0008.json"
+    task.parent.mkdir(parents=True, exist_ok=True)
+    task.write_text('{"id":"0008"}\n')
+    _git(repo, "add", ".agents/tasks/0008.json")
+    _git(repo, "commit", "-qm", "propose task")
+    backend = FakeBackend()
+    _activate_fake(monkeypatch, backend)
+
+    result = runner.invoke(
+        app,
+        [
+            "submit-prepare",
+            str(repo),
+            "--task-id",
+            "0008",
+            "--handoff-id",
+            "handoff-8",
+            "--fencing-token",
+            "8",
+            "--session",
+            "session-1",
+            "--evidence",
+            '{"results":{"passed":true}}',
+            "--checks-passed",
+            "--task-proposal",
+            "--target-branch",
+            "main",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    operation, request = backend.calls[0]
+    assert operation == "submit_change"
+    assert request["action"] == "prepare"
+    assert request["submission_kind"] == "task_proposal"
+    assert request["paths"] == [".agents/tasks/0008.json"]
 
 
 def test_review_accepts_json_literal_and_maps_stable_fields(

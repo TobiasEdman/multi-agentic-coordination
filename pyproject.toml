@@ -1,6 +1,6 @@
 [project]
 name = "multi-agentic"
-version = "0.6.1"
+version = "0.7.0"
 description = "Vendor-neutral toolkit for multi-agent collaborative coding (writer/reviewer pattern, branch-per-agent, file-locks)"
 requires-python = ">=3.11"
 license = {text = "MIT"}
@@ -12,6 +12,7 @@ authors = [
 # breaking minor bumps (e.g. llama-index, pydantic). See lessons-repo
 # rollout W1.3 for the rationale.
 dependencies = [
+    "click>=8.1,<9",
     "typer>=0.12,<1",
     "jsonschema>=4.0,<5",
 ]
@@ -38,9 +39,23 @@ service = [
     "uvicorn>=0.35,<1",
 ]
 
+# Offline operator authorizations. The signer runs only through the reviewed
+# external wheel/runtime profile and never inside the service container.
+operator = [
+    "PyJWT[crypto]>=2.10,<3",
+    "psycopg[binary]>=3.2,<4",
+]
+
 [project.scripts]
 agentic-task = "agentic_task.cli:main"
 agentic-continuity = "agentic_task.continuity:main"
+agentic-policy-verify = "agentic_task.policy_verifier:main"
+agentic-operator-sign = "agentic_task.operator_signer:main"
+agentic-pilot-service = "agentic_task.pilot_service:main"
+agentic-pilot-watcher = "agentic_task.pilot_watcher:main"
+agentic-pilot-worker = "agentic_task.pilot_worker:main"
+agentic-pilot-provision = "agentic_task.pilot_provisioning:main"
+agentic-active-binding = "agentic_task.active_binding:main"
 
 [build-system]
 requires = ["setuptools>=68.0"]

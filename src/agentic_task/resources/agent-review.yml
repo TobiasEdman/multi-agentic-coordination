@@ -1,4 +1,4 @@
-name: Agent review configuration
+name: Review resource setup (non-gating)
 
 on:
   pull_request:
@@ -8,16 +8,27 @@ permissions:
   contents: read
 
 jobs:
-  validate-review-resources:
+  validate-review-resource-setup-non-gating:
+    name: Validate resources only (no reviewer)
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - name: Verify reviewer prompts
+      - name: Checkout exact candidate SHA
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Bind and verify exact review resources
+        env:
+          REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
+          VERIFIER_SHA256: 129b8d95ae3493b9b44a317394156cfb40ebf9aef13f49bd5cb69ecea9619ac5
         run: |
-          test -s .agents/prompts/pragmatic-reviewer.md
-          test -s .agents/prompts/security-reviewer.md
-          test -s .agents/prompts/docs-reviewer.md
-      - name: Explain execution boundary
+          set -eu
+          test "$(git rev-parse HEAD)" = "$REVIEWED_SHA"
+          test "$(sha256sum .agents/review-resource-check.py | cut -d ' ' -f 1)" = "$VERIFIER_SHA256"
+          python3 -I -S .agents/review-resource-check.py
+      - name: State the non-gating boundary
         run: |
-          echo "Reviewer prompts are installed and ready."
-          echo "Connect an approved review runner before making this check required."
+          echo "This check validated static setup resources only."
+          echo "No reviewer ran, no verdict was produced, and this job is not a review gate."

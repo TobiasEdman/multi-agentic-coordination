@@ -71,11 +71,16 @@ Repo-committed JSON, one file per task. The deterministic remote ref
 updated with an exact compare-and-swap. Different feature branches therefore
 cannot both acquire the same task. Local-only repositories use an atomic
 common-directory ref. Claims are task-level and do not infer path ownership.
-Each remote task commits the credential-free `sha256:…` identity printed by
-`agentic-task authority <repo> --remote <name>` as `coordination_authority`.
-This prevents different forks from becoming independent authorities without
-committing transport credentials. Relative URLs, URL rewrites, and differing
-fetch/push targets are rejected.
+Each remote task commits the credential-free `sha256:…` repository
+discriminator printed by `agentic-task authority <repo> --remote <name>` as
+`coordination_authority` (the field name is historical). It is a receipt
+naming *where* arbitration happened, so different forks cannot masquerade as
+the coordination repository without committing transport credentials.
+Relative URLs, URL rewrites, and differing fetch/push targets are rejected.
+The digest is copyable by anyone who knows the remote URL: it is not an
+authentication, attestation, or merge authority. Autonomous flows require the
+governance service's claim authority — claim id, fencing token, lease expiry,
+and handoff binding — which only the service database can issue.
 
 Spec: [`.agents/README.md`](../.agents/README.md). Schema: [`.agents/schema.json`](../.agents/schema.json), generated from [`agentic_task.schema.TASK_SCHEMA`](../src/agentic_task/schema.py).
 
@@ -86,6 +91,35 @@ has remotes. Other runtimes call it via their shell-tool equivalent rather than
 reimplementing the protocol.
 
 The earlier v1 phrasing of "file-lock convention via `.agents/<agent-id>.json`" (per-agent file) was rejected in plan v2 in favour of the per-task model — it scales to multi-vendor and matches the C-compiler pattern.
+
+### Trivial lane — when claim + handoff are skipped
+
+Coordination ceremony must be proportional to corruption risk. A change may
+take the **trivial lane** — branch + PR only, no task file, no claim ref, no
+handoff — when *all* of the following hold:
+
+1. It touches only documentation, evidence records, or archived artifacts —
+   never code, tests, schemas, CI workflows, hooks, or anything under a
+   governance/protected-policy path.
+2. It is at most 2 files and at most 100 changed lines.
+3. It does not change the meaning of an existing convention or policy
+   document (wording fixes yes; rule changes no).
+4. No other agent plausibly works on the same files right now (check open
+   claims and live sessions; when uncertain, claim).
+
+Anything outside these bounds takes the full claim lane. Legal, privacy,
+publication, and security clearances are never trivial regardless of size.
+
+### Evidence proportionality
+
+Machine-verifiable facts (hashes, counts, per-file tables, verification
+transcripts) belong in JSON files or CI artifacts, where a machine rechecks
+them. Prose documents state only the risk taken, the decision made, and a
+pointer to the machine evidence. Append-only evidence logs must keep a short
+"current status" box at the top so a reader never reconstructs state from the
+full history. Evidence about evidence (closure records of closure records) is
+not written: when a chain terminates, its last real-world effect is the
+terminal record.
 
 ## <a id="writer-reviewer-extended"></a>5. Writer/reviewer (runtime tagging)
 

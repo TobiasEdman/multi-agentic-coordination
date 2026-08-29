@@ -1,0 +1,10 @@
+{
+  "schema_version": "1",
+  "purpose": "non-gating-review-resource-validation",
+  "files": {
+    ".agents/prompts/docs-reviewer.md": "a0bfbf91727d39d31ec1af42c4804390986fd0d02d43bb4ac178abee73e6ade9",
+    ".agents/prompts/pragmatic-reviewer.md": "e72aac13fc7669c4f07a9b211ee42686e70af22244460b616bbc4dc7aa89101d",
+    ".agents/prompts/reviewer-system-contract.md": "6bebbc4f67204fd6840c1a45f0f24584eb2dd68ab89ff3ba9c8cafe716e45c82",
+    ".agents/prompts/security-reviewer.md": "8c942781f06dac69f1b27fdaa5a2c1f7b72aaf097144f18b722e5cb0645b20c0"
+  }
+}

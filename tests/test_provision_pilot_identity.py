@@ -1,39 +1,22 @@
 from __future__ import annotations
 
-import importlib.util
 import base64
 from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
-import sys
-from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from agentic_task import operator_signer as signer
+from agentic_task import pilot_provisioning as provisioner
+
 
 ROOT = Path(__file__).parents[1]
 BOOTSTRAP_REMOTE = "https://github.com/TobiasEdman/example-consumer.git"
-SCRIPT = ROOT / "scripts" / "provision_pilot_identity.py"
-SPEC = importlib.util.spec_from_file_location("provision_pilot_identity", SCRIPT)
-assert SPEC is not None and SPEC.loader is not None
-provisioner = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = provisioner
-SPEC.loader.exec_module(provisioner)
-
-SIGNER_SCRIPT = ROOT / "scripts" / "sign_pilot_operator_authorization.py"
-SIGNER_SPEC = importlib.util.spec_from_file_location(
-    "sign_pilot_operator_authorization", SIGNER_SCRIPT
-)
-assert SIGNER_SPEC is not None and SIGNER_SPEC.loader is not None
-signer = importlib.util.module_from_spec(SIGNER_SPEC)
-sys.modules[SIGNER_SPEC.name] = signer
-SIGNER_SPEC.loader.exec_module(signer)
-
-
 def _operator_manifest(private_key: Ed25519PrivateKey) -> dict[str, object]:
     manifest = provisioner.load_manifest(ROOT / "deploy" / "provisioning.example.json")
 
@@ -141,6 +124,26 @@ def test_manifest_rejects_hidden_parent_delegation(tmp_path: Path) -> None:
     path = tmp_path / "hidden-parent.json"
     path.write_text(json.dumps(manifest))
     with pytest.raises(provisioner.ProvisioningError, match="lineage or root"):
+        provisioner.load_manifest(path)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("vendor", "anthropic"),
+        ("runtime", "claude"),
+        ("model_family", "anthropic-claude"),
+        ("runtime", "invented-runtime"),
+    ],
+)
+def test_manifest_rejects_unverified_vendor_labels(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    manifest = json.loads((ROOT / "deploy" / "provisioning.example.json").read_text())
+    manifest["principals"][0][field] = value
+    path = tmp_path / "forged-vendor.json"
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(provisioner.ProvisioningError, match="vendor provenance"):
         provisioner.load_manifest(path)
 
 
@@ -364,45 +367,29 @@ def test_repository_rebind_is_signed_inactive_repo_id_bound_and_audited(
     old_manifest["repository"]["canonical_remote"] = BOOTSTRAP_REMOTE
     old_catalog_hash = provisioner._canonical_hash(provisioner._build_catalog(old_manifest))
 
-    class Loader:
-        @staticmethod
-        def exec_module(module: SimpleNamespace) -> None:
-            def derive(
-                _path: Path,
-                registration: dict[str, object],
-                _key: bytes,
-                **kwargs: object,
-            ) -> tuple[dict[str, object], dict[str, object]]:
-                assert registration["canonical_remote"] == target_remote
-                assert kwargs["expected_integration_app_id"] == 4242
-                return (
-                    {
-                        "canonical_remote": target_remote,
-                        "protected_branch_verified": True,
-                        "registration_matches": False,
-                        "policy_version": "2026-08-21.1",
-                        "policy_commit": "a" * 40,
-                        "policy_hash": "b" * 64,
-                        "verified_at": 1_001,
-                        "expires_at": 1_121,
-                    },
-                    {"repository": {"canonical_remote": target_remote}},
-                )
+    def derive(
+        _path: Path,
+        registration: dict[str, object],
+        _key: bytes,
+        **kwargs: object,
+    ) -> tuple[dict[str, object], dict[str, object]]:
+        assert registration["canonical_remote"] == target_remote
+        assert kwargs["expected_integration_app_id"] == 4242
+        return (
+            {
+                "canonical_remote": target_remote,
+                "protected_branch_verified": True,
+                "registration_matches": False,
+                "policy_version": "2026-08-21.1",
+                "policy_commit": "a" * 40,
+                "policy_hash": "b" * 64,
+                "verified_at": 1_001,
+                "expires_at": 1_121,
+            },
+            {"repository": {"canonical_remote": target_remote}},
+        )
 
-            module.derive_policy_evidence = derive
-
-    contract = SimpleNamespace()
-    spec = SimpleNamespace(name="pilot_rebind_contract_test", loader=Loader())
-    monkeypatch.setattr(
-        provisioner.importlib.util,
-        "spec_from_file_location",
-        lambda *_args, **_kwargs: spec,
-    )
-    monkeypatch.setattr(
-        provisioner.importlib.util,
-        "module_from_spec",
-        lambda _spec: contract,
-    )
+    monkeypatch.setattr(provisioner.pilot_service, "derive_policy_evidence", derive)
 
     class Cursor:
         def __init__(self) -> None:

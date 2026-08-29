@@ -48,6 +48,8 @@ def check_repo(repo: Path, canonical_catalog: Path | None = None) -> list[str]:
             errors.append(f"{repo}: {name} copies policy controls: {sorted(copied)}")
         if len(text.splitlines()) > 80:
             errors.append(f"{repo}: {name} is not a thin addendum (>80 lines)")
+        if name == "CLAUDE.md" and "@AGENTS.md" not in text.splitlines():
+            errors.append(f"{repo}: CLAUDE.md does not explicitly import @AGENTS.md")
 
     source = canonical_catalog or ROOT / CATALOG_REF
     if _catalog(repo / CATALOG_REF) != _catalog(source):

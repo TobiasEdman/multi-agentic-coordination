@@ -331,9 +331,10 @@ wheels = [
 
 [[package]]
 name = "multi-agentic"
-version = "0.6.1"
+version = "0.7.0"
 source = { editable = "." }
 dependencies = [
+    { name = "click" },
     { name = "jsonschema" },
     { name = "typer" },
 ]
@@ -349,6 +350,10 @@ observability = [
     { name = "opentelemetry-exporter-otlp-proto-grpc" },
     { name = "opentelemetry-sdk" },
 ]
+operator = [
+    { name = "psycopg", extra = ["binary"] },
+    { name = "pyjwt", extra = ["crypto"] },
+]
 service = [
     { name = "psycopg", extra = ["binary"] },
     { name = "pyjwt", extra = ["crypto"] },
@@ -357,11 +362,14 @@ service = [
 
 [package.metadata]
 requires-dist = [
+    { name = "click", specifier = ">=8.1,<9" },
     { name = "jsonschema", specifier = ">=4.0,<5" },
     { name = "opentelemetry-api", marker = "extra == 'observability'", specifier = ">=1.25,<2" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'observability'", specifier = ">=1.25,<2" },
     { name = "opentelemetry-sdk", marker = "extra == 'observability'", specifier = ">=1.25,<2" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'operator'", specifier = ">=3.2,<4" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'service'", specifier = ">=3.2,<4" },
+    { name = "pyjwt", extras = ["crypto"], marker = "extra == 'operator'", specifier = ">=2.10,<3" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'service'", specifier = ">=2.10,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
@@ -369,7 +377,7 @@ requires-dist = [
     { name = "typer", specifier = ">=0.12,<1" },
     { name = "uvicorn", marker = "extra == 'service'", specifier = ">=0.35,<1" },
 ]
-provides-extras = ["dev", "observability", "service"]
+provides-extras = ["dev", "observability", "service", "operator"]
 
 [[package]]
 name = "opentelemetry-api"

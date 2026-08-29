@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from threading import Barrier
 from typing import Any
 
+import pytest
+
 from agentic_task.backend import CoordinationBackend
 from agentic_task.coordination import InMemoryCoordinationBackend, paths_overlap
 
@@ -406,3 +408,20 @@ def test_sensitive_message_and_handoff_fields_are_rejected() -> None:
         }
     )
     assert _error_code(dict(sensitive)) == "sensitive_record_field"
+
+
+@pytest.mark.parametrize(
+    "field", ["approval", "approved", "verdict", "merge_authorized", "decision"]
+)
+def test_messages_can_never_carry_approval_or_decision_fields(field: str) -> None:
+    backend, _ = _backend()
+    relayed = backend.send_message(
+        {
+            **_actor("session-a"),
+            "request_id": f"authority-relay-{field}",
+            "recipient_agent_principal_id": "agent-b",
+            "kind": "coordination",
+            "payload": {"context": {field: True}},
+        }
+    )
+    assert _error_code(dict(relayed)) == "message_cannot_carry_authority"

@@ -33,6 +33,7 @@ from typing import Any, Callable, Mapping, Protocol, Sequence
 from uuid import uuid4
 
 from agentic_task.backend import CoordinationBackend
+from agentic_task.goal_contract import ESCALATION_REASONS
 from agentic_task.model_provider import (
     JSONModelProvider,
     ModelProviderError,
@@ -52,6 +53,10 @@ from agentic_task.worker import (
     WorkerDecision,
     WorkerError,
     WorkerRunResult,
+)
+from agentic_task.reviewer_policy import (
+    REVIEWER_SYSTEM_POLICY_SHA256,
+    REVIEWER_SYSTEM_POLICY_VERSION,
 )
 
 
@@ -136,13 +141,21 @@ _FIXED_CHILD_ENVIRONMENT = {
     "PYTHONNOUSERSITE": "1",
 }
 _FIXED_GIT_ENVIRONMENT = {
-    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    "PATH": "/usr/bin:/bin",
+    "HOME": "/nonexistent",
+    "XDG_CONFIG_HOME": "/nonexistent",
     "LANG": "C",
     "LC_ALL": "C",
     "GIT_CONFIG_NOSYSTEM": "1",
+    "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_ATTR_NOSYSTEM": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_GRAFT_FILE": "/dev/null",
     "GIT_OPTIONAL_LOCKS": "0",
     "GIT_TERMINAL_PROMPT": "0",
+    "GIT_PROTOCOL_FROM_USER": "0",
 }
+_DEFAULT_GIT_EXECUTABLE = Path("/usr/bin/git")
 _RESERVED_CHILD_ENVIRONMENT = frozenset(
     {
         "BASH_ENV",
@@ -463,6 +476,24 @@ def _ensure_process_group_gone(process_group: int, *, grace_seconds: float) -> N
         pass
 
 
+def _trusted_git_executable(value: Path) -> str:
+    if not isinstance(value, Path) or not value.is_absolute():
+        raise ValueError("Git executable must be an explicit absolute path")
+    try:
+        resolved = value.resolve(strict=True)
+        metadata = value.lstat()
+    except OSError as exc:
+        raise ValueError("Git executable is unavailable") from exc
+    if (
+        resolved != value
+        or not value.is_file()
+        or metadata.st_mode & 0o022
+        or not metadata.st_mode & 0o111
+    ):
+        raise ValueError("Git executable is not a canonical reviewed executable")
+    return str(value)
+
+
 class GitReviewMaterial:
     """Derive an exact, deterministic, bounded text patch for one input bundle."""
 
@@ -470,6 +501,7 @@ class GitReviewMaterial:
         self,
         repository: Path,
         *,
+        git_executable: Path = _DEFAULT_GIT_EXECUTABLE,
         max_patch_bytes: int = 1_048_576,
         command_timeout_seconds: float = 30,
         runner: _CommandRunner = _run_capped_process,
@@ -482,6 +514,7 @@ class GitReviewMaterial:
         if not 0 < command_timeout_seconds <= 120:
             raise ValueError("Git command timeout must be between 0 and 120 seconds")
         self._repository = resolved
+        self._git_executable = _trusted_git_executable(git_executable)
         self._max_patch_bytes = max_patch_bytes
         self._timeout = command_timeout_seconds
         self._runner = runner
@@ -644,7 +677,27 @@ class GitReviewMaterial:
         overflow_code: str = "review_material_metadata_too_large",
     ) -> _ProcessResult:
         result = self._runner(
-            ["git", "-C", str(self._repository), *arguments],
+            [
+                self._git_executable,
+                "--no-replace-objects",
+                "-c",
+                "protocol.allow=never",
+                "-c",
+                "protocol.ext.allow=never",
+                "-c",
+                "credential.helper=",
+                "-c",
+                "core.sshCommand=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.attributesFile=/dev/null",
+                "-C",
+                str(self._repository),
+                *arguments,
+            ],
             environment=_FIXED_GIT_ENVIRONMENT,
             cwd=self._repository,
             input_bytes=None,
@@ -685,6 +738,7 @@ class FreshProcessJSONAdapter:
         max_stdout_bytes: int = 256 * 1024,
         max_stderr_bytes: int = 64 * 1024,
         max_patch_bytes: int = 1_048_576,
+        git_executable: Path = _DEFAULT_GIT_EXECUTABLE,
         process_runner: _CommandRunner = _run_capped_process,
         review_material: GitReviewMaterial | None = None,
     ) -> None:
@@ -715,7 +769,9 @@ class FreshProcessJSONAdapter:
         self._max_stderr = max_stderr_bytes
         self._runner = process_runner
         self._review_material = review_material or GitReviewMaterial(
-            repository, max_patch_bytes=max_patch_bytes
+            repository,
+            git_executable=git_executable,
+            max_patch_bytes=max_patch_bytes,
         )
 
     def evaluate(self, context: WorkerContext) -> WorkerDecision:
@@ -776,7 +832,7 @@ class FreshProcessJSONAdapter:
             raise WorkerRuntimeError(
                 "adapter_secret_exposure", "worker process output contained protected material"
             )
-        return _decode_decision(result.stdout, context.assignment)
+        return _decode_decision(result.stdout, context.assignment, context.input_bundle)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1513,6 +1569,7 @@ class DirectModelJSONAdapter:
         strict_usage: bool = True,
         allow_non_durable_test_usage_sink: bool = False,
         allow_legacy_without_usage_for_tests: bool = False,
+        git_executable: Path = _DEFAULT_GIT_EXECUTABLE,
         review_material: GitReviewMaterial | None = None,
     ) -> None:
         if (
@@ -1568,7 +1625,9 @@ class DirectModelJSONAdapter:
             self._provider_name = None
             self._model = None
         self._provider = provider
-        self._review_material = review_material or GitReviewMaterial(repository)
+        self._review_material = review_material or GitReviewMaterial(
+            repository, git_executable=git_executable
+        )
         self._usage_lock = threading.Lock()
         self._assignment_usage: dict[tuple[str, str], _UsageTotals] = {}
         if self._strict_usage and isinstance(self._usage_event_sink, FsyncJSONLUsageSink):
@@ -1606,7 +1665,7 @@ class DirectModelJSONAdapter:
             raise WorkerRuntimeError(
                 "adapter_output_invalid", "direct model provider returned invalid output"
             )
-        return _decode_decision(output, context.assignment)
+        return _decode_decision(output, context.assignment, context.input_bundle)
 
     def _evaluate_with_usage(
         self,
@@ -2043,16 +2102,58 @@ def _decision_schema(
             "required": ["finding_id", "summary", "blocking"],
             "additionalProperties": False,
         }
-        return _strict_object_schema(
-            {
+        properties: dict[str, Any] = {
                 "type": {"type": "string", "enum": ["review"]},
                 "verdict": {"type": "string", "enum": ["approve", "reject"]},
                 "findings": {"type": "array", "items": finding},
                 "checks": string_array,
                 "evidence": string_array,
                 "limitations": string_array,
+                "escalation_reasons": {
+                    "type": "array",
+                    "uniqueItems": True,
+                    "items": {"type": "string", "enum": sorted(ESCALATION_REASONS)},
+                },
             }
-        )
+        goal = input_bundle.get("goal_contract")
+        if isinstance(goal, Mapping) and goal.get("value") is not None:
+            exact_attestation = _strict_object_schema(
+                {
+                    "goal_sha256": {"const": goal.get("sha256")},
+                    "reviewed_sha": {
+                        "const": (
+                            input_bundle.get("checkout", {}).get("head_sha")
+                            if isinstance(input_bundle.get("checkout"), Mapping)
+                            else None
+                        )
+                    },
+                    "verdict": {"type": "string", "enum": ["PASS", "NEEDS_CHANGES"]},
+                    "reviewer_system_policy_version": {
+                        "const": REVIEWER_SYSTEM_POLICY_VERSION
+                    },
+                    "reviewer_system_policy_sha256": {
+                        "const": REVIEWER_SYSTEM_POLICY_SHA256
+                    },
+                }
+            )
+            properties["goal_attestation"] = {"type": "object"}
+            schema = _strict_object_schema(properties)
+            schema["required"].remove("goal_attestation")
+            schema["oneOf"] = [
+                {
+                    "properties": {"escalation_reasons": {"minItems": 1}},
+                    "required": ["escalation_reasons"],
+                },
+                {
+                    "properties": {
+                        "escalation_reasons": {"maxItems": 0},
+                        "goal_attestation": exact_attestation,
+                    },
+                    "required": ["escalation_reasons", "goal_attestation"],
+                },
+            ]
+            return schema
+        return _strict_object_schema(properties)
     if purpose == "adjudication":
         workflow = input_bundle.get("workflow")
         dispute = workflow.get("dispute") if isinstance(workflow, Mapping) else None
@@ -2202,7 +2303,11 @@ def _public_runner_result(value: object) -> Mapping[str, Any] | None:
     return _json_copy(raw)
 
 
-def _decode_decision(output: bytes, assignment: Mapping[str, Any]) -> WorkerDecision:
+def _decode_decision(
+    output: bytes,
+    assignment: Mapping[str, Any],
+    input_bundle: Mapping[str, Any] | None = None,
+) -> WorkerDecision:
     try:
         value = json.loads(
             output.decode("utf-8"),
@@ -2238,7 +2343,14 @@ def _decode_decision(output: bytes, assignment: Mapping[str, Any]) -> WorkerDeci
         _require_fields(
             value,
             required={"type", "verdict"},
-            optional={"findings", "checks", "evidence", "limitations"},
+            optional={
+                "findings",
+                "checks",
+                "evidence",
+                "limitations",
+                "escalation_reasons",
+                "goal_attestation",
+            },
         )
         verdict = value["verdict"]
         findings = value.get("findings", [])
@@ -2250,12 +2362,86 @@ def _decode_decision(output: bytes, assignment: Mapping[str, Any]) -> WorkerDeci
             raise WorkerRuntimeError(
                 "adapter_decision_invalid", "review decision fields are invalid"
             )
+        checks = _string_tuple(value.get("checks", []))
+        evidence = _string_tuple(value.get("evidence", []))
+        limitations = _string_tuple(value.get("limitations", []))
+        escalation_reasons = _string_tuple(value.get("escalation_reasons", []))
+        if (
+            len(set(escalation_reasons)) != len(escalation_reasons)
+            or any(reason not in ESCALATION_REASONS for reason in escalation_reasons)
+        ):
+            raise WorkerRuntimeError(
+                "adapter_decision_invalid", "review escalation reasons are invalid"
+            )
+        goal_attestation = value.get("goal_attestation")
+        goal_mode = (
+            isinstance(input_bundle, Mapping)
+            and isinstance(input_bundle.get("goal_contract"), Mapping)
+            and input_bundle["goal_contract"].get("value") is not None
+        )
+        if escalation_reasons:
+            return ReviewDecision(
+                verdict=verdict,
+                findings=tuple(_json_copy(finding) for finding in findings),
+                checks=checks,
+                evidence=evidence,
+                limitations=limitations,
+                escalation_reasons=escalation_reasons,
+                goal_attestation=None,
+            )
+        if goal_mode != isinstance(goal_attestation, Mapping):
+            raise WorkerRuntimeError(
+                "adapter_decision_invalid",
+                "goal review output omitted or unexpectedly supplied an attestation",
+            )
+        if isinstance(goal_attestation, Mapping):
+            _require_fields(
+                goal_attestation,
+                required={
+                    "goal_sha256",
+                    "reviewed_sha",
+                    "verdict",
+                    "reviewer_system_policy_version",
+                    "reviewer_system_policy_sha256",
+                },
+            )
+            if not all(isinstance(item, str) and item for item in goal_attestation.values()):
+                raise WorkerRuntimeError(
+                    "adapter_decision_invalid", "goal attestation fields are invalid"
+                )
+            expected_verdict = "PASS" if verdict == "approve" else "NEEDS_CHANGES"
+            goal = input_bundle["goal_contract"]
+            checkout = input_bundle.get("checkout")
+            if (
+                goal_attestation.get("goal_sha256") != goal.get("sha256")
+                or not isinstance(checkout, Mapping)
+                or goal_attestation.get("reviewed_sha") != checkout.get("head_sha")
+                or goal_attestation.get("verdict") != expected_verdict
+                or goal_attestation.get("reviewer_system_policy_version")
+                != REVIEWER_SYSTEM_POLICY_VERSION
+                or goal_attestation.get("reviewer_system_policy_sha256")
+                != REVIEWER_SYSTEM_POLICY_SHA256
+                or (
+                    verdict == "approve"
+                    and (value.get("limitations") or any(item.get("blocking") for item in findings))
+                )
+            ):
+                raise WorkerRuntimeError(
+                    "adapter_decision_invalid",
+                    "goal attestation contradicts the exact review decision",
+                )
         return ReviewDecision(
             verdict=verdict,
             findings=tuple(_json_copy(finding) for finding in findings),
-            checks=_string_tuple(value.get("checks", [])),
-            evidence=_string_tuple(value.get("evidence", [])),
-            limitations=_string_tuple(value.get("limitations", [])),
+            checks=checks,
+            evidence=evidence,
+            limitations=limitations,
+            escalation_reasons=escalation_reasons,
+            goal_attestation=(
+                {str(key): str(item) for key, item in goal_attestation.items()}
+                if isinstance(goal_attestation, Mapping)
+                else None
+            ),
         )
 
     if decision_type == "adjudication":
