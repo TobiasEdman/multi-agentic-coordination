@@ -119,12 +119,9 @@ def test_real_postgres_constitutional_provisioning_is_idempotent(
 ) -> None:
     assert DSN is not None
     root = Path(__file__).parents[1]
-    script = root / "scripts" / "provision_pilot_identity.py"
-    spec = importlib.util.spec_from_file_location("postgres_provisioner", script)
-    assert spec is not None and spec.loader is not None
-    provisioner = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = provisioner
-    spec.loader.exec_module(provisioner)
+    # The script became a thin shim; the provisioning API lives in the package.
+    import agentic_task.pilot_provisioning as provisioner
+
     store = PostgresStore(DSN)
     store.apply_migrations(root / "migrations")
     manifest = provisioner.load_manifest(root / "deploy" / "provisioning.example.json")

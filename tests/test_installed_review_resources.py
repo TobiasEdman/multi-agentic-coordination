@@ -142,9 +142,12 @@ def _verified_environment(repo: Path) -> dict[str, str]:
         "toolchain@example.invalid",
     )
     environment["AGENTIC_VERIFIED_GIT_EXECUTABLE_IDENTITY"] = toolchain._regular_identity(git)
-    environment["AGENTIC_VERIFIED_PYTHON"] = "/usr/bin/python3"
+    # Resolve first: on Linux /usr/bin/python3 is a symlink, and the trusted
+    # identity check correctly accepts only the regular file it points to.
+    system_python = Path("/usr/bin/python3").resolve()
+    environment["AGENTIC_VERIFIED_PYTHON"] = str(system_python)
     environment["AGENTIC_VERIFIED_PYTHON_IDENTITY"] = toolchain._regular_identity(
-        Path("/usr/bin/python3")
+        system_python
     )
     environment["AGENTIC_VERIFIED_BASE_PREFIX"] = "/usr"
     environment["AGENTIC_VERIFIED_BASE_PREFIX_IDENTITY"] = toolchain._directory_marker(Path("/usr"))
@@ -286,7 +289,9 @@ def test_installed_operator_instructions_match_verified_service_contract() -> No
 
     shell_blocks = re.findall(r"~~~bash\n(.*?)\n\s*~~~", instructions, re.DOTALL)
     assert shell_blocks
-    for shell in ("/bin/bash", "/bin/zsh"):
+    shells = [shell for shell in ("/bin/bash", "/bin/zsh") if Path(shell).exists()]
+    assert "/bin/bash" in shells
+    for shell in shells:
         for block in shell_blocks:
             checked = subprocess.run(
                 [shell, "-n"],
