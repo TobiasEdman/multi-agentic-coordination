@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import hashlib
 import importlib.util
 import json
 import os
@@ -20,14 +23,23 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
 from agentic_task.approval import AgentIdentity, MonitorSignal, Role
+from agentic_task.active_binding_contract import ACTIVE_BINDING_RECEIPT_FIELDS
 from agentic_task.auth import CredentialIssuer, CredentialVerifier
+from agentic_task.claim_authority import claim_authority_digest
 from agentic_task.coordination import InMemoryCoordinationBackend
+from agentic_task import pilot_service as pilot
+from agentic_task import pilot_worker
+from agentic_task import policy_verifier
+from agentic_task.github_app import GitHubAppTransport, HTTPResponse as GitHubHTTPResponse
 from agentic_task.governance_backend import (
     MergeCandidateRequest,
     MergeExecutionRequest,
     MonitorVerificationRequest,
     SubmissionVerificationRequest,
+    TargetMovedError,
 )
+from agentic_task.github_integration import GitHubIntegration, GitHubTargetMoved
+from agentic_task.goal_contract import goal_digest
 from agentic_task.remote import (
     BearerCredential,
     HTTPRequest,
@@ -36,27 +48,14 @@ from agentic_task.remote import (
     RemoteCoordinationBackend,
 )
 from agentic_task.service import CoordinationASGIApp, POLICY_BINDING_FIELDS, POLICY_EVIDENCE_FIELDS
+from agentic_task.reviewer_policy import (
+    REVIEWER_SYSTEM_POLICY_SHA256,
+    REVIEWER_SYSTEM_POLICY_VERSION,
+)
 
 
 ROOT = Path(__file__).parents[1]
-SCRIPT_PATH = ROOT / "scripts" / "run_pilot_service.py"
-SPEC = importlib.util.spec_from_file_location("run_pilot_service", SCRIPT_PATH)
-assert SPEC is not None and SPEC.loader is not None
-pilot = importlib.util.module_from_spec(SPEC)
-sys.modules[SPEC.name] = pilot
-SPEC.loader.exec_module(pilot)
-VERIFY_PATH = ROOT / "deploy" / "verify_protected_policy.py"
-VERIFY_SPEC = importlib.util.spec_from_file_location("verify_protected_policy", VERIFY_PATH)
-assert VERIFY_SPEC is not None and VERIFY_SPEC.loader is not None
-policy_verifier = importlib.util.module_from_spec(VERIFY_SPEC)
-sys.modules[VERIFY_SPEC.name] = policy_verifier
-VERIFY_SPEC.loader.exec_module(policy_verifier)
-WORKER_PATH = ROOT / "scripts" / "run_pilot_worker.py"
-WORKER_SPEC = importlib.util.spec_from_file_location("run_pilot_worker", WORKER_PATH)
-assert WORKER_SPEC is not None and WORKER_SPEC.loader is not None
-pilot_worker = importlib.util.module_from_spec(WORKER_SPEC)
-sys.modules[WORKER_SPEC.name] = pilot_worker
-WORKER_SPEC.loader.exec_module(pilot_worker)
+WORKER_PATH = ROOT / "src" / "agentic_task" / "pilot_worker.py"
 HOOK_ADAPTER_PATH = ROOT / "deploy" / "hooks" / "agentic_prewrite_adapter.py"
 HOOK_ADAPTER_SPEC = importlib.util.spec_from_file_location(
     "agentic_prewrite_adapter", HOOK_ADAPTER_PATH
@@ -65,16 +64,330 @@ assert HOOK_ADAPTER_SPEC is not None and HOOK_ADAPTER_SPEC.loader is not None
 hook_adapter = importlib.util.module_from_spec(HOOK_ADAPTER_SPEC)
 sys.modules[HOOK_ADAPTER_SPEC.name] = hook_adapter
 HOOK_ADAPTER_SPEC.loader.exec_module(hook_adapter)
-BINDING_PATH = ROOT / "deploy" / "create_active_binding.py"
-BINDING_SPEC = importlib.util.spec_from_file_location("create_active_binding", BINDING_PATH)
-assert BINDING_SPEC is not None and BINDING_SPEC.loader is not None
-active_binding = importlib.util.module_from_spec(BINDING_SPEC)
-sys.modules[BINDING_SPEC.name] = active_binding
-BINDING_SPEC.loader.exec_module(active_binding)
+def _worker_git() -> Path:
+    executable = shutil.which("git")
+    assert executable is not None
+    return Path(executable).resolve()
+
+
+def _worker_repository(path: Path) -> tuple[Path, Path, str]:
+    repository = path.resolve()
+    git = _worker_git()
+    subprocess.run([str(git), "init", "-q", "-b", "main", str(repository)], check=True)
+    subprocess.run(
+        [
+            str(git),
+            "-C",
+            str(repository),
+            "remote",
+            "add",
+            "origin",
+            pilot.BOOTSTRAP_CANONICAL_REMOTE,
+        ],
+        check=True,
+    )
+    return repository, git, hashlib.sha256(git.read_bytes()).hexdigest()
+
+
+def test_worker_repository_binding_rechecks_every_topology_root(tmp_path: Path) -> None:
+    repository, git, digest = _worker_repository(tmp_path / "worker-repo")
+    binding = pilot_worker._require_repository(
+        repository,
+        pilot.BOOTSTRAP_CANONICAL_REMOTE,
+        git,
+        digest,
+    )
+    try:
+        result = binding.run(
+            [str(git), "-C", str(repository), "rev-parse", "--git-dir"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.strip() == ".git"
+
+        parked = tmp_path / "parked-repo"
+        repository.rename(parked)
+        shutil.copytree(parked, repository)
+        with pytest.raises(
+            pilot_worker.WorkerConfigurationError, match="repository binding changed"
+        ):
+            binding.recheck()
+    finally:
+        binding.close()
+
+
+def test_worker_repository_binding_rejects_config_alias_and_change(
+    tmp_path: Path,
+) -> None:
+    repository, git, digest = _worker_repository(tmp_path / "worker-repo")
+    config = repository / ".git/config"
+    external = tmp_path / "external-config"
+    external.write_bytes(config.read_bytes())
+    config.unlink()
+    config.symlink_to(external)
+    with pytest.raises(pilot_worker.WorkerConfigurationError):
+        pilot_worker._require_repository(
+            repository,
+            pilot.BOOTSTRAP_CANONICAL_REMOTE,
+            git,
+            digest,
+        )
+
+    config.unlink()
+    config.write_bytes(external.read_bytes())
+    binding = pilot_worker._require_repository(
+        repository,
+        pilot.BOOTSTRAP_CANONICAL_REMOTE,
+        git,
+        digest,
+    )
+    try:
+        with config.open("ab") as handle:
+            handle.write(b"\n[user]\n\tname = changed\n")
+        with pytest.raises(pilot_worker.WorkerConfigurationError):
+            binding.recheck()
+    finally:
+        binding.close()
+
+
+def test_worker_repository_binding_supports_linked_worktree(tmp_path: Path) -> None:
+    repository, git, digest = _worker_repository(tmp_path / "source")
+    subprocess.run(
+        [str(git), "-C", str(repository), "config", "user.name", "Test"], check=True
+    )
+    subprocess.run(
+        [
+            str(git),
+            "-C",
+            str(repository),
+            "config",
+            "user.email",
+            "test@example.invalid",
+        ],
+        check=True,
+    )
+    (repository / "tracked.txt").write_text("base\n", encoding="utf-8")
+    subprocess.run([str(git), "-C", str(repository), "add", "tracked.txt"], check=True)
+    subprocess.run(
+        [str(git), "-C", str(repository), "commit", "-qm", "base"], check=True
+    )
+    worktree = (tmp_path / "linked").resolve()
+    subprocess.run(
+        [
+            str(git),
+            "-C",
+            str(repository),
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "worker-test",
+            str(worktree),
+        ],
+        check=True,
+    )
+
+    binding = pilot_worker._require_repository(
+        worktree,
+        pilot.BOOTSTRAP_CANONICAL_REMOTE,
+        git,
+        digest,
+    )
+    try:
+        binding.recheck()
+    finally:
+        binding.close()
+
+
+@pytest.mark.parametrize("role", sorted(pilot_worker.ISOLATED_ROLES))
+def test_worker_build_passes_digest_bound_git_to_every_isolated_role(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    role: str,
+) -> None:
+    repository, git, digest = _worker_repository(tmp_path / "worker-repo")
+    files: dict[str, Path] = {}
+    for name in (
+        "governance-token",
+        "policy-key",
+        "attestation-key",
+        "model-key",
+        "git-read-token",
+    ):
+        path = tmp_path / name
+        path.write_text((name + "-with-more-than-thirty-two-bytes").ljust(48, "x"))
+        path.chmod(0o600)
+        files[name] = path
+    catalog_path = tmp_path / "catalog.json"
+    catalog_path.write_text("{}", encoding="utf-8")
+    bundle_path = tmp_path / "policy-bundle.json"
+    bundle_path.write_text("{}", encoding="utf-8")
+    captured: list[tuple[Path, Path]] = []
+
+    class FakeIsolatedRunner:
+        def __init__(self, image: str, *, git: Path, docker: Path) -> None:
+            self.image = image
+            captured.append((git, docker))
+
+    identity = pilot_worker.WorkerIdentityConfig(
+        principal_id="worker-principal",
+        human_principal_id="human-principal",
+        delegation_root_id="delegation-root",
+        device_id="device-id",
+        clone_id="clone-id",
+        worktree_id="worktree-id",
+        runtime="codex",
+        model="codex",
+        model_family="openai-gpt-5",
+        role=role,
+    )
+    budget = pilot_worker.ProviderUsageBudget(1000, 500, 1500, 100)
+    rates = pilot_worker.ProviderCostRates(1, 1)
+    policy_config = pilot_worker.WorkerPolicyConfig(
+        binding=("commit", "hash", "version"),
+        canonical_remote=pilot.BOOTSTRAP_CANONICAL_REMOTE,
+        profile_hash="1" * 64,
+        provider="openai",
+        model="codex",
+        call_budget=budget,
+        assignment_budget=budget,
+        cost_rates=rates,
+        producer_id="pilot-isolated-runner-v1",
+        image_reference=f"registry.invalid/runner@sha256:{'1' * 64}",
+        verification_command=("pytest", "-q"),
+    )
+    monkeypatch.setattr(
+        pilot_worker,
+        "_load_policy",
+        lambda *_: (
+            {"canonical_remote": pilot.BOOTSTRAP_CANONICAL_REMOTE},
+            {"policy_version": "test"},
+        ),
+    )
+    monkeypatch.setattr(pilot, "load_worker_catalog", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(pilot_worker, "_identity_config", lambda *_args, **_kwargs: identity)
+    monkeypatch.setattr(
+        pilot_worker, "_policy_config", lambda *_args, **_kwargs: policy_config
+    )
+    monkeypatch.setattr(pilot_worker, "_provider", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr(pilot_worker, "FsyncJSONLUsageSink", lambda *_args: object())
+    monkeypatch.setattr(
+        pilot_worker, "DirectModelJSONAdapter", lambda *_args, **_kwargs: object()
+    )
+    monkeypatch.setattr(pilot_worker, "IsolatedRunner", FakeIsolatedRunner)
+    environment = {
+        "AGENTIC_WORKER_PRINCIPAL_ID": identity.principal_id,
+        "AGENTIC_WORKER_ROLE": role,
+        "AGENTIC_GOVERNANCE_URL": "https://governance.example.invalid",
+        "AGENTIC_WORKER_REPOSITORY": str(repository),
+        "AGENTIC_WORKER_CATALOG_FILE": str(catalog_path),
+        "AGENTIC_GIT_EXECUTABLE": str(git),
+        "AGENTIC_GIT_SHA256": digest,
+        "AGENTIC_DOCKER_EXECUTABLE": str(git),
+        "AGENTIC_DOCKER_SHA256": digest,
+        "AGENTIC_GOVERNANCE_TOKEN_FILE": str(files["governance-token"]),
+        "AGENTIC_POLICY_EVIDENCE_KEY_FILE": str(files["policy-key"]),
+        "AGENTIC_WORKER_ATTESTATION_KEY_FILE": str(files["attestation-key"]),
+        "AGENTIC_MODEL_API_KEY_FILE": str(files["model-key"]),
+        "AGENTIC_GIT_READ_TOKEN_FILE": str(files["git-read-token"]),
+        "AGENTIC_POLICY_BUNDLE_FILE": str(bundle_path),
+        "AGENTIC_MODEL_USAGE_LEDGER_FILE": str(tmp_path / "usage.jsonl"),
+        "AGENTIC_WORKER_LOCK_FILE": str(tmp_path / "worker.lock"),
+    }
+
+    _daemon, process_lock = pilot_worker.build_daemon(environment)
+    try:
+        assert captured == [(git, git)]
+    finally:
+        process_lock.close()
+
+
+def test_deploy_policy_commands_use_profile_bound_base_python() -> None:
+    instructions = (ROOT / "deploy/README.md").read_text(encoding="utf-8")
+    assert instructions.count('"$OPERATOR_PYTHON" -I -S -B') >= 2
+    assert '"$OPERATOR_PREFIX/bin/python" -I' not in instructions
+    assert "uv run python deploy/verify_protected_policy.py" not in instructions
+    assert instructions.count("agentic-policy-verify --") == 3
+    assert "--replace-if-sha256 \"$CURRENT_POLICY_SHA256\"" in instructions
+    assert "\n  --replace \\" not in instructions
+    assert 'OPERATOR_PYTHON="$OPERATOR_RUNTIME_ROOT/local/bin/python3.12"' in instructions
+    assert "--env-file deploy/compose.env.example" not in instructions
+    assert "--manifest deploy/provisioning.json" not in instructions
+    assert '--key-file "$OPERATOR_RELEASE_ROOT/policy-evidence.key"' not in instructions
+    assert '"$AGENTIC_OPERATOR_POLICY_EVIDENCE_KEY_FILE"' in instructions
+    assert 'json.load(open(sys.argv[1], encoding="utf-8"))["containerimage.digest"]' in instructions
+    assert 'os.environ["AGENTIC_SERVICE_SOURCE_COMMIT"] == sys.argv[1]' in instructions
+    assert 'docker buildx imagetools inspect "$AGENTIC_SERVICE_IMAGE_TAG"' not in instructions
+
+
+def test_systemd_worker_enters_through_verified_long_running_profile() -> None:
+    unit = (
+        ROOT / "deploy/systemd/multi-agentic-pilot-worker@.service"
+    ).read_text(encoding="utf-8")
+    assert "EnvironmentFile=/etc/multi-agentic/workers/%i/worker.env" in unit
+    assert (
+        "ExecStart=/opt/multi-agentic-worker-runtime/runtime/local/bin/python3.12 "
+        "-I -S -B -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled"
+        in unit
+    )
+    assert "agentic_task/verified_toolchain.py" in unit
+    assert "--governance-credential-root /etc/multi-agentic/workers/%i" in unit
+    assert "agentic-pilot-worker -- --environment-file" in unit
+    assert "/venv/bin/agentic-pilot-worker" not in unit
+    worker_environment = (ROOT / "deploy/worker.env.example").read_text(
+        encoding="utf-8"
+    )
+    assert "AGENTIC_DOCKER_EXECUTABLE=" in worker_environment
+    assert "AGENTIC_DOCKER_SHA256=" in worker_environment
+
+
+def test_compose_example_requires_one_external_active_contract() -> None:
+    values = {
+        line.split("=", 1)[0]: line.split("=", 1)[1]
+        for line in (ROOT / "deploy/compose.env.example").read_text().splitlines()
+        if line and not line.startswith("#") and "=" in line
+    }
+    assert values["AGENTIC_SERVICE_IMAGE"].startswith(
+        "invalid.local/multi-agentic-governance-pilot:0.7.0@sha256:"
+    )
+    assert values["AGENTIC_POLICY_BUNDLE_DIR"] == "/absolute/operator/policy-output"
+    assert values["AGENTIC_POLICY_BUNDLE_NAME"] == "protected-policy-bundle.json"
+    assert values["AGENTIC_PROVISIONING_MANIFEST_FILE"] == (
+        "/absolute/operator/operator-data/config/provisioning.json"
+    )
+    assert values["AGENTIC_POLICY_EVIDENCE_KEY_FILE"] == (
+        "/absolute/operator/service-secrets/policy_evidence_key"
+    )
+    compose = (ROOT / "compose.yaml").read_text(encoding="utf-8")
+    for variable in (
+        "AGENTIC_PROVISIONING_MANIFEST_FILE",
+        "AGENTIC_POLICY_BUNDLE_DIR",
+        "AGENTIC_POLICY_BUNDLE_NAME",
+        "AGENTIC_WORKER_CATALOG_FILE",
+    ):
+        assert "${" + variable + ":?" in compose
+    assert ":-./deploy" not in compose
+
+
+def test_service_image_release_profile_is_digest_and_attestation_bound() -> None:
+    instructions = (ROOT / "deploy/README.md").read_text(encoding="utf-8")
+    assert "--platform linux/arm64" in instructions
+    assert "--build-arg SOURCE_COMMIT=" in instructions
+    assert "--provenance=mode=max --sbom=true" in instructions
+    assert "--metadata-file" in instructions
+    assert "AGENTIC_SERVICE_IMAGE_DIGEST" in instructions
+    assert "--network none --read-only --platform linux/arm64" in instructions
+    assert "--entrypoint /app/.venv/bin/python" in instructions
+    assert "sys.version_info[:3] == (3,12,14)" in instructions
+    assert 'importlib.metadata.version("multi-agentic") == "0.7.0"' in instructions
 
 
 def _secret_files(tmp_path: Path) -> dict[str, str]:
     values = {
+        "AGENTIC_POSTGRES_BOOTSTRAP_PASSWORD_FILE": (
+            b"migration-database-password-with-enough-entropy"
+        ),
         "AGENTIC_POSTGRES_MIGRATION_PASSWORD_FILE": (
             b"migration-database-password-with-enough-entropy"
         ),
@@ -398,6 +711,52 @@ def test_worker_private_keys_reject_symlinks_and_hard_links(tmp_path: Path) -> N
         )
 
 
+def test_worker_git_is_absolute_digest_bound_and_nofollow(tmp_path: Path) -> None:
+    executable = tmp_path / "reviewed-git"
+    shutil.copyfile("/usr/bin/git", executable)
+    executable.chmod(0o755)
+    digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+
+    assert pilot_worker._require_git_executable(executable, digest) == executable
+
+    symlink = tmp_path / "git-link"
+    symlink.symlink_to(executable)
+    with pytest.raises(pilot_worker.WorkerConfigurationError):
+        pilot_worker._require_git_executable(symlink, digest)
+
+    hard_link = tmp_path / "git-hard-link"
+    os.link(executable, hard_link)
+    with pytest.raises(pilot_worker.WorkerConfigurationError, match="not trusted"):
+        pilot_worker._require_git_executable(executable, digest)
+
+    with pytest.raises(pilot_worker.WorkerConfigurationError, match="differs from policy"):
+        pilot_worker._require_git_executable(Path("/usr/bin/git"), "0" * 64)
+
+
+def test_worker_docker_is_absolute_digest_bound_and_nofollow(tmp_path: Path) -> None:
+    executable = tmp_path / "reviewed-docker"
+    shutil.copyfile("/usr/bin/git", executable)
+    executable.chmod(0o755)
+    digest = hashlib.sha256(executable.read_bytes()).hexdigest()
+
+    assert (
+        pilot_worker._require_executable(executable, digest, label="Docker")
+        == executable
+    )
+    executable.write_bytes(b"substituted executable")
+    executable.chmod(0o755)
+    with pytest.raises(
+        pilot_worker.WorkerConfigurationError,
+        match="Docker executable digest differs from policy",
+    ):
+        pilot_worker._require_executable(executable, digest, label="Docker")
+
+    symlink = tmp_path / "docker-link"
+    symlink.symlink_to(executable)
+    with pytest.raises(pilot_worker.WorkerConfigurationError):
+        pilot_worker._require_executable(symlink, digest, label="Docker")
+
+
 def test_worker_remote_strips_only_exact_authenticated_service_bindings() -> None:
     class Remote:
         def __init__(self) -> None:
@@ -699,13 +1058,21 @@ def test_operator_prewrite_hook_is_external_pinned_and_synchronous(
     hook = hooks[0]
     assert hook["type"] == "command"
     assert hook["timeout"] >= 25
-    assert hook["command"].startswith(
-        "/opt/multi-agentic-governance/sha256-REPLACE_WITH_REVIEWED_WHEEL_SHA256/"
-    )
-    assert hook["command"].endswith(
-        "/bin/agentic-prewrite-adapter"
-    )
-    assert "example-consumer" not in hook["command"]
+    command = hook["command"]
+    assert command.startswith("/absolute/reviewed-runtime/local/bin/python3.12 -I -S -B ")
+    assert " --install-profile coordination " in command
+    assert " agentic-task -- governance pre-write-hook" in command
+    assert "/agentic_task/verified_toolchain.py " in command
+    assert " --git /absolute/reviewed-runtime/bin/git " in command
+    assert " --active-binding-file " in command
+    assert " --governance-session-id REPLACE_WITH_SESSION_ID " in command
+    assert " --governance-task-id REPLACE_WITH_TASK_ID " in command
+    assert " --governance-fencing-token 1 " in command
+    assert "agentic-prewrite-adapter" not in command
+    assert "/bin/agentic-task" not in command
+    assert "$" not in command
+    assert "deploy/hooks" not in command
+    assert "scripts/" not in command
 
     instructions = (ROOT / "deploy" / "hooks" / "README.md").read_text()
     for boundary in (
@@ -718,26 +1085,33 @@ def test_operator_prewrite_hook_is_external_pinned_and_synchronous(
         assert boundary in instructions
 
 
-def test_prewrite_adapter_drops_ambient_python_git_and_secret_environment() -> None:
-    environment = hook_adapter._sanitized_environment(
-        {
-            "AGENTIC_GOVERNANCE_URL": "https://governance.example",
-            "AGENTIC_GOVERNANCE_SESSION_ID": "session-1",
-            "AGENTIC_GOVERNANCE_ACTIVE_BINDING_FILE": "/managed/pilot-binding.json",
-            "PYTHONPATH": "/untrusted",
-            "GIT_CONFIG_GLOBAL": "/untrusted/gitconfig",
-            "MODEL_API_KEY": "must-not-pass",
-        }
+def test_obsolete_prewrite_adapter_is_a_non_executable_refusal_shim(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = HOOK_ADAPTER_PATH.read_text(encoding="utf-8")
+    assert not source.startswith("#!")
+    assert "execve" not in source
+    assert "PATH" not in source
+    assert "os.exec" not in source
+    assert "/bin/agentic-task" not in source
+
+    assert hook_adapter.main() == 0
+    response = json.loads(capsys.readouterr().out)
+    assert response["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "obsolete repository hook adapter" in response["hookSpecificOutput"][
+        "permissionDecisionReason"
+    ]
+
+
+def test_active_binding_example_documents_the_exact_signed_receipt_schema() -> None:
+    example = json.loads(
+        (ROOT / "deploy" / "hooks" / "active-binding.example.json").read_text(
+            encoding="utf-8"
+        )
     )
-    assert environment == {
-        "HOME": "/nonexistent",
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "PATH": "/usr/bin:/bin",
-        "AGENTIC_GOVERNANCE_URL": "https://governance.example",
-        "AGENTIC_GOVERNANCE_SESSION_ID": "session-1",
-        "AGENTIC_GOVERNANCE_ACTIVE_BINDING_FILE": "/managed/pilot-binding.json",
-    }
+    assert set(example) == ACTIVE_BINDING_RECEIPT_FIELDS
+    assert "agentic_task_executable" not in example
+    assert example["active_binding_signature_algorithm"] == "hmac-sha256-v1"
 
 
 def test_registration_template_is_exactly_one_disabled_pilot() -> None:
@@ -1090,20 +1464,199 @@ def test_github_policy_verifier_rejects_personal_repository_before_branch_lookup
     assert calls == ["repos/TobiasEdman/example-consumer"]
 
 
-def test_policy_verifier_reads_only_owner_private_regular_key(tmp_path: Path) -> None:
-    key = tmp_path / "policy-key"
+def test_policy_verifier_reads_only_external_owner_private_regular_key(
+    tmp_path: Path,
+) -> None:
+    trust_root = tmp_path / "trust"
+    trust_root.mkdir(mode=0o700)
+    key = trust_root / "policy-key"
     key.write_bytes(b"policy-evidence-key-with-at-least-thirty-two-bytes")
     key.chmod(0o600)
-    assert policy_verifier._read_key(key).startswith(b"policy-evidence")
+    descriptor = policy_verifier._open_private_root(
+        trust_root, label="policy trust root"
+    )
+    try:
+        assert policy_verifier._read_private_child(
+            trust_root,
+            descriptor,
+            key,
+            label="policy-evidence key",
+            minimum_bytes=32,
+        ).startswith(b"policy-evidence")
+    finally:
+        os.close(descriptor)
 
     key.chmod(0o640)
-    with pytest.raises(policy_verifier.VerificationError, match="owner-only"):
-        policy_verifier._read_key(key)
+    descriptor = policy_verifier._open_private_root(
+        trust_root, label="policy trust root"
+    )
+    try:
+        with pytest.raises(policy_verifier.VerificationError, match="owner-only"):
+            policy_verifier._read_private_child(
+                trust_root,
+                descriptor,
+                key,
+                label="policy-evidence key",
+                minimum_bytes=32,
+            )
+    finally:
+        os.close(descriptor)
 
-    link = tmp_path / "policy-key-link"
+    link = trust_root / "policy-key-link"
     link.symlink_to(key)
-    with pytest.raises(policy_verifier.VerificationError, match="owner-only"):
-        policy_verifier._read_key(link)
+    descriptor = policy_verifier._open_private_root(
+        trust_root, label="policy trust root"
+    )
+    try:
+        with pytest.raises(policy_verifier.VerificationError, match="opened safely"):
+            policy_verifier._read_private_child(
+                trust_root,
+                descriptor,
+                link,
+                label="policy-evidence key",
+                minimum_bytes=32,
+            )
+    finally:
+        os.close(descriptor)
+
+
+def test_policy_verifier_output_rejects_symlink_and_hardlink_targets(
+    tmp_path: Path,
+) -> None:
+    output_root = tmp_path / "output"
+    output_root.mkdir(mode=0o700)
+    outside = tmp_path / "outside.json"
+    outside.write_text("outside")
+    output = output_root / "policy.json"
+    output.symlink_to(outside)
+    descriptor = policy_verifier._open_private_root(
+        output_root, label="policy output root"
+    )
+    try:
+        with pytest.raises(
+            policy_verifier.VerificationError,
+            match="existing output could not be opened safely",
+        ):
+            policy_verifier._write_bundle_at(
+                output_root,
+                descriptor,
+                output,
+                {"policy": "trusted"},
+                replace=True,
+            )
+    finally:
+        os.close(descriptor)
+    assert outside.read_text() == "outside"
+
+    output.unlink()
+    source = tmp_path / "hardlink-source.json"
+    source.write_text("outside")
+    os.link(source, output)
+    descriptor = policy_verifier._open_private_root(
+        output_root, label="policy output root"
+    )
+    try:
+        with pytest.raises(
+            policy_verifier.VerificationError,
+            match="existing output is not a private regular file",
+        ):
+            policy_verifier._write_bundle_at(
+                output_root,
+                descriptor,
+                output,
+                {"policy": "trusted"},
+                replace=True,
+            )
+    finally:
+        os.close(descriptor)
+    assert source.read_text() == "outside"
+
+
+def test_policy_verifier_output_root_swap_cannot_redirect_write(tmp_path: Path) -> None:
+    output_root = tmp_path / "output"
+    output_root.mkdir(mode=0o700)
+    descriptor = policy_verifier._open_private_root(
+        output_root, label="policy output root"
+    )
+    held_root = tmp_path / "held-output"
+    outside_root = tmp_path / "outside"
+    try:
+        output_root.rename(held_root)
+        outside_root.mkdir(mode=0o700)
+        output_root.symlink_to(outside_root, target_is_directory=True)
+        policy_verifier._write_bundle_at(
+            output_root,
+            descriptor,
+            output_root / "policy.json",
+            {"policy": "trusted"},
+            replace=False,
+        )
+    finally:
+        os.close(descriptor)
+
+    assert json.loads((held_root / "policy.json").read_text()) == {
+        "policy": "trusted"
+    }
+    assert not (outside_root / "policy.json").exists()
+
+
+def test_policy_verifier_replacement_requires_exact_old_digest(tmp_path: Path) -> None:
+    output_root = tmp_path / "output"
+    output_root.mkdir(mode=0o700)
+    output = output_root / "policy.json"
+    output.write_bytes(b'{"old":true}\n')
+    output.chmod(0o600)
+    expected = hashlib.sha256(output.read_bytes()).hexdigest()
+    descriptor = policy_verifier._open_private_root(
+        output_root, label="policy output root"
+    )
+    try:
+        with pytest.raises(
+            policy_verifier.VerificationError, match="SHA-256 changed"
+        ):
+            policy_verifier._write_bundle_at(
+                output_root,
+                descriptor,
+                output,
+                {"policy": "new"},
+                replace=False,
+                replace_if_sha256="0" * 64,
+            )
+        assert output.read_bytes() == b'{"old":true}\n'
+        policy_verifier._write_bundle_at(
+            output_root,
+            descriptor,
+            output,
+            {"policy": "new"},
+            replace=False,
+            replace_if_sha256=expected,
+        )
+    finally:
+        os.close(descriptor)
+    assert json.loads(output.read_text()) == {"policy": "new"}
+
+
+def test_repository_policy_verifier_shim_refuses_before_reading_secrets(
+    tmp_path: Path,
+) -> None:
+    marker = tmp_path / "fake-gh-ran"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_gh = fake_bin / "gh"
+    fake_gh.write_text(f"#!/bin/sh\ntouch {marker}\n")
+    fake_gh.chmod(0o755)
+
+    completed = subprocess.run(
+        [sys.executable, str(ROOT / "deploy" / "verify_protected_policy.py")],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"PATH": str(fake_bin)},
+    )
+
+    assert completed.returncode == 2
+    assert "refused" in completed.stderr
+    assert not marker.exists()
 
 
 def test_worker_catalog_is_empty_and_project_scoped() -> None:
@@ -1124,6 +1677,26 @@ def test_worker_catalog_is_empty_and_project_scoped() -> None:
     assert example.coordination_identities == ()
     assert "session_id" not in example.principal_records[0]
     assert "credential_id" not in example.principal_records[0]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("vendor", "anthropic"),
+        ("runtime", "claude"),
+        ("model_family", "anthropic-claude"),
+        ("runtime", "invented-runtime"),
+    ],
+)
+def test_worker_catalog_rejects_forged_vendor_provenance(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    catalog = json.loads((ROOT / "deploy" / "worker-catalog.example.json").read_text())
+    catalog["principals"][0][field] = value
+    path = tmp_path / "forged-worker-catalog.json"
+    path.write_text(json.dumps(catalog))
+    with pytest.raises(pilot.ConfigurationError, match="vendor provenance"):
+        pilot.load_worker_catalog(path, canonical_remote=pilot.BOOTSTRAP_CANONICAL_REMOTE)
 
 
 def test_active_catalog_requires_exact_constitutional_audit() -> None:
@@ -1292,15 +1865,299 @@ def test_worker_attestation_verifier_is_exactly_policy_pinned() -> None:
         pilot.build_worker_attestation_verifier(environment, policy, key)
 
 
+def _service_claim_authority(
+    *, task_id: str, handoff_commit_sha: str = "c" * 40
+) -> dict[str, object]:
+    return {
+        "schema_version": "1",
+        "authority": "service-database",
+        "project_id": pilot.EXPECTED_PROJECT_ID,
+        "task_id": task_id,
+        "claim_id": "claim-00000001",
+        "claim_version": "fencing:1",
+        "fencing_token": 1,
+        "lease_expires_at": "2026-08-21T12:30:00Z",
+        "handoff_id": "handoff-00000001",
+        "handoff_commit_sha": handoff_commit_sha,
+        "handoff_paths_sha256": "1" * 64,
+        "status": "handed_off",
+        "agent_principal_id": "agent-proposer",
+        "session_id": "session-proposer",
+        "runtime": "codex",
+        "vendor": "openai",
+        "claimed_at": "2026-08-21T12:00:00Z",
+    }
+
+
+class _PhaseAGitHubAppSender:
+    """Stateful HTTPS fake for the real App transport and integration stack."""
+
+    base_sha = "d" * 40
+    head_sha = "c" * 40
+    merge_sha = "e" * 40
+    tree_sha = "f" * 40
+    implementation_head_sha = "6" * 40
+    task_id = "0012"
+    task_path = f".agents/tasks/{task_id}.json"
+    goal = {
+        "schema_version": "1",
+        "objective": "Establish the bounded controller task.",
+        "scope": [".agents/tasks/0012.json", "src/controller.py"],
+        "acceptance_criteria": ["Required checks pass."],
+        "non_goals": ["No unrelated changes."],
+        "constraints": ["No destructive operation."],
+    }
+
+    def __init__(self) -> None:
+        self.target_sha = self.base_sha
+        self.staging_sha: str | None = None
+        self.calls: list[tuple[str, str]] = []
+        self.phase_b = False
+
+    def begin_phase_b(self) -> None:
+        assert self.target_sha == self.merge_sha
+        self.phase_b = True
+
+    def _task(self, *, claimed: bool) -> dict[str, object]:
+        task: dict[str, object] = {
+            "id": self.task_id,
+            "subject": "Establish the bounded controller task",
+            "status": "claimed" if claimed else "pending",
+            "created_at": "2026-08-21T12:00:00Z",
+            "updated_at": "2026-08-21T12:01:00Z" if claimed else "2026-08-21T12:00:00Z",
+            "goal": self.goal,
+            "goal_sha256": goal_digest(self.goal),
+        }
+        if claimed:
+            task.update(
+                {
+                    "claimed_by": "agent-proposer",
+                    "runtime": "codex",
+                    "claimed_at": "2026-08-21T12:00:00Z",
+                    "completed_at": None,
+                    "writer_goal_acknowledgement": {
+                        "agent_id": "agent-proposer",
+                        "runtime": "codex",
+                        "vendor": "openai",
+                        "goal_sha256": goal_digest(self.goal),
+                        "acknowledged_at": "2026-08-21T12:00:00Z",
+                    },
+                }
+            )
+        return task
+
+    @staticmethod
+    def _response(url: str, payload: object, *, status: int = 200) -> GitHubHTTPResponse:
+        return GitHubHTTPResponse(
+            status=status,
+            headers={},
+            body=json.dumps(payload).encode(),
+            url=url,
+        )
+
+    def __call__(
+        self,
+        method: str,
+        url: str,
+        headers: Mapping[str, str],
+        body: bytes | None,
+        timeout: float,
+        max_response_bytes: int,
+    ) -> GitHubHTTPResponse:
+        del headers, timeout, max_response_bytes
+        self.calls.append((method, url))
+        if url.endswith("/app/installations/23/access_tokens"):
+            return self._response(
+                url,
+                {
+                    "token": "phase-a-installation-token",
+                    "expires_at": "2026-08-21T13:00:00Z",
+                    "permissions": {
+                        "checks": "write",
+                        "contents": "write",
+                        "metadata": "read",
+                        "pull_requests": "read",
+                        "statuses": "write",
+                    },
+                    "repositories": [
+                        {
+                            "id": int(pilot.EXPECTED_GIT_HOST_REPOSITORY_ID),
+                            "node_id": "R_phase_a_repository",
+                            "name": "example-consumer",
+                        }
+                    ],
+                    "repository_selection": "selected",
+                },
+                status=201,
+            )
+        payload = json.loads(body) if body is not None else None
+        if url.endswith("/graphql"):
+            assert isinstance(payload, dict)
+            query = str(payload.get("query", ""))
+            if "mutation AgenticUpdateRef" in query:
+                update = payload["variables"]["input"]
+                ref_update = update["refUpdates"][0]
+                assert ref_update["beforeOid"] == self.target_sha == self.base_sha
+                assert ref_update["afterOid"] == self.merge_sha
+                self.target_sha = self.merge_sha
+                return self._response(
+                    url,
+                    {
+                        "data": {
+                            "updateRefs": {
+                                "clientMutationId": update["clientMutationId"]
+                            }
+                        }
+                    },
+                )
+            return self._response(
+                url,
+                {
+                    "data": {
+                        "repository": {
+                            "databaseId": int(pilot.EXPECTED_GIT_HOST_REPOSITORY_ID),
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": False},
+                                "nodes": [
+                                    {
+                                        "number": 42,
+                                        "id": "PR_node_42",
+                                        "state": "OPEN",
+                                        "headRefOid": (
+                                            self.implementation_head_sha
+                                            if self.phase_b
+                                            else self.head_sha
+                                        ),
+                                        "baseRefOid": (
+                                            self.merge_sha if self.phase_b else self.base_sha
+                                        ),
+                                        "baseRefName": "main",
+                                    }
+                                ],
+                            },
+                        }
+                    }
+                },
+            )
+        if url.endswith("/git/ref/heads/main"):
+            return self._response(url, {"object": {"sha": self.target_sha}})
+        if "/git/ref/heads/agentic-integration%2F" in url:
+            if self.staging_sha is None:
+                return self._response(url, {"message": "Not Found"}, status=404)
+            return self._response(url, {"object": {"sha": self.staging_sha}})
+        if "/contents/.agents/tasks/0012.json?ref=" in url:
+            if url.endswith(f"?ref={self.base_sha}"):
+                return self._response(url, {"message": "Not Found"}, status=404)
+            task = self._task(
+                claimed=(
+                    self.phase_b
+                    and url.endswith(f"?ref={self.implementation_head_sha}")
+                )
+            )
+            return self._response(
+                url,
+                {
+                    "type": "file",
+                    "path": self.task_path,
+                    "encoding": "base64",
+                    "content": base64.b64encode(
+                        json.dumps(task, sort_keys=True).encode()
+                    ).decode(),
+                },
+            )
+        if "/compare/" in url:
+            if self.phase_b:
+                base_sha = self.merge_sha
+                head_sha = self.implementation_head_sha
+                files = [
+                    {"filename": self.task_path, "status": "modified"},
+                    {"filename": "src/controller.py", "status": "modified"},
+                ]
+            else:
+                base_sha = self.base_sha
+                head_sha = self.head_sha
+                files = [{"filename": self.task_path, "status": "added"}]
+            return self._response(
+                url,
+                {
+                    "status": "ahead",
+                    "ahead_by": 1,
+                    "behind_by": 0,
+                    "total_commits": 1,
+                    "base_commit": {"sha": base_sha},
+                    "merge_base_commit": {"sha": base_sha},
+                    "commits": [{"sha": head_sha}],
+                    "files": files,
+                },
+            )
+        if "/check-runs?" in url:
+            subject = url.split("/commits/", 1)[1].split("/", 1)[0]
+            assert subject in {
+                self.head_sha,
+                self.merge_sha,
+                self.implementation_head_sha,
+            }
+            runs = [
+                {
+                    "name": name,
+                    "status": "completed",
+                    "conclusion": "success",
+                    "app": {"id": app_id},
+                }
+                for name, app_id in pilot.REQUIRED_GITHUB_CHECK_APPS.items()
+            ]
+            return self._response(
+                url, {"total_count": len(runs), "check_runs": runs}
+            )
+        if method == "POST" and url.endswith("/git/refs"):
+            assert isinstance(payload, dict)
+            assert payload["sha"] == self.base_sha
+            self.staging_sha = self.base_sha
+            return self._response(url, {"object": {"sha": self.base_sha}}, status=201)
+        if method == "POST" and url.endswith("/merges"):
+            assert self.staging_sha == self.base_sha
+            self.staging_sha = self.merge_sha
+            return self._response(
+                url,
+                {
+                    "sha": self.merge_sha,
+                    "commit": {"tree": {"sha": self.tree_sha}},
+                    "parents": [{"sha": self.base_sha}, {"sha": self.head_sha}],
+                },
+                status=201,
+            )
+        if url.endswith(f"/git/commits/{self.merge_sha}"):
+            return self._response(
+                url,
+                {
+                    "sha": self.merge_sha,
+                    "tree": {"sha": self.tree_sha},
+                    "parents": [{"sha": self.base_sha}, {"sha": self.head_sha}],
+                },
+            )
+        if method == "POST" and f"/statuses/{self.merge_sha}" in url:
+            assert isinstance(payload, dict)
+            return self._response(url, payload, status=201)
+        raise AssertionError((method, url, payload))
+
+
 class _GitHubIntegration:
     def __init__(self) -> None:
         self.constructed: list[Any] = []
         self.verified: list[Any] = []
         self.published: list[tuple[Any, dict[str, str]]] = []
         self.merged: list[Any] = []
+        self.submission_paths = ("src/controller.py",)
+        self.submission_escalations: tuple[str, ...] = ()
+        self.coordination_metadata_paths: tuple[str, ...] = ()
+        self.target_sha = "d" * 40
+        self.raise_target_moved_in: str | None = None
+        self.observed_moved_target = "8" * 40
 
     def construct_candidate(self, spec: Any) -> Any:
         self.constructed.append(spec)
+        if self.raise_target_moved_in == "construct":
+            raise GitHubTargetMoved(self.observed_moved_target)
         return SimpleNamespace(
             candidate_id=spec.candidate_id,
             repository=spec.repository,
@@ -1318,13 +2175,64 @@ class _GitHubIntegration:
             base_sha=spec.base_sha,
             head_sha=spec.head_sha,
             target_sha=spec.target_sha,
-            paths=("src/controller.py",),
+            paths=self.submission_paths,
             checks=spec.required_checks,
             evidence=("github-compare:trusted",),
+            goal_contract={
+                "schema_version": "1",
+                "objective": "Ship the exact reviewed change.",
+                "scope": ["src/controller.py"],
+                "acceptance_criteria": ["Required checks pass."],
+                "non_goals": ["No unrelated changes."],
+                "constraints": ["No destructive operation."],
+            },
+            escalation_reasons=self.submission_escalations,
+            coordination_metadata_paths=self.coordination_metadata_paths,
+            pull_request_number=42,
+            pull_request_node_id="PR_node_42",
+            reviewer_system_policy_version=REVIEWER_SYSTEM_POLICY_VERSION,
+            reviewer_system_policy_sha256=REVIEWER_SYSTEM_POLICY_SHA256,
+            claim_authority=spec.claim_authority,
+            submission_kind=spec.submission_kind,
         )
+
+    def resolve_pull_request_subject(self, **subject: str) -> dict[str, object]:
+        return {
+            "number": 42,
+            "node_id": "PR_node_42",
+            "head_sha": subject["head_sha"],
+            "base_sha": subject["base_sha"],
+            "target_branch": subject["target_branch"],
+            "state": "OPEN",
+        }
+
+    def resolve_merged_pull_request_subject(self, **subject: object) -> dict[str, object]:
+        return {
+            "number": subject["pull_request_number"],
+            "node_id": subject["pull_request_node_id"],
+            "head_sha": subject["head_sha"],
+            "target_branch": subject["target_branch"],
+            "merge_commit_sha": subject["merge_commit_sha"],
+            "state": "MERGED",
+        }
+
+    def observe_target(self, **_subject: str) -> str:
+        return self.target_sha
+
+    def verify_task_coordination_metadata(self, **subject: str) -> dict[str, object]:
+        return {
+            "path": f".agents/tasks/{subject['task_id']}.json",
+            "goal_sha256": "9" * 64,
+            "escalation_reasons": [],
+        }
+
+    def verify_task_proposal_metadata(self, **subject: str) -> dict[str, object]:
+        return self.verify_task_coordination_metadata(**subject)
 
     def verify_candidate(self, candidate: Any) -> dict[str, str]:
         self.verified.append(candidate)
+        if self.raise_target_moved_in == "verify":
+            raise GitHubTargetMoved(self.observed_moved_target)
         return {check: "success" for check in candidate.required_checks}
 
     def publish_isolated_verification(self, candidate: Any, **evidence: str) -> bool:
@@ -1344,8 +2252,19 @@ class _GitHubIntegration:
             evidence=(f"github-post-merge-target:{spec.merge_commit_sha}",),
         )
 
-    def merge(self, authorization: Any) -> str:
+    def merge(
+        self,
+        authorization: Any,
+        *,
+        pull_request_number: int,
+        pull_request_node_id: str,
+    ) -> str:
+        assert pull_request_number == 42
+        assert pull_request_node_id == "PR_node_42"
         self.merged.append(authorization)
+        if self.raise_target_moved_in == "merge":
+            raise GitHubTargetMoved(self.observed_moved_target)
+        self.target_sha = authorization.prospective_merge_sha
         return authorization.prospective_merge_sha
 
 
@@ -1398,11 +2317,11 @@ def test_github_merge_gateway_binds_candidate_and_exact_checks() -> None:
 
 
 def test_github_gateway_derives_submission_paths_and_checks() -> None:
-    gateway, _ = _pilot_merge_gateway()
+    gateway, integration = _pilot_merge_gateway()
     request = SubmissionVerificationRequest(
         organization_id=pilot.EXPECTED_ORGANIZATION_ID,
         repository_id=pilot.EXPECTED_PROJECT_ID,
-        task_id="task-1",
+        task_id="0012",
         target_branch=pilot.EXPECTED_TARGET_BRANCH,
         head_sha="c" * 40,
         base_sha="d" * 40,
@@ -1410,11 +2329,35 @@ def test_github_gateway_derives_submission_paths_and_checks() -> None:
         policy_version="2026-08-21.1",
         policy_commit="a" * 40,
         policy_hash="b" * 64,
+        claim_authority=_service_claim_authority(task_id="0012"),
     )
     verified = gateway.verify_submission(request)
     assert verified.changed_paths == ("src/controller.py",)
     assert verified.deterministic_checks_passed is True
-    assert verified.verification_evidence["source"] == "github-app"
+    assert verified.verification_evidence["metadata"]["source"] == "github-app"
+    assert verified.escalation_reasons == ()
+
+    integration.submission_paths = (".agents/schema.json",)
+    integration.submission_escalations = ("public_publication",)
+    escalated = gateway.verify_submission(request)
+    assert escalated.escalation_reasons == (
+        "public_publication",
+        "security_or_legal",
+    )
+
+    integration.submission_paths = (".agents/tasks/0012.json", "src/controller.py")
+    integration.coordination_metadata_paths = (".agents/tasks/0012.json",)
+    integration.submission_escalations = ()
+    task_metadata = gateway.verify_submission(request)
+    assert task_metadata.escalation_reasons == ()
+
+    integration.submission_paths = (
+        ".agents/tasks/0012.json",
+        ".agents/handoffs/handoff-0012.json",
+        "src/controller.py",
+    )
+    handoff_change = gateway.verify_submission(request)
+    assert handoff_change.escalation_reasons == ("security_or_legal",)
 
     with pytest.raises(pilot.ConfigurationError, match="another organization"):
         gateway.verify_submission(
@@ -1422,9 +2365,222 @@ def test_github_gateway_derives_submission_paths_and_checks() -> None:
         )
 
 
-def test_github_merge_gateway_executes_without_forwarding_service_token() -> None:
+def test_github_gateway_preserves_task_proposal_subject_through_merge() -> None:
     gateway, integration = _pilot_merge_gateway()
-    request = MergeExecutionRequest(
+    task_path = ".agents/tasks/0012.json"
+    integration.submission_paths = (task_path,)
+    integration.coordination_metadata_paths = (task_path,)
+    verification = gateway.verify_submission(
+        SubmissionVerificationRequest(
+            organization_id=pilot.EXPECTED_ORGANIZATION_ID,
+            repository_id=pilot.EXPECTED_PROJECT_ID,
+            task_id="0012",
+            target_branch=pilot.EXPECTED_TARGET_BRANCH,
+            head_sha="c" * 40,
+            base_sha="d" * 40,
+            target_sha="d" * 40,
+            policy_version="2026-08-21.1",
+            policy_commit="a" * 40,
+            policy_hash="b" * 64,
+            claim_authority=_service_claim_authority(task_id="0012"),
+            submission_kind="task_proposal",
+        )
+    )
+
+    assert verification.submission_kind == "task_proposal"
+    assert verification.changed_paths == (task_path,)
+    request = replace(
+        _merge_execution_request(),
+        submission_kind="task_proposal",
+        coordination_metadata_paths=(task_path,),
+    )
+    result = gateway.merge(request)
+    assert result.submission_kind == "task_proposal"
+    assert integration.merged[-1].candidate_id == request.candidate_id
+
+
+def test_real_app_transport_establishes_phase_a_then_verifies_phase_b() -> None:
+    sender = _PhaseAGitHubAppSender()
+    clock = datetime(2026, 8, 21, 12, tzinfo=timezone.utc).timestamp
+    transport = GitHubAppTransport(
+        owner="TobiasEdman",
+        repository="example-consumer",
+        repository_id=int(pilot.EXPECTED_GIT_HOST_REPOSITORY_ID),
+        protected_branch=pilot.EXPECTED_TARGET_BRANCH,
+        app_id=4242,
+        installation_id=23,
+        private_key_pem="phase-a-private-key",
+        isolated_verification_check=pilot.ISOLATED_VERIFICATION_CHECK,
+        sender=sender,
+        jwt_encoder=lambda payload, key, algorithm: "phase-a-app-jwt",
+        clock=clock,
+    )
+    integration = GitHubIntegration(
+        transport,
+        required_check_apps=pilot.REQUIRED_GITHUB_CHECK_APPS,
+        integration_app_id=4242,
+        governance_check=pilot.GOVERNANCE_CHECK,
+        isolated_verification_check=pilot.ISOLATED_VERIFICATION_CHECK,
+    )
+    gateway = pilot.PilotGitHubMergeGateway(
+        integration,
+        project_id=pilot.EXPECTED_PROJECT_ID,
+        git_host_repository_id=pilot.EXPECTED_GIT_HOST_REPOSITORY_ID,
+        repository="TobiasEdman/example-consumer",
+        target_branch=pilot.EXPECTED_TARGET_BRANCH,
+        required_checks=pilot.REQUIRED_GITHUB_CHECKS,
+        policy_version="2026-08-21.1",
+        policy_commit="a" * 40,
+        policy_hash="b" * 64,
+        integration_app_id=4242,
+        isolated_verification_check=pilot.ISOLATED_VERIFICATION_CHECK,
+    )
+    proposal_authority = _service_claim_authority(
+        task_id=sender.task_id,
+        handoff_commit_sha=sender.head_sha,
+    )
+    proposal = gateway.verify_submission(
+        SubmissionVerificationRequest(
+            organization_id=pilot.EXPECTED_ORGANIZATION_ID,
+            repository_id=pilot.EXPECTED_PROJECT_ID,
+            task_id=sender.task_id,
+            target_branch=pilot.EXPECTED_TARGET_BRANCH,
+            head_sha=sender.head_sha,
+            base_sha=sender.base_sha,
+            target_sha=sender.base_sha,
+            policy_version="2026-08-21.1",
+            policy_commit="a" * 40,
+            policy_hash="b" * 64,
+            claim_authority=proposal_authority,
+            submission_kind="task_proposal",
+        )
+    )
+    assert proposal.changed_paths == (sender.task_path,)
+    assert proposal.submission_kind == "task_proposal"
+
+    candidate = gateway.construct_candidate(
+        MergeCandidateRequest(
+            candidate_id="phase-a-0012",
+            repository_id=pilot.EXPECTED_PROJECT_ID,
+            target_branch=pilot.EXPECTED_TARGET_BRANCH,
+            head_sha=sender.head_sha,
+            target_sha=sender.base_sha,
+            policy_version="2026-08-21.1",
+            policy_commit="a" * 40,
+            policy_hash="b" * 64,
+        )
+    )
+    gateway.verify_candidate(candidate)
+    merge_request = replace(
+        _merge_execution_request(),
+        candidate_id=candidate.candidate_id,
+        prospective_merge_sha=candidate.prospective_merge_sha,
+        prospective_tree_sha=candidate.prospective_tree_sha,
+        staging_ref=candidate.staging_ref,
+        goal_sha256=goal_digest(sender.goal),
+        coordination_metadata_paths=(sender.task_path,),
+        claim_authority=proposal_authority,
+        claim_authority_sha256=claim_authority_digest(proposal_authority),
+        submission_kind="task_proposal",
+    )
+    merged = gateway.merge(merge_request)
+    assert merged.merge_commit_sha == sender.merge_sha
+    assert sender.target_sha == sender.merge_sha
+
+    sender.begin_phase_b()
+    implementation_authority = _service_claim_authority(
+        task_id=sender.task_id,
+        handoff_commit_sha=sender.implementation_head_sha,
+    )
+    implementation = gateway.verify_submission(
+        SubmissionVerificationRequest(
+            organization_id=pilot.EXPECTED_ORGANIZATION_ID,
+            repository_id=pilot.EXPECTED_PROJECT_ID,
+            task_id=sender.task_id,
+            target_branch=pilot.EXPECTED_TARGET_BRANCH,
+            head_sha=sender.implementation_head_sha,
+            base_sha=sender.merge_sha,
+            target_sha=sender.merge_sha,
+            policy_version="2026-08-21.1",
+            policy_commit="a" * 40,
+            policy_hash="b" * 64,
+            claim_authority=implementation_authority,
+            submission_kind="implementation",
+        )
+    )
+    assert implementation.submission_kind == "implementation"
+    assert implementation.goal_contract == sender.goal
+    assert implementation.changed_paths == (
+        sender.task_path,
+        "src/controller.py",
+    )
+    assert implementation.coordination_metadata_paths == (sender.task_path,)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".github/scripts/classify-pr.sh",
+        ".github/workflows/ci.yml",
+        "deploy/systemd/multi-agentic-pilot-worker@.service",
+        "pyproject.toml",
+        "uv.lock",
+        "scripts/provision_pilot_identity.py",
+        "scripts/run_pilot_service.py",
+        "scripts/run_pilot_worker.py",
+        "scripts/sign_pilot_operator_authorization.py",
+        "src/agentic_task/approval.py",
+        "src/agentic_task/github_app.py",
+        "src/agentic_task/goal_contract.py",
+        "src/agentic_task/model_provider.py",
+        "src/agentic_task/reviewer_policy.py",
+        "src/agentic_task/vendor_identity.py",
+        "src/agentic_task/verified_toolchain.py",
+        "src/agentic_task/worker.py",
+        "src/agentic_task/resources/toolchain-lock.json",
+    ],
+)
+def test_production_gateway_terminally_classifies_control_plane_paths(
+    path: str,
+) -> None:
+    gateway, integration = _pilot_merge_gateway()
+    integration.submission_paths = (path,)
+    integration.submission_escalations = ()
+    request = SubmissionVerificationRequest(
+        organization_id=pilot.EXPECTED_ORGANIZATION_ID,
+        repository_id=pilot.EXPECTED_PROJECT_ID,
+        task_id="0012",
+        target_branch=pilot.EXPECTED_TARGET_BRANCH,
+        head_sha="c" * 40,
+        base_sha="d" * 40,
+        target_sha="d" * 40,
+        policy_version="2026-08-21.1",
+        policy_commit="a" * 40,
+        policy_hash="b" * 64,
+        claim_authority=_service_claim_authority(task_id="0012"),
+    )
+
+    verified = gateway.verify_submission(request)
+
+    assert verified.escalation_reasons == ("security_or_legal",)
+
+
+def _merge_execution_request() -> MergeExecutionRequest:
+    required_apps = tuple(
+        sorted(
+            (name, f"github-app:{pilot.REQUIRED_GITHUB_CHECK_APPS[name]}")
+            for name in pilot.REQUIRED_GITHUB_CHECKS
+        )
+    )
+    required_digest = hashlib.sha256(
+        json.dumps(
+            [list(item) for item in required_apps], sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    claim_authority = _service_claim_authority(
+        task_id="0012", handoff_commit_sha="c" * 40
+    )
+    return MergeExecutionRequest(
         candidate_id="candidate-1",
         repository_id=pilot.EXPECTED_PROJECT_ID,
         target_branch=pilot.EXPECTED_TARGET_BRANCH,
@@ -1434,8 +2590,29 @@ def test_github_merge_gateway_executes_without_forwarding_service_token() -> Non
         prospective_tree_sha="f" * 40,
         staging_ref="refs/heads/agentic-integration/candidate-1",
         authorization_id="authorization-1",
-        required_checks=pilot.REQUIRED_GITHUB_CHECKS,
+        goal_sha256="9" * 64,
+        policy_version="2026-08-21.1",
+        policy_commit="a" * 40,
+        policy_hash="b" * 64,
+        required_ci_sha256=required_digest,
+        required_check_apps=required_apps,
+        successful_check_results=tuple(
+            (name, app_id, "e" * 40, "success") for name, app_id in required_apps
+        ),
+        pull_request_number=42,
+        pull_request_node_id="PR_node_42",
+        reviewer_system_policy_version=REVIEWER_SYSTEM_POLICY_VERSION,
+        reviewer_system_policy_sha256=REVIEWER_SYSTEM_POLICY_SHA256,
+        task_id="0012",
+        coordination_metadata_paths=(),
+        claim_authority=claim_authority,
+        claim_authority_sha256=claim_authority_digest(claim_authority),
     )
+
+
+def test_github_merge_gateway_executes_without_forwarding_service_token() -> None:
+    gateway, integration = _pilot_merge_gateway()
+    request = _merge_execution_request()
     result = gateway.merge(request)
 
     assert result.observed_head_sha == request.head_sha
@@ -1443,6 +2620,57 @@ def test_github_merge_gateway_executes_without_forwarding_service_token() -> Non
     assert result.merge_commit_sha == request.prospective_merge_sha
     assert integration.merged[0].candidate_id == request.candidate_id
     assert not hasattr(integration.merged[0], "authorization_token")
+
+
+@pytest.mark.parametrize("phase", ["construct", "verify", "merge"])
+def test_pilot_gateway_translates_typed_target_move_from_each_phase(phase: str) -> None:
+    gateway, integration = _pilot_merge_gateway()
+    integration.raise_target_moved_in = phase
+
+    with pytest.raises(TargetMovedError) as raised:
+        if phase == "construct":
+            gateway.construct_candidate(
+                MergeCandidateRequest(
+                    candidate_id="assignment-target-move",
+                    repository_id=pilot.EXPECTED_PROJECT_ID,
+                    target_branch=pilot.EXPECTED_TARGET_BRANCH,
+                    head_sha="c" * 40,
+                    target_sha="d" * 40,
+                    policy_version="2026-08-21.1",
+                    policy_commit="a" * 40,
+                    policy_hash="b" * 64,
+                )
+            )
+        elif phase == "verify":
+            candidate = gateway.construct_candidate(
+                MergeCandidateRequest(
+                    candidate_id="assignment-target-move",
+                    repository_id=pilot.EXPECTED_PROJECT_ID,
+                    target_branch=pilot.EXPECTED_TARGET_BRANCH,
+                    head_sha="c" * 40,
+                    target_sha="d" * 40,
+                    policy_version="2026-08-21.1",
+                    policy_commit="a" * 40,
+                    policy_hash="b" * 64,
+                )
+            )
+            integration.raise_target_moved_in = "verify"
+            gateway.verify_candidate(candidate)
+        else:
+            gateway.merge(_merge_execution_request())
+    assert raised.value.observed_target_sha == integration.observed_moved_target
+
+
+def test_pilot_gateway_reconciles_already_applied_merge_after_lost_response() -> None:
+    gateway, integration = _pilot_merge_gateway()
+    request = _merge_execution_request()
+    integration.target_sha = request.prospective_merge_sha
+
+    result = gateway.merge(request)
+
+    assert result.merge_commit_sha == request.prospective_merge_sha
+    assert result.observed_target_sha == request.target_sha
+    assert len(integration.merged) == 1
 
 
 def test_github_gateway_publishes_only_minimized_worker_evidence() -> None:
@@ -1836,12 +3064,25 @@ def test_dockerfile_is_version_pinned_and_runs_non_root() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text()
     assert (
         dockerfile.count(
-            "FROM python:3.12.13-slim-bookworm@sha256:"
-            "4766d8b510c428e595d74b9cc5bbb2fae8e26316fffb4adc89908d79aacd58a2"
+            "FROM --platform=linux/arm64 python:3.12.14-slim-bookworm@sha256:"
+            "457e0286fc132c4531ea071629ae6959095aa4074f172cd271aedb6950714ae6"
         )
         == 2
     )
+    assert (
+        "FROM --platform=linux/arm64 ghcr.io/astral-sh/uv:0.11.16@sha256:"
+        "c723e4d323af1f70a8489183211d40fd0ba9db2dcb4334ab338bb764d97ae1cf AS uv"
+        in dockerfile
+    )
+    assert "python -m pip install" not in dockerfile
     assert "uv sync --frozen --no-dev --extra service --no-editable" in dockerfile
+    assert 'org.opencontainers.image.version="0.7.0"' in dockerfile
+    assert 'org.opencontainers.image.revision="${SOURCE_COMMIT}"' in dockerfile
+    assert "AGENTIC_SERVICE_SOURCE_COMMIT=${SOURCE_COMMIT}" in dockerfile
+    assert "[0-9a-f]{40}" in dockerfile
+    assert 'ENTRYPOINT ["/app/.venv/bin/agentic-pilot-service"]' in dockerfile
+    assert "scripts/run_pilot_service.py" not in dockerfile
+    assert "scripts/provision_pilot_identity.py" not in dockerfile
     assert "USER 10001:10001" in dockerfile
     assert ":latest" not in dockerfile
 
@@ -1851,11 +3092,29 @@ def test_compose_model_is_valid_hardened_and_local_by_default(tmp_path: Path) ->
     assert "AGENTIC_BIND_ADDRESS" not in (ROOT / "compose.yaml").read_text()
     environment = os.environ.copy()
     environment.update(_secret_files(tmp_path))
+    service_image = (
+        "registry.example.invalid/multi-agentic-governance-pilot:0.7.0@sha256:"
+        + "1" * 64
+    )
+    policy_root = tmp_path / "policy-output"
+    policy_root.mkdir()
+    shutil.copyfile(
+        ROOT / "deploy" / "protected-policy-bundle.inactive.json",
+        policy_root / "protected-policy-bundle.json",
+    )
+    deployment_config = tmp_path / "config"
+    deployment_config.mkdir()
+    manifest = deployment_config / "provisioning.json"
+    catalog = deployment_config / "worker-catalog.json"
+    shutil.copyfile(ROOT / "deploy" / "provisioning.example.json", manifest)
+    shutil.copyfile(ROOT / "deploy" / "worker-catalog.empty.json", catalog)
     environment.update(
         {
-            "AGENTIC_WORKER_CATALOG_FILE": str(ROOT / "deploy" / "worker-catalog.empty.json"),
-            "AGENTIC_POLICY_BUNDLE_DIR": str(ROOT / "deploy"),
-            "AGENTIC_POLICY_BUNDLE_NAME": "protected-policy-bundle.inactive.json",
+            "AGENTIC_SERVICE_IMAGE": service_image,
+            "AGENTIC_WORKER_CATALOG_FILE": str(catalog),
+            "AGENTIC_POLICY_BUNDLE_DIR": str(policy_root),
+            "AGENTIC_POLICY_BUNDLE_NAME": "protected-policy-bundle.json",
+            "AGENTIC_PROVISIONING_MANIFEST_FILE": str(manifest),
         }
     )
     result = subprocess.run(
@@ -1886,14 +3145,29 @@ def test_compose_model_is_valid_hardened_and_local_by_default(tmp_path: Path) ->
         "postgres:17.10-bookworm@sha256:"
         "9b18b78397054fce88a9552e9d5a3ad5bb7fd258c5b3cc1c5028e46373d6ea8f"
     )
+    assert migrate["image"] == service_image
+    assert operator["image"] == service_image
+    assert governance["image"] == service_image
+    assert migrate["platform"] == "linux/arm64"
+    assert operator["platform"] == "linux/arm64"
+    assert governance["platform"] == "linux/arm64"
+    assert migrate["user"] == "10001:10001"
+    assert operator["user"] == "10001:10001"
+    assert governance["user"] == "10001:10001"
+    assert operator["entrypoint"] == ["/app/.venv/bin/agentic-pilot-provision"]
+    assert governance["healthcheck"]["test"][1] == "/app/.venv/bin/python"
     assert postgres["user"] == "postgres"
     assert "ports" not in postgres
     assert postgres["environment"]["POSTGRES_USER"] == "agentic_migrator"
     assert postgres["environment"]["POSTGRES_PASSWORD_FILE"] == (
-        "/run/secrets/postgres_migration_password"
+        "/run/secrets/postgres_bootstrap_password"
     )
+    assert {secret["source"] for secret in postgres["secrets"]} == {
+        "postgres_bootstrap_password"
+    }
     assert migrate["environment"]["AGENTIC_PROCESS_MODE"] == "migrate"
     assert migrate["environment"]["AGENTIC_DB_USER"] == "agentic_migrator"
+    assert migrate["environment"]["AGENTIC_MIGRATION_DIR"] == "/app/migrations"
     assert {secret["source"] for secret in migrate["secrets"]} == {
         "postgres_migration_password",
         "postgres_runtime_password",
@@ -1914,8 +3188,12 @@ def test_compose_model_is_valid_hardened_and_local_by_default(tmp_path: Path) ->
     assert governance["cap_drop"] == ["ALL"]
     assert governance["healthcheck"]
     assert governance["environment"]["AGENTIC_POLICY_BUNDLE_FILE"] == (
-        "/run/policy/protected-policy-bundle.inactive.json"
+        "/run/policy/protected-policy-bundle.json"
     )
+    governance_volumes = {volume["target"]: volume for volume in governance["volumes"]}
+    assert governance_volumes["/run/policy"]["source"] == str(policy_root)
+    assert governance_volumes["/run/config/provisioning.json"]["source"] == str(manifest)
+    assert governance_volumes["/run/config/worker-catalog.json"]["source"] == str(catalog)
     assert {secret["source"] for secret in governance["secrets"]} == {
         "github_app_private_key",
         "postgres_runtime_password",
@@ -1925,3 +3203,32 @@ def test_compose_model_is_valid_hardened_and_local_by_default(tmp_path: Path) ->
         "worker_attestation_key",
     }
     assert all("PASSWORD" not in key or key.endswith("_FILE") for key in governance["environment"])
+
+
+def test_linux_service_permission_smoke_covers_every_authority_mount() -> None:
+    script = (
+        ROOT / ".github" / "scripts" / "service-profile-permission-smoke.sh"
+    ).read_text(encoding="utf-8")
+    assert "--platform linux/arm64" in script
+    assert "--user 10001:10001" in script
+    assert "for role in migrate operator governance" in script
+    for name in (
+        "postgres_migration_password",
+        "postgres_runtime_password",
+        "service_signing_key",
+        "selection_secret",
+        "policy_evidence_key",
+        "worker_attestation_key",
+        "github_app_private_key",
+        "provisioning.json",
+        "worker-catalog.json",
+        "protected-policy-bundle.json",
+    ):
+        assert name in script
+    assert "os.O_EXCL" in script
+    assert "container output overwrote an existing publication" in script
+    assert "10001:10001" in script
+    assert "--user 999:999" in script
+    assert "postgres_bootstrap_password" in script
+    assert "postgres_migration_password" in script
+    assert "/usr/bin/sudo /usr/bin/cmp" in script

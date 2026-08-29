@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import hashlib
 import re
-import subprocess
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from jsonschema import Draft202012Validator, ValidationError
+
+from agentic_task.governance_git import run_governance_git
 
 
 POLICY_PATH = ".agents/agent-governance.json"
@@ -385,12 +386,7 @@ def validate_policy(policy: Mapping[str, Any]) -> None:
 
 def policy_from_protected_branch(repo: Path, target_branch: str) -> Mapping[str, Any] | None:
     """Read policy from the protected branch, never from the working tree."""
-    result = subprocess.run(
-        ["git", "-C", str(repo), "show", f"{target_branch}:{POLICY_PATH}"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = run_governance_git(repo, "show", f"{target_branch}:{POLICY_PATH}")
     if result.returncode != 0:
         return None
     return json.loads(result.stdout)
@@ -402,9 +398,7 @@ def policy_content_hash(policy: Mapping[str, Any]) -> str:
 
 
 def _git_value(repo: Path, *args: str) -> str | None:
-    result = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=False
-    )
+    result = run_governance_git(repo, *args)
     return result.stdout.strip() if result.returncode == 0 and result.stdout.strip() else None
 
 

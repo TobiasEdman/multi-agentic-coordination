@@ -24,7 +24,12 @@ from agentic_task.approval import (
     Verdict,
     WorkerRegistration,
     WorkerVerification,
+    _independent,
     classify_risk,
+)
+from agentic_task.reviewer_policy import (
+    REVIEWER_SYSTEM_POLICY_SHA256,
+    REVIEWER_SYSTEM_POLICY_VERSION,
 )
 
 
@@ -68,6 +73,7 @@ def identity(
     family: str = "family-a",
     session: str | None = None,
     credential: str | None = None,
+    vendor: str = "",
 ) -> AgentIdentity:
     return AgentIdentity(
         principal_id=name,
@@ -79,6 +85,7 @@ def identity(
         model_family=family,
         session_id=session or f"session-{name}",
         credential_id=credential or f"credential-{name}",
+        vendor=vendor,
     )
 
 
@@ -215,6 +222,104 @@ def test_submission_snapshots_are_immutable_and_sha_bound() -> None:
             request_id="wrong-sha",
         )
     assert error.value.code == "stale_approval"
+
+
+def test_goal_control_plane_submission_terminally_escalates_before_review() -> None:
+    selection_secret = b"goal-control-plane-selection-secret"
+    proposer = identity("proposer", vendor="openai")
+    engine = ApprovalEngine(
+        (
+            worker("correct", Role.CORRECTNESS, vendor="anthropic"),
+            worker("integrate", Role.INTEGRATION, vendor="anthropic"),
+        ),
+        selection_secret=selection_secret,
+    )
+    submitted = engine.submit(
+        replace(
+            request(proposer, paths=("src/agentic_task/approval.py",)),
+            trusted_context=(
+                ("coordination_metadata_paths_json", "[]"),
+                ("goal_contract_sha256", "sha256:" + "1" * 64),
+            ),
+        )
+    )
+
+    assert submitted.risk_tier is RiskTier.SECURITY_GOVERNANCE
+    assert engine.state(submitted.submission_id) is SubmissionState.HUMAN_ESCALATION_REQUIRED
+    assert engine.human_escalation_reasons(submitted.submission_id) == (
+        "security_or_legal",
+    )
+    assert engine.assignments(submitted.submission_id, current_only=True) == ()
+
+    restored = ApprovalEngine.from_state(
+        engine.export_state(), selection_secret=selection_secret
+    )
+    assert restored.state(submitted.submission_id) is SubmissionState.HUMAN_ESCALATION_REQUIRED
+    with pytest.raises(ApprovalError) as blocked:
+        restored.revise(
+            submitted.submission_id,
+            acting=proposer,
+            head_sha=SHA["head2"],
+        )
+    assert blocked.value.code == "human_escalation_required"
+
+
+def test_goal_review_limitation_terminally_escalates_and_cannot_be_retried() -> None:
+    selection_secret = b"goal-limitation-selection-secret"
+    proposer = identity("proposer", vendor="openai")
+    engine = ApprovalEngine(
+        (
+            worker("correct", Role.CORRECTNESS, vendor="anthropic"),
+            worker("integrate", Role.INTEGRATION, vendor="anthropic"),
+        ),
+        selection_secret=selection_secret,
+    )
+    submitted = engine.submit(
+        replace(
+            request(proposer),
+            trusted_context=(
+                ("coordination_metadata_paths_json", "[]"),
+                ("goal_contract_sha256", "sha256:" + "1" * 64),
+                ("policy_commit", "2" * 40),
+                ("policy_hash", "3" * 64),
+                ("required_ci_sha256", "4" * 64),
+                ("reviewer_system_policy_sha256", REVIEWER_SYSTEM_POLICY_SHA256),
+                ("reviewer_system_policy_version", REVIEWER_SYSTEM_POLICY_VERSION),
+            ),
+        )
+    )
+    review = assignment(engine, submitted.submission_id, AssignmentPurpose.PRIMARY_REVIEW)
+
+    with pytest.raises(ApprovalError) as limited:
+        engine.record_review(
+            submitted.submission_id,
+            review.assignment_id,
+            acting=review.identity,
+            head_sha=review.head_sha,
+            verdict=Verdict.APPROVE,
+            limitations=("Unable to establish one acceptance criterion.",),
+            request_id="limited-review",
+        )
+    assert limited.value.code == "human_escalation_required"
+    assert engine.state(submitted.submission_id) is SubmissionState.HUMAN_ESCALATION_REQUIRED
+    assert engine.human_escalation_reasons(submitted.submission_id) == (
+        "ambiguous_goal",
+    )
+    assert engine.assignments(submitted.submission_id, current_only=True) == ()
+
+    restored = ApprovalEngine.from_state(
+        engine.export_state(), selection_secret=selection_secret
+    )
+    with pytest.raises(ApprovalError):
+        restored.record_review(
+            submitted.submission_id,
+            review.assignment_id,
+            acting=review.identity,
+            head_sha=review.head_sha,
+            verdict=Verdict.APPROVE,
+            request_id="retry-without-limitation",
+        )
+    assert restored.state(submitted.submission_id) is SubmissionState.HUMAN_ESCALATION_REQUIRED
 
 
 def test_attestation_integrity_is_service_keyed() -> None:
@@ -921,7 +1026,7 @@ def test_expired_review_cannot_authorize_merge() -> None:
     assert expired.value.code == "stale_approval"
 
 
-def test_monitor_cannot_propose_revert_and_rollback_proposer_cannot_self_review() -> None:
+def test_qualifying_monitor_signal_routes_revert_to_terminal_human_escalation() -> None:
     proposer = identity("proposer")
     engine = ApprovalEngine(
         (
@@ -955,23 +1060,16 @@ def test_monitor_cannot_propose_revert_and_rollback_proposer_cannot_self_review(
         evidence=("required job failed",),
         request_id="monitor-failure",
     )
-    rollback = assignment(engine, submitted.submission_id, AssignmentPurpose.ROLLBACK)
-    rollback_bundle = engine.assignment_input_bundle(
-        submitted.submission_id, rollback.assignment_id
-    )
-    assert rollback.target_sha == SHA["merge"]
-    assert rollback_bundle["checkout"]["target_sha"] == SHA["merge"]
-    assert rollback_bundle["workflow"]["monitor"] == {
-        "attestation_id": monitor_attestation.attestation_id,
-        "signal": "required_ci_failure",
-        "evidence": ["required job failed"],
-        "integrity_hash": monitor_attestation.integrity_hash,
-    }
+    assert monitor_attestation.signal is MonitorSignal.REQUIRED_CI_FAILURE
     assert (
         engine.assignment_input_bundle(submitted.submission_id, monitor.assignment_id)
         == monitor_bundle
     )
-    assert rollback.identity.principal_id != monitor.identity.principal_id
+    assert engine.state(submitted.submission_id) is SubmissionState.HUMAN_ESCALATION_REQUIRED
+    assert engine.human_escalation_reasons(submitted.submission_id) == (
+        "destructive_action",
+    )
+    assert engine.assignments(submitted.submission_id, current_only=True) == ()
     with pytest.raises(ApprovalError) as monitor_cannot_revert:
         engine.propose_revert(
             submitted.submission_id,
@@ -984,21 +1082,7 @@ def test_monitor_cannot_propose_revert_and_rollback_proposer_cannot_self_review(
             evidence=EvidenceStatus(),
             reason="regression",
         )
-    assert monitor_cannot_revert.value.code == "role_separation"
-    revert = engine.propose_revert(
-        submitted.submission_id,
-        rollback.assignment_id,
-        acting=rollback.identity,
-        head_sha=SHA["revert"],
-        base_sha=SHA["merge"],
-        target_sha=SHA["merge"],
-        paths=("src/planner/core.py",),
-        evidence=EvidenceStatus(),
-        reason="required post-merge CI regression",
-    )
-    revert_reviewer = assignment(engine, revert.submission_id, AssignmentPurpose.PRIMARY_REVIEW)
-    assert revert_reviewer.identity.principal_id != rollback.identity.principal_id
-    assert engine.submission(revert.submission_id).reverts_merge_id is not None
+    assert monitor_cannot_revert.value.code == "human_escalation_required"
 
 
 def test_assignment_identity_rejects_copied_session_or_relabeling() -> None:
@@ -1024,3 +1108,124 @@ def test_assignment_identity_rejects_copied_session_or_relabeling() -> None:
             request_id="impersonate",
         )
     assert rejected.value.code == "assignment_identity_mismatch"
+
+
+def test_vendor_swap_alone_never_creates_independence() -> None:
+    base = identity("agent", vendor="openai")
+    relabeled = replace(
+        base, vendor="anthropic", runtime="claude", model="model-b"
+    )
+    assert not _independent(base, relabeled)
+    assert not _independent(base, relabeled, require_model_diversity=True)
+
+
+def test_shared_delegation_root_defeats_independence_despite_vendor_swap() -> None:
+    a = identity("agent-a", root="shared-root", vendor="openai")
+    b = identity("agent-b", root="shared-root", vendor="anthropic", family="family-b")
+    assert not _independent(a, b)
+
+
+def test_shared_principal_defeats_independence_despite_vendor_swap() -> None:
+    a = identity("agent-a", vendor="openai")
+    b = replace(
+        identity("agent-b", vendor="anthropic", family="family-b"),
+        principal_id=a.principal_id,
+    )
+    assert not _independent(a, b)
+
+
+def test_delegation_lineage_overlap_defeats_independence_despite_vendor_swap() -> None:
+    a = identity("agent-a", vendor="openai")
+    b = identity(
+        "agent-b", vendor="anthropic", family="family-b", lineage=(a.principal_id,)
+    )
+    assert not _independent(a, b)
+
+
+def test_shared_session_defeats_independence_despite_vendor_swap() -> None:
+    a = identity("agent-a", vendor="openai")
+    b = identity(
+        "agent-b", vendor="anthropic", family="family-b", session=a.session_id
+    )
+    assert not _independent(a, b)
+
+
+def test_shared_credential_defeats_independence_despite_vendor_swap() -> None:
+    a = identity("agent-a", vendor="openai")
+    b = identity(
+        "agent-b", vendor="anthropic", family="family-b", credential=a.credential_id
+    )
+    assert not _independent(a, b)
+
+
+def test_shared_device_and_model_family_defeat_independence_despite_vendor_swap() -> None:
+    a = identity("agent-a", vendor="openai")
+    b = replace(
+        identity("agent-b", vendor="anthropic"),
+        device_id=a.device_id,
+    )
+    assert a.model_family == b.model_family
+    assert not _independent(a, b)
+    across_families = replace(b, model_family="family-b", model="model-family-b")
+    assert _independent(a, across_families)
+
+
+def test_shared_model_family_defeats_high_risk_independence_despite_vendor_swap() -> None:
+    a = identity("agent-a", vendor="openai")
+    b = identity("agent-b", vendor="anthropic")
+    assert a.model_family == b.model_family
+    assert not _independent(a, b, require_model_diversity=True)
+
+
+def test_same_vendor_reviewer_is_never_eligible_for_goal_mode_review() -> None:
+    proposer = identity("proposer", vendor="openai")
+    engine = ApprovalEngine(
+        (
+            worker("correct", Role.CORRECTNESS, vendor="openai"),
+            worker("integrate", Role.INTEGRATION, vendor="anthropic"),
+        ),
+    )
+    submitted = engine.submit(
+        replace(
+            request(proposer),
+            trusted_context=(
+                ("coordination_metadata_paths_json", "[]"),
+                ("goal_contract_sha256", "sha256:" + "1" * 64),
+                ("policy_commit", "2" * 40),
+                ("policy_hash", "3" * 64),
+                ("required_ci_sha256", "4" * 64),
+                ("reviewer_system_policy_sha256", REVIEWER_SYSTEM_POLICY_SHA256),
+                ("reviewer_system_policy_version", REVIEWER_SYSTEM_POLICY_VERSION),
+            ),
+        )
+    )
+    # The only correctness reviewer shares the proposer's vendor, so goal-mode
+    # selection must refuse it instead of treating vendor labels as identity.
+    assert engine.assignments(submitted.submission_id, current_only=True) == ()
+    assert engine.state(submitted.submission_id) is SubmissionState.BLOCKED_CAPACITY
+
+
+def test_unverified_vendor_reviewer_cannot_satisfy_cross_vendor_review() -> None:
+    proposer = identity("proposer", vendor="openai")
+    engine = ApprovalEngine(
+        (
+            worker("correct", Role.CORRECTNESS, vendor=""),
+            worker("integrate", Role.INTEGRATION, vendor="anthropic"),
+        ),
+    )
+    submitted = engine.submit(
+        replace(
+            request(proposer),
+            trusted_context=(
+                ("coordination_metadata_paths_json", "[]"),
+                ("goal_contract_sha256", "sha256:" + "1" * 64),
+                ("policy_commit", "2" * 40),
+                ("policy_hash", "3" * 64),
+                ("required_ci_sha256", "4" * 64),
+                ("reviewer_system_policy_sha256", REVIEWER_SYSTEM_POLICY_SHA256),
+                ("reviewer_system_policy_version", REVIEWER_SYSTEM_POLICY_VERSION),
+            ),
+        )
+    )
+    assert engine.assignments(submitted.submission_id, current_only=True) == ()
+    assert engine.state(submitted.submission_id) is SubmissionState.BLOCKED_CAPACITY

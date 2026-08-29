@@ -86,8 +86,9 @@ and arbitrate through the same canonical remote.
 **Lock protocol** (Anthropic C-compiler pattern, scaled to multi-vendor):
 
 1. An agent picks a **pending** task, writes `claimed_by` + `claimed_at` +
-   `runtime`, binds the credential-free canonical remote identity from
-   `agentic-task authority` in `coordination_authority`, and commits the one
+   `runtime`, binds the credential-free repository discriminator from
+   `agentic-task authority` in `coordination_authority` (a receipt naming
+   where arbitration happens — not an authentication), and commits the one
    task file with verification and attribution trailers.
 2. The CLI compare-and-swap creates
    `refs/heads/agentic-task/claims/<task-id>` on the canonical remote. The agent
@@ -124,7 +125,7 @@ and arbitrate through the same canonical remote.
     "id":           {"type": "string", "pattern": "^[0-9]{4}$"},
     "subject":      {"type": "string", "maxLength": 120},
     "description":  {"type": "string"},
-    "status":       {"enum": ["pending", "claimed", "in_progress", "completed", "blocked", "abandoned"]},
+    "status":       {"enum": ["pending", "claimed", "in_progress", "completed"]},
     "claimed_by":   {"type": ["string", "null"], "description": "agent identity, e.g. 'te-claude' or 'te-codex'"},
     "runtime":      {"enum": ["claude", "codex", "mistral", null]},
     "claimed_at":   {"type": ["string", "null"], "format": "date-time"},

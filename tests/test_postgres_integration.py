@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import importlib.util
 import base64
 from datetime import datetime, timezone
 import hashlib
 import os
 import json
 from pathlib import Path
-import sys
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -119,12 +117,9 @@ def test_real_postgres_constitutional_provisioning_is_idempotent(
 ) -> None:
     assert DSN is not None
     root = Path(__file__).parents[1]
-    script = root / "scripts" / "provision_pilot_identity.py"
-    spec = importlib.util.spec_from_file_location("postgres_provisioner", script)
-    assert spec is not None and spec.loader is not None
-    provisioner = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = provisioner
-    spec.loader.exec_module(provisioner)
+    # The script became a thin shim; the provisioning API lives in the package.
+    import agentic_task.pilot_provisioning as provisioner
+
     store = PostgresStore(DSN)
     store.apply_migrations(root / "migrations")
     manifest = provisioner.load_manifest(root / "deploy" / "provisioning.example.json")
@@ -256,14 +251,10 @@ def test_real_postgres_constitutional_provisioning_is_idempotent(
         )
     assert store.credential_revoked(credential_id) is True
 
-    verifier_path = root / "deploy" / "verify_protected_policy.py"
-    verifier_spec = importlib.util.spec_from_file_location(
-        "postgres_policy_verifier", verifier_path
-    )
-    assert verifier_spec is not None and verifier_spec.loader is not None
-    verifier = importlib.util.module_from_spec(verifier_spec)
-    sys.modules[verifier_spec.name] = verifier
-    verifier_spec.loader.exec_module(verifier)
+    # deploy/verify_protected_policy.py is a refusal stub; the signing API
+    # lives in the package module behind the verified launcher.
+    import agentic_task.policy_verifier as verifier
+
     policy = {
         "schema_version": "1.0",
         "project_id": "example-consumer-pilot",

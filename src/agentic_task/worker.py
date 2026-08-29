@@ -25,33 +25,32 @@ from agentic_task.backend import CoordinationBackend
 from agentic_task.attestation import HMACWorkerAttestor, WorkerAttestationBinding
 from agentic_task.isolated_runner import IsolatedRunner, RunnerResult
 from agentic_task.rollback import RollbackExecution, RollbackExecutor
+from agentic_task.record_policy import SECRET_IDENTITY_KEYS
+from agentic_task.reviewer_policy import (
+    REVIEWER_SYSTEM_POLICY_SHA256,
+    REVIEWER_SYSTEM_POLICY_VERSION,
+)
 
 
 _REVIEW_PURPOSES = frozenset({"primary_review", "replacement_review"})
 _FULL_SHA = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _CANDIDATE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _STAGING_REF = re.compile(r"refs/heads/agentic-integration/[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
+_DEFAULT_GIT_EXECUTABLE = Path("/usr/bin/git")
 _FIXED_REMOTE_GIT_ENVIRONMENT = {
-    "PATH": "/usr/local/bin:/usr/bin:/bin",
+    "PATH": "/usr/bin:/bin",
     "HOME": "/nonexistent",
+    "XDG_CONFIG_HOME": "/nonexistent",
     "GIT_TERMINAL_PROMPT": "0",
     "GIT_CONFIG_NOSYSTEM": "1",
     "GIT_CONFIG_GLOBAL": "/dev/null",
+    "GIT_ATTR_NOSYSTEM": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "GIT_GRAFT_FILE": "/dev/null",
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_PROTOCOL_FROM_USER": "0",
 }
-_SENSITIVE_KEYS = frozenset(
-    {
-        "authorization",
-        "chain_of_thought",
-        "credential",
-        "password",
-        "private_key",
-        "prompt",
-        "reasoning",
-        "secret",
-        "token",
-        "transcript",
-    }
-)
+_SENSITIVE_KEYS = SECRET_IDENTITY_KEYS
 
 
 class WorkerError(RuntimeError):
@@ -94,6 +93,8 @@ class ReviewDecision:
     checks: tuple[str, ...] = ()
     evidence: tuple[str, ...] = ()
     limitations: tuple[str, ...] = ()
+    escalation_reasons: tuple[str, ...] = ()
+    goal_attestation: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -153,6 +154,7 @@ class GitSubmissionFetcher:
         repository: Path,
         *,
         remote_url: str,
+        git_executable: Path = _DEFAULT_GIT_EXECUTABLE,
         run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         environment: Mapping[str, str] | None = None,
     ) -> None:
@@ -161,6 +163,7 @@ class GitSubmissionFetcher:
             raise ValueError("submission repository must be an existing absolute directory")
         self._repository = resolved
         self._remote_url = _trusted_https_remote(remote_url)
+        self._git_executable = _trusted_git_executable(git_executable)
         self._run = run
         self._environment = _remote_git_environment(environment)
 
@@ -252,13 +255,24 @@ class GitSubmissionFetcher:
         local: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         command = [
-            "git",
+            self._git_executable,
+            "--no-replace-objects",
             "-c",
             "protocol.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
             "-c",
             "credential.helper=",
             "-c",
             "core.sshCommand=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
         ]
         if https:
             command.extend(
@@ -313,10 +327,12 @@ class GitCandidateFetcher:
         self,
         *,
         remote_url: str,
+        git_executable: Path = _DEFAULT_GIT_EXECUTABLE,
         run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
         environment: Mapping[str, str] | None = None,
     ) -> None:
         self._remote_url = _trusted_https_remote(remote_url)
+        self._git_executable = _trusted_git_executable(git_executable)
         self._run = run
         self._environment = _remote_git_environment(environment)
 
@@ -412,13 +428,24 @@ class GitCandidateFetcher:
         local: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         command = [
-            "git",
+            self._git_executable,
+            "--no-replace-objects",
             "-c",
             "protocol.allow=never",
+            "-c",
+            "protocol.ext.allow=never",
             "-c",
             "credential.helper=",
             "-c",
             "core.sshCommand=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
+            "commit.gpgSign=false",
         ]
         if https:
             command.extend(
@@ -506,8 +533,33 @@ def _trusted_https_remote(value: str) -> str:
     return value
 
 
+def _trusted_git_executable(value: Path) -> str:
+    """Accept only an explicit canonical system/operator Git executable.
+
+    Deployment additionally binds the file digest before constructing a worker;
+    this local check prevents a later PATH lookup or a symlink retarget.
+    """
+
+    if not isinstance(value, Path) or not value.is_absolute():
+        raise ValueError("Git executable must be an explicit absolute path")
+    try:
+        resolved = value.resolve(strict=True)
+        metadata = value.lstat()
+    except OSError as exc:
+        raise ValueError("Git executable is unavailable") from exc
+    if (
+        resolved != value
+        or not value.is_file()
+        or metadata.st_mode & 0o022
+        or not metadata.st_mode & 0o111
+    ):
+        raise ValueError("Git executable is not a canonical reviewed executable")
+    return str(value)
+
+
 def _local_git_environment(environment: Mapping[str, str]) -> dict[str, str]:
-    allowed = {"PATH", "HOME", "LANG", "LC_ALL", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"}
+    allowed = set(_FIXED_REMOTE_GIT_ENVIRONMENT)
+    allowed.discard("GIT_TERMINAL_PROMPT")
     return {key: value for key, value in environment.items() if key in allowed}
 
 
@@ -586,6 +638,7 @@ class WorkerController:
         rollback_claim_lease_seconds: int = 900,
         heartbeat_interval_seconds: int = 60,
         worker_attestor: HMACWorkerAttestor | None = None,
+        repository_guard: Callable[[], None] | None = None,
     ) -> None:
         if (
             not session_id
@@ -609,7 +662,11 @@ class WorkerController:
             raise ValueError("verification plan image does not match the pinned runner")
         if not allow_preloaded_repository and submission_fetcher is None:
             raise ValueError("a trusted submission fetcher is required")
-        if role == "integration" and not allow_preloaded_repository and candidate_fetcher is None:
+        if (
+            role in {"correctness", "security", "integration"}
+            and not allow_preloaded_repository
+            and candidate_fetcher is None
+        ):
             raise ValueError("a trusted merge-candidate fetcher is required")
         if role == "rollback" and rollback_executor is None:
             raise ValueError("a trusted rollback executor is required")
@@ -632,8 +689,10 @@ class WorkerController:
         self._rollback_claim_lease_seconds = rollback_claim_lease_seconds
         self._heartbeat_interval_seconds = heartbeat_interval_seconds
         self._worker_attestor = worker_attestor
+        self._repository_guard = repository_guard or (lambda: None)
 
     def run_once(self) -> WorkerRunResult:
+        self._repository_guard()
         next_id = self._request_id("assignment_next", self._agent_principal_id)
         pending = self._polling.assignment_next(
             {
@@ -691,7 +750,9 @@ class WorkerController:
             interval_seconds=self._heartbeat_interval_seconds,
         ) as heartbeat:
             if self._submission_fetcher is not None:
+                self._repository_guard()
                 self._submission_fetcher(accepted_assignment, accepted_bundle)
+                self._repository_guard()
                 heartbeat.check()
             merge_candidate = None
             if accepted_assignment.get("purpose") == "integration":
@@ -700,7 +761,10 @@ class WorkerController:
                 )
                 if self._candidate_fetcher is not None:
                     assert self._verification_plan is not None
+                    self._repository_guard()
                     self._candidate_fetcher(self._verification_plan.repository, merge_candidate)
+                    self._repository_guard()
+            self._repository_guard()
             verification = self._run_isolated_verification(
                 accepted_assignment,
                 accepted_bundle,
@@ -710,6 +774,7 @@ class WorkerController:
                     else None
                 ),
             )
+            self._repository_guard()
             heartbeat.check()
             adapter_verification = (
                 None
@@ -730,8 +795,10 @@ class WorkerController:
                 merge_candidate=merge_candidate,
             )
             decision = self._adapter.evaluate(context)
+            self._repository_guard()
             _reject_sensitive(decision)
             heartbeat.check()
+            self._repository_guard()
             operation, result = self._record(
                 scoped_backend,
                 accepted_assignment,
@@ -739,6 +806,7 @@ class WorkerController:
                 decision,
                 verification,
             )
+            self._repository_guard()
         return WorkerRunResult(
             status="completed",
             assignment_id=assignment_id,
@@ -817,7 +885,33 @@ class WorkerController:
             "staging_ref",
             "checks",
             "evidence",
+            "check_app_ids",
+            "check_results",
         }
+        check_app_ids = candidate.get("check_app_ids") if isinstance(candidate, Mapping) else None
+        check_results = candidate.get("check_results") if isinstance(candidate, Mapping) else None
+        normalized_apps = (
+            tuple(tuple(item) for item in check_app_ids)
+            if isinstance(check_app_ids, (list, tuple))
+            and all(
+                isinstance(item, (list, tuple))
+                and len(item) == 2
+                and all(isinstance(value, str) and value for value in item)
+                for item in check_app_ids
+            )
+            else ()
+        )
+        normalized_results = (
+            tuple(tuple(item) for item in check_results)
+            if isinstance(check_results, (list, tuple))
+            and all(
+                isinstance(item, (list, tuple))
+                and len(item) == 4
+                and all(isinstance(value, str) and value for value in item)
+                for item in check_results
+            )
+            else ()
+        )
         if (
             prepared.get("verification_required") is not True
             or not isinstance(candidate, Mapping)
@@ -828,6 +922,16 @@ class WorkerController:
             or candidate.get("target_branch") != checkout.get("target_branch")
             or not isinstance(candidate.get("prospective_merge_sha"), str)
             or not _FULL_SHA.fullmatch(str(candidate["prospective_merge_sha"]))
+            or not normalized_apps
+            or len(normalized_apps) != len(set(normalized_apps))
+            or not normalized_results
+            or len(normalized_results) != len(set(normalized_results))
+            or {item[:2] for item in normalized_results} != set(normalized_apps)
+            or any(
+                item[2] != candidate.get("prospective_merge_sha") or item[3] != "success"
+                for item in normalized_results
+            )
+            or set(candidate.get("checks", ())) != {item[0] for item in normalized_apps}
         ):
             raise WorkerError("invalid_merge_candidate", "service merge candidate is malformed")
         return json.loads(json.dumps(candidate, sort_keys=True))
@@ -866,7 +970,15 @@ class WorkerController:
                 "checks": [*decision.checks, *runner_checks],
                 "review_evidence": [*decision.evidence, *runner_evidence],
                 "limitations": list(decision.limitations),
+                "escalation_reasons": list(decision.escalation_reasons),
             }
+            if decision.escalation_reasons:
+                return "record_review", self._mutation(
+                    backend, "record_review", assignment_id, payload
+                )
+            goal_acknowledgement = self._goal_review_acknowledgement(bundle, decision)
+            if goal_acknowledgement is not None:
+                payload["goal_acknowledgement"] = goal_acknowledgement
             if verification is not None:
                 payload["worker_verification"] = self._signed_worker_verification(
                     verification,
@@ -895,7 +1007,7 @@ class WorkerController:
             return "adjudicate", self._mutation(backend, "adjudicate", assignment_id, payload)
 
         if purpose == "integration" and isinstance(decision, IntegrationDecision):
-            if self._role != "integration":
+            if self._role not in {"correctness", "security", "integration"}:
                 raise WorkerError(
                     "invalid_worker_decision", "integration decision is not role-valid"
                 )
@@ -1101,6 +1213,51 @@ class WorkerController:
         raise WorkerError(
             "invalid_worker_decision", "adapter result does not match assignment purpose"
         )
+
+    @staticmethod
+    def _goal_review_acknowledgement(
+        bundle: Mapping[str, Any], decision: ReviewDecision
+    ) -> Mapping[str, str] | None:
+        goal = bundle.get("goal_contract")
+        required_ci = bundle.get("required_ci")
+        checkout = bundle.get("checkout")
+        policy = bundle.get("policy")
+        if not isinstance(goal, Mapping) or goal.get("value") is None:
+            if decision.goal_attestation is not None:
+                raise WorkerError(
+                    "invalid_worker_decision",
+                    "legacy review cannot attest an autonomous goal",
+                )
+            return None
+        if not all(isinstance(value, Mapping) for value in (required_ci, checkout, policy)):
+            raise WorkerError("invalid_input_bundle", "goal acknowledgement input is incomplete")
+        assert isinstance(required_ci, Mapping)
+        assert isinstance(checkout, Mapping)
+        assert isinstance(policy, Mapping)
+        expected = {
+            "goal_sha256": goal.get("sha256"),
+            "reviewed_sha": checkout.get("head_sha"),
+            "verdict": "PASS" if decision.verdict == "approve" else "NEEDS_CHANGES",
+            "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+            "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+        }
+        if not isinstance(decision.goal_attestation, Mapping) or dict(
+            decision.goal_attestation
+        ) != expected:
+            raise WorkerError(
+                "invalid_worker_decision",
+                "reviewer omitted or contradicted the exact goal attestation",
+            )
+        acknowledgement = {
+            **expected,
+            "policy_version": policy.get("version"),
+            "policy_commit": policy.get("commit"),
+            "policy_hash": policy.get("hash"),
+            "required_ci_sha256": required_ci.get("sha256"),
+        }
+        if not all(isinstance(value, str) and value for value in acknowledgement.values()):
+            raise WorkerError("invalid_input_bundle", "goal acknowledgement input is incomplete")
+        return acknowledgement  # type: ignore[return-value]
 
     @staticmethod
     def _validate_rollback_execution(

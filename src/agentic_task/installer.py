@@ -12,17 +12,100 @@ import stat
 import subprocess
 import sys
 import tempfile
+import secrets
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-INSTALLER_VERSION = "3"
-SUPPORTED_INSTALLER_VERSIONS = {"1", "2", INSTALLER_VERSION}
+from agentic_task.governance_git import run_bounded_process
+from agentic_task.verified_context import (
+    VerifiedContextError,
+    _reject_fd_access_controls,
+    require_verified_repo,
+)
+
+INSTALLER_VERSION = "4"
+SUPPORTED_INSTALLER_VERSIONS = {"1", "2", "3", INSTALLER_VERSION}
 MANIFEST_PATH = Path(".agents/install-manifest.json")
 PROFILES = {"coordination", "review"}
 BLOCK_START = "<!-- agentic-task:coordination:start -->"
 BLOCK_END = "<!-- agentic-task:coordination:end -->"
+_OS_MANAGED_XATTRS = frozenset({"com.apple.provenance"})
+MAX_MANAGED_ARTIFACT_BYTES = 2 * 1024 * 1024
+MAX_MANAGED_PLAN_BYTES = 32 * 1024 * 1024
+MAX_INSTALLER_GIT_OUTPUT_BYTES = 8 * 1024 * 1024
+
+
+def _git_executable() -> str:
+    """Use the absolute Git bound by the trusted operator runtime when set."""
+    return os.environ.get("AGENTIC_GIT_EXECUTABLE", "git")
+
+
+def _installer_git_environment(git: str) -> dict[str, str]:
+    git_parent = str(Path(git).parent) if Path(git).is_absolute() else "/usr/bin"
+    return {
+        "PATH": f"{git_parent}:/usr/bin:/bin",
+        "HOME": "/nonexistent",
+        "XDG_CONFIG_HOME": "/nonexistent",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "/dev/null",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_GRAFT_FILE": "/dev/null",
+        "GIT_OPTIONAL_LOCKS": "0",
+        "GIT_TERMINAL_PROMPT": "0",
+        "GIT_PROTOCOL_FROM_USER": "0",
+    }
+
+
+def _run_installer_git(
+    repo: Path,
+    *arguments: str,
+    text: bool = False,
+    maximum: int = 8 * 1_048_576,
+) -> subprocess.CompletedProcess[Any]:
+    git = _git_executable()
+    command = [
+        git,
+        "--no-replace-objects",
+        "-c",
+        "protocol.allow=never",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "credential.helper=",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.attributesFile=/dev/null",
+        "-C",
+        str(repo),
+        *arguments,
+    ]
+    try:
+        raw = run_bounded_process(
+            command,
+            timeout=30,
+            environment=_installer_git_environment(git),
+            maximum=maximum,
+        )
+    except (OSError, RuntimeError) as exc:
+        raise InstallerError("bounded installer Git query failed") from exc
+    if not text:
+        return raw
+    return subprocess.CompletedProcess(
+        raw.args,
+        raw.returncode,
+        stdout=raw.stdout.decode("utf-8", errors="replace"),
+        stderr=raw.stderr.decode("utf-8", errors="replace"),
+    )
 
 _COORDINATION_RESOURCES = {
     Path(".agents/README.md"): "agents-readme.md",
@@ -30,11 +113,15 @@ _COORDINATION_RESOURCES = {
     Path(".agents/tasks/.gitkeep"): "tasks.gitkeep",
     Path(".agents/handoff-schema.json"): "handoff-schema.json",
     Path(".agents/handoffs/.gitkeep"): "handoffs.gitkeep",
+    Path(".agents/toolchain-lock.json"): "toolchain-lock.json",
 }
 _REVIEW_RESOURCES = {
     Path(".agents/prompts/pragmatic-reviewer.md"): "pragmatic-reviewer.md",
     Path(".agents/prompts/security-reviewer.md"): "security-reviewer.md",
     Path(".agents/prompts/docs-reviewer.md"): "docs-reviewer.md",
+    Path(".agents/prompts/reviewer-system-contract.md"): "reviewer-system-contract.md",
+    Path(".agents/review-resource-check.py"): "review-resource-check.py",
+    Path(".agents/review-resources.json"): "review-resources.json",
     Path(".github/workflows/agent-review.yml"): "agent-review.yml",
 }
 _INSTRUCTION_RESOURCES = {
@@ -46,15 +133,49 @@ _V1_RESOURCE_OVERRIDES = {
     Path("CLAUDE.md"): "claude-block-installer-v1.md",
     Path(".agents/README.md"): "agents-readme-installer-v1.md",
     Path(".agents/schema.json"): "schema-installer-v1.json",
+    Path(".agents/prompts/pragmatic-reviewer.md"): (
+        "pragmatic-reviewer-installer-v3.md"
+    ),
+    Path(".agents/prompts/security-reviewer.md"): (
+        "security-reviewer-installer-v3.md"
+    ),
+    Path(".agents/prompts/docs-reviewer.md"): "docs-reviewer-installer-v3.md",
+    Path(".github/workflows/agent-review.yml"): "agent-review-installer-v3.yml",
 }
 _V2_RESOURCE_OVERRIDES = {
     Path("AGENTS.md"): "agents-block-installer-v2.md",
     Path("CLAUDE.md"): "claude-block-installer-v2.md",
     Path(".agents/README.md"): "agents-readme-installer-v2.md",
+    Path(".agents/schema.json"): "schema-installer-v3.json",
+    Path(".agents/prompts/pragmatic-reviewer.md"): (
+        "pragmatic-reviewer-installer-v3.md"
+    ),
+    Path(".agents/prompts/security-reviewer.md"): (
+        "security-reviewer-installer-v3.md"
+    ),
+    Path(".agents/prompts/docs-reviewer.md"): "docs-reviewer-installer-v3.md",
+    Path(".github/workflows/agent-review.yml"): "agent-review-installer-v3.yml",
 }
-_V3_ONLY_RESOURCES = {
+_V3_RESOURCE_OVERRIDES = {
+    Path("AGENTS.md"): "agents-block-installer-v3.md",
+    Path("CLAUDE.md"): "claude-block-installer-v3.md",
+    Path(".agents/README.md"): "agents-readme-installer-v3.md",
+    Path(".agents/schema.json"): "schema-installer-v3.json",
+    Path(".agents/handoff-schema.json"): "handoff-schema-installer-v3.json",
+    Path(".agents/prompts/pragmatic-reviewer.md"): "pragmatic-reviewer-installer-v3.md",
+    Path(".agents/prompts/security-reviewer.md"): "security-reviewer-installer-v3.md",
+    Path(".agents/prompts/docs-reviewer.md"): "docs-reviewer-installer-v3.md",
+    Path(".github/workflows/agent-review.yml"): "agent-review-installer-v3.yml",
+}
+_POST_V2_RESOURCES = {
     Path(".agents/handoff-schema.json"),
     Path(".agents/handoffs/.gitkeep"),
+}
+_V4_ONLY_RESOURCES = {
+    Path(".agents/toolchain-lock.json"),
+    Path(".agents/prompts/reviewer-system-contract.md"),
+    Path(".agents/review-resource-check.py"),
+    Path(".agents/review-resources.json"),
 }
 _LEGACY_RESOURCE_MIGRATIONS = {
     Path(".agents/README.md"): (
@@ -63,8 +184,14 @@ _LEGACY_RESOURCE_MIGRATIONS = {
         "agents-readme-legacy-v3.md",
         "agents-readme-installer-v1.md",
         "agents-readme-installer-v2.md",
+        "agents-readme-installer-v3.md",
     ),
-    Path(".agents/schema.json"): ("schema-installer-v1.json",),
+    Path(".agents/schema.json"): ("schema-installer-v1.json", "schema-installer-v3.json"),
+    Path(".agents/handoff-schema.json"): ("handoff-schema-installer-v3.json",),
+    Path(".agents/prompts/pragmatic-reviewer.md"): ("pragmatic-reviewer-installer-v3.md",),
+    Path(".agents/prompts/security-reviewer.md"): ("security-reviewer-installer-v3.md",),
+    Path(".agents/prompts/docs-reviewer.md"): ("docs-reviewer-installer-v3.md",),
+    Path(".github/workflows/agent-review.yml"): ("agent-review-installer-v3.yml",),
 }
 _COORDINATION_PATHS = {path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES}
 _REVIEW_PATHS = {path.as_posix() for path in _REVIEW_RESOURCES}
@@ -86,6 +213,10 @@ class InstallerError(RuntimeError):
 class _MutationAppliedError(InstallerError):
     """A write failed after its atomic filesystem mutation completed."""
 
+    def __init__(self, message: str, marker: _FilesystemMarker | None = None) -> None:
+        super().__init__(message)
+        self.marker = marker
+
 
 @dataclass(frozen=True)
 class FileMetadata:
@@ -95,6 +226,39 @@ class FileMetadata:
     atime_ns: int | None = field(compare=False)
     mtime_ns: int | None
     xattrs: tuple[tuple[str, bytes], ...]
+
+
+@dataclass(frozen=True)
+class _FilesystemMarker:
+    device: int
+    inode: int
+    mode: int
+    uid: int
+    gid: int
+    links: int
+    size: int
+    modified_ns: int
+    changed_ns: int
+
+
+@dataclass
+class _BoundRoot:
+    path: Path
+    descriptor: int
+    marker: _FilesystemMarker
+    directories: dict[Path, _FilesystemMarker]
+
+
+@dataclass(frozen=True)
+class _AppliedChange:
+    change: Change
+    marker: _FilesystemMarker | None
+
+
+@dataclass(frozen=True)
+class _AppliedDirectory:
+    directory: DirectoryRef
+    marker: _FilesystemMarker
 
 
 @dataclass(frozen=True)
@@ -123,10 +287,22 @@ class FilePrecondition:
 
 
 @dataclass(frozen=True)
+class RepositoryPathPrecondition:
+    path: Path
+    kind: str
+    content: bytes | None
+    metadata: FileMetadata | None
+    marker: _FilesystemMarker | None
+
+
+@dataclass(frozen=True)
 class RepositoryPrecondition:
     repo: Path
     head: str
+    status: bytes
+    git_dir: Path
     trusted_root: Path
+    paths: tuple[RepositoryPathPrecondition, ...]
 
 
 @dataclass(frozen=True)
@@ -168,6 +344,7 @@ def plan_init(repo: Path, profile: str = "coordination") -> InstallPlan:
         manifest = _load_manifest(manifest_bytes, manifest_file)
         allowed = _manifest_paths(manifest) | {MANIFEST_PATH.as_posix()}
         _require_clean_except(repo, allowed)
+        repository_precondition = _repository_precondition(repo)
         installed_profile = manifest["profile"]
         if installed_profile != profile:
             raise InstallerError(
@@ -189,8 +366,18 @@ def plan_init(repo: Path, profile: str = "coordination") -> InstallPlan:
                 receipt_bytes,
                 receipt_metadata,
                 trusted_created_directories,
+                repository_precondition,
             )
-        return InstallPlan("init", repo, trusted_root, profile, "unchanged", (), ())
+        return InstallPlan(
+            "init",
+            repo,
+            trusted_root,
+            profile,
+            "unchanged",
+            (),
+            (),
+            repository_preconditions=(repository_precondition,),
+        )
 
     if _path_exists(trusted_root / receipt_relative):
         raise InstallerError(
@@ -199,6 +386,7 @@ def plan_init(repo: Path, profile: str = "coordination") -> InstallPlan:
         )
 
     _require_clean_except(repo, set())
+    repository_precondition = _repository_precondition(repo)
     changes: list[Change] = []
     actions: list[dict[str, Any]] = []
     artifacts: list[dict[str, Any]] = []
@@ -293,6 +481,7 @@ def plan_init(repo: Path, profile: str = "coordination") -> InstallPlan:
         tuple(directory_actions + actions + [receipt_action]),
         repo_directories + trusted_directories,
         preconditions=preconditions,
+        repository_preconditions=(repository_precondition,),
     )
 
 
@@ -305,10 +494,11 @@ def _plan_upgrade(
     old_receipt_bytes: bytes,
     old_receipt_metadata: FileMetadata,
     trusted_created_directories: tuple[Path, ...],
+    repository_precondition: RepositoryPrecondition,
 ) -> InstallPlan:
     """Upgrade a verified earlier install without moving its rollback boundary."""
     old_version = str(old_manifest["installer_version"])
-    if old_version not in {"1", "2"}:
+    if old_version not in {"1", "2", "3"}:
         raise InstallerError("unsupported installer upgrade path")
 
     profile = str(old_manifest["profile"])
@@ -384,9 +574,7 @@ def _plan_upgrade(
         if before != after and not old_artifact["owned"] and old_artifact["kind"] == "file":
             legacy_resource = _matching_legacy_resource(relative, before)
             if legacy_resource is None:
-                version_overrides = (
-                    _V1_RESOURCE_OVERRIDES if old_version == "1" else _V2_RESOURCE_OVERRIDES
-                )
+                version_overrides = _resource_overrides(old_version)
                 legacy_resource = version_overrides.get(relative)
             if legacy_resource is None or before != _resource_bytes(legacy_resource):
                 raise InstallerError(
@@ -490,6 +678,7 @@ def _plan_upgrade(
         tuple(directory_actions + actions),
         create_directories=repo_directories,
         preconditions=preconditions,
+        repository_preconditions=(repository_precondition,),
     )
 
 
@@ -507,11 +696,11 @@ def plan_materialize_receipt(repo: Path, source_receipt: Path) -> InstallPlan:
         raise InstallerError("repository install manifest is missing")
 
     _require_clean_except(repo, set())
-    repository_precondition = _repository_precondition(repo)
     manifest_bytes, manifest_metadata = _read_file(repo, MANIFEST_PATH)
     manifest = _load_manifest(manifest_bytes, manifest_file)
     _verify_manifest(repo, manifest)
     _require_installation_tracked_at_head(repo, manifest, manifest_bytes)
+    repository_precondition = _repository_precondition(repo)
 
     source_relative = _trusted_receipt_relative(trusted_root, source_receipt)
     target_relative = _receipt_path(repo)
@@ -630,6 +819,7 @@ def plan_uninit(repo: Path) -> InstallPlan:
         repo, trusted_root, receipt_relative, manifest, manifest_bytes
     )
     _verify_manifest(repo, manifest)
+    repository_precondition = _repository_precondition(repo)
 
     changes: list[Change] = []
     actions: list[dict[str, Any]] = []
@@ -743,66 +933,120 @@ def plan_uninit(repo: Path) -> InstallPlan:
         tuple(actions),
         remove_directories=remove_directories,
         preconditions=preconditions,
+        repository_preconditions=(repository_precondition,),
     )
 
 
 def apply_plan(plan: InstallPlan) -> dict[str, Any]:
     """Apply a fully prepared plan and restore exact prior state on failure."""
     _preflight_plan(plan)
-    completed: list[Change] = []
-    created_directories: list[DirectoryRef] = []
-    removed_directories: list[DirectoryRef] = []
+    roots = _bind_mutation_roots(plan)
+    completed: list[_AppliedChange] = []
+    created_directories: list[_AppliedDirectory] = []
+    removed_directories: list[_AppliedDirectory] = []
     try:
+        _preflight_repository_preconditions(plan, exact_status=True)
         for directory in plan.create_directories:
-            _create_directory(plan, directory)
-            created_directories.append(directory)
-        for change in plan.changes:
-            if change.path == MANIFEST_PATH or change.scope == "trusted":
-                _preflight_repository_preconditions(plan)
-                _preflight_preconditions(plan)
-            _preflight_change(plan, change)
+            _preflight_repository_preconditions(plan, exact_status=False)
+            root = roots[directory.scope]
             try:
-                _replace(
-                    _target(plan, change.path, change.scope),
+                marker = _create_directory_at(root, directory.path)
+            except _MutationAppliedError as mutation:
+                if mutation.marker is not None:
+                    created_directories.append(
+                        _AppliedDirectory(directory, mutation.marker)
+                    )
+                raise
+            created_directories.append(_AppliedDirectory(directory, marker))
+            _preflight_repository_preconditions(plan, exact_status=False)
+        for change in plan.changes:
+            _preflight_repository_preconditions(plan, exact_status=False)
+            if change.path == MANIFEST_PATH or change.scope == "trusted":
+                _preflight_preconditions(plan)
+            root = roots[change.scope]
+            expected = _preflight_change_at(root, change)
+            try:
+                marker = _replace_at(
+                    root,
+                    change.path,
                     change.after,
                     change.after_metadata,
+                    expected=expected,
                     create_only=change.before is None,
                 )
-            except _MutationAppliedError:
-                completed.append(change)
+            except _MutationAppliedError as mutation:
+                completed.append(_AppliedChange(change, mutation.marker))
                 raise
             else:
-                completed.append(change)
+                completed.append(_AppliedChange(change, marker))
+            _preflight_repository_preconditions(plan, exact_status=False)
         for directory in plan.remove_directories:
-            _remove_directory(plan, directory)
-            removed_directories.append(directory)
+            _preflight_repository_preconditions(plan, exact_status=False)
+            root = roots[directory.scope]
+            expected = _preflight_directory_at(root, directory.path, must_exist=True)
+            assert expected is not None
+            try:
+                _remove_directory_at(root, directory.path, expected=expected)
+            except _MutationAppliedError:
+                removed_directories.append(_AppliedDirectory(directory, expected))
+                raise
+            removed_directories.append(_AppliedDirectory(directory, expected))
+            _preflight_repository_preconditions(plan, exact_status=False)
     except Exception as exc:
         rollback_errors: list[str] = []
-        for directory in reversed(removed_directories):
+        for applied in reversed(removed_directories):
             try:
-                _create_directory(plan, directory)
+                root = roots[applied.directory.scope]
+                _create_directory_at(root, applied.directory.path)
             except Exception as rollback_exc:  # pragma: no cover - catastrophic path
-                rollback_errors.append(f"{directory.path}: {rollback_exc}")
-        for change in reversed(completed):
+                rollback_errors.append(f"{applied.directory.path}: {rollback_exc}")
+        for applied in reversed(completed):
+            change = applied.change
             try:
-                _replace(
-                    _target(plan, change.path, change.scope),
+                root = roots[change.scope]
+                current = _preflight_expected_at(
+                    root,
+                    change.path,
+                    change.after,
+                    change.after_metadata,
+                )
+                if current != applied.marker:
+                    raise InstallerError(
+                        f"managed artifact changed before rollback: {change.path}"
+                    )
+                _replace_at(
+                    root,
+                    change.path,
                     change.before,
                     change.before_metadata,
+                    expected=current,
+                    create_only=change.after is None,
                 )
             except Exception as rollback_exc:  # pragma: no cover - catastrophic path
                 rollback_errors.append(f"{change.path}: {rollback_exc}")
-        for directory in reversed(created_directories):
+        for applied in reversed(created_directories):
             try:
-                _remove_directory(plan, directory)
+                root = roots[applied.directory.scope]
+                current = _preflight_directory_at(
+                    root, applied.directory.path, must_exist=True
+                )
+                if current is None or not _same_directory_binding(
+                    current, applied.marker
+                ):
+                    raise InstallerError(
+                        f"managed directory changed before rollback: {applied.directory.path}"
+                    )
+                _remove_directory_at(root, applied.directory.path, expected=current)
             except Exception as rollback_exc:  # pragma: no cover - catastrophic path
-                rollback_errors.append(f"{directory.path}: {rollback_exc}")
+                rollback_errors.append(f"{applied.directory.path}: {rollback_exc}")
         suffix = ""
         if rollback_errors:
             suffix = f"; rollback errors: {'; '.join(rollback_errors)}"
         if isinstance(exc, InstallerError):
             raise InstallerError(f"{exc}{suffix}") from exc
         raise InstallerError(f"apply failed and was rolled back: {exc}{suffix}") from exc
+    finally:
+        _close_mutation_roots(roots)
     return plan.result(applied=True)
 
 
@@ -942,6 +1186,8 @@ def _instruction_blocks(
             resource_name = _V1_RESOURCE_OVERRIDES.get(relative, resource_name)
         elif installer_version == "2":
             resource_name = _V2_RESOURCE_OVERRIDES.get(relative, resource_name)
+        elif installer_version == "3":
+            resource_name = _V3_RESOURCE_OVERRIDES.get(relative, resource_name)
         content = _resource_bytes(resource_name)
         try:
             result[relative] = content.decode("utf-8")
@@ -956,19 +1202,28 @@ def _profile_resources(
     mapping = dict(_COORDINATION_RESOURCES)
     if profile == "review":
         mapping.update(_REVIEW_RESOURCES)
-    if installer_version == "1":
+    if installer_version in {"1", "2"}:
+        overrides = _resource_overrides(installer_version)
         mapping = {
-            path: _V1_RESOURCE_OVERRIDES.get(path, resource_name)
+            path: overrides.get(path, resource_name)
             for path, resource_name in mapping.items()
-            if path not in _V3_ONLY_RESOURCES
+            if path not in (_POST_V2_RESOURCES | _V4_ONLY_RESOURCES)
         }
-    elif installer_version == "2":
+    elif installer_version == "3":
         mapping = {
-            path: _V2_RESOURCE_OVERRIDES.get(path, resource_name)
+            path: _V3_RESOURCE_OVERRIDES.get(path, resource_name)
             for path, resource_name in mapping.items()
-            if path not in _V3_ONLY_RESOURCES
+            if path not in _V4_ONLY_RESOURCES
         }
     return {path: _resource_bytes(name) for path, name in mapping.items()}
+
+
+def _resource_overrides(installer_version: str) -> Mapping[Path, str]:
+    return {
+        "1": _V1_RESOURCE_OVERRIDES,
+        "2": _V2_RESOURCE_OVERRIDES,
+        "3": _V3_RESOURCE_OVERRIDES,
+    }.get(installer_version, {})
 
 
 def _resource_bytes(name: str) -> bytes:
@@ -1254,14 +1509,12 @@ def _require_installation_tracked_at_head(
         content, _ = _read_file(repo, relative)
         expected[relative.as_posix()] = content
     for path, content in expected.items():
-        try:
-            result = subprocess.run(
-                ["git", "-C", str(repo), "show", f"HEAD:{path}"],
-                capture_output=True,
-                check=False,
-            )
-        except OSError as exc:
-            raise InstallerError("could not verify installed artifacts at HEAD") from exc
+        result = _run_installer_git(
+            repo,
+            "show",
+            f"HEAD:{path}",
+            maximum=MAX_MANAGED_ARTIFACT_BYTES + 1,
+        )
         if result.returncode != 0:
             raise InstallerError(f"installed artifact is not tracked at HEAD: {path}")
         if result.stdout != content:
@@ -1288,14 +1541,15 @@ def _artifact_path(value: object) -> Path:
 
 def _repository_root(repo: Path) -> Path:
     try:
-        requested = repo.resolve(strict=True)
-        result = subprocess.run(
-            ["git", "-C", str(requested), "rev-parse", "--show-toplevel"],
-            capture_output=True,
+        requested = require_verified_repo(repo)
+        result = _run_installer_git(
+            requested,
+            "rev-parse",
+            "--show-toplevel",
             text=True,
-            check=False,
+            maximum=4096,
         )
-    except OSError as exc:
+    except (OSError, InstallerError) as exc:
         raise InstallerError(f"could not inspect repository path: {repo}") from exc
     if result.returncode != 0:
         raise InstallerError(f"not a Git repository: {requested}")
@@ -1306,47 +1560,70 @@ def _repository_root(repo: Path) -> Path:
 
 
 def _git_common_dir(repo: Path) -> Path:
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo),
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        raise InstallerError("could not locate trusted Git metadata directory") from exc
+    result = _run_installer_git(
+        repo,
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-common-dir",
+        text=True,
+        maximum=4096,
+    )
     if result.returncode != 0:
         raise InstallerError("could not locate trusted Git metadata directory")
     return Path(result.stdout.strip()).resolve()
 
 
+def _git_dir(repo: Path) -> Path:
+    result = _run_installer_git(
+        repo,
+        "rev-parse",
+        "--path-format=absolute",
+        "--absolute-git-dir",
+        text=True,
+        maximum=4096,
+    )
+    if result.returncode != 0:
+        raise InstallerError("could not locate repository Git directory")
+    return Path(result.stdout.strip()).resolve()
+
+
 def _head_commit(repo: Path) -> str:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--verify", "HEAD^{commit}"],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except OSError as exc:
-        raise InstallerError("could not inspect repository HEAD") from exc
+    result = _run_installer_git(
+        repo,
+        "rev-parse",
+        "--verify",
+        "HEAD^{commit}",
+        text=True,
+        maximum=4096,
+    )
     if result.returncode != 0:
         raise InstallerError("could not inspect repository HEAD")
     return result.stdout.strip()
 
 
 def _repository_precondition(repo: Path) -> RepositoryPrecondition:
+    git_dir = _git_dir(repo)
+    trusted_root = _git_common_dir(repo)
+    candidates = {
+        repo / ".git",
+        git_dir,
+        trusted_root,
+        git_dir / "HEAD",
+        git_dir / "commondir",
+        git_dir / "config.worktree",
+        trusted_root / "config",
+    }
+    paths = tuple(
+        _capture_repository_path(path)
+        for path in sorted(candidates, key=lambda item: str(item))
+    )
     return RepositoryPrecondition(
         repo=repo,
         head=_head_commit(repo),
-        trusted_root=_git_common_dir(repo),
+        status=_git_status(repo),
+        git_dir=git_dir,
+        trusted_root=trusted_root,
+        paths=paths,
     )
 
 
@@ -1356,31 +1633,27 @@ def _receipt_path(repo: Path) -> Path:
 
 
 def _require_clean_except(repo: Path, allowed: set[str]) -> None:
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo),
-                "status",
-                "--porcelain=v1",
-                "-z",
-                "--untracked-files=all",
-            ],
-            capture_output=True,
-            check=False,
-        )
-    except OSError as exc:
-        raise InstallerError("could not inspect target Git status") from exc
-    if result.returncode != 0:
-        raise InstallerError("could not inspect target Git status")
-    entries = _porcelain_entries(result.stdout)
+    entries = _porcelain_entries(_git_status(repo))
     conflicted = sorted(path for status, path in entries if "U" in status or status in {"AA", "DD"})
     if conflicted:
         raise InstallerError(f"working tree has unmerged changes: {', '.join(conflicted)}")
     unexpected = sorted({path for _, path in entries if path not in allowed})
     if unexpected:
         raise InstallerError(f"working tree has unmanaged changes: {', '.join(unexpected)}")
+
+
+def _git_status(repo: Path) -> bytes:
+    result = _run_installer_git(
+        repo,
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+        maximum=MAX_INSTALLER_GIT_OUTPUT_BYTES,
+    )
+    if result.returncode != 0:
+        raise InstallerError("could not inspect target Git status")
+    return result.stdout
 
 
 def _porcelain_entries(output: bytes) -> list[tuple[str, str]]:
@@ -1402,6 +1675,28 @@ def _porcelain_entries(output: bytes) -> list[tuple[str, str]]:
 
 
 def _preflight_plan(plan: InstallPlan) -> None:
+    total_bytes = 0
+    for change in plan.changes:
+        for content in (change.before, change.after):
+            if content is None:
+                continue
+            if len(content) > MAX_MANAGED_ARTIFACT_BYTES:
+                raise InstallerError(
+                    f"managed artifact exceeds {MAX_MANAGED_ARTIFACT_BYTES} bytes: "
+                    f"{change.path}"
+                )
+            total_bytes += len(content)
+    for precondition in plan.preconditions:
+        if len(precondition.expected) > MAX_MANAGED_ARTIFACT_BYTES:
+            raise InstallerError(
+                f"managed artifact exceeds {MAX_MANAGED_ARTIFACT_BYTES} bytes: "
+                f"{precondition.path}"
+            )
+        total_bytes += len(precondition.expected)
+    if total_bytes > MAX_MANAGED_PLAN_BYTES:
+        raise InstallerError(
+            f"managed plan exceeds {MAX_MANAGED_PLAN_BYTES} bytes"
+        )
     _preflight_repository_preconditions(plan)
     _preflight_preconditions(plan)
     for change in plan.changes:
@@ -1420,15 +1715,52 @@ def _preflight_plan(plan: InstallPlan) -> None:
         _require_directory_empty_after_plan(plan, directory)
 
 
-def _preflight_repository_preconditions(plan: InstallPlan) -> None:
+def _preflight_repository_preconditions(
+    plan: InstallPlan, *, exact_status: bool = True
+) -> None:
+    allowed = {
+        change.path.as_posix()
+        for change in plan.changes
+        if change.scope == "repo"
+    }
+    allowed.update(
+        precondition.path.as_posix()
+        for precondition in plan.preconditions
+        if precondition.scope == "repo"
+    )
     for precondition in plan.repository_preconditions:
         if _repository_root(precondition.repo) != precondition.repo:
             raise InstallerError("repository path changed after planning")
+        if _git_dir(precondition.repo) != precondition.git_dir:
+            raise InstallerError("repository Git directory changed after planning")
         if _git_common_dir(precondition.repo) != precondition.trusted_root:
             raise InstallerError("trusted Git metadata directory changed after planning")
         if _head_commit(precondition.repo) != precondition.head:
             raise InstallerError("repository HEAD changed after planning")
-        _require_clean_except(precondition.repo, set())
+        for path in precondition.paths:
+            observed = _capture_repository_path(path.path)
+            if not _repository_path_matches(path, observed):
+                raise InstallerError(
+                    f"repository metadata changed after planning: {path.path}"
+                )
+        if exact_status:
+            observed = _git_status(precondition.repo)
+            if observed != precondition.status:
+                planned_entries = set(_porcelain_entries(precondition.status))
+                new_unmanaged = sorted(
+                    {
+                        path
+                        for _, path in set(_porcelain_entries(observed)) - planned_entries
+                        if path not in allowed
+                    }
+                )
+                if new_unmanaged:
+                    raise InstallerError(
+                        "working tree has unmanaged changes: " + ", ".join(new_unmanaged)
+                    )
+                raise InstallerError("repository status changed after planning")
+        else:
+            _require_clean_except(precondition.repo, allowed)
 
 
 def _preflight_preconditions(plan: InstallPlan) -> None:
@@ -1603,7 +1935,11 @@ def _list_extended_attributes(target: Path) -> list[str]:
     listxattr = getattr(os, "listxattr", None)
     if listxattr is not None:
         try:
-            return sorted(listxattr(target, follow_symlinks=False))
+            return sorted(
+                name
+                for name in listxattr(target, follow_symlinks=False)
+                if name not in _OS_MANAGED_XATTRS
+            )
         except OSError as exc:
             if exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
                 return []
@@ -1617,7 +1953,11 @@ def _list_extended_attributes(target: Path) -> list[str]:
         raise InstallerError(f"could not inspect extended attributes: {target}") from exc
     if result.returncode != 0:
         raise InstallerError(f"could not inspect extended attributes: {target}")
-    return sorted(line for line in result.stdout.splitlines() if line)
+    return sorted(
+        line
+        for line in result.stdout.splitlines()
+        if line and line not in _OS_MANAGED_XATTRS
+    )
 
 
 def _read_extended_attributes(target: Path) -> tuple[tuple[str, bytes], ...]:
@@ -1711,27 +2051,801 @@ def _read_file(
     *,
     enforce_repo_metadata: bool = True,
 ) -> tuple[bytes, FileMetadata]:
-    _inspect_managed_path(
-        root,
-        relative,
-        enforce_repo_metadata=enforce_repo_metadata,
-    )
+    parts = _safe_relative_path(relative)
     target = root / relative
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    directory_flags = (
+        os.O_RDONLY
+        | os.O_DIRECTORY
+        | os.O_NOFOLLOW
+        | getattr(os, "O_CLOEXEC", 0)
+    )
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    parent = descriptor = -1
+    current = root
     try:
-        descriptor = os.open(target, flags)
-        try:
-            metadata = os.fstat(descriptor)
-            _validate_file_metadata(target, metadata, enforce_repo_metadata)
-            with os.fdopen(descriptor, "rb") as stream:
-                content = stream.read()
-            descriptor = -1
-        finally:
-            if descriptor >= 0:
-                os.close(descriptor)
+        parent, _ = _walk_absolute_directory(root)
+        for component in parts[:-1]:
+            before = os.stat(component, dir_fd=parent, follow_symlinks=False)
+            child = os.open(component, directory_flags, dir_fd=parent)
+            current /= component
+            opened_parent = _validate_directory_descriptor(child, current)
+            if (before.st_dev, before.st_ino) != (
+                opened_parent.device,
+                opened_parent.inode,
+            ):
+                os.close(child)
+                raise InstallerError(
+                    f"managed parent changed while reading: {relative}"
+                )
+            os.close(parent)
+            parent = child
+        before = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISLNK(before.st_mode):
+            raise InstallerError(f"managed artifact must not be a symlink: {target}")
+        if not stat.S_ISREG(before.st_mode):
+            raise InstallerError(f"managed artifact must be a regular file: {target}")
+        descriptor = os.open(parts[-1], file_flags, dir_fd=parent)
+        metadata, attributes = _validate_file_descriptor(
+            descriptor,
+            target,
+            enforce_repo_metadata=enforce_repo_metadata,
+        )
+        if (before.st_dev, before.st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise InstallerError(f"managed artifact changed while reading: {relative}")
+        if metadata.st_size > MAX_MANAGED_ARTIFACT_BYTES:
+            raise InstallerError(
+                f"managed artifact exceeds {MAX_MANAGED_ARTIFACT_BYTES} bytes: "
+                f"{relative}"
+            )
+        with os.fdopen(os.dup(descriptor), "rb") as stream:
+            content = stream.read(MAX_MANAGED_ARTIFACT_BYTES + 1)
+        after = os.fstat(descriptor)
+        if _filesystem_marker(after) != _filesystem_marker(metadata):
+            raise InstallerError(f"managed artifact changed while reading: {relative}")
+    except InstallerError:
+        raise
     except OSError as exc:
         raise InstallerError(f"could not read managed artifact: {target}") from exc
-    return content, _metadata_from_stat(metadata, target)
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if parent >= 0:
+            os.close(parent)
+    if len(content) > MAX_MANAGED_ARTIFACT_BYTES or len(content) != metadata.st_size:
+        raise InstallerError(f"managed artifact changed while reading: {relative}")
+    return content, FileMetadata(
+        stat.S_IMODE(metadata.st_mode),
+        metadata.st_uid,
+        metadata.st_gid,
+        metadata.st_atime_ns,
+        metadata.st_mtime_ns,
+        attributes,
+    )
+
+
+def _filesystem_marker(metadata: os.stat_result) -> _FilesystemMarker:
+    return _FilesystemMarker(
+        metadata.st_dev,
+        metadata.st_ino,
+        stat.S_IMODE(metadata.st_mode),
+        metadata.st_uid,
+        metadata.st_gid,
+        metadata.st_nlink,
+        metadata.st_size,
+        metadata.st_mtime_ns,
+        metadata.st_ctime_ns,
+    )
+
+
+def _validate_directory_descriptor(
+    descriptor: int,
+    display: Path,
+    *,
+    allow_root_owner: bool = False,
+) -> _FilesystemMarker:
+    metadata = os.fstat(descriptor)
+    allowed_owners = {os.geteuid(), 0} if allow_root_owner else {os.geteuid()}
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid not in allowed_owners
+        or stat.S_IMODE(metadata.st_mode) & 0o022
+    ):
+        raise InstallerError(f"unsafe managed directory: {display}")
+    try:
+        _reject_fd_access_controls(descriptor, display)
+    except VerifiedContextError as exc:
+        raise InstallerError(f"unsafe managed directory: {display}") from exc
+    return _filesystem_marker(metadata)
+
+
+def _validate_file_descriptor(
+    descriptor: int,
+    display: Path,
+    *,
+    enforce_repo_metadata: bool = True,
+) -> tuple[os.stat_result, tuple[tuple[str, bytes], ...]]:
+    metadata = os.fstat(descriptor)
+    if not stat.S_ISREG(metadata.st_mode):
+        raise InstallerError(f"managed artifact must be a regular file: {display}")
+    if metadata.st_nlink != 1:
+        raise InstallerError(f"managed artifact must not be hard-linked: {display}")
+    if enforce_repo_metadata and metadata.st_uid != os.geteuid():
+        raise InstallerError(f"managed artifact must be owned by the current user: {display}")
+    if getattr(metadata, "st_flags", 0):
+        raise InstallerError(f"managed artifact has unsupported filesystem flags: {display}")
+    try:
+        _reject_fd_access_controls(descriptor, display)
+    except VerifiedContextError as exc:
+        raise InstallerError(f"managed artifact has unsupported access controls: {display}") from exc
+    attributes = _read_extended_attributes_fd(descriptor, display)
+    return metadata, attributes
+
+
+def _run_xattr_fd(arguments: list[str], descriptor: int, display: Path) -> subprocess.CompletedProcess[str]:
+    xattr = shutil.which("xattr")
+    if xattr is None:
+        raise InstallerError("platform cannot inspect extended attributes safely")
+    try:
+        return subprocess.run(
+            [xattr, *arguments, f"/dev/fd/{descriptor}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            pass_fds=(descriptor,),
+        )
+    except OSError as exc:
+        raise InstallerError(f"could not inspect extended attributes: {display}") from exc
+
+
+def _list_extended_attributes_fd(descriptor: int, display: Path) -> list[str]:
+    listxattr = getattr(os, "listxattr", None)
+    if listxattr is not None:
+        try:
+            return sorted(
+                name
+                for name in listxattr(descriptor)
+                if name not in _OS_MANAGED_XATTRS
+            )
+        except (OSError, TypeError) as exc:
+            if isinstance(exc, OSError) and exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                return []
+            raise InstallerError(f"could not inspect extended attributes: {display}") from exc
+    result = _run_xattr_fd([], descriptor, display)
+    if result.returncode != 0:
+        raise InstallerError(f"could not inspect extended attributes: {display}")
+    return sorted(
+        line
+        for line in result.stdout.splitlines()
+        if line and line not in _OS_MANAGED_XATTRS
+    )
+
+
+def _read_extended_attributes_fd(
+    descriptor: int, display: Path
+) -> tuple[tuple[str, bytes], ...]:
+    getxattr = getattr(os, "getxattr", None)
+    result: list[tuple[str, bytes]] = []
+    for name in _list_extended_attributes_fd(descriptor, display):
+        try:
+            if getxattr is not None:
+                value = getxattr(descriptor, name)
+            else:
+                completed = _run_xattr_fd(["-px", name], descriptor, display)
+                if completed.returncode != 0:
+                    raise OSError(completed.stderr.strip())
+                value = bytes.fromhex(completed.stdout)
+        except (OSError, TypeError, ValueError) as exc:
+            raise InstallerError(f"could not read extended attributes: {display}") from exc
+        result.append((name, value))
+    return tuple(result)
+
+
+def _write_extended_attributes_fd(
+    descriptor: int,
+    display: Path,
+    attributes: tuple[tuple[str, bytes], ...],
+) -> None:
+    setxattr = getattr(os, "setxattr", None)
+    removexattr = getattr(os, "removexattr", None)
+    for name in _list_extended_attributes_fd(descriptor, display):
+        try:
+            if removexattr is not None:
+                removexattr(descriptor, name)
+            else:
+                completed = _run_xattr_fd(["-d", name], descriptor, display)
+                if completed.returncode != 0:
+                    raise OSError(completed.stderr.strip())
+        except (OSError, TypeError) as exc:
+            raise InstallerError(f"could not reset extended attributes: {display}") from exc
+    for name, value in attributes:
+        try:
+            if setxattr is not None:
+                setxattr(descriptor, name, value)
+            else:
+                completed = _run_xattr_fd(["-wx", name, value.hex()], descriptor, display)
+                if completed.returncode != 0:
+                    raise OSError(completed.stderr.strip())
+        except (OSError, TypeError) as exc:
+            raise InstallerError(f"could not preserve extended attributes: {display}") from exc
+
+
+def _capture_repository_path(path: Path) -> RepositoryPathPrecondition:
+    parent = -1
+    descriptor = -1
+    try:
+        parent, _ = _walk_absolute_directory(path.parent)
+        before = _stat_at(parent, path.name)
+        if before is None:
+            return RepositoryPathPrecondition(path, "absent", None, None, None)
+        if stat.S_ISDIR(before.st_mode):
+            descriptor = os.open(
+                path.name,
+                os.O_RDONLY
+                | os.O_DIRECTORY
+                | os.O_NOFOLLOW
+                | getattr(os, "O_CLOEXEC", 0),
+                dir_fd=parent,
+            )
+            marker = _validate_directory_descriptor(descriptor, path)
+            if (before.st_dev, before.st_ino) != (marker.device, marker.inode):
+                raise InstallerError(f"repository path changed while planning: {path}")
+            return RepositoryPathPrecondition(path, "directory", None, None, marker)
+        descriptor = os.open(
+            path.name,
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent,
+        )
+        opened, xattrs = _validate_file_descriptor(
+            descriptor, path, enforce_repo_metadata=False
+        )
+        if (
+            opened.st_uid not in {0, os.geteuid()}
+            or stat.S_IMODE(opened.st_mode) & 0o022
+            or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise InstallerError(f"unsafe repository metadata path: {path}")
+        chunks: list[bytes] = []
+        total = 0
+        while chunk := os.read(descriptor, 65536):
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > 1024 * 1024:
+                raise InstallerError(f"repository metadata path is too large: {path}")
+        after = os.fstat(descriptor)
+        if _filesystem_marker(opened) != _filesystem_marker(after):
+            raise InstallerError(f"repository path changed while planning: {path}")
+        metadata = FileMetadata(
+            stat.S_IMODE(opened.st_mode),
+            opened.st_uid,
+            opened.st_gid,
+            opened.st_atime_ns,
+            opened.st_mtime_ns,
+            xattrs,
+        )
+        return RepositoryPathPrecondition(
+            path,
+            "file",
+            b"".join(chunks),
+            metadata,
+            _filesystem_marker(opened),
+        )
+    except OSError as exc:
+        raise InstallerError(f"could not inspect repository metadata path: {path}") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if parent >= 0:
+            os.close(parent)
+
+
+def _repository_path_matches(
+    expected: RepositoryPathPrecondition,
+    observed: RepositoryPathPrecondition,
+) -> bool:
+    if (expected.path, expected.kind) != (observed.path, observed.kind):
+        return False
+    if expected.kind == "directory":
+        assert expected.marker is not None and observed.marker is not None
+        return _same_directory_binding(expected.marker, observed.marker)
+    return expected == observed
+
+
+def _walk_absolute_directory(path: Path) -> tuple[int, _FilesystemMarker]:
+    if (
+        not path.is_absolute()
+        or path != Path(os.path.normpath(path))
+        or not hasattr(os, "O_NOFOLLOW")
+    ):
+        raise InstallerError(f"managed root is not a canonical POSIX path: {path}")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    descriptor = -1
+    current = Path("/")
+    try:
+        descriptor = os.open("/", flags)
+        marker = _validate_directory_descriptor(
+            descriptor, current, allow_root_owner=True
+        )
+        components = path.parts[1:]
+        for index, component in enumerate(components):
+            before = os.stat(component, dir_fd=descriptor, follow_symlinks=False)
+            child = os.open(component, flags, dir_fd=descriptor)
+            current /= component
+            opened = _validate_directory_descriptor(
+                child,
+                current,
+                allow_root_owner=index < len(components) - 1,
+            )
+            if (before.st_dev, before.st_ino) != (opened.device, opened.inode):
+                os.close(child)
+                raise InstallerError(f"managed root changed while binding: {path}")
+            os.close(descriptor)
+            descriptor = child
+            marker = opened
+        return descriptor, marker
+    except OSError as exc:
+        if descriptor >= 0:
+            os.close(descriptor)
+        raise InstallerError(f"could not bind managed root: {path}") from exc
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        raise
+
+
+def _bind_mutation_root(path: Path) -> _BoundRoot:
+    descriptor, marker = _walk_absolute_directory(path)
+    return _BoundRoot(path, descriptor, marker, {Path("."): marker})
+
+
+def _bind_mutation_roots(plan: InstallPlan) -> dict[str, _BoundRoot]:
+    roots: dict[str, _BoundRoot] = {}
+    try:
+        roots["repo"] = _bind_mutation_root(plan.repo)
+        roots["trusted"] = _bind_mutation_root(plan.trusted_root)
+        relevant: dict[str, set[Path]] = {"repo": set(), "trusted": set()}
+        for change in plan.changes:
+            relevant[change.scope].add(change.path.parent)
+        for directory in (*plan.create_directories, *plan.remove_directories):
+            relevant[directory.scope].add(directory.path)
+            relevant[directory.scope].add(directory.path.parent)
+        for scope, paths in relevant.items():
+            for relative in sorted(
+                paths,
+                key=lambda item: (len(item.parts), item.as_posix()),
+            ):
+                _bind_existing_directory(roots[scope], relative)
+        return roots
+    except Exception:
+        _close_mutation_roots(roots)
+        raise
+
+
+def _close_mutation_roots(roots: Mapping[str, _BoundRoot]) -> None:
+    for bound in roots.values():
+        try:
+            os.close(bound.descriptor)
+        except OSError:
+            pass
+
+
+def _assert_bound_root(root: _BoundRoot) -> None:
+    rebound = -1
+    try:
+        opened = _validate_directory_descriptor(root.descriptor, root.path)
+        rebound, current = _walk_absolute_directory(root.path)
+    except (OSError, InstallerError) as exc:
+        raise InstallerError(f"managed root changed during apply: {root.path}") from exc
+    finally:
+        if rebound >= 0:
+            os.close(rebound)
+    stable = ("device", "inode", "mode", "uid", "gid")
+    if any(
+        getattr(opened, field) != getattr(root.marker, field)
+        or getattr(current, field) != getattr(root.marker, field)
+        for field in stable
+    ):
+        raise InstallerError(f"managed root changed during apply: {root.path}")
+
+
+def _safe_relative_path(relative: Path) -> tuple[str, ...]:
+    if relative.is_absolute() or not relative.parts or any(
+        part in {"", ".", ".."} for part in relative.parts
+    ):
+        raise InstallerError(f"managed path is not canonical: {relative}")
+    return relative.parts
+
+
+def _same_directory_binding(
+    left: _FilesystemMarker, right: _FilesystemMarker
+) -> bool:
+    fields = ("device", "inode", "mode", "uid", "gid")
+    return all(getattr(left, field) == getattr(right, field) for field in fields)
+
+
+def _bind_existing_directory(root: _BoundRoot, relative: Path) -> None:
+    if relative == Path("."):
+        return
+    parts = _safe_relative_path(relative)
+    descriptor = os.dup(root.descriptor)
+    current = root.path
+    current_relative = Path(".")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        for component in parts:
+            before = _stat_at(descriptor, component)
+            if before is None:
+                return
+            current /= component
+            current_relative /= component
+            child = os.open(component, flags, dir_fd=descriptor)
+            opened = _validate_directory_descriptor(child, current)
+            if (before.st_dev, before.st_ino) != (opened.device, opened.inode):
+                os.close(child)
+                raise InstallerError(f"managed parent changed while binding: {current}")
+            expected = root.directories.get(current_relative)
+            if expected is not None and not _same_directory_binding(expected, opened):
+                os.close(child)
+                raise InstallerError(f"managed parent changed while binding: {current}")
+            root.directories[current_relative] = opened
+            os.close(descriptor)
+            descriptor = child
+    except OSError as exc:
+        raise InstallerError(f"could not bind managed parent: {current}") from exc
+    finally:
+        os.close(descriptor)
+
+
+def _open_parent_at(root: _BoundRoot, relative: Path) -> tuple[int, str]:
+    parts = _safe_relative_path(relative)
+    _assert_bound_root(root)
+    descriptor = os.dup(root.descriptor)
+    current = root.path
+    current_relative = Path(".")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    try:
+        for component in parts[:-1]:
+            current /= component
+            current_relative /= component
+            before = os.stat(component, dir_fd=descriptor, follow_symlinks=False)
+            child = os.open(component, flags, dir_fd=descriptor)
+            opened = _validate_directory_descriptor(child, current)
+            if (before.st_dev, before.st_ino) != (opened.device, opened.inode):
+                os.close(child)
+                raise InstallerError(f"managed parent changed during apply: {current}")
+            expected = root.directories.get(current_relative)
+            if expected is None or not _same_directory_binding(expected, opened):
+                os.close(child)
+                raise InstallerError(f"managed parent changed during apply: {current}")
+            os.close(descriptor)
+            descriptor = child
+        return descriptor, parts[-1]
+    except OSError as exc:
+        os.close(descriptor)
+        raise InstallerError(f"could not bind managed parent: {current}") from exc
+    except Exception:
+        os.close(descriptor)
+        raise
+
+
+def _stat_at(parent: int, name: str) -> os.stat_result | None:
+    try:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def _preflight_expected_at(
+    root: _BoundRoot,
+    relative: Path,
+    expected_content: bytes | None,
+    expected_metadata: FileMetadata | None,
+) -> _FilesystemMarker | None:
+    parent, name = _open_parent_at(root, relative)
+    display = root.path / relative
+    descriptor = -1
+    try:
+        before = _stat_at(parent, name)
+        if expected_content is None:
+            if before is not None:
+                raise InstallerError(f"target changed after planning: {relative}")
+            return None
+        if before is None or expected_metadata is None:
+            raise InstallerError(f"target changed after planning: {relative}")
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent,
+        )
+        opened, xattrs = _validate_file_descriptor(descriptor, display)
+        if (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+            raise InstallerError(f"target changed after planning: {relative}")
+        if (
+            opened.st_size > MAX_MANAGED_ARTIFACT_BYTES
+            or len(expected_content) > MAX_MANAGED_ARTIFACT_BYTES
+            or opened.st_size != len(expected_content)
+        ):
+            raise InstallerError(f"target changed after planning: {relative}")
+        offset = 0
+        while chunk := os.read(descriptor, 1024 * 1024):
+            end = offset + len(chunk)
+            if end > len(expected_content) or chunk != expected_content[offset:end]:
+                raise InstallerError(f"target changed after planning: {relative}")
+            offset = end
+        after = os.fstat(descriptor)
+        if _filesystem_marker(after) != _filesystem_marker(opened):
+            raise InstallerError(f"target changed after planning: {relative}")
+        actual_metadata = FileMetadata(
+            stat.S_IMODE(opened.st_mode),
+            opened.st_uid,
+            opened.st_gid,
+            opened.st_atime_ns,
+            opened.st_mtime_ns,
+            xattrs,
+        )
+        if offset != len(expected_content) or not _metadata_matches(
+            actual_metadata, expected_metadata
+        ):
+            raise InstallerError(f"target changed after planning: {relative}")
+        return _filesystem_marker(opened)
+    except OSError as exc:
+        raise InstallerError(f"could not inspect managed artifact: {display}") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(parent)
+
+
+def _preflight_change_at(root: _BoundRoot, change: Change) -> _FilesystemMarker | None:
+    return _preflight_expected_at(
+        root,
+        change.path,
+        change.before,
+        change.before_metadata,
+    )
+
+
+def _metadata_matches(actual: FileMetadata, expected: FileMetadata) -> bool:
+    return (
+        actual.mode == expected.mode
+        and actual.uid == expected.uid
+        and actual.gid == expected.gid
+        and actual.xattrs == expected.xattrs
+        and (expected.mtime_ns is None or actual.mtime_ns == expected.mtime_ns)
+    )
+
+
+def _preflight_directory_at(
+    root: _BoundRoot,
+    relative: Path,
+    *,
+    must_exist: bool,
+) -> _FilesystemMarker | None:
+    parent, name = _open_parent_at(root, relative)
+    descriptor = -1
+    display = root.path / relative
+    try:
+        before = _stat_at(parent, name)
+        if before is None:
+            if must_exist:
+                raise InstallerError(f"managed directory missing: {relative}")
+            return None
+        if not must_exist:
+            raise InstallerError(f"directory changed after planning: {relative}")
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent,
+        )
+        marker = _validate_directory_descriptor(descriptor, display)
+        if (before.st_dev, before.st_ino) != (marker.device, marker.inode):
+            raise InstallerError(f"managed directory changed during apply: {relative}")
+        if os.listdir(descriptor):
+            raise InstallerError(f"managed directory is not empty: {relative}")
+        return marker
+    except OSError as exc:
+        raise InstallerError(f"could not inspect managed directory: {relative}") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(parent)
+
+
+def _create_directory_at(root: _BoundRoot, relative: Path) -> _FilesystemMarker:
+    parent, name = _open_parent_at(root, relative)
+    descriptor = -1
+    mutated = False
+    marker: _FilesystemMarker | None = None
+    try:
+        if _stat_at(parent, name) is not None:
+            raise InstallerError(f"directory changed after planning: {relative}")
+        os.mkdir(name, mode=0o755, dir_fd=parent)
+        mutated = True
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent,
+        )
+        marker = _validate_directory_descriptor(descriptor, root.path / relative)
+        root.directories[relative] = marker
+        _fsync_directory_fd(parent)
+        return marker
+    except OSError as exc:
+        error = InstallerError(f"could not create managed directory: {relative}")
+        if mutated:
+            raise _MutationAppliedError(str(error), marker) from exc
+        raise error from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(parent)
+
+
+def _remove_directory_at(
+    root: _BoundRoot,
+    relative: Path,
+    *,
+    expected: _FilesystemMarker | None,
+) -> None:
+    if expected is None:
+        raise InstallerError(f"missing directory binding: {relative}")
+    parent, name = _open_parent_at(root, relative)
+    descriptor = -1
+    mutated = False
+    try:
+        before = _stat_at(parent, name)
+        if before is None or _filesystem_marker(before) != expected:
+            raise InstallerError(f"managed directory changed during apply: {relative}")
+        descriptor = os.open(
+            name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent,
+        )
+        opened = _validate_directory_descriptor(descriptor, root.path / relative)
+        if opened != expected or os.listdir(descriptor):
+            raise InstallerError(f"managed directory changed during apply: {relative}")
+        os.close(descriptor)
+        descriptor = -1
+        current = _stat_at(parent, name)
+        if current is None or _filesystem_marker(current) != expected:
+            raise InstallerError(f"managed directory changed during apply: {relative}")
+        os.rmdir(name, dir_fd=parent)
+        mutated = True
+        root.directories.pop(relative, None)
+        _fsync_directory_fd(parent)
+    except OSError as exc:
+        error = InstallerError(f"could not remove managed directory: {relative}")
+        if mutated:
+            raise _MutationAppliedError(str(error)) from exc
+        raise error from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        os.close(parent)
+
+
+def _recheck_target_at(
+    parent: int,
+    name: str,
+    expected: _FilesystemMarker | None,
+    display: Path,
+) -> None:
+    current = _stat_at(parent, name)
+    if expected is None:
+        if current is not None:
+            raise InstallerError(f"target changed after planning: {display}")
+        return
+    if current is None or _filesystem_marker(current) != expected:
+        raise InstallerError(f"target changed after planning: {display}")
+
+
+def _replace_at(
+    root: _BoundRoot,
+    relative: Path,
+    content: bytes | None,
+    metadata: FileMetadata | None,
+    *,
+    expected: _FilesystemMarker | None,
+    create_only: bool = False,
+) -> _FilesystemMarker | None:
+    parent, name = _open_parent_at(root, relative)
+    display = root.path / relative
+    temporary: str | None = None
+    descriptor = -1
+    mutated = False
+    result_marker: _FilesystemMarker | None = None
+    try:
+        _recheck_target_at(parent, name, expected, display)
+        if content is None:
+            if expected is None:
+                return None
+            os.unlink(name, dir_fd=parent)
+            mutated = True
+            _fsync_directory_fd(parent)
+            return None
+        if metadata is None:
+            raise InstallerError(f"missing metadata for managed artifact: {display}")
+        for _ in range(128):
+            candidate = f".{name}.{secrets.token_hex(12)}"
+            try:
+                descriptor = os.open(
+                    candidate,
+                    os.O_RDWR
+                    | os.O_CREAT
+                    | os.O_EXCL
+                    | os.O_NOFOLLOW
+                    | getattr(os, "O_CLOEXEC", 0),
+                    0o600,
+                    dir_fd=parent,
+                )
+            except FileExistsError:
+                continue
+            temporary = candidate
+            break
+        if temporary is None or descriptor < 0:
+            raise InstallerError(f"could not allocate managed temporary: {display}")
+        os.fchmod(descriptor, metadata.mode)
+        os.fchown(descriptor, metadata.uid, metadata.gid)
+        remaining = memoryview(content)
+        while remaining:
+            written = os.write(descriptor, remaining)
+            if written <= 0:
+                raise OSError("short managed artifact write")
+            remaining = remaining[written:]
+        if metadata.atime_ns is not None and metadata.mtime_ns is not None:
+            os.utime(descriptor, ns=(metadata.atime_ns, metadata.mtime_ns))
+        _write_extended_attributes_fd(descriptor, display, metadata.xattrs)
+        os.fsync(descriptor)
+        _recheck_target_at(parent, name, expected, display)
+        if create_only:
+            if expected is not None:
+                raise InstallerError(f"create-only target already existed: {display}")
+            try:
+                os.link(
+                    temporary,
+                    name,
+                    src_dir_fd=parent,
+                    dst_dir_fd=parent,
+                    follow_symlinks=False,
+                )
+            except FileExistsError as exc:
+                # A concurrent writer owns the destination now; preserve it.
+                raise InstallerError(f"target changed after planning: {display}") from exc
+            mutated = True
+            os.unlink(temporary, dir_fd=parent)
+            temporary = None
+        else:
+            if expected is None:
+                raise InstallerError(f"replacement target disappeared: {display}")
+            os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+            mutated = True
+            temporary = None
+        # macOS may attach provenance again when the inode is linked into its
+        # final directory. Normalize through the still-held inode descriptor,
+        # never by resolving the target pathname after the atomic mutation.
+        _write_extended_attributes_fd(descriptor, display, metadata.xattrs)
+        os.fsync(descriptor)
+        result = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        result_marker = _filesystem_marker(result)
+        _fsync_directory_fd(parent)
+        return result_marker
+    except OSError as exc:
+        error = InstallerError(f"could not write managed artifact: {display}")
+        if mutated:
+            raise _MutationAppliedError(str(error), result_marker) from exc
+        raise error from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+        if temporary is not None:
+            try:
+                os.unlink(temporary, dir_fd=parent)
+            except FileNotFoundError:
+                pass
+        os.close(parent)
+
+
+def _fsync_directory_fd(descriptor: int) -> None:
+    os.fsync(descriptor)
 
 
 def _create_directory(plan: InstallPlan, directory: DirectoryRef) -> None:
@@ -1851,17 +2965,6 @@ def _new_change(
 
 def _default_metadata(mode: int) -> FileMetadata:
     return FileMetadata(mode, os.getuid(), os.getgid(), None, None, ())
-
-
-def _metadata_from_stat(metadata: os.stat_result, target: Path) -> FileMetadata:
-    return FileMetadata(
-        stat.S_IMODE(metadata.st_mode),
-        metadata.st_uid,
-        metadata.st_gid,
-        metadata.st_atime_ns,
-        metadata.st_mtime_ns,
-        _read_extended_attributes(target),
-    )
 
 
 def _root(plan: InstallPlan, scope: str) -> Path:

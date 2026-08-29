@@ -36,9 +36,9 @@ def test_operator_is_directly_executable() -> None:
     assert "Upgrade one preserved coordination worktree" in result.stdout
 
 
-def test_v3_source_binding_matches_repository() -> None:
+def test_v4_source_binding_matches_repository() -> None:
     source_parent = Path(__file__).resolve().parents[1] / "src"
-    for relative, expected in upgrade.V3_INSTALLER_FILES.items():
+    for relative, expected in upgrade.V4_INSTALLER_FILES.items():
         actual = hashlib.sha256((source_parent / relative).read_bytes()).hexdigest()
         assert actual == expected, relative
 
@@ -57,12 +57,12 @@ def test_plan_upgrade_and_repeat_preserve_primary_worktree(
     assert preview["source_installer_version"] == "2"
     assert first["status"] == "upgraded-worktree-preserved"
     assert first["source_commit"] == source_commit
-    assert repeated["status"] == "already-v3"
+    assert repeated["status"] == "already-v4"
     assert _head(repo) == primary_head
     assert _status(repo) == ""
     assert _status(worktree) == ""
     manifest = json.loads((worktree / ".agents/install-manifest.json").read_text())
-    assert manifest["installer_version"] == "3"
+    assert manifest["installer_version"] == "4"
     assert (worktree / ".agents/handoff-schema.json").is_file()
     assert (worktree / ".agents/handoffs/.gitkeep").is_file()
     message = subprocess.run(

@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -I
-"""Upgrade one preserved coordination worktree to multimodel continuity v3."""
+"""Upgrade one preserved coordination worktree to multimodel continuity v4."""
 
 from __future__ import annotations
 
@@ -27,38 +27,53 @@ rollout = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = rollout
 SPEC.loader.exec_module(rollout)
 
-V3_INSTALLER_FILES = {
-    "agentic_task/__init__.py": "1056196571b1369bef672958c427ea2688156e28f81eff981072747daf42f8b5",
-    "agentic_task/installer.py": "a862df37b7c001628e9424fa9ddcdc41b6bfcf58206466e317bdf014b09f69f7",
+V4_INSTALLER_FILES = {
+    "agentic_task/__init__.py": "de71a9c69cca6fb577903e6d928f844b084521840e16d27bd3c29b59d5b422cb",
+    "agentic_task/governance_git.py": "5c9574ba20a94e5d7ed67db4aba23a0a21f6eb7721400f9d4b8134a1ec698b63",
+    "agentic_task/installer.py": "887c50c930ed87430a22890dfae1d45cbb8b42fec240aa9d55baf45058a753b9",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
-    "agentic_task/resources/agent-review.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
+    "agentic_task/resources/agent-review-installer-v3.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
+    "agentic_task/resources/agent-review.yml": "20c96927fc3f26f93b65b668ab2bcf1a260f897c6527dc4d56b3b6addbb3eff1",
     "agentic_task/resources/agents-block-installer-v1.md": "39c3f991db927ee97924d391fed3be6596032d021c0cb889c18a18c3901d1a26",
     "agentic_task/resources/agents-block-installer-v2.md": "ef274e0ac0349ea70197916b06288e4685ee2965f3bc29b1e48f6337c9d1f7ef",
-    "agentic_task/resources/agents-block.md": "6eb06e0e96bd70d759a7985b8560351f0fe3dd4cde0edb3a80befab0b6bb8822",
+    "agentic_task/resources/agents-block-installer-v3.md": "6eb06e0e96bd70d759a7985b8560351f0fe3dd4cde0edb3a80befab0b6bb8822",
+    "agentic_task/resources/agents-block.md": "394c8744f95727f56a515584d59c847a7aca3571892963248afa354dc2e3a494",
     "agentic_task/resources/agents-readme-installer-v1.md": "a746f158a6d68672b83fb77701307b16b5746247a7b7678dd796bf9035ccacb3",
     "agentic_task/resources/agents-readme-installer-v2.md": "6838c4f7586b753a9161fa880d8c87167502bdbcfa12d5db626a155c721a1d85",
+    "agentic_task/resources/agents-readme-installer-v3.md": "59ef92bba167614695916aa46c252194d39e6c869f250907ee01673bbc852068",
     "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
     "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
     "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
-    "agentic_task/resources/agents-readme.md": "59ef92bba167614695916aa46c252194d39e6c869f250907ee01673bbc852068",
+    "agentic_task/resources/agents-readme.md": "97e1f5782e0178d2fafd30d4d366d7968632eaa3b010d62784ac6e6e1ad15509",
     "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
     "agentic_task/resources/claude-block-installer-v2.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
-    "agentic_task/resources/claude-block.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
-    "agentic_task/resources/docs-reviewer.md": "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e",
-    "agentic_task/resources/handoff-schema.json": "4b04d30517d769c67039b2ae006dc9ec16c2dc186334f6525a8ce946f115eb43",
+    "agentic_task/resources/claude-block-installer-v3.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
+    "agentic_task/resources/claude-block.md": "427406bb3804062eac4dcf8fd2bb85d35f6810da9b0af3a72d4d61aafbdc0416",
+    "agentic_task/resources/docs-reviewer-installer-v3.md": "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e",
+    "agentic_task/resources/docs-reviewer.md": "a0bfbf91727d39d31ec1af42c4804390986fd0d02d43bb4ac178abee73e6ade9",
+    "agentic_task/resources/handoff-schema-installer-v3.json": "4b04d30517d769c67039b2ae006dc9ec16c2dc186334f6525a8ce946f115eb43",
+    "agentic_task/resources/handoff-schema.json": "cc0bb7bafda1da5388a61563ef45b89a93f97fa1e149eecadb86d7eeece0e46c",
     "agentic_task/resources/handoffs.gitkeep": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
-    "agentic_task/resources/pragmatic-reviewer.md": "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968",
+    "agentic_task/resources/pragmatic-reviewer-installer-v3.md": "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968",
+    "agentic_task/resources/pragmatic-reviewer.md": "e72aac13fc7669c4f07a9b211ee42686e70af22244460b616bbc4dc7aa89101d",
+    "agentic_task/resources/review-resource-check.py": "129b8d95ae3493b9b44a317394156cfb40ebf9aef13f49bd5cb69ecea9619ac5",
+    "agentic_task/resources/review-resources.json": "cc4fc27252530407127d32fa71f8521cfaf6ffb6c6ef0bcaec0aa55dc2ce0482",
+    "agentic_task/resources/reviewer-system-contract.md": "6bebbc4f67204fd6840c1a45f0f24584eb2dd68ab89ff3ba9c8cafe716e45c82",
     "agentic_task/resources/schema-installer-v1.json": "3e0c5f42d05e87decc36fa234336f3c8d161489f09c818cb9bcd865d14f17894",
-    "agentic_task/resources/schema.json": "3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f",
-    "agentic_task/resources/security-reviewer.md": "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20",
+    "agentic_task/resources/schema-installer-v3.json": "3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f",
+    "agentic_task/resources/schema.json": "25e3e2211422a560381bf23b4364c8bdeccee46ec37e96bcf80bcd952dc809c4",
+    "agentic_task/resources/security-reviewer-installer-v3.md": "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20",
+    "agentic_task/resources/security-reviewer.md": "8c942781f06dac69f1b27fdaa5a2c1f7b72aaf097144f18b722e5cb0645b20c0",
     "agentic_task/resources/tasks.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "agentic_task/resources/toolchain-lock.json": "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3",
+    "agentic_task/verified_context.py": "60d0be9c9f43e513e9eee9fae2e8eef6c7b64b88e43e5ed3fcfca6c13a0e5d76",
 }
 
 # The historical v1/v2 operators stay byte-pinned. This operator reuses only
-# their hardened Git/process primitives and binds a separate v3 source set.
+# their hardened Git/process primitives and binds a separate v4 source set.
 rollout.INSTALLER_SOURCE_ROOT = ROOT / "src" / "agentic_task"
-rollout.PINNED_INSTALLER_FILES = V3_INSTALLER_FILES
-rollout.PINNED_INSTALLER_VERSION = "3"
+rollout.PINNED_INSTALLER_FILES = V4_INSTALLER_FILES
+rollout.PINNED_INSTALLER_VERSION = "4"
 rollout.ALLOWED_PATHS = {
     ".agents/README.md",
     ".agents/handoff-schema.json",
@@ -66,18 +81,19 @@ rollout.ALLOWED_PATHS = {
     ".agents/install-manifest.json",
     ".agents/schema.json",
     ".agents/tasks/.gitkeep",
+    ".agents/toolchain-lock.json",
     "AGENTS.md",
     "CLAUDE.md",
 }
 _expected_content_from_receipt = rollout.expected_content_from_receipt
 
 
-def _v3_expected_content_from_receipt(
+def _v4_expected_content_from_receipt(
     receipt: Path,
     worktree: Path,
     expected_receipt_sha256: str,
     *,
-    installer_version: str = "3",
+    installer_version: str = "4",
 ) -> dict[str, str]:
     return _expected_content_from_receipt(
         receipt,
@@ -87,13 +103,13 @@ def _v3_expected_content_from_receipt(
     )
 
 
-rollout.expected_content_from_receipt = _v3_expected_content_from_receipt
+rollout.expected_content_from_receipt = _v4_expected_content_from_receipt
 
-COMMIT_MESSAGE = """Add multimodel continuity handoffs
+COMMIT_MESSAGE = """Harden multimodel continuity baseline
 
-Upgrade the shared coordination baseline to installer v3. Add the immutable,
-task-scoped handoff schema and point both runtime instruction blocks at the
-runtime-neutral continuity layer.
+Upgrade the shared coordination baseline to installer v4. Bind the installed
+review contract to reviewed immutable provenance, add the verified toolchain
+lock, and keep the immutable task-scoped handoff layer.
 
 Preserve the original installer rollback boundary and trusted local receipt.
 
@@ -101,7 +117,7 @@ Not in this commit: pushes, merges, or primary-worktree changes.
 
 Verified-by: agentic-task init --apply --json — unchanged on repeat
 Verified-by: agentic-task uninit --json — original rollback planned
-Co-Authored-By: Codex <noreply@openai.com>
+Co-Authored-By: Claude <noreply@anthropic.com>
 """
 
 
@@ -120,7 +136,7 @@ def _head_manifest_version(worktree: Path, head: str) -> str | None:
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise rollout.RolloutError("committed installer manifest is invalid") from exc
     version = value.get("installer_version") if isinstance(value, dict) else None
-    if version not in {"1", "2", "3"}:
+    if version not in {"1", "2", "3", "4"}:
         raise rollout.RolloutError("committed installer version is unsupported")
     return str(version)
 
@@ -271,7 +287,7 @@ def apply(installer: object, repo_argument: Path) -> dict[str, object]:
             receipt_digest,
             parent,
         )
-    elif source_version == "3" and not rollout.changed_paths(
+    elif source_version == "4" and not rollout.changed_paths(
         worktree, attribute_source=parent
     ):
         rollout.verify_installed_state(
@@ -286,7 +302,7 @@ def apply(installer: object, repo_argument: Path) -> dict[str, object]:
             "repo": str(repo.relative_to(rollout.DEVELOPER_ROOT)),
             "worktree": str(worktree),
             "commit": parent,
-            "status": "already-v3",
+            "status": "already-v4",
         }
 
     paths = rollout.require_allowed_changes(worktree, attribute_source=parent)

@@ -8,9 +8,9 @@ services:
     environment:
       POSTGRES_DB: agentic_governance
       POSTGRES_USER: agentic_migrator
-      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_migration_password
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_bootstrap_password
     secrets:
-      - postgres_migration_password
+      - postgres_bootstrap_password
     volumes:
       - postgres_data:/var/lib/postgresql/data
     networks:
@@ -33,15 +33,15 @@ services:
         max-file: "3"
 
   migrate:
-    image: multi-agentic-governance-pilot:0.6.0
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.0 image digest}
+    platform: linux/arm64
+    user: "10001:10001"
     restart: "no"
     depends_on:
       postgres:
         condition: service_healthy
     environment:
+      AGENTIC_MIGRATION_DIR: /app/migrations
       AGENTIC_PROCESS_MODE: migrate
       AGENTIC_DB_HOST: postgres
       AGENTIC_DB_PORT: "5432"
@@ -74,10 +74,9 @@ services:
 
   operator:
     profiles: ["operator"]
-    image: multi-agentic-governance-pilot:0.6.0
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.0 image digest}
+    platform: linux/arm64
+    user: "10001:10001"
     restart: "no"
     init: true
     depends_on:
@@ -85,18 +84,20 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
-    entrypoint: ["python", "/app/scripts/provision_pilot_identity.py"]
+    entrypoint: ["/app/.venv/bin/agentic-pilot-provision"]
+    environment:
+      AGENTIC_MIGRATION_DIR: /app/migrations
     secrets:
       - postgres_migration_password
       - service_signing_key
       - policy_evidence_key
     volumes:
       - type: bind
-        source: ${AGENTIC_PROVISIONING_MANIFEST_FILE:-./deploy/provisioning.example.json}
+        source: ${AGENTIC_PROVISIONING_MANIFEST_FILE:?Set the external provisioning manifest}
         target: /run/config/provisioning.json
         read_only: true
       - type: bind
-        source: ${AGENTIC_POLICY_BUNDLE_DIR:-./deploy}
+        source: ${AGENTIC_POLICY_BUNDLE_DIR:?Set the external policy output directory}
         target: /run/policy
         read_only: true
     networks:
@@ -118,10 +119,9 @@ services:
         max-file: "3"
 
   governance:
-    image: multi-agentic-governance-pilot:0.6.0
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.0 image digest}
+    platform: linux/arm64
+    user: "10001:10001"
     restart: unless-stopped
     init: true
     depends_on:
@@ -149,7 +149,7 @@ services:
       AGENTIC_GITHUB_INSTALLATION_ID: ${AGENTIC_GITHUB_INSTALLATION_ID:-0}
       AGENTIC_REGISTRATION_FILE: /app/deploy/registrations/example-consumer-pilot.json
       AGENTIC_WORKER_CATALOG_FILE: /run/config/worker-catalog.json
-      AGENTIC_POLICY_BUNDLE_FILE: /run/policy/${AGENTIC_POLICY_BUNDLE_NAME:-protected-policy-bundle.inactive.json}
+      AGENTIC_POLICY_BUNDLE_FILE: /run/policy/${AGENTIC_POLICY_BUNDLE_NAME:?Set the exact policy bundle filename}
       AGENTIC_BIND_HOST: 0.0.0.0
       AGENTIC_BIND_PORT: "8080"
       AGENTIC_LOG_LEVEL: ${AGENTIC_LOG_LEVEL:-info}
@@ -162,15 +162,15 @@ services:
       - github_app_private_key
     volumes:
       - type: bind
-        source: ${AGENTIC_WORKER_CATALOG_FILE:-./deploy/worker-catalog.empty.json}
+        source: ${AGENTIC_WORKER_CATALOG_FILE:?Set the external worker catalog}
         target: /run/config/worker-catalog.json
         read_only: true
       - type: bind
-        source: ${AGENTIC_POLICY_BUNDLE_DIR:-./deploy}
+        source: ${AGENTIC_POLICY_BUNDLE_DIR:?Set the external policy output directory}
         target: /run/policy
         read_only: true
       - type: bind
-        source: ${AGENTIC_PROVISIONING_MANIFEST_FILE:-./deploy/provisioning.example.json}
+        source: ${AGENTIC_PROVISIONING_MANIFEST_FILE:?Set the external provisioning manifest}
         target: /run/config/provisioning.json
         read_only: true
     ports:
@@ -185,7 +185,7 @@ services:
     healthcheck:
       test:
         - CMD
-        - python
+        - /app/.venv/bin/python
         - -c
         - >-
           import urllib.request;
@@ -211,6 +211,8 @@ services:
         max-file: "3"
 
 secrets:
+  postgres_bootstrap_password:
+    file: ${AGENTIC_POSTGRES_BOOTSTRAP_PASSWORD_FILE:?Set AGENTIC_POSTGRES_BOOTSTRAP_PASSWORD_FILE}
   postgres_migration_password:
     file: ${AGENTIC_POSTGRES_MIGRATION_PASSWORD_FILE:?Set AGENTIC_POSTGRES_MIGRATION_PASSWORD_FILE}
   postgres_runtime_password:

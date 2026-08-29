@@ -88,6 +88,31 @@ valid target because its owner retains full control and app-only push
 restrictions are limited to qualifying organization-owned repositories. The
 service fails inactive rather than silently weakening this invariant.
 
+### Merge-authority modes
+
+Exactly two merge-authority modes exist; every repository is always in one of
+them, and there is no third configuration:
+
+1. **Organization-owned app-only target.** Autonomous merge is permitted only
+   when policy-evidence verification proves `repository_owner_type` is
+   `Organization`, app-bound branch protection restricts pushes to the exact
+   integration App, and the full deployed governance stack (backend, signed
+   delivery, external observation, live runtime watchers) is active. This is
+   the only mode in which the service may execute a merge without a
+   per-merge human action.
+2. **Human merge gate.** Every repository that fails any condition above —
+   including every private personal-account repository — keeps the human as
+   the merge actor. Agents may prepare branches, pull requests and reviews,
+   but the merge itself is performed by a human through the normal Git-host
+   flow, and the governance service remains inactive for merge authority.
+
+Creating separate GitHub Apps for each runtime on a personal account changes
+*audit attribution* only: it makes actors distinguishable in the log. It does
+not create app-only push protection, because the personal owner retains
+unrestricted control, and it must never be described or configured as
+app-only security. A personal-account deployment therefore always operates in
+the human merge gate mode regardless of how many Apps are installed.
+
 ## Version negotiation
 
 `capabilities` returns the service protocol version, backend kind and supported

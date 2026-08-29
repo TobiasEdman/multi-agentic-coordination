@@ -21,16 +21,30 @@ import hashlib
 import hmac
 import json
 import re
+import secrets
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Protocol
 
 from agentic_task.attestation import (
     SIGNED_ATTESTATION_FIELDS,
     WorkerAttestationBinding,
+)
+from agentic_task.active_binding_contract import (
+    ACTIVE_BINDING_BASE_FIELDS,
+    ACTIVE_BINDING_SCHEMA_VERSION,
+    ACTIVE_BINDING_SIGNATURE_ALGORITHM,
+    active_binding_sha256,
+    active_binding_signed_payload,
+)
+from agentic_task.claim_authority import (
+    ClaimAuthorityError,
+    canonical_claim_authority,
+    claim_authority_digest,
+    claim_authority_json,
 )
 from agentic_task.approval import (
     AdjudicationDecision,
@@ -50,10 +64,29 @@ from agentic_task.approval import (
     SubmissionState,
     Verdict,
     WorkerVerification,
+    classify_risk,
 )
 from agentic_task.backend import PROTOCOL_VERSION
 from agentic_task.coordination import InMemoryCoordinationBackend
+from agentic_task.delivery import (
+    DeliveryError,
+    DeliveryGateway,
+    DurableDeliveryOutbox,
+)
 from agentic_task.governance_policy import normalize_remote
+from agentic_task.record_policy import SECRET_IDENTITY_KEYS
+from agentic_task.goal_contract import (
+    GoalContractError,
+    canonical_goal,
+    canonical_json,
+    goal_digest,
+    validate_escalations,
+    validate_goal_scope,
+)
+from agentic_task.reviewer_policy import (
+    REVIEWER_SYSTEM_POLICY_SHA256,
+    REVIEWER_SYSTEM_POLICY_VERSION,
+)
 
 
 JsonObject = dict[str, Any]
@@ -85,6 +118,8 @@ _PHASE_2_OPERATIONS = (
     "create_handoff",
 )
 _GOVERNANCE_OPERATIONS = (
+    "register_active_binding",
+    "revoke_active_binding",
     "submit_change",
     "record_review",
     "adjudicate",
@@ -92,9 +127,20 @@ _GOVERNANCE_OPERATIONS = (
     "record_merge",
     "authorize_revert",
     "assignment_accept",
+    "request_delivery",
+    "submit_delivery",
+    "observe_delivery",
+    "acknowledge_delivery",
+    "retry_delivery",
 )
-_EXTENSION_OPERATIONS = ("assignment_next", "assignment_accept", "approval_status")
+_EXTENSION_OPERATIONS = (
+    "assignment_next",
+    "assignment_accept",
+    "approval_status",
+    "read_deliveries",
+)
 _RETRIABLE_GOVERNANCE_ERRORS = frozenset({"verification_pending"})
+_RETRIABLE_RECORD_MERGE_ERRORS = frozenset({"git_host_unavailable"})
 _TOP_LEVEL_ACTOR_BINDINGS = frozenset(
     {
         "agent_principal_id",
@@ -122,26 +168,8 @@ _UNTRUSTED_IDENTITY_KEYS = frozenset(
 )
 _SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
-_FORBIDDEN_RECORD_KEYS = frozenset(
-    {
-        "access_token",
-        "api_key",
-        "api_token",
-        "chain_of_thought",
-        "credential_secret",
-        "credentials",
-        "environment_dump",
-        "password",
-        "private_reasoning",
-        "prompt",
-        "prompts",
-        "raw_environment",
-        "reasoning",
-        "secret",
-        "transcript",
-        "transcripts",
-    }
-)
+_ACTIVE_BINDING_READ_TOOLS = frozenset({"Read", "Glob", "Grep", "view_image", "update_plan"})
+_FORBIDDEN_RECORD_KEYS = SECRET_IDENTITY_KEYS
 _COMMON_REQUEST_FIELDS = frozenset(
     {
         "protocol_version",
@@ -161,6 +189,14 @@ _COMMON_REQUEST_FIELDS = frozenset(
     }
 )
 _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
+    "register_active_binding": frozenset({"binding"}),
+    "revoke_active_binding": frozenset({"active_binding_id", "active_binding_sha256"}),
+    "request_delivery": frozenset({"delivery_kind", "receiver", "payload"}),
+    "submit_delivery": frozenset({"delivery_id", "delivery_signature"}),
+    "observe_delivery": frozenset({"delivery_id", "delivery_signature"}),
+    "acknowledge_delivery": frozenset({"delivery_id", "delivery_signature"}),
+    "retry_delivery": frozenset({"delivery_id", "delivery_signature"}),
+    "read_deliveries": frozenset({"limit", "after_event_id"}),
     "submit_change": frozenset(
         {
             "organization_id",
@@ -181,6 +217,10 @@ _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
             "merge_id",
             "assignment_id",
             "reason",
+            "goal_acknowledgement",
+            "goal_challenge_id",
+            "submission_kind",
+            "action",
         }
     ),
     "record_review": frozenset(
@@ -194,6 +234,8 @@ _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
             "review_evidence",
             "limitations",
             "worker_verification",
+            "goal_acknowledgement",
+            "escalation_reasons",
         }
     ),
     "adjudicate": frozenset(
@@ -259,6 +301,8 @@ class SubmissionVerificationRequest:
     policy_version: str
     policy_commit: str
     policy_hash: str
+    claim_authority: Mapping[str, Any] | None = None
+    submission_kind: str = "implementation"
 
 
 @dataclass(frozen=True)
@@ -276,6 +320,15 @@ class VerifiedSubmissionEvidence:
     changed_paths: tuple[str, ...]
     deterministic_checks_passed: bool
     verification_evidence: Mapping[str, Any]
+    goal_contract: Mapping[str, Any] | None = None
+    required_checks: tuple[tuple[str, str], ...] = ()
+    check_results: tuple[tuple[str, str, str, str], ...] = ()
+    escalation_reasons: tuple[str, ...] = ()
+    pull_request_number: int | None = None
+    pull_request_node_id: str | None = None
+    coordination_metadata_paths: tuple[str, ...] = ()
+    claim_authority: Mapping[str, Any] | None = None
+    submission_kind: str = "implementation"
 
 
 class SubmissionVerificationGateway(Protocol):
@@ -320,6 +373,8 @@ class VerifiedMergeCandidate:
     staging_ref: str
     checks: tuple[str, ...]
     evidence: tuple[str, ...]
+    check_app_ids: tuple[tuple[str, str], ...] = ()
+    check_results: tuple[tuple[str, str, str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -333,7 +388,22 @@ class MergeExecutionRequest:
     prospective_tree_sha: str
     staging_ref: str
     authorization_id: str
-    required_checks: tuple[str, ...]
+    goal_sha256: str
+    policy_version: str
+    policy_commit: str
+    policy_hash: str
+    required_ci_sha256: str
+    required_check_apps: tuple[tuple[str, str], ...]
+    successful_check_results: tuple[tuple[str, str, str, str], ...]
+    pull_request_number: int
+    pull_request_node_id: str
+    reviewer_system_policy_version: str
+    reviewer_system_policy_sha256: str
+    task_id: str
+    coordination_metadata_paths: tuple[str, ...]
+    claim_authority: Mapping[str, Any]
+    claim_authority_sha256: str
+    submission_kind: str = "implementation"
 
 
 @dataclass(frozen=True)
@@ -341,6 +411,20 @@ class MergeExecutionResult:
     observed_head_sha: str
     observed_target_sha: str
     merge_commit_sha: str
+    goal_sha256: str
+    policy_commit: str
+    policy_hash: str
+    required_ci_sha256: str
+    required_check_apps: tuple[tuple[str, str], ...]
+    successful_check_results: tuple[tuple[str, str, str, str], ...]
+    pull_request_number: int
+    pull_request_node_id: str
+    reviewer_system_policy_version: str
+    reviewer_system_policy_sha256: str
+    task_id: str
+    coordination_metadata_paths: tuple[str, ...]
+    claim_authority_sha256: str
+    submission_kind: str = "implementation"
 
 
 @dataclass(frozen=True)
@@ -402,6 +486,20 @@ class Phase4MergeGateway(Protocol):
     ) -> bool: ...
 
     def merge(self, request: MergeExecutionRequest) -> MergeExecutionResult: ...
+
+
+class TargetMovedError(RuntimeError):
+    """Typed trusted-gateway observation of a changed protected target."""
+
+    def __init__(self, observed_target_sha: str) -> None:
+        if not isinstance(observed_target_sha, str) or not _SHA_RE.fullmatch(
+            observed_target_sha.lower()
+        ):
+            raise ApprovalError(
+                "invalid_git_host_result", "Git-host returned an invalid target SHA"
+            )
+        self.observed_target_sha = observed_target_sha.lower()
+        super().__init__("target_moved")
 
 
 def _utc_now() -> datetime:
@@ -524,6 +622,17 @@ class GovernanceCoordinationBackend:
         merge_gateway: Phase4MergeGateway | None = None,
         monitor_signal_gateway: MonitorSignalGateway | None = None,
         worker_attestation_verifier: WorkerAttestationVerifier | None = None,
+        active_binding_signing_key: bytes | None = None,
+        active_binding_signing_key_id: str | None = None,
+        active_binding_ttl_seconds: int = 24 * 60 * 60,
+        delivery_gateway: DeliveryGateway | None = None,
+        delivery_signing_key: bytes | None = None,
+        delivery_signing_key_id: str | None = None,
+        delivery_ttl_seconds: int = 24 * 60 * 60,
+        delivery_max_failures: int = 5,
+        delivery_retry_base_seconds: int = 5,
+        autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
+        watcher_lease_seconds: int = 900,
     ) -> None:
         configured = dict(principal_catalog)
         if any(key != identity.principal_id for key, identity in configured.items()):
@@ -584,6 +693,62 @@ class GovernanceCoordinationBackend:
         self._merge_gateway = merge_gateway
         self._monitor_signal_gateway = monitor_signal_gateway
         self._worker_attestation_verifier = worker_attestation_verifier
+        if active_binding_signing_key is not None and len(active_binding_signing_key) < 32:
+            raise ValueError("active binding signing key must contain at least 32 bytes")
+        if active_binding_signing_key_id is not None and (
+            not active_binding_signing_key_id
+            or active_binding_signing_key_id != active_binding_signing_key_id.strip()
+            or len(active_binding_signing_key_id) > 128
+        ):
+            raise ValueError("active binding signing key ID is malformed")
+        self._active_binding_signing_key = active_binding_signing_key
+        if (
+            isinstance(active_binding_ttl_seconds, bool)
+            or not isinstance(active_binding_ttl_seconds, int)
+            or not 60 <= active_binding_ttl_seconds <= 24 * 60 * 60
+        ):
+            raise ValueError("active binding TTL must be between 60 seconds and 24 hours")
+        self._active_binding_ttl_seconds = active_binding_ttl_seconds
+        self._active_binding_signing_key_id = (
+            active_binding_signing_key_id
+            if active_binding_signing_key_id is not None
+            else (
+                "active-binding-hmac-sha256:"
+                + hashlib.sha256(active_binding_signing_key).hexdigest()[:16]
+                if active_binding_signing_key is not None
+                else None
+            )
+        )
+        self._delivery_outbox = DurableDeliveryOutbox(
+            signing_key=(
+                delivery_signing_key
+                if delivery_signing_key is not None
+                else active_binding_signing_key
+            ),
+            signing_key_id=delivery_signing_key_id,
+            gateway=delivery_gateway,
+            ttl_seconds=delivery_ttl_seconds,
+            max_failures=delivery_max_failures,
+            retry_base_seconds=delivery_retry_base_seconds,
+        )
+        watcher_runtimes = tuple(autonomous_watcher_runtimes)
+        if any(
+            not isinstance(runtime, str) or not runtime or runtime != runtime.strip()
+            for runtime in watcher_runtimes
+        ):
+            raise ValueError("autonomous watcher runtimes are malformed")
+        if (
+            isinstance(watcher_lease_seconds, bool)
+            or not isinstance(watcher_lease_seconds, int)
+            or not 60 <= watcher_lease_seconds <= 24 * 60 * 60
+        ):
+            raise ValueError("watcher lease must be between 60 seconds and 24 hours")
+        self._autonomous_watcher_runtimes = watcher_runtimes
+        self._watcher_lease_seconds = watcher_lease_seconds
+        # Liveness is deliberately not persisted: after a service restart every
+        # production watcher must re-prove itself with a fresh authenticated
+        # poll before any autonomous merge can be authorized again.
+        self._runtime_watcher_polls: dict[str, datetime] = {}
         self._lock = threading.RLock()
         self._idempotency: dict[str, JsonObject] = {}
         self._submission_ids: list[str] = []
@@ -596,6 +761,9 @@ class GovernanceCoordinationBackend:
         self._latest_merges: dict[str, str] = {}
         self._merge_candidates: dict[str, JsonObject] = {}
         self._merge_authorizations: dict[str, JsonObject] = {}
+        self._submission_challenges: dict[str, JsonObject] = {}
+        self._terminal_goal_escalations: dict[str, JsonObject] = {}
+        self._active_bindings: dict[str, JsonObject] = {}
         self._governance_audit: list[JsonObject] = []
         self._audit_counter = 0
 
@@ -626,7 +794,341 @@ class GovernanceCoordinationBackend:
         return self._coordination.claim(request)
 
     def authorize_write(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-        return self._coordination.authorize_write(request)
+        with self._lock:
+            try:
+                self._trusted_actor(request)
+                self._require_actor_role(self._actor_claims(request), {"proposer"})
+                binding_id = _required_string(request, "active_binding_id")
+                binding_sha256 = _required_string(request, "active_binding_sha256")
+                signature_algorithm = _required_string(
+                    request, "active_binding_signature_algorithm"
+                )
+                signing_key_id = _required_string(request, "active_binding_signing_key_id")
+                binding_signature = _required_string(request, "active_binding_signature")
+                if not _HASH_RE.fullmatch(binding_sha256):
+                    raise ApprovalError(
+                        "active_binding_mismatch", "active binding digest is malformed"
+                    )
+                record = self._active_bindings.get(binding_id)
+                if not isinstance(record, Mapping):
+                    raise ApprovalError(
+                        "active_binding_required",
+                        "write authorization requires a registered active binding",
+                    )
+                if record.get("binding_sha256") != binding_sha256:
+                    raise ApprovalError(
+                        "active_binding_mismatch",
+                        "active binding digest differs from the registered record",
+                    )
+                if (
+                    record.get("signature_algorithm") != signature_algorithm
+                    or record.get("signing_key_id") != signing_key_id
+                    or record.get("signature") != binding_signature
+                    or not self._active_binding_signature_is_valid(record)
+                ):
+                    raise ApprovalError(
+                        "active_binding_mismatch",
+                        "active binding signature differs from the registered record",
+                    )
+                if record.get("status") != "active" or self._now() >= _parse_timestamp(
+                    str(record.get("expires_at", ""))
+                ):
+                    raise ApprovalError(
+                        "active_binding_expired",
+                        "registered active binding is revoked or expired",
+                    )
+                binding = record.get("binding")
+                if not isinstance(binding, Mapping):
+                    raise ApprovalError("invalid_state", "registered active binding is malformed")
+                claims = self._actor_claims(request)
+                actor_binding = {
+                    "agent_principal_id": claims.get("agent_principal_id"),
+                    "human_principal_id": claims.get("human_principal_id"),
+                    "delegation_root_id": claims.get("delegation_root_id"),
+                    "session_id": claims.get("session_id"),
+                    "credential_id": claims.get("credential_id"),
+                }
+                if any(
+                    record.get(f"bound_{field}") != value for field, value in actor_binding.items()
+                ):
+                    raise ApprovalError(
+                        "active_binding_principal_mismatch",
+                        "registered active binding belongs to another authenticated principal",
+                    )
+                evidence = self._validate_policy_evidence(
+                    request,
+                    project_id=str(binding["project_id"]),
+                    target_branch=str(binding["target_branch"]),
+                    policy_version=str(binding["policy_version"]),
+                )
+                exact_policy = {
+                    "organization_id": str(binding["organization_id"]),
+                    "project_id": str(binding["project_id"]),
+                    "canonical_remote": str(binding["canonical_remote"]),
+                    "git_host_repository_id": str(binding["git_host_repository_id"]),
+                    "service_identity": str(binding["service_identity"]),
+                    "target_branch": str(binding["target_branch"]),
+                    "policy_version": str(binding["policy_version"]),
+                    "policy_commit": str(binding["policy_commit"]),
+                    "policy_hash": str(binding["policy_hash"]),
+                }
+                if any(evidence.get(field) != value for field, value in exact_policy.items()):
+                    raise ApprovalError(
+                        "active_binding_policy_moved",
+                        "registered active binding differs from current service policy authority",
+                    )
+            except ApprovalError as exc:
+                return self._response(_error(exc.code, str(exc)))
+            delegated = dict(request)
+            delegated.pop("active_binding_id", None)
+            delegated.pop("active_binding_sha256", None)
+            delegated.pop("active_binding_signature_algorithm", None)
+            delegated.pop("active_binding_signing_key_id", None)
+            delegated.pop("active_binding_signature", None)
+            return self._coordination.authorize_write(delegated)
+
+    def register_active_binding(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._mutate("register_active_binding", request, self._register_active_binding)
+
+    def _register_active_binding(
+        self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
+    ) -> JsonObject:
+        self._require_actor_role(self._actor_claims(request), {"proposer"})
+        raw_binding = request.get("binding")
+        if not isinstance(raw_binding, Mapping) or set(raw_binding) != ACTIVE_BINDING_BASE_FIELDS:
+            raise ApprovalError("invalid_active_binding", "active binding has an unexpected schema")
+        binding = dict(raw_binding)
+        if binding.get("schema_version") != ACTIVE_BINDING_SCHEMA_VERSION:
+            raise ApprovalError(
+                "invalid_active_binding", "active binding schema version is unsupported"
+            )
+        project_id = _required_string(request, "project_id")
+        for field in (
+            "repository_root",
+            "organization_id",
+            "project_id",
+            "canonical_remote",
+            "git_host_repository_id",
+            "service_identity",
+            "target_branch",
+            "policy_version",
+            "policy_commit",
+            "policy_hash",
+            "adapter_sha256",
+            "git_executable",
+            "git_sha256",
+        ):
+            value = binding.get(field)
+            if not isinstance(value, str) or not value or value != value.strip():
+                raise ApprovalError("invalid_active_binding", f"active binding {field} is invalid")
+        if not str(binding["repository_root"]).startswith("/") or not str(
+            binding["git_executable"]
+        ).startswith("/"):
+            raise ApprovalError(
+                "invalid_active_binding", "active binding host paths must be absolute"
+            )
+        for field in ("policy_hash", "adapter_sha256", "git_sha256"):
+            if not _HASH_RE.fullmatch(str(binding[field])):
+                raise ApprovalError(
+                    "invalid_active_binding", f"active binding {field} is malformed"
+                )
+        if not re.fullmatch(r"[0-9a-f]{40}", str(binding["policy_commit"])):
+            raise ApprovalError(
+                "invalid_active_binding", "active binding policy_commit is malformed"
+            )
+        tools = binding.get("allowed_read_tools")
+        if (
+            not isinstance(tools, list)
+            or len(tools) != len(set(tools))
+            or any(tool not in _ACTIVE_BINDING_READ_TOOLS for tool in tools)
+        ):
+            raise ApprovalError("invalid_active_binding", "active binding read-tool set is invalid")
+        evidence = self._validate_policy_evidence(
+            request,
+            project_id=project_id,
+            target_branch=str(binding["target_branch"]),
+            policy_version=str(binding["policy_version"]),
+        )
+        expected = {
+            "organization_id": str(evidence["organization_id"]),
+            "project_id": project_id,
+            "canonical_remote": str(evidence["canonical_remote"]),
+            "git_host_repository_id": str(evidence["git_host_repository_id"]),
+            "service_identity": str(evidence["service_identity"]),
+            "target_branch": str(evidence["target_branch"]),
+            "policy_version": str(evidence["policy_version"]),
+            "policy_commit": str(evidence["policy_commit"]),
+            "policy_hash": str(evidence["policy_hash"]),
+        }
+        if any(binding.get(field) != value for field, value in expected.items()):
+            raise ApprovalError(
+                "active_binding_mismatch",
+                "active binding differs from current service policy authority",
+            )
+        canonical = json.dumps(
+            binding,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+        if len(canonical) > 65_536:
+            raise ApprovalError(
+                "invalid_active_binding", "active binding exceeds the service size limit"
+            )
+        binding_sha256 = active_binding_sha256(binding)
+        if self._active_binding_signing_key is None or self._active_binding_signing_key_id is None:
+            raise ApprovalError(
+                "active_binding_unavailable",
+                "service active-binding signing authority is unavailable",
+            )
+        binding_id = f"active-binding-{binding_sha256[:16]}-{len(self._active_bindings) + 1:08d}"
+        claims = self._actor_claims(request)
+        registered_at = _timestamp(now)
+        expires_at = _timestamp(now + timedelta(seconds=self._active_binding_ttl_seconds))
+        signed_envelope = {
+            "active_binding_id": binding_id,
+            "active_binding_sha256": binding_sha256,
+            "active_binding_signature_algorithm": ACTIVE_BINDING_SIGNATURE_ALGORITHM,
+            "active_binding_signing_key_id": self._active_binding_signing_key_id,
+            "active_binding_registered_at": registered_at,
+            "active_binding_expires_at": expires_at,
+            "active_binding_status": "active",
+            "bound_agent_principal_id": actor.principal_id,
+            "bound_human_principal_id": str(claims["human_principal_id"]),
+            "bound_delegation_root_id": actor.delegation_root_id,
+            "bound_session_id": actor.session_id,
+            "bound_credential_id": actor.credential_id,
+        }
+        signature = (
+            "hmac-sha256:"
+            + hmac.new(
+                self._active_binding_signing_key,
+                active_binding_signed_payload(signed_envelope),
+                hashlib.sha256,
+            ).hexdigest()
+        )
+        record = {
+            "binding_id": binding_id,
+            "binding_sha256": binding_sha256,
+            "binding": binding,
+            "registered_at": registered_at,
+            "expires_at": expires_at,
+            "status": "active",
+            "signature_algorithm": ACTIVE_BINDING_SIGNATURE_ALGORITHM,
+            "signing_key_id": self._active_binding_signing_key_id,
+            "signature": signature,
+            "bound_agent_principal_id": actor.principal_id,
+            "bound_human_principal_id": str(claims["human_principal_id"]),
+            "bound_delegation_root_id": actor.delegation_root_id,
+            "bound_session_id": actor.session_id,
+            "bound_credential_id": actor.credential_id,
+            "revoked_at": None,
+            "revocation_reason": None,
+        }
+        for prior in self._active_bindings.values():
+            prior_binding = prior.get("binding")
+            if (
+                prior.get("status") == "active"
+                and isinstance(prior_binding, Mapping)
+                and prior_binding.get("project_id") == project_id
+                and prior_binding.get("repository_root") == binding["repository_root"]
+            ):
+                prior["status"] = "revoked"
+                prior["revoked_at"] = registered_at
+                prior["revocation_reason"] = "superseded"
+        self._active_bindings[binding_id] = record
+        self._audit(
+            "active_binding.registered",
+            now,
+            project_id,
+            claims,
+            {"binding_id": binding_id, "binding_sha256": binding_sha256},
+        )
+        return {
+            **signed_envelope,
+            "active_binding_signature": signature,
+        }
+
+    def revoke_active_binding(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._mutate("revoke_active_binding", request, self._revoke_active_binding)
+
+    def _revoke_active_binding(
+        self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
+    ) -> JsonObject:
+        self._require_actor_role(self._actor_claims(request), {"proposer"})
+        binding_id = _required_string(request, "active_binding_id")
+        binding_sha256 = _required_string(request, "active_binding_sha256")
+        record = self._active_bindings.get(binding_id)
+        if not isinstance(record, dict) or record.get("binding_sha256") != binding_sha256:
+            raise ApprovalError("unknown_active_binding", "active binding does not exist")
+        claims = self._actor_claims(request)
+        if (
+            record.get("bound_agent_principal_id") != actor.principal_id
+            or record.get("bound_human_principal_id") != claims.get("human_principal_id")
+            or record.get("bound_delegation_root_id") != actor.delegation_root_id
+        ):
+            raise ApprovalError(
+                "active_binding_principal_mismatch",
+                "active binding belongs to another authenticated principal",
+            )
+        if record.get("status") == "active":
+            record["status"] = "revoked"
+            record["revoked_at"] = _timestamp(now)
+            record["revocation_reason"] = "principal_requested"
+            binding = record.get("binding")
+            self._audit(
+                "active_binding.revoked",
+                now,
+                str(binding.get("project_id")) if isinstance(binding, Mapping) else "unknown",
+                claims,
+                {
+                    "binding_id": binding_id,
+                    "binding_sha256": binding_sha256,
+                },
+            )
+        return {
+            "active_binding_id": binding_id,
+            "active_binding_sha256": binding_sha256,
+            "status": "revoked",
+            "revoked_at": record.get("revoked_at"),
+        }
+
+    def _active_binding_signature_is_valid(self, record: Mapping[str, Any]) -> bool:
+        if (
+            self._active_binding_signing_key is None
+            or self._active_binding_signing_key_id is None
+            or record.get("signature_algorithm") != ACTIVE_BINDING_SIGNATURE_ALGORITHM
+            or record.get("signing_key_id") != self._active_binding_signing_key_id
+        ):
+            return False
+        signed_envelope = {
+            "active_binding_id": record.get("binding_id"),
+            "active_binding_sha256": record.get("binding_sha256"),
+            "active_binding_signature_algorithm": record.get("signature_algorithm"),
+            "active_binding_signing_key_id": record.get("signing_key_id"),
+            "active_binding_registered_at": record.get("registered_at"),
+            "active_binding_expires_at": record.get("expires_at"),
+            "active_binding_status": "active",
+            "bound_agent_principal_id": record.get("bound_agent_principal_id"),
+            "bound_human_principal_id": record.get("bound_human_principal_id"),
+            "bound_delegation_root_id": record.get("bound_delegation_root_id"),
+            "bound_session_id": record.get("bound_session_id"),
+            "bound_credential_id": record.get("bound_credential_id"),
+        }
+        try:
+            expected = (
+                "hmac-sha256:"
+                + hmac.new(
+                    self._active_binding_signing_key,
+                    active_binding_signed_payload(signed_envelope),
+                    hashlib.sha256,
+                ).hexdigest()
+            )
+        except (TypeError, ValueError):
+            return False
+        supplied = record.get("signature")
+        return isinstance(supplied, str) and hmac.compare_digest(expected, supplied)
 
     def renew(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._coordination.renew(request)
@@ -645,6 +1147,172 @@ class GovernanceCoordinationBackend:
 
     def create_handoff(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._coordination.create_handoff(request)
+
+    @staticmethod
+    def _delivery_sender(request: Mapping[str, Any], actor: AgentIdentity) -> Mapping[str, str]:
+        claims = request.get("_authenticated_actor")
+        if not isinstance(claims, Mapping):
+            raise ApprovalError(
+                "trusted_actor_required", "service-injected authenticated actor is required"
+            )
+        return {
+            "runtime": actor.runtime,
+            "agent_principal_id": actor.principal_id,
+            "human_principal_id": str(claims.get("human_principal_id", "")),
+            "delegation_root_id": actor.delegation_root_id,
+            "session_id": actor.session_id,
+            "credential_id": actor.credential_id,
+        }
+
+    @staticmethod
+    def _delivery_error(exc: DeliveryError) -> ApprovalError:
+        return ApprovalError(exc.code, str(exc))
+
+    def request_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._mutate("request_delivery", request, self._request_delivery)
+
+    def _request_delivery(
+        self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
+    ) -> JsonObject:
+        try:
+            result = self._delivery_outbox.request(
+                project_id=_required_string(request, "project_id"),
+                delivery_kind=_required_string(request, "delivery_kind"),
+                receiver=request.get("receiver"),
+                payload=request.get("payload"),
+                sender=self._delivery_sender(request, actor),
+                now=now,
+            )
+        except DeliveryError as exc:
+            raise self._delivery_error(exc) from exc
+        self._audit(
+            "delivery.requested",
+            now,
+            str(result["project_id"]),
+            self._actor_claims(request),
+            {
+                "delivery_id": result["delivery_id"],
+                "delivery_kind": result["delivery_kind"],
+                "payload_sha256": result["payload_sha256"],
+                "goal_digest": result["payload"]["goal_digest"],
+            },
+        )
+        return result
+
+    def _advance_delivery(
+        self,
+        operation: str,
+        request: Mapping[str, Any],
+        actor: AgentIdentity,
+        now: datetime,
+    ) -> JsonObject:
+        try:
+            function = getattr(self._delivery_outbox, operation)
+            result = function(
+                delivery_id=request.get("delivery_id"),
+                signature=request.get("delivery_signature"),
+                actor=self._delivery_sender(request, actor),
+                now=now,
+            )
+        except DeliveryError as exc:
+            raise self._delivery_error(exc) from exc
+        self._audit(
+            f"delivery.{operation}",
+            now,
+            str(result["project_id"]),
+            self._actor_claims(request),
+            {
+                "delivery_id": result["delivery_id"],
+                "state": result["state"],
+                "external_artifact_id": result.get("external_artifact_id"),
+                "external_artifact_sha": result.get("external_artifact_sha"),
+                "failure_count": result["failure_count"],
+                "last_error": result.get("last_error"),
+            },
+        )
+        return result
+
+    def submit_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._mutate(
+            "submit_delivery",
+            request,
+            lambda req, actor, now: self._advance_delivery("submit", req, actor, now),
+        )
+
+    def observe_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._mutate(
+            "observe_delivery",
+            request,
+            lambda req, actor, now: self._advance_delivery("observe", req, actor, now),
+        )
+
+    def acknowledge_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._mutate(
+            "acknowledge_delivery",
+            request,
+            lambda req, actor, now: self._advance_delivery("acknowledge", req, actor, now),
+        )
+
+    def retry_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._mutate(
+            "retry_delivery",
+            request,
+            lambda req, actor, now: self._advance_delivery("retry", req, actor, now),
+        )
+
+    def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        with self._lock:
+            now = self._now()
+            if not self._coordination.capabilities().get("available"):
+                return self._response(
+                    _error(
+                        "service_unavailable",
+                        "coordination authority is unavailable; delivery is denied",
+                    ),
+                    now,
+                )
+            try:
+                self._validate_request_fields("read_deliveries", request)
+                actor = self._trusted_actor(request)
+                # An authenticated receiver poll is the production watcher's
+                # liveness proof; the lease feeds the autonomous-merge gate.
+                self._runtime_watcher_polls[actor.runtime] = now
+                limit = request.get("limit", 100)
+                deliveries, newly_observed = self._delivery_outbox.read_for_receiver(
+                    project_id=_required_string(request, "project_id"),
+                    actor=self._delivery_sender(request, actor),
+                    now=now,
+                    limit=limit,
+                )
+                events = self._delivery_outbox.tail_events(
+                    project_id=_required_string(request, "project_id"),
+                    after_event_id=(
+                        str(request["after_event_id"])
+                        if request.get("after_event_id") is not None
+                        else None
+                    ),
+                    limit=limit,
+                )
+            except (ApprovalError, DeliveryError) as exc:
+                return self._response(_error(exc.code, str(exc)), now)
+            for delivery_id in newly_observed:
+                self._audit(
+                    "delivery.receiver_observed",
+                    now,
+                    _required_string(request, "project_id"),
+                    self._actor_claims(request),
+                    {"delivery_id": delivery_id},
+                )
+            return self._response(
+                {
+                    "ok": True,
+                    "deliveries": deliveries,
+                    "events": events,
+                    "next_event_id": events[-1]["event_id"] if events else None,
+                    "delivery_semantics": "at_least_once_until_durable_handled_receipt",
+                },
+                now,
+            )
 
     def set_available(self, available: bool) -> None:
         self._coordination.set_available(available)
@@ -677,6 +1345,12 @@ class GovernanceCoordinationBackend:
         project_id = _required_string(request, "project_id")
         organization_id = _required_string(request, "organization_id")
         task_id = _required_string(request, "task_id")
+        submission_kind = request.get("submission_kind", "implementation")
+        if submission_kind not in {"implementation", "task_proposal"}:
+            raise ApprovalError(
+                "invalid_submission_kind",
+                "submission_kind must be implementation or task_proposal",
+            )
         head_sha = _full_sha(request, "head_sha")
         base_sha = _full_sha(request, "base_sha")
         target_sha = _full_sha(request, "target_sha")
@@ -688,7 +1362,7 @@ class GovernanceCoordinationBackend:
             target_branch=target_branch,
             policy_version=policy_version,
         )
-        handoff_paths, handoff = self._validate_handoff(
+        handoff_paths, handoff, claim = self._validate_handoff(
             request,
             actor,
             project_id=project_id,
@@ -707,6 +1381,134 @@ class GovernanceCoordinationBackend:
             policy_version=policy_version,
             policy=policy,
             handoff_paths=handoff_paths,
+            claim_authority=self._service_claim_authority(
+                project_id=project_id,
+                task_id=task_id,
+                actor=actor,
+                claim=claim,
+                handoff=handoff,
+            ),
+            submission_kind=submission_kind,
+        )
+        action = request.get("action", "submit")
+        if action not in {"prepare", "submit"}:
+            raise ApprovalError("invalid_request", "submission action must be prepare or submit")
+        escalation_key = f"{project_id}\0{task_id}"
+        existing_escalation = self._terminal_goal_escalations.get(escalation_key)
+        if existing_escalation is not None:
+            return {
+                "state": SubmissionState.HUMAN_ESCALATION_REQUIRED.value,
+                "escalation": copy.deepcopy(existing_escalation),
+                "assignments": [],
+            }
+        existing_submission = self._approval.submission_for_task(
+            organization_id, project_id, task_id
+        )
+        if existing_submission is not None and (
+            self._approval.state(existing_submission.submission_id)
+            is SubmissionState.HUMAN_ESCALATION_REQUIRED
+            or self._approval.human_escalation_reasons(existing_submission.submission_id)
+        ):
+            return {
+                "state": SubmissionState.HUMAN_ESCALATION_REQUIRED.value,
+                "submission_id": existing_submission.submission_id,
+                "escalation_reasons": list(
+                    self._approval.human_escalation_reasons(existing_submission.submission_id)
+                ),
+                "assignments": [],
+            }
+        effective_escalation_reasons = set(verified.escalation_reasons)
+        if verified.goal_contract is not None:
+            expected_coordination_path = f".agents/tasks/{task_id}.json"
+            coordination_paths = tuple(verified.coordination_metadata_paths)
+            coordination_metadata_is_exact = coordination_paths in (
+                (),
+                (expected_coordination_path,),
+            ) and all(path in verified.changed_paths for path in coordination_paths)
+            excluded = set(coordination_paths) if coordination_metadata_is_exact else set()
+            autonomous_paths = tuple(
+                path for path in verified.changed_paths if path not in excluded
+            )
+            risk_paths = (
+                tuple(
+                    path
+                    for path in verified.goal_contract["scope"]
+                    if path != expected_coordination_path
+                )
+                if verified.submission_kind == "task_proposal"
+                else autonomous_paths
+            )
+            if classify_risk(risk_paths)[0] is RiskTier.SECURITY_GOVERNANCE:
+                effective_escalation_reasons.add("security_or_legal")
+        if effective_escalation_reasons:
+            goal = (
+                canonical_goal(verified.goal_contract)
+                if verified.goal_contract is not None
+                else None
+            )
+            required_json = canonical_json(
+                sorted([list(item) for item in verified.required_checks])
+            )
+            escalation: JsonObject = {
+                "escalation_id": f"goal-escalation-{secrets.token_hex(16)}",
+                "state": SubmissionState.HUMAN_ESCALATION_REQUIRED.value,
+                "organization_id": organization_id,
+                "project_id": project_id,
+                "task_id": task_id,
+                "head_sha": head_sha,
+                "base_sha": base_sha,
+                "target_sha": target_sha,
+                "target_branch": target_branch,
+                "goal_sha256": goal_digest(goal) if goal is not None else None,
+                "policy_version": policy_version,
+                "policy_commit": str(policy["policy_commit"]),
+                "policy_hash": str(policy["policy_hash"]),
+                "required_ci_sha256": hashlib.sha256(required_json.encode("utf-8")).hexdigest(),
+                "pull_request_number": verified.pull_request_number,
+                "pull_request_node_id": verified.pull_request_node_id,
+                "writer_principal_id": actor.principal_id,
+                "writer_vendor": actor.vendor,
+                "reasons": list(sorted(effective_escalation_reasons)),
+                "created_at": _timestamp(now),
+                "resolved_at": None,
+            }
+            self._terminal_goal_escalations[escalation_key] = escalation
+            self._audit(
+                "submission.human_escalation_required",
+                now,
+                project_id,
+                actor_claims,
+                escalation,
+            )
+            return {
+                "state": SubmissionState.HUMAN_ESCALATION_REQUIRED.value,
+                "escalation": copy.deepcopy(escalation),
+                "assignments": [],
+            }
+        if action == "prepare":
+            if verified.goal_contract is None:
+                raise ApprovalError(
+                    "goal_contract_required",
+                    "only a complete goal contract can issue an autonomous merge challenge",
+                )
+            return self._issue_submission_challenge(
+                request,
+                actor,
+                now,
+                policy=policy,
+                handoff=handoff,
+                verified=verified,
+            )
+        challenge = self._consume_submission_challenge(
+            request,
+            actor,
+            now,
+            policy=policy,
+            handoff=handoff,
+            verified=verified,
+        )
+        writer_goal_acknowledgement = self._writer_goal_acknowledgement(
+            actor, verified, policy, challenge
         )
         paths = verified.changed_paths
         verification, verification_hash = self._normalize_verification_evidence(
@@ -718,6 +1520,8 @@ class GovernanceCoordinationBackend:
             handoff=handoff,
             verification=verification,
             verification_hash=verification_hash,
+            verified=verified,
+            writer_goal_acknowledgement=writer_goal_acknowledgement,
         )
 
         evidence = EvidenceStatus(
@@ -731,6 +1535,13 @@ class GovernanceCoordinationBackend:
         )
         revert_of = request.get("revert_of_submission_id")
         revision_of = request.get("revision_of_submission_id")
+        if submission_kind == "task_proposal" and (
+            revert_of is not None or revision_of is not None
+        ):
+            raise ApprovalError(
+                "invalid_submission_kind",
+                "task proposals establish a new immutable task lineage",
+            )
         if revert_of is not None and revision_of is not None:
             raise ApprovalError(
                 "invalid_request",
@@ -866,28 +1677,39 @@ class GovernanceCoordinationBackend:
             "value": verification,
             "changed_paths": list(paths),
         }
+        submission_state = self._approval.state(submission.submission_id)
+        escalation_reasons = self._approval.human_escalation_reasons(submission.submission_id)
+        if submission_state is SubmissionState.HUMAN_ESCALATION_REQUIRED:
+            self._revoke_submission_assignment_credentials(submission.submission_id, now)
+            event_type = "submission.human_escalation_required"
         assignments = self._approval.assignments(submission.submission_id, current_only=True)
+        audit_payload: JsonObject = {
+            "submission_id": submission.submission_id,
+            "task_id": submission.task_id,
+            "head_sha": submission.head_sha,
+            "review_round": submission.review_round,
+            "handoff_id": handoff["handoff_id"],
+            "policy_commit": policy["policy_commit"],
+            "verification_evidence_sha256": verification_hash,
+        }
+        if escalation_reasons:
+            audit_payload["reasons"] = list(escalation_reasons)
         self._audit(
             event_type,
             now,
             project_id,
             actor_claims,
-            {
-                "submission_id": submission.submission_id,
-                "task_id": submission.task_id,
-                "head_sha": submission.head_sha,
-                "review_round": submission.review_round,
-                "handoff_id": handoff["handoff_id"],
-                "policy_commit": policy["policy_commit"],
-                "verification_evidence_sha256": verification_hash,
-            },
+            audit_payload,
         )
-        return {
+        response: JsonObject = {
             "submission": _jsonable(submission),
-            "state": self._approval.state(submission.submission_id).value,
+            "state": submission_state.value,
             "assignments": _jsonable(assignments),
             "verification_evidence_sha256": verification_hash,
         }
+        if escalation_reasons:
+            response["escalation_reasons"] = list(escalation_reasons)
+        return response
 
     def record_review(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._mutate("record_review", request, self._record_review)
@@ -902,6 +1724,37 @@ class GovernanceCoordinationBackend:
         }:
             raise ApprovalError("role_separation", "assignment cannot record a review")
         self._require_actor_role(self._actor_claims(request), {assignment.role.value})
+        try:
+            escalation_reasons = validate_escalations(
+                _string_sequence(request, "escalation_reasons")
+            )
+        except GoalContractError as exc:
+            raise ApprovalError("invalid_escalation_reason", str(exc)) from exc
+        if escalation_reasons:
+            reasons = self._approval.require_human_escalation(
+                submission_id,
+                assignment.assignment_id,
+                acting=actor,
+                reasons=escalation_reasons,
+            )
+            self._revoke_submission_assignment_credentials(submission_id, now)
+            self._audit(
+                "review.human_escalation_required",
+                now,
+                submission.repository_id,
+                self._actor_claims(request),
+                {
+                    "submission_id": submission_id,
+                    "assignment_id": assignment.assignment_id,
+                    "head_sha": submission.head_sha,
+                    "reasons": list(reasons),
+                },
+            )
+            return {
+                "state": SubmissionState.HUMAN_ESCALATION_REQUIRED.value,
+                "escalation_reasons": list(reasons),
+                "assignments": [],
+            }
         try:
             verdict = Verdict(_required_string(request, "verdict"))
         except ValueError as exc:
@@ -923,6 +1776,67 @@ class GovernanceCoordinationBackend:
             findings.append(ReviewFinding(finding_id, summary, blocking))
         checks = list(_string_sequence(request, "checks"))
         evidence = list(_string_sequence(request, "review_evidence"))
+        limitations = tuple(_string_sequence(request, "limitations"))
+        goal_context = dict(submission.trusted_context).get("goal_contract_sha256")
+        raw_goal_acknowledgement = request.get("goal_acknowledgement")
+        goal_acknowledgement: Mapping[str, Any] | None = None
+        if goal_context is not None:
+            if limitations:
+                reasons = self._approval.require_human_escalation(
+                    submission_id,
+                    assignment.assignment_id,
+                    acting=actor,
+                    reasons=("ambiguous_goal",),
+                )
+                self._revoke_submission_assignment_credentials(submission_id, now)
+                self._audit(
+                    "review.human_escalation_required",
+                    now,
+                    submission.repository_id,
+                    self._actor_claims(request),
+                    {
+                        "submission_id": submission_id,
+                        "assignment_id": assignment.assignment_id,
+                        "head_sha": submission.head_sha,
+                        "reasons": list(reasons),
+                        "limitations": list(limitations),
+                    },
+                )
+                return {
+                    "state": SubmissionState.HUMAN_ESCALATION_REQUIRED.value,
+                    "escalation_reasons": list(reasons),
+                    "assignments": [],
+                }
+            if not isinstance(raw_goal_acknowledgement, Mapping):
+                raise ApprovalError(
+                    "goal_acknowledgement_required",
+                    "review must acknowledge the canonical goal and REVIEWED-SHA",
+                )
+            expected_goal_acknowledgement = {
+                "goal_sha256": goal_context,
+                "reviewed_sha": submission.head_sha,
+                "policy_version": submission.policy_version,
+                "policy_commit": dict(submission.trusted_context)["policy_commit"],
+                "policy_hash": dict(submission.trusted_context)["policy_hash"],
+                "required_ci_sha256": dict(submission.trusted_context)["required_ci_sha256"],
+                "verdict": "PASS" if verdict is Verdict.APPROVE else "NEEDS_CHANGES",
+                "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+                "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+            }
+            if set(raw_goal_acknowledgement) != set(expected_goal_acknowledgement) or any(
+                raw_goal_acknowledgement.get(key) != value
+                for key, value in expected_goal_acknowledgement.items()
+            ):
+                raise ApprovalError(
+                    "goal_acknowledgement_mismatch",
+                    "review acknowledgement differs from goal, SHA, or verdict",
+                )
+            goal_acknowledgement = raw_goal_acknowledgement
+        elif raw_goal_acknowledgement is not None:
+            raise ApprovalError(
+                "goal_acknowledgement_mismatch",
+                "legacy submission has no goal to acknowledge",
+            )
         worker_verification: WorkerVerification | None = None
         if (
             submission.risk_tier is RiskTier.SECURITY_GOVERNANCE
@@ -950,8 +1864,46 @@ class GovernanceCoordinationBackend:
             findings=findings,
             checks=checks,
             evidence=evidence,
-            limitations=_string_sequence(request, "limitations"),
+            limitations=limitations,
             request_id=_required_string(request, "request_id"),
+            goal_sha256=(
+                str(goal_acknowledgement["goal_sha256"])
+                if goal_acknowledgement is not None
+                else None
+            ),
+            reviewed_candidate_sha=(
+                str(goal_acknowledgement["reviewed_sha"])
+                if goal_acknowledgement is not None
+                else None
+            ),
+            goal_acknowledgement_verdict=(
+                str(goal_acknowledgement["verdict"]) if goal_acknowledgement is not None else None
+            ),
+            required_ci_sha256=(
+                str(goal_acknowledgement["required_ci_sha256"])
+                if goal_acknowledgement is not None
+                else None
+            ),
+            policy_commit=(
+                str(goal_acknowledgement["policy_commit"])
+                if goal_acknowledgement is not None
+                else None
+            ),
+            policy_hash=(
+                str(goal_acknowledgement["policy_hash"])
+                if goal_acknowledgement is not None
+                else None
+            ),
+            reviewer_system_policy_version=(
+                str(goal_acknowledgement["reviewer_system_policy_version"])
+                if goal_acknowledgement is not None
+                else None
+            ),
+            reviewer_system_policy_sha256=(
+                str(goal_acknowledgement["reviewer_system_policy_sha256"])
+                if goal_acknowledgement is not None
+                else None
+            ),
         )
         if worker_verification is not None:
             self._review_worker_verifications[attestation.attestation_id] = _jsonable(
@@ -1007,6 +1959,25 @@ class GovernanceCoordinationBackend:
                 ),
                 counterevidence=_string_sequence(request, "counterevidence", required=True),
             )
+            if assignment is None:
+                self._revoke_submission_assignment_credentials(submission_id, now)
+                reasons = self._approval.human_escalation_reasons(submission_id)
+                self._audit(
+                    "adjudication.human_escalation_required",
+                    now,
+                    submission.repository_id,
+                    self._actor_claims(request),
+                    {
+                        "submission_id": submission_id,
+                        "head_sha": submission.head_sha,
+                        "reasons": list(reasons),
+                    },
+                )
+                return {
+                    "state": SubmissionState.HUMAN_ESCALATION_REQUIRED.value,
+                    "escalation_reasons": list(reasons),
+                    "assignments": [],
+                }
             self._audit(
                 "adjudication.requested",
                 now,
@@ -1077,7 +2048,7 @@ class GovernanceCoordinationBackend:
         submission_id, assignment, submission = self._governed_assignment(request, actor)
         if assignment.purpose is not AssignmentPurpose.INTEGRATION:
             raise ApprovalError("role_separation", "only an integration assignment may authorize")
-        self._require_actor_role(self._actor_claims(request), {"integration"})
+        self._require_actor_role(self._actor_claims(request), {assignment.role.value})
         head_sha = _full_sha(request, "head_sha")
         target_sha = _full_sha(request, "target_sha")
         approved = request.get("approved", True)
@@ -1101,6 +2072,8 @@ class GovernanceCoordinationBackend:
             prospective_merge_sha=head_sha,
         )
         policy = self._validate_policy_for_submission(request, submission)
+        self._require_deployed_autonomous_stack(now)
+        required_ci = self._require_autonomous_merge_contract(submission)
         candidate_state = self._merge_candidates.get(submission_id)
         if (
             candidate_state is None
@@ -1118,6 +2091,15 @@ class GovernanceCoordinationBackend:
             )
             try:
                 candidate = self._merge_gateway.construct_candidate(candidate_request)
+            except TargetMovedError as exc:
+                self._reconcile_target_move_sha(
+                    submission_id,
+                    assignment,
+                    submission,
+                    exc.observed_target_sha,
+                    actor_claims=self._actor_claims(request),
+                    now=now,
+                )
             except Exception as exc:
                 raise ApprovalError(
                     "git_host_unavailable", "Git-host candidate construction failed closed"
@@ -1225,6 +2207,15 @@ class GovernanceCoordinationBackend:
                 )
         try:
             verified = self._merge_gateway.verify_candidate(candidate)
+        except TargetMovedError as exc:
+            self._reconcile_target_move_sha(
+                submission_id,
+                assignment,
+                submission,
+                exc.observed_target_sha,
+                actor_claims=self._actor_claims(request),
+                now=now,
+            )
         except Exception as exc:
             if getattr(exc, "code", None) == "required_checks_incomplete":
                 raise ApprovalError(
@@ -1252,6 +2243,20 @@ class GovernanceCoordinationBackend:
             require_evidence=True,
             expected=candidate,
         )
+        if sorted(verified.check_app_ids) != sorted(required_ci):
+            raise ApprovalError(
+                "required_ci_mismatch",
+                "merge candidate check names or app identities differ from protected policy",
+            )
+        expected_ci_results = {
+            (name, app_id, verified.prospective_merge_sha, "success")
+            for name, app_id in required_ci
+        }
+        if set(verified.check_results) != expected_ci_results:
+            raise ApprovalError(
+                "required_checks_incomplete",
+                "required CI is not successful on the exact prospective merge SHA",
+            )
         self._merge_candidates[submission_id] = _jsonable(verified)
         prospective_merge_sha = verified.prospective_merge_sha
         if not approved:
@@ -1299,7 +2304,24 @@ class GovernanceCoordinationBackend:
             "candidate_id": verified.candidate_id,
             "prospective_tree_sha": verified.prospective_tree_sha,
             "staging_ref": verified.staging_ref,
-            "required_checks": list(verified.checks),
+            "goal_sha256": authorization.goal_sha256,
+            "policy_version": submission.policy_version,
+            "policy_commit": authorization.policy_commit,
+            "policy_hash": authorization.policy_hash,
+            "required_ci_sha256": authorization.required_ci_sha256,
+            "required_check_apps": [list(item) for item in required_ci],
+            "successful_check_results": [list(item) for item in sorted(verified.check_results)],
+            "autonomous": authorization.autonomous,
+            "pull_request_number": int(dict(submission.trusted_context)["pull_request_number"]),
+            "pull_request_node_id": dict(submission.trusted_context)["pull_request_node_id"],
+            "reviewer_system_policy_version": authorization.reviewer_system_policy_version,
+            "reviewer_system_policy_sha256": authorization.reviewer_system_policy_sha256,
+            "task_id": submission.task_id,
+            "submission_kind": dict(submission.trusted_context)["submission_kind"],
+            "coordination_metadata_paths": json.loads(
+                dict(submission.trusted_context)["coordination_metadata_paths_json"]
+            ),
+            "claim_authority_sha256": dict(submission.trusted_context)["claim_authority_sha256"],
             "issued_at": _timestamp(authorization.issued_at),
             "expires_at": _timestamp(authorization.expires_at),
             "used_at": None,
@@ -1325,8 +2347,272 @@ class GovernanceCoordinationBackend:
             "state": self._approval.state(submission_id).value,
         }
 
+    def _require_deployed_autonomous_stack(self, now: datetime) -> None:
+        """Refuse autonomy until the production governance stack is live.
+
+        Autonomous merge requires every deployed control at once: the Git-host
+        merge gateway, the signed delivery outbox, its external-observation
+        gateway, and a fresh authenticated receiver poll from every required
+        runtime watcher.  Legacy tell/inbox channels are invisible to this
+        gate by construction and can never satisfy it.
+        """
+
+        if self._merge_gateway is None:
+            raise ApprovalError(
+                "autonomous_stack_unavailable",
+                "autonomous merge requires the Git-host merge gateway",
+            )
+        if not self._delivery_outbox.available:
+            raise ApprovalError(
+                "autonomous_stack_unavailable",
+                "autonomous merge requires the signed delivery outbox",
+            )
+        if not self._delivery_outbox.gatewayed:
+            raise ApprovalError(
+                "autonomous_stack_unavailable",
+                "autonomous merge requires the external-observation delivery gateway",
+            )
+        for runtime in self._autonomous_watcher_runtimes:
+            seen = self._runtime_watcher_polls.get(runtime)
+            if seen is None or (now - seen).total_seconds() > self._watcher_lease_seconds:
+                raise ApprovalError(
+                    "autonomous_stack_unavailable",
+                    f"autonomous merge requires a live {runtime} runtime watcher lease",
+                )
+
+    @staticmethod
+    def _require_autonomous_merge_contract(
+        submission: Submission,
+    ) -> tuple[tuple[str, str], ...]:
+        context = dict(submission.trusted_context)
+        required_fields = {
+            "submission_kind",
+            "goal_contract_sha256",
+            "goal_contract_json",
+            "writer_goal_acknowledgement_json",
+            "required_ci_sha256",
+            "required_ci_json",
+            "successful_ci_json",
+            "escalation_reasons_json",
+            "pull_request_number",
+            "pull_request_node_id",
+            "reviewer_system_policy_version",
+            "reviewer_system_policy_sha256",
+            "coordination_metadata_paths_json",
+            "claim_authority_json",
+            "claim_authority_sha256",
+        }
+        if not required_fields <= set(context):
+            raise ApprovalError(
+                "human_escalation_required",
+                "legacy or incomplete goal records cannot authorize autonomous merge",
+            )
+        try:
+            goal = json.loads(context["goal_contract_json"])
+            writer = json.loads(context["writer_goal_acknowledgement_json"])
+            required_raw = json.loads(context["required_ci_json"])
+            successful = json.loads(context["successful_ci_json"])
+            escalations = json.loads(context["escalation_reasons_json"])
+            coordination_metadata_paths = json.loads(context["coordination_metadata_paths_json"])
+            claim_authority = canonical_claim_authority(json.loads(context["claim_authority_json"]))
+            canonical_goal(goal)
+        except (ClaimAuthorityError, GoalContractError, TypeError, ValueError) as exc:
+            raise ApprovalError(
+                "invalid_goal_contract", "persisted goal context is malformed"
+            ) from exc
+        if goal_digest(goal) != context["goal_contract_sha256"]:
+            raise ApprovalError("invalid_goal_contract", "persisted goal digest is inconsistent")
+        if (
+            not isinstance(claim_authority, dict)
+            or claim_authority_digest(claim_authority) != context["claim_authority_sha256"]
+        ):
+            raise ApprovalError(
+                "claim_authority_mismatch",
+                "persisted service claim authority is malformed",
+            )
+        expected_coordination_path = f".agents/tasks/{submission.task_id}.json"
+        if coordination_metadata_paths not in ([], [expected_coordination_path]) or any(
+            path not in submission.paths for path in coordination_metadata_paths
+        ):
+            raise ApprovalError(
+                "invalid_goal_contract",
+                "persisted coordination metadata binding is malformed",
+            )
+        submission_kind = context["submission_kind"]
+        if submission_kind not in {"implementation", "task_proposal"}:
+            raise ApprovalError("invalid_goal_contract", "persisted submission kind is malformed")
+        if submission_kind == "task_proposal" and (
+            list(submission.paths) != [expected_coordination_path]
+            or coordination_metadata_paths != [expected_coordination_path]
+        ):
+            raise ApprovalError(
+                "invalid_goal_contract",
+                "task proposal no longer has its exact task-only binding",
+            )
+        try:
+            pull_request_number = int(context["pull_request_number"])
+        except (TypeError, ValueError) as exc:
+            raise ApprovalError(
+                "invalid_goal_contract", "persisted pull-request binding is malformed"
+            ) from exc
+        if pull_request_number <= 0 or not context["pull_request_node_id"]:
+            raise ApprovalError(
+                "invalid_goal_contract", "persisted pull-request binding is malformed"
+            )
+        if submission.risk_tier is RiskTier.SECURITY_GOVERNANCE:
+            raise ApprovalError(
+                "human_escalation_required",
+                "security or governance changes require human escalation",
+            )
+        try:
+            escalation_values = validate_escalations(escalations)
+        except GoalContractError as exc:
+            raise ApprovalError("invalid_goal_contract", str(exc)) from exc
+        if escalation_values:
+            raise ApprovalError(
+                "human_escalation_required",
+                f"autonomous merge escalation required: {', '.join(escalation_values)}",
+            )
+        if not submission.proposer.vendor:
+            raise ApprovalError(
+                "vendor_provenance_required", "writer vendor is not service-verified"
+            )
+        expected_writer = {
+            "submission_kind": submission_kind,
+            "goal_sha256": context["goal_contract_sha256"],
+            "head_sha": submission.head_sha,
+            "base_sha": submission.base_sha,
+            "target_sha": submission.target_sha,
+            "target_branch": submission.target_branch,
+            "policy_version": submission.policy_version,
+            "policy_commit": context["policy_commit"],
+            "policy_hash": context["policy_hash"],
+            "required_ci_sha256": context["required_ci_sha256"],
+            "claim_authority_sha256": context["claim_authority_sha256"],
+            "writer_principal_id": submission.proposer.principal_id,
+            "writer_runtime": submission.proposer.runtime,
+            "writer_model": submission.proposer.model,
+            "writer_model_family": submission.proposer.model_family,
+            "writer_vendor": submission.proposer.vendor,
+            "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+            "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+            "verdict": "ACKNOWLEDGED",
+        }
+        if (
+            context["reviewer_system_policy_version"] != REVIEWER_SYSTEM_POLICY_VERSION
+            or context["reviewer_system_policy_sha256"] != REVIEWER_SYSTEM_POLICY_SHA256
+        ):
+            raise ApprovalError(
+                "reviewer_policy_binding_mismatch",
+                "persisted reviewer system policy is not the running reviewed policy",
+            )
+        if not isinstance(writer, dict) or writer != expected_writer:
+            raise ApprovalError(
+                "goal_acknowledgement_mismatch", "writer acknowledgement is not current"
+            )
+        if not isinstance(required_raw, list) or not all(
+            isinstance(item, list)
+            and len(item) == 2
+            and all(isinstance(value, str) and value for value in item)
+            for item in required_raw
+        ):
+            raise ApprovalError("invalid_required_ci", "persisted required CI is malformed")
+        required = tuple((item[0], item[1]) for item in required_raw)
+        required_json = canonical_json(sorted([list(item) for item in required]))
+        if (
+            not required
+            or len(set(required)) != len(required)
+            or hashlib.sha256(required_json.encode()).hexdigest() != context["required_ci_sha256"]
+        ):
+            raise ApprovalError("invalid_required_ci", "persisted required CI digest mismatches")
+        expected_success = sorted(
+            [[name, app_id, submission.head_sha, "success"] for name, app_id in required]
+        )
+        if successful != expected_success:
+            raise ApprovalError(
+                "required_checks_incomplete", "candidate required CI is stale or incomplete"
+            )
+        return required
+
     def record_merge(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._mutate("record_merge", request, self._record_merge)
+
+    def _require_current_claim_authority(self, submission: Submission) -> Mapping[str, Any]:
+        """Recheck the persisted service claim and handoff at merge time."""
+
+        context = dict(submission.trusted_context)
+        try:
+            authority = canonical_claim_authority(json.loads(context["claim_authority_json"]))
+        except (ClaimAuthorityError, KeyError, TypeError, ValueError) as exc:
+            raise ApprovalError(
+                "claim_authority_mismatch", "service claim authority is unavailable"
+            ) from exc
+        if not isinstance(authority, dict):
+            raise ApprovalError("claim_authority_mismatch", "service claim authority is malformed")
+        if claim_authority_digest(authority) != context.get("claim_authority_sha256"):
+            raise ApprovalError(
+                "claim_authority_mismatch", "service claim authority digest changed"
+            )
+        state = self._coordination.export_state()
+        claim = state.get("claims", {}).get(f"{submission.repository_id}\0{submission.task_id}")
+        handoffs = state.get("handoffs", [])
+        matching_handoffs = [
+            item
+            for item in handoffs
+            if isinstance(item, Mapping) and item.get("handoff_id") == authority.get("handoff_id")
+        ]
+        if not isinstance(claim, Mapping) or len(matching_handoffs) != 1:
+            raise ApprovalError(
+                "claim_authority_mismatch", "service claim or handoff is no longer current"
+            )
+        handoff = matching_handoffs[0]
+        paths = handoff.get("changed_paths")
+        paths_json = canonical_json(sorted(paths)) if isinstance(paths, list) else ""
+        expected = {
+            "schema_version": "1",
+            "authority": "service-database",
+            "project_id": submission.repository_id,
+            "task_id": submission.task_id,
+            "claim_id": claim.get("claim_id"),
+            "claim_version": f"fencing:{claim.get('fencing_token')}",
+            "fencing_token": claim.get("fencing_token"),
+            "lease_expires_at": claim.get("lease_expires_at"),
+            "handoff_id": handoff.get("handoff_id"),
+            "handoff_commit_sha": handoff.get("commit_sha"),
+            "handoff_paths_sha256": hashlib.sha256(paths_json.encode()).hexdigest(),
+            "status": claim.get("status"),
+            "agent_principal_id": claim.get("agent_principal_id"),
+            "session_id": claim.get("session_id"),
+            "runtime": authority.get("runtime"),
+            "vendor": authority.get("vendor"),
+            "claimed_at": claim.get("claimed_at"),
+        }
+        handoff_binding = {
+            "project_id": submission.repository_id,
+            "task_id": submission.task_id,
+            "claim_id": claim.get("claim_id"),
+            "fencing_token": claim.get("fencing_token"),
+            "handoff_id": handoff.get("handoff_id"),
+            "session_id": claim.get("session_id"),
+            "agent_principal_id": claim.get("agent_principal_id"),
+            "commit_sha": submission.head_sha,
+        }
+        if (
+            expected != authority
+            or any(handoff.get(field) != value for field, value in handoff_binding.items())
+            or claim.get("handoff_id") != handoff.get("handoff_id")
+            or claim.get("status") != "handed_off"
+        ):
+            raise ApprovalError(
+                "claim_authority_mismatch",
+                "service claim CAS or handoff lineage changed before merge",
+            )
+        try:
+            return canonical_claim_authority(authority)
+        except ClaimAuthorityError as exc:
+            raise ApprovalError(
+                "claim_handoff_mismatch", "service claim authority is malformed"
+            ) from exc
 
     def _record_merge(
         self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
@@ -1334,7 +2620,7 @@ class GovernanceCoordinationBackend:
         submission_id, assignment, submission = self._governed_assignment(request, actor)
         if assignment.purpose is not AssignmentPurpose.INTEGRATION:
             raise ApprovalError("role_separation", "only an integration assignment may merge")
-        self._require_actor_role(self._actor_claims(request), {"integration"})
+        self._require_actor_role(self._actor_claims(request), {assignment.role.value})
         if self._merge_gateway is None:
             raise ApprovalError("git_host_unavailable", "merge requires the Git-host gateway")
         authorization_id = _required_string(request, "authorization_id")
@@ -1346,6 +2632,51 @@ class GovernanceCoordinationBackend:
             or metadata.get("assignment_id") != assignment.assignment_id
         ):
             raise ApprovalError("authorization_invalid", "authorization scope does not match")
+        policy = self._validate_policy_for_submission(request, submission)
+        self._require_deployed_autonomous_stack(now)
+        required_ci = self._require_autonomous_merge_contract(submission)
+        context = dict(submission.trusted_context)
+        claim_authority = self._require_current_claim_authority(submission)
+        expected_metadata = {
+            "goal_sha256": context["goal_contract_sha256"],
+            "policy_version": submission.policy_version,
+            "policy_commit": str(policy["policy_commit"]),
+            "policy_hash": str(policy["policy_hash"]),
+            "required_ci_sha256": context["required_ci_sha256"],
+            "required_check_apps": [list(item) for item in required_ci],
+            "autonomous": True,
+            "pull_request_number": int(context["pull_request_number"]),
+            "pull_request_node_id": context["pull_request_node_id"],
+            "reviewer_system_policy_version": context["reviewer_system_policy_version"],
+            "reviewer_system_policy_sha256": context["reviewer_system_policy_sha256"],
+            "task_id": submission.task_id,
+            "submission_kind": context["submission_kind"],
+            "coordination_metadata_paths": json.loads(context["coordination_metadata_paths_json"]),
+            "claim_authority_sha256": context["claim_authority_sha256"],
+        }
+        if any(metadata.get(key) != value for key, value in expected_metadata.items()):
+            raise ApprovalError(
+                "authorization_invalid",
+                "merge authorization lost its exact goal, policy, or CI binding",
+            )
+        raw_results = metadata.get("successful_check_results")
+        if not isinstance(raw_results, list) or not all(
+            isinstance(item, list)
+            and len(item) == 4
+            and all(isinstance(value, str) for value in item)
+            for item in raw_results
+        ):
+            raise ApprovalError("authorization_invalid", "authorized CI results are malformed")
+        successful_results = tuple((item[0], item[1], item[2], item[3]) for item in raw_results)
+        expected_results = {
+            (name, app_id, str(metadata["prospective_merge_sha"]), "success")
+            for name, app_id in required_ci
+        }
+        if set(successful_results) != expected_results:
+            raise ApprovalError(
+                "required_checks_incomplete",
+                "authorized CI is not exact for the prospective merge SHA",
+            )
         self._approval.preflight_merge(
             submission_id,
             authorization_id,
@@ -1365,15 +2696,79 @@ class GovernanceCoordinationBackend:
             prospective_tree_sha=str(metadata["prospective_tree_sha"]),
             staging_ref=str(metadata["staging_ref"]),
             authorization_id=authorization_id,
-            required_checks=tuple(str(item) for item in metadata["required_checks"]),
+            goal_sha256=context["goal_contract_sha256"],
+            policy_version=submission.policy_version,
+            policy_commit=str(policy["policy_commit"]),
+            policy_hash=str(policy["policy_hash"]),
+            required_ci_sha256=context["required_ci_sha256"],
+            required_check_apps=required_ci,
+            successful_check_results=successful_results,
+            pull_request_number=int(context["pull_request_number"]),
+            pull_request_node_id=context["pull_request_node_id"],
+            reviewer_system_policy_version=context["reviewer_system_policy_version"],
+            reviewer_system_policy_sha256=context["reviewer_system_policy_sha256"],
+            task_id=submission.task_id,
+            coordination_metadata_paths=tuple(
+                json.loads(context["coordination_metadata_paths_json"])
+            ),
+            claim_authority=claim_authority,
+            claim_authority_sha256=context["claim_authority_sha256"],
+            submission_kind=context["submission_kind"],
         )
         try:
             observed = self._merge_gateway.merge(execution_request)
+        except TargetMovedError as exc:
+            self._reconcile_target_move_sha(
+                submission_id,
+                assignment,
+                submission,
+                exc.observed_target_sha,
+                actor_claims=self._actor_claims(request),
+                now=now,
+                authorization_id=authorization_id,
+            )
         except Exception as exc:
             raise ApprovalError("git_host_unavailable", "Git-host merge failed closed") from exc
         if not isinstance(observed, MergeExecutionResult):
             raise ApprovalError(
                 "invalid_git_host_result", "Git-host gateway returned an invalid merge result"
+            )
+        atomic_result_binding = (
+            observed.goal_sha256,
+            observed.policy_commit,
+            observed.policy_hash,
+            observed.required_ci_sha256,
+            tuple(sorted(observed.required_check_apps)),
+            tuple(sorted(observed.successful_check_results)),
+            observed.pull_request_number,
+            observed.pull_request_node_id,
+            observed.reviewer_system_policy_version,
+            observed.reviewer_system_policy_sha256,
+            observed.task_id,
+            observed.submission_kind,
+            tuple(observed.coordination_metadata_paths),
+            observed.claim_authority_sha256,
+        )
+        expected_atomic_binding = (
+            context["goal_contract_sha256"],
+            str(policy["policy_commit"]),
+            str(policy["policy_hash"]),
+            context["required_ci_sha256"],
+            tuple(sorted(required_ci)),
+            tuple(sorted(successful_results)),
+            int(context["pull_request_number"]),
+            context["pull_request_node_id"],
+            context["reviewer_system_policy_version"],
+            context["reviewer_system_policy_sha256"],
+            submission.task_id,
+            context["submission_kind"],
+            tuple(json.loads(context["coordination_metadata_paths_json"])),
+            context["claim_authority_sha256"],
+        )
+        if atomic_result_binding != expected_atomic_binding:
+            raise ApprovalError(
+                "required_ci_mismatch",
+                "Git host did not atomically confirm the authorized goal, policy, and CI",
             )
         if observed.observed_target_sha != str(metadata["target_sha"]):
             moved_target = observed.observed_target_sha.lower()
@@ -1381,26 +2776,14 @@ class GovernanceCoordinationBackend:
                 raise ApprovalError(
                     "invalid_git_host_result", "Git-host returned an invalid target SHA"
                 )
-            replacement = self._approval.target_moved(submission_id, moved_target)
-            metadata["invalidated_at"] = _timestamp(now)
-            metadata["invalidated_reason"] = "target_moved"
-            self._merge_candidates.pop(submission_id, None)
-            self._audit(
-                "merge.target_moved",
-                now,
-                submission.repository_id,
-                self._actor_claims(request),
-                {
-                    "submission_id": submission_id,
-                    "authorization_id": authorization_id,
-                    "old_target_sha": metadata["target_sha"],
-                    "new_target_sha": moved_target,
-                    "replacement_assignment_id": replacement.assignment_id,
-                },
-            )
-            raise ApprovalError(
-                "target_moved",
-                "target branch moved; integration authority was reissued for the new target",
+            self._reconcile_target_move_sha(
+                submission_id,
+                assignment,
+                submission,
+                moved_target,
+                actor_claims=self._actor_claims(request),
+                now=now,
+                authorization_id=authorization_id,
             )
         merge = self._approval.record_merge(
             submission_id,
@@ -1584,8 +2967,15 @@ class GovernanceCoordinationBackend:
             for item in self._approval.assignments(submission_id, current_only=True)
             if item.purpose is AssignmentPurpose.ROLLBACK
         ]
+        state = self._approval.state(submission_id)
+        destructive_escalation = (
+            verified.signal.qualifies_for_rollback
+            and state is SubmissionState.HUMAN_ESCALATION_REQUIRED
+        )
+        if destructive_escalation:
+            self._revoke_submission_assignment_credentials(submission_id, now)
         self._audit(
-            "revert.authorized" if verified.signal.qualifies_for_rollback else "monitor.healthy",
+            ("monitor.human_escalation_required" if destructive_escalation else "monitor.healthy"),
             now,
             submission.repository_id,
             self._actor_claims(request),
@@ -1595,13 +2985,19 @@ class GovernanceCoordinationBackend:
                 "merge_id": attestation.merge_id,
                 "signal": verified.signal.value,
                 "rollback_assignment_id": rollback[0].assignment_id if rollback else None,
+                "escalation_reasons": (["destructive_action"] if destructive_escalation else []),
             },
         )
         return {
             "monitor_attestation": _jsonable(attestation),
-            "revert_authorized": verified.signal.qualifies_for_rollback,
+            "revert_authorized": False,
             "rollback_assignment": _jsonable(rollback[0]) if rollback else None,
-            "state": self._approval.state(submission_id).value,
+            "state": state.value,
+            "escalation_reasons": (
+                list(self._approval.human_escalation_reasons(submission_id))
+                if destructive_escalation
+                else []
+            ),
         }
 
     # -- Optional SPEC CLI extensions -----------------------------------
@@ -1736,6 +3132,7 @@ class GovernanceCoordinationBackend:
                 "runtime": expected.runtime,
                 "model": expected.model,
                 "model_family": expected.model_family,
+                "vendor": expected.vendor,
                 "session_id": expected.session_id,
                 "credential_id": expected.credential_id,
             }
@@ -1917,6 +3314,7 @@ class GovernanceCoordinationBackend:
                 "runtime": actor.runtime,
                 "model": actor.model,
                 "model_family": actor.model_family,
+                "vendor": actor.vendor,
                 "session_id": actor.session_id,
                 "credential_id": issued.credential_id,
                 "parent_credential_id": actor.credential_id,
@@ -1944,6 +3342,7 @@ class GovernanceCoordinationBackend:
             "runtime": actor.runtime,
             "model": actor.model,
             "model_family": actor.model_family,
+            "vendor": actor.vendor,
             "session_id": actor.session_id,
             "parent_credential_id": actor.credential_id,
             "role": scoped.role.value,
@@ -2014,6 +3413,33 @@ class GovernanceCoordinationBackend:
                 }
                 assignments = self._approval.assignments(submission_id, current_only=True)
                 reviews = self._approval.review_attestations(submission_id, current_only=True)
+                context = dict(submission.trusted_context)
+                goal_contract = (
+                    json.loads(context["goal_contract_json"])
+                    if "goal_contract_json" in context
+                    else None
+                )
+                writer_acknowledgement = (
+                    json.loads(context["writer_goal_acknowledgement_json"])
+                    if "writer_goal_acknowledgement_json" in context
+                    else None
+                )
+                required_ci = (
+                    json.loads(context["required_ci_json"])
+                    if "required_ci_json" in context
+                    else None
+                )
+                successful_ci = (
+                    json.loads(context["successful_ci_json"])
+                    if "successful_ci_json" in context
+                    else None
+                )
+                escalation_reasons = sorted(
+                    {
+                        *json.loads(context.get("escalation_reasons_json", "[]")),
+                        *self._approval.human_escalation_reasons(submission_id),
+                    }
+                )
                 return self._response(
                     {
                         "ok": True,
@@ -2024,6 +3450,21 @@ class GovernanceCoordinationBackend:
                         "target_branch": submission.target_branch,
                         "target_sha": self._approval.current_target_sha(submission_id),
                         "policy_version": submission.policy_version,
+                        "policy_commit": context.get("policy_commit"),
+                        "policy_hash": context.get("policy_hash"),
+                        "reviewer_system_policy_version": context.get(
+                            "reviewer_system_policy_version"
+                        ),
+                        "reviewer_system_policy_sha256": context.get(
+                            "reviewer_system_policy_sha256"
+                        ),
+                        "goal_contract": goal_contract,
+                        "goal_sha256": context.get("goal_contract_sha256"),
+                        "writer_goal_acknowledgement": writer_acknowledgement,
+                        "required_ci": required_ci,
+                        "required_ci_sha256": context.get("required_ci_sha256"),
+                        "successful_ci": successful_ci,
+                        "escalation_reasons": escalation_reasons,
                         "risk_tier": submission.risk_tier.value,
                         "review_round": submission.review_round,
                         "verification_evidence_sha256": self._verification_evidence.get(
@@ -2056,6 +3497,27 @@ class GovernanceCoordinationBackend:
                                 "timestamp": _timestamp(review.timestamp),
                                 "expires_at": _timestamp(review.expires_at),
                                 "integrity_hash": review.integrity_hash,
+                                **(
+                                    {
+                                        "goal_sha256": review.goal_sha256,
+                                        "reviewed_sha": review.reviewed_sha,
+                                        "goal_acknowledgement_verdict": (
+                                            review.goal_acknowledgement_verdict
+                                        ),
+                                        "reviewer_vendor": review.reviewer_vendor,
+                                        "required_ci_sha256": review.required_ci_sha256,
+                                        "policy_commit": review.policy_commit,
+                                        "policy_hash": review.policy_hash,
+                                        "reviewer_system_policy_version": (
+                                            review.reviewer_system_policy_version
+                                        ),
+                                        "reviewer_system_policy_sha256": (
+                                            review.reviewer_system_policy_sha256
+                                        ),
+                                    }
+                                    if review.goal_sha256 is not None
+                                    else {}
+                                ),
                             }
                             for review in reviews
                         ],
@@ -2095,6 +3557,17 @@ class GovernanceCoordinationBackend:
                 "constitutional_principal_catalog": True,
                 "restart_safe_assignment_rebinding": True,
                 "service_policy_evidence": True,
+                "durable_delivery_outbox": self._delivery_outbox.available,
+                "observation_gated_delivery_ack": True,
+                "runtime_wakeup_polling": True,
+                "delivery_observation_gateway": self._delivery_outbox.gatewayed,
+                "autonomous_watcher_runtimes": list(self._autonomous_watcher_runtimes),
+                "watcher_lease_seconds": self._watcher_lease_seconds,
+                "live_runtime_watchers": sorted(
+                    runtime
+                    for runtime, seen in self._runtime_watcher_polls.items()
+                    if (self._now() - seen).total_seconds() <= self._watcher_lease_seconds
+                ),
             }
         )
         return {
@@ -2153,6 +3626,10 @@ class GovernanceCoordinationBackend:
                 "latest_merges": self._latest_merges,
                 "merge_candidates": self._merge_candidates,
                 "merge_authorizations": self._merge_authorizations,
+                "submission_challenges": self._submission_challenges,
+                "terminal_goal_escalations": self._terminal_goal_escalations,
+                "active_bindings": self._active_bindings,
+                "delivery_outbox": self._delivery_outbox.export_state(),
                 "governance_audit": self._governance_audit,
                 "audit_counter": self._audit_counter,
             }
@@ -2173,6 +3650,17 @@ class GovernanceCoordinationBackend:
         merge_gateway: Phase4MergeGateway | None = None,
         monitor_signal_gateway: MonitorSignalGateway | None = None,
         worker_attestation_verifier: WorkerAttestationVerifier | None = None,
+        active_binding_signing_key: bytes | None = None,
+        active_binding_signing_key_id: str | None = None,
+        active_binding_ttl_seconds: int = 24 * 60 * 60,
+        delivery_gateway: DeliveryGateway | None = None,
+        delivery_signing_key: bytes | None = None,
+        delivery_signing_key_id: str | None = None,
+        delivery_ttl_seconds: int = 24 * 60 * 60,
+        delivery_max_failures: int = 5,
+        delivery_retry_base_seconds: int = 5,
+        autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
+        watcher_lease_seconds: int = 900,
     ) -> "GovernanceCoordinationBackend":
         if state.get("state_version") != cls.STATE_VERSION:
             raise ValueError("unsupported governance backend state version")
@@ -2198,6 +3686,17 @@ class GovernanceCoordinationBackend:
             merge_gateway=merge_gateway,
             monitor_signal_gateway=monitor_signal_gateway,
             worker_attestation_verifier=worker_attestation_verifier,
+            active_binding_signing_key=active_binding_signing_key,
+            active_binding_signing_key_id=active_binding_signing_key_id,
+            active_binding_ttl_seconds=active_binding_ttl_seconds,
+            delivery_gateway=delivery_gateway,
+            delivery_signing_key=delivery_signing_key,
+            delivery_signing_key_id=delivery_signing_key_id,
+            delivery_ttl_seconds=delivery_ttl_seconds,
+            delivery_max_failures=delivery_max_failures,
+            delivery_retry_base_seconds=delivery_retry_base_seconds,
+            autonomous_watcher_runtimes=autonomous_watcher_runtimes,
+            watcher_lease_seconds=watcher_lease_seconds,
         )
         with backend._lock:
             backend._idempotency = copy.deepcopy(dict(state["idempotency"]))
@@ -2220,9 +3719,25 @@ class GovernanceCoordinationBackend:
                 raise ApprovalError("invalid_state", "latest governed merge index is inconsistent")
             backend._merge_candidates = copy.deepcopy(dict(state.get("merge_candidates", {})))
             backend._merge_authorizations = copy.deepcopy(dict(state["merge_authorizations"]))
+            backend._submission_challenges = copy.deepcopy(
+                dict(state.get("submission_challenges", {}))
+            )
+            backend._terminal_goal_escalations = copy.deepcopy(
+                dict(state.get("terminal_goal_escalations", {}))
+            )
+            backend._active_bindings = copy.deepcopy(dict(state.get("active_bindings", {})))
+            delivery_state = state.get("delivery_outbox")
+            if delivery_state is not None:
+                if not isinstance(delivery_state, Mapping):
+                    raise ApprovalError("invalid_state", "delivery outbox state is malformed")
+                try:
+                    backend._delivery_outbox.restore_state(delivery_state)
+                except DeliveryError as exc:
+                    raise ApprovalError("invalid_state", str(exc)) from exc
             backend._governance_audit = copy.deepcopy(list(state["governance_audit"]))
             backend._audit_counter = int(state["audit_counter"])
             backend._validate_restored_assignment_bindings()
+            backend._validate_restored_active_bindings()
         return backend
 
     @staticmethod
@@ -2269,6 +3784,7 @@ class GovernanceCoordinationBackend:
             "runtime",
             "model",
             "model_family",
+            "vendor",
         )
         for assignment_id, raw_accepted in self._accepted_assignments.items():
             if not isinstance(raw_accepted, dict):
@@ -2288,6 +3804,7 @@ class GovernanceCoordinationBackend:
                 "runtime": identity.runtime,
                 "model": identity.model,
                 "model_family": identity.model_family,
+                "vendor": identity.vendor,
             }
             for field, value in expected_stable.items():
                 raw_accepted.setdefault(field, value)
@@ -2349,6 +3866,7 @@ class GovernanceCoordinationBackend:
                 "device_id": identity.device_id,
                 "runtime": identity.runtime,
                 "model_family": identity.model_family,
+                "vendor": identity.vendor,
             }
             for field, value in historical_stable.items():
                 raw_credential.setdefault(field, value)
@@ -2367,6 +3885,46 @@ class GovernanceCoordinationBackend:
                     raise ApprovalError(
                         "invalid_state", "live assignment credential is not the accepted binding"
                     )
+
+    def _validate_restored_active_bindings(self) -> None:
+        """Reject forged, drifted, or multiply-active host binding receipts."""
+
+        active_subjects: set[tuple[str, str]] = set()
+        for binding_id, record in self._active_bindings.items():
+            if not isinstance(record, Mapping) or record.get("binding_id") != binding_id:
+                raise ApprovalError("invalid_state", "active binding record is malformed")
+            binding = record.get("binding")
+            if (
+                not isinstance(binding, Mapping)
+                or set(binding) != ACTIVE_BINDING_BASE_FIELDS
+                or binding.get("schema_version") != ACTIVE_BINDING_SCHEMA_VERSION
+            ):
+                raise ApprovalError("invalid_state", "active binding base is malformed")
+            try:
+                digest = active_binding_sha256(binding)
+                registered_at = _parse_timestamp(str(record.get("registered_at", "")))
+                expires_at = _parse_timestamp(str(record.get("expires_at", "")))
+            except (TypeError, ValueError) as exc:
+                raise ApprovalError("invalid_state", "active binding receipt is malformed") from exc
+            if (
+                record.get("binding_sha256") != digest
+                or expires_at <= registered_at
+                or record.get("status") not in {"active", "revoked"}
+                or not self._active_binding_signature_is_valid(record)
+            ):
+                raise ApprovalError("invalid_state", "active binding receipt integrity is invalid")
+            if record.get("status") == "revoked":
+                if not record.get("revoked_at") or not record.get("revocation_reason"):
+                    raise ApprovalError("invalid_state", "active binding revocation is incomplete")
+                continue
+            if record.get("revoked_at") is not None:
+                raise ApprovalError("invalid_state", "active binding status contradicts revocation")
+            subject = (str(binding["project_id"]), str(binding["repository_root"]))
+            if subject in active_subjects:
+                raise ApprovalError(
+                    "invalid_state", "multiple active bindings exist for one host repository"
+                )
+            active_subjects.add(subject)
 
     # -- Trusted-boundary and mapping helpers ----------------------------
 
@@ -2448,10 +4006,12 @@ class GovernanceCoordinationBackend:
                     self._volatile_assignment_tokens[request_id] = token
                 stored_response.pop("credential", None)
                 stored_response["credential_replay_available"] = False
-            if not (
-                response.get("ok") is False
-                and response.get("error", {}).get("code") in _RETRIABLE_GOVERNANCE_ERRORS
-            ):
+            error_code = response.get("error", {}).get("code")
+            retriable_error = response.get("ok") is False and (
+                error_code in _RETRIABLE_GOVERNANCE_ERRORS
+                or (operation == "record_merge" and error_code in _RETRIABLE_RECORD_MERGE_ERRORS)
+            )
+            if not retriable_error:
                 self._idempotency[request_id] = {
                     "operation": operation,
                     "fingerprint": fingerprint,
@@ -2622,6 +4182,7 @@ class GovernanceCoordinationBackend:
                 "runtime": constitutional.runtime,
                 "model": constitutional.model,
                 "model_family": constitutional.model_family,
+                "vendor": constitutional.vendor,
             }
             if any(
                 scoped_record.get(field) != value for field, value in scoped_checks.items()
@@ -2697,6 +4258,7 @@ class GovernanceCoordinationBackend:
                 "service-injected policy evidence is required",
             )
         required_strings = (
+            "organization_id",
             "project_id",
             "canonical_remote",
             "git_host_repository_id",
@@ -2716,6 +4278,10 @@ class GovernanceCoordinationBackend:
                 raise ApprovalError("policy_inactive", f"policy evidence {field} is not true")
         if evidence["project_id"] != project_id:
             raise ApprovalError("policy_binding_mismatch", "policy project does not match request")
+        if evidence["organization_id"] != request.get("organization_id"):
+            raise ApprovalError(
+                "policy_binding_mismatch", "policy organization does not match request"
+            )
         if evidence["target_branch"] != target_branch:
             raise ApprovalError("policy_binding_mismatch", "policy target branch does not match")
         if evidence["policy_version"] != policy_version:
@@ -2748,12 +4314,21 @@ class GovernanceCoordinationBackend:
             )
         if request.get("project_id") != submission.repository_id:
             raise ApprovalError("repository_access_denied", "submission belongs to another project")
-        return self._validate_policy_evidence(
+        policy = self._validate_policy_evidence(
             request,
             project_id=submission.repository_id,
             target_branch=submission.target_branch,
             policy_version=submission.policy_version,
         )
+        context = dict(submission.trusted_context)
+        if policy.get("policy_commit") != context.get("policy_commit") or policy.get(
+            "policy_hash"
+        ) != context.get("policy_hash"):
+            raise ApprovalError(
+                "policy_binding_mismatch",
+                "current protected policy bytes differ from the submitted contract",
+            )
+        return policy
 
     def _validate_handoff(
         self,
@@ -2763,7 +4338,7 @@ class GovernanceCoordinationBackend:
         project_id: str,
         task_id: str,
         head_sha: str,
-    ) -> tuple[tuple[str, ...], Mapping[str, Any]]:
+    ) -> tuple[tuple[str, ...], Mapping[str, Any], Mapping[str, Any]]:
         handoff_id = _required_string(request, "handoff_id")
         token = request.get("fencing_token")
         if isinstance(token, bool) or not isinstance(token, int) or token <= 0:
@@ -2814,7 +4389,56 @@ class GovernanceCoordinationBackend:
                 raise ApprovalError(
                     "handoff_binding_mismatch", "paths differ from immutable handoff"
                 )
-        return paths, handoff
+        return paths, handoff, claim
+
+    @staticmethod
+    def _service_claim_authority(
+        *,
+        project_id: str,
+        task_id: str,
+        actor: AgentIdentity,
+        claim: Mapping[str, Any],
+        handoff: Mapping[str, Any],
+    ) -> JsonObject:
+        """Return the exact service-owned claim/handoff subject.
+
+        The coordination database and its fencing token are the autonomous
+        claim CAS. Git task refs are intentionally absent: they are receipts,
+        not authority.
+        """
+
+        paths = handoff.get("changed_paths")
+        if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+            raise ApprovalError("invalid_state", "service handoff paths are malformed")
+        paths_json = canonical_json(sorted(paths))
+        authority: JsonObject = {
+            "schema_version": "1",
+            "authority": "service-database",
+            "project_id": project_id,
+            "task_id": task_id,
+            "claim_id": str(claim["claim_id"]),
+            "claim_version": f"fencing:{claim['fencing_token']}",
+            "fencing_token": int(claim["fencing_token"]),
+            "lease_expires_at": str(claim["lease_expires_at"]),
+            "handoff_id": str(handoff["handoff_id"]),
+            "handoff_commit_sha": str(handoff["commit_sha"]),
+            "handoff_paths_sha256": hashlib.sha256(paths_json.encode()).hexdigest(),
+            "status": str(claim["status"]),
+            "agent_principal_id": actor.principal_id,
+            "session_id": actor.session_id,
+            "runtime": actor.runtime,
+            "vendor": actor.vendor,
+            "claimed_at": str(claim["claimed_at"]),
+        }
+        if (
+            authority["status"] != "handed_off"
+            or authority["handoff_commit_sha"] != handoff.get("commit_sha")
+            or authority["agent_principal_id"] != claim.get("agent_principal_id")
+            or authority["session_id"] != claim.get("session_id")
+            or authority["handoff_id"] != claim.get("handoff_id")
+        ):
+            raise ApprovalError("claim_handoff_mismatch", "service claim lineage is inconsistent")
+        return authority
 
     def _verify_submission(
         self,
@@ -2830,6 +4454,8 @@ class GovernanceCoordinationBackend:
         policy_version: str,
         policy: Mapping[str, Any],
         handoff_paths: tuple[str, ...],
+        claim_authority: Mapping[str, Any],
+        submission_kind: str,
     ) -> VerifiedSubmissionEvidence:
         gateway = self._submission_verification_gateway
         if gateway is None:
@@ -2848,6 +4474,8 @@ class GovernanceCoordinationBackend:
             policy_version=policy_version,
             policy_commit=str(policy["policy_commit"]),
             policy_hash=str(policy["policy_hash"]),
+            claim_authority=copy.deepcopy(dict(claim_authority)),
+            submission_kind=submission_kind,
         )
         try:
             verified = gateway.verify_submission(verification_request)
@@ -2877,6 +4505,7 @@ class GovernanceCoordinationBackend:
             base_sha,
             target_sha,
             policy_version,
+            submission_kind,
         )
         observed = (
             verified.organization_id,
@@ -2887,11 +4516,19 @@ class GovernanceCoordinationBackend:
             verified.base_sha,
             verified.target_sha,
             verified.policy_version,
+            verified.submission_kind,
         )
         if observed != expected:
             raise ApprovalError(
                 "submission_verification_mismatch",
                 "trusted evidence is not bound to the exact submission",
+            )
+        if not isinstance(verified.claim_authority, Mapping) or claim_authority_json(
+            verified.claim_authority
+        ) != claim_authority_json(claim_authority):
+            raise ApprovalError(
+                "claim_authority_mismatch",
+                "trusted Git evidence is not bound to the current service claim",
             )
         paths = verified.changed_paths
         if (
@@ -2933,6 +4570,97 @@ class GovernanceCoordinationBackend:
                 "deterministic_gate_failed",
                 "trusted deterministic checks did not pass",
             )
+        coordination_paths = verified.coordination_metadata_paths
+        expected_coordination_path = f".agents/tasks/{task_id}.json"
+        if (
+            not isinstance(coordination_paths, tuple)
+            or coordination_paths not in {(), (expected_coordination_path,)}
+            or any(path not in paths for path in coordination_paths)
+            or (
+                coordination_paths
+                and verified.goal_contract is None
+                and "ambiguous_goal" not in verified.escalation_reasons
+            )
+        ):
+            raise ApprovalError(
+                "invalid_submission_verification",
+                "trusted coordination metadata binding is malformed",
+            )
+        if verified.submission_kind == "task_proposal" and (
+            paths != (expected_coordination_path,)
+            or coordination_paths != (expected_coordination_path,)
+        ):
+            raise ApprovalError(
+                "invalid_task_proposal",
+                "task proposal evidence must contain exactly one new task record",
+            )
+        if verified.goal_contract is not None:
+            try:
+                canonical_goal(verified.goal_contract)
+                if verified.submission_kind == "implementation":
+                    validate_goal_scope(verified.goal_contract, paths)
+                validate_escalations(verified.escalation_reasons)
+            except GoalContractError as exc:
+                raise ApprovalError("invalid_goal_contract", str(exc)) from exc
+            required = verified.required_checks
+            results = verified.check_results
+            if (
+                not required
+                or not all(isinstance(item, tuple) and len(item) == 2 for item in required)
+                or not all(
+                    isinstance(name, str)
+                    and bool(name.strip())
+                    and name == name.strip()
+                    and isinstance(app_id, str)
+                    and bool(app_id.strip())
+                    and app_id == app_id.strip()
+                    for name, app_id in required
+                )
+                or len(set(required)) != len(required)
+                or len({name for name, _app_id in required}) != len(required)
+                or len(results) != len(required)
+                or not all(
+                    isinstance(item, tuple)
+                    and len(item) == 4
+                    and all(isinstance(value, str) for value in item)
+                    for item in results
+                )
+            ):
+                raise ApprovalError(
+                    "invalid_required_ci", "trusted required-CI configuration is malformed"
+                )
+            expected_results = {(name, app_id, head_sha, "success") for name, app_id in required}
+            if set(results) != expected_results:
+                raise ApprovalError(
+                    "required_checks_incomplete",
+                    "required CI is not an exact successful set for the candidate SHA",
+                )
+            if (
+                not isinstance(verified.pull_request_number, int)
+                or isinstance(verified.pull_request_number, bool)
+                or verified.pull_request_number <= 0
+                or not isinstance(verified.pull_request_node_id, str)
+                or not verified.pull_request_node_id.strip()
+            ):
+                raise ApprovalError(
+                    "pull_request_binding_required",
+                    "autonomous merge requires one service-verified open pull request",
+                )
+        elif verified.required_checks or verified.check_results:
+            raise ApprovalError(
+                "invalid_goal_contract",
+                "legacy submissions cannot attach autonomous merge evidence",
+            )
+        elif verified.escalation_reasons:
+            try:
+                reasons = validate_escalations(verified.escalation_reasons)
+            except GoalContractError as exc:
+                raise ApprovalError("invalid_goal_contract", str(exc)) from exc
+            if "ambiguous_goal" not in reasons:
+                raise ApprovalError(
+                    "invalid_goal_contract",
+                    "legacy submissions must route through explicit goal ambiguity escalation",
+                )
         trusted_evidence, _ = self._normalize_verification_evidence(
             verified.verification_evidence,
             source="trusted submission verifier",
@@ -2948,6 +4676,259 @@ class GovernanceCoordinationBackend:
                     "client verification hint differs from trusted evidence",
                 )
         return replace(verified, verification_evidence=trusted_evidence)
+
+    def _submission_challenge_contract(
+        self,
+        request: Mapping[str, Any],
+        actor: AgentIdentity,
+        *,
+        policy: Mapping[str, Any],
+        handoff: Mapping[str, Any],
+        verified: VerifiedSubmissionEvidence,
+    ) -> JsonObject:
+        goal = canonical_goal(verified.goal_contract or {})
+        required = sorted([list(item) for item in verified.required_checks])
+        required_json = canonical_json(required)
+        return {
+            "organization_id": verified.organization_id,
+            "project_id": verified.repository_id,
+            "task_id": verified.task_id,
+            "submission_kind": verified.submission_kind,
+            "handoff_id": str(handoff["handoff_id"]),
+            "fencing_token": int(handoff["fencing_token"]),
+            "head_sha": verified.head_sha,
+            "base_sha": verified.base_sha,
+            "target_branch": verified.target_branch,
+            "target_sha": verified.target_sha,
+            "policy_version": verified.policy_version,
+            "policy_commit": str(policy["policy_commit"]),
+            "policy_hash": str(policy["policy_hash"]),
+            "goal_contract": goal,
+            "goal_sha256": goal_digest(goal),
+            "required_check_apps": required,
+            "required_ci_sha256": hashlib.sha256(required_json.encode()).hexdigest(),
+            "claim_authority_sha256": claim_authority_digest(verified.claim_authority or {}),
+            "successful_check_results": sorted([list(item) for item in verified.check_results]),
+            "pull_request_number": verified.pull_request_number,
+            "pull_request_node_id": verified.pull_request_node_id,
+            "changed_paths": sorted(verified.changed_paths),
+            "code_actor_principal_ids": sorted(
+                set(_string_sequence(request, "code_actor_principal_ids"))
+            ),
+            "revision_of_submission_id": request.get("revision_of_submission_id"),
+            "revert_of_submission_id": request.get("revert_of_submission_id"),
+            "merge_id": request.get("merge_id"),
+            "assignment_id": request.get("assignment_id"),
+            "reason": request.get("reason"),
+            "writer_principal_id": actor.principal_id,
+            "writer_delegation_root_id": actor.delegation_root_id,
+            "writer_device_id": actor.device_id,
+            "writer_runtime": actor.runtime,
+            "writer_model": actor.model,
+            "writer_model_family": actor.model_family,
+            "writer_vendor": actor.vendor,
+            "writer_session_id": actor.session_id,
+            "writer_credential_id": actor.credential_id,
+            "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+            "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+        }
+
+    def _issue_submission_challenge(
+        self,
+        request: Mapping[str, Any],
+        actor: AgentIdentity,
+        now: datetime,
+        *,
+        policy: Mapping[str, Any],
+        handoff: Mapping[str, Any],
+        verified: VerifiedSubmissionEvidence,
+    ) -> JsonObject:
+        self._require_actor_role(self._actor_claims(request), {"proposer"})
+        if not actor.vendor:
+            raise ApprovalError(
+                "vendor_provenance_required",
+                "autonomous merge requires a service-verified writer vendor",
+            )
+        code_actors = self._code_actors(request, actor)
+        if any(not item.vendor for item in code_actors):
+            raise ApprovalError(
+                "vendor_provenance_required",
+                "every code actor requires a service-verified vendor",
+            )
+        contract = self._submission_challenge_contract(
+            request,
+            actor,
+            policy=policy,
+            handoff=handoff,
+            verified=verified,
+        )
+        challenge_id = f"goal-challenge-{secrets.token_hex(16)}"
+        expires_at = now.replace(microsecond=now.microsecond) + timedelta(minutes=5)
+        record: JsonObject = {
+            "challenge_id": challenge_id,
+            "contract": contract,
+            "contract_sha256": hashlib.sha256(canonical_json(contract).encode()).hexdigest(),
+            "issued_at": _timestamp(now),
+            "expires_at": _timestamp(expires_at),
+            "consumed_at": None,
+        }
+        self._submission_challenges[challenge_id] = record
+        self._audit(
+            "submission.challenge_issued",
+            now,
+            verified.repository_id,
+            self._actor_claims(request),
+            {
+                "challenge_id": challenge_id,
+                "goal_sha256": contract["goal_sha256"],
+                "head_sha": contract["head_sha"],
+                "target_sha": contract["target_sha"],
+                "policy_commit": contract["policy_commit"],
+                "required_ci_sha256": contract["required_ci_sha256"],
+                "expires_at": record["expires_at"],
+            },
+        )
+        return {
+            "challenge": copy.deepcopy(record),
+            "acknowledgement": {
+                "challenge_id": challenge_id,
+                "goal_sha256": contract["goal_sha256"],
+                "verdict": "ACKNOWLEDGED",
+            },
+        }
+
+    def _consume_submission_challenge(
+        self,
+        request: Mapping[str, Any],
+        actor: AgentIdentity,
+        now: datetime,
+        *,
+        policy: Mapping[str, Any],
+        handoff: Mapping[str, Any],
+        verified: VerifiedSubmissionEvidence,
+    ) -> Mapping[str, Any] | None:
+        challenge_id = request.get("goal_challenge_id")
+        if verified.goal_contract is None:
+            if challenge_id is not None or request.get("goal_acknowledgement") is not None:
+                raise ApprovalError(
+                    "goal_acknowledgement_mismatch",
+                    "legacy submission cannot consume an autonomous goal challenge",
+                )
+            return None
+        if not isinstance(challenge_id, str) or not challenge_id:
+            raise ApprovalError(
+                "goal_challenge_required",
+                "goal submission requires a prepared one-time writer challenge",
+            )
+        record = self._submission_challenges.get(challenge_id)
+        if not isinstance(record, dict):
+            raise ApprovalError("goal_challenge_invalid", "goal challenge does not exist")
+        if record.get("consumed_at") is not None:
+            raise ApprovalError("goal_challenge_used", "goal challenge is single-use")
+        try:
+            expires_at = _parse_timestamp(str(record["expires_at"]))
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ApprovalError("invalid_state", "persisted goal challenge is malformed") from exc
+        if now >= expires_at:
+            raise ApprovalError("goal_challenge_expired", "goal challenge has expired")
+        current = self._submission_challenge_contract(
+            request,
+            actor,
+            policy=policy,
+            handoff=handoff,
+            verified=verified,
+        )
+        if (
+            record.get("contract") != current
+            or record.get("contract_sha256")
+            != hashlib.sha256(canonical_json(current).encode()).hexdigest()
+        ):
+            raise ApprovalError(
+                "goal_challenge_mismatch",
+                "goal, candidate, policy, CI, code actors, or authenticated writer changed",
+            )
+        raw_ack = request.get("goal_acknowledgement")
+        expected_ack = {
+            "challenge_id": challenge_id,
+            "goal_sha256": current["goal_sha256"],
+            "verdict": "ACKNOWLEDGED",
+        }
+        if not isinstance(raw_ack, Mapping) or dict(raw_ack) != expected_ack:
+            raise ApprovalError(
+                "goal_acknowledgement_mismatch",
+                "writer must explicitly echo the prepared goal challenge",
+            )
+        record["consumed_at"] = _timestamp(now)
+        return current
+
+    @staticmethod
+    def _writer_goal_acknowledgement(
+        actor: AgentIdentity,
+        verified: VerifiedSubmissionEvidence,
+        policy: Mapping[str, Any],
+        challenge: Mapping[str, Any] | None,
+    ) -> JsonObject | None:
+        goal = verified.goal_contract
+        if goal is None:
+            return None
+        if not actor.vendor:
+            raise ApprovalError(
+                "vendor_provenance_required",
+                "autonomous merge requires a service-verified writer vendor",
+            )
+        if challenge is None:
+            raise ApprovalError(
+                "goal_acknowledgement_required",
+                "authenticated writer must consume the canonical goal challenge",
+            )
+        required_json = canonical_json(sorted([list(item) for item in verified.required_checks]))
+        expected: JsonObject = {
+            "submission_kind": verified.submission_kind,
+            "goal_sha256": goal_digest(goal),
+            "head_sha": verified.head_sha,
+            "base_sha": verified.base_sha,
+            "target_sha": verified.target_sha,
+            "target_branch": verified.target_branch,
+            "policy_version": verified.policy_version,
+            "policy_commit": str(policy["policy_commit"]),
+            "policy_hash": str(policy["policy_hash"]),
+            "required_ci_sha256": hashlib.sha256(required_json.encode()).hexdigest(),
+            "claim_authority_sha256": claim_authority_digest(verified.claim_authority or {}),
+            "writer_principal_id": actor.principal_id,
+            "writer_runtime": actor.runtime,
+            "writer_model": actor.model,
+            "writer_model_family": actor.model_family,
+            "writer_vendor": actor.vendor,
+            "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+            "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+            "verdict": "ACKNOWLEDGED",
+        }
+        challenge_expected = {
+            "submission_kind": expected["submission_kind"],
+            "goal_sha256": expected["goal_sha256"],
+            "head_sha": expected["head_sha"],
+            "base_sha": expected["base_sha"],
+            "target_sha": expected["target_sha"],
+            "target_branch": expected["target_branch"],
+            "policy_version": expected["policy_version"],
+            "policy_commit": expected["policy_commit"],
+            "policy_hash": expected["policy_hash"],
+            "required_ci_sha256": expected["required_ci_sha256"],
+            "claim_authority_sha256": expected["claim_authority_sha256"],
+            "writer_principal_id": expected["writer_principal_id"],
+            "writer_runtime": expected["writer_runtime"],
+            "writer_model": expected["writer_model"],
+            "writer_model_family": expected["writer_model_family"],
+            "writer_vendor": expected["writer_vendor"],
+            "reviewer_system_policy_version": expected["reviewer_system_policy_version"],
+            "reviewer_system_policy_sha256": expected["reviewer_system_policy_sha256"],
+        }
+        if any(challenge.get(key) != value for key, value in challenge_expected.items()):
+            raise ApprovalError(
+                "goal_acknowledgement_mismatch",
+                "prepared writer challenge differs from trusted goal, SHA, policy, CI, or identity",
+            )
+        return expected
 
     def _code_actors(
         self, request: Mapping[str, Any], proposer: AgentIdentity
@@ -3007,11 +4988,14 @@ class GovernanceCoordinationBackend:
         handoff: Mapping[str, Any],
         verification: Mapping[str, Any],
         verification_hash: str,
+        verified: VerifiedSubmissionEvidence,
+        writer_goal_acknowledgement: Mapping[str, Any] | None,
     ) -> tuple[tuple[str, str], ...]:
         summary = handoff.get("summary")
         if not isinstance(summary, str):
             summary = ""
         context: dict[str, str] = {
+            "submission_kind": verified.submission_kind,
             "policy_commit": str(policy["policy_commit"]),
             "policy_hash": str(policy["policy_hash"]),
             "verification_evidence_sha256": verification_hash,
@@ -3033,6 +5017,39 @@ class GovernanceCoordinationBackend:
             )
             context["acceptance_criteria_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
             context["acceptance_criteria_json"] = encoded
+        if verified.goal_contract is not None:
+            goal = canonical_goal(verified.goal_contract)
+            if not isinstance(verified.claim_authority, Mapping):
+                raise ApprovalError(
+                    "claim_authority_required",
+                    "autonomous goal evidence requires service claim authority",
+                )
+            required = sorted([list(item) for item in verified.required_checks])
+            results = sorted([list(item) for item in verified.check_results])
+            required_json = canonical_json(required)
+            encoded_claim_authority = claim_authority_json(verified.claim_authority)
+            context.update(
+                {
+                    "goal_contract_sha256": goal_digest(goal),
+                    "goal_contract_json": canonical_json(goal),
+                    "writer_goal_acknowledgement_json": canonical_json(
+                        dict(writer_goal_acknowledgement or {})
+                    ),
+                    "required_ci_sha256": hashlib.sha256(required_json.encode()).hexdigest(),
+                    "required_ci_json": required_json,
+                    "successful_ci_json": canonical_json(results),
+                    "escalation_reasons_json": canonical_json(sorted(verified.escalation_reasons)),
+                    "pull_request_number": str(verified.pull_request_number),
+                    "pull_request_node_id": str(verified.pull_request_node_id),
+                    "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+                    "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+                    "coordination_metadata_paths_json": canonical_json(
+                        list(verified.coordination_metadata_paths)
+                    ),
+                    "claim_authority_json": encoded_claim_authority,
+                    "claim_authority_sha256": claim_authority_digest(verified.claim_authority),
+                }
+            )
         return tuple(sorted(context.items()))
 
     def _worker_verification(
@@ -3197,6 +5214,7 @@ class GovernanceCoordinationBackend:
             "runtime": actor.runtime,
             "model": actor.model,
             "model_family": actor.model_family,
+            "vendor": actor.vendor,
             "session_id": actor.session_id,
             "role": assignment.role.value,
             "head_sha": assignment.head_sha,
@@ -3246,8 +5264,11 @@ class GovernanceCoordinationBackend:
             )
             if not all(isinstance(state.get(field), str) for field in string_fields):
                 raise TypeError("candidate string field is malformed")
-            if not isinstance(state.get("checks"), list) or not isinstance(
-                state.get("evidence"), list
+            if (
+                not isinstance(state.get("checks"), list)
+                or not isinstance(state.get("evidence"), list)
+                or not isinstance(state.get("check_app_ids", []), list)
+                or not isinstance(state.get("check_results", []), list)
             ):
                 raise TypeError("candidate evidence field is malformed")
             return VerifiedMergeCandidate(
@@ -3261,6 +5282,13 @@ class GovernanceCoordinationBackend:
                 staging_ref=str(state["staging_ref"]),
                 checks=tuple(str(item) for item in state["checks"]),
                 evidence=tuple(str(item) for item in state["evidence"]),
+                check_app_ids=tuple(
+                    (str(item[0]), str(item[1])) for item in state.get("check_app_ids", [])
+                ),
+                check_results=tuple(
+                    (str(item[0]), str(item[1]), str(item[2]), str(item[3]))
+                    for item in state.get("check_results", [])
+                ),
             )
         except (KeyError, TypeError) as exc:
             raise ApprovalError("invalid_state", "persisted merge candidate is malformed") from exc
@@ -3328,6 +5356,16 @@ class GovernanceCoordinationBackend:
             raise ApprovalError(
                 "missing_integration_evidence", "candidate has no exact required check set"
             )
+        if (
+            not isinstance(candidate.check_app_ids, tuple)
+            or len(candidate.check_app_ids) != len(candidate.checks)
+            or len(set(candidate.check_app_ids)) != len(candidate.check_app_ids)
+            or {name for name, _app_id in candidate.check_app_ids} != set(candidate.checks)
+            or not all(name and app_id for name, app_id in candidate.check_app_ids)
+        ):
+            raise ApprovalError(
+                "invalid_required_ci", "candidate required checks lack exact app identities"
+            )
         if require_evidence and (
             not isinstance(candidate.evidence, tuple)
             or not candidate.evidence
@@ -3338,6 +5376,13 @@ class GovernanceCoordinationBackend:
         ):
             raise ApprovalError(
                 "missing_integration_evidence", "candidate verification returned no evidence"
+            )
+        if require_evidence and (
+            not isinstance(candidate.check_results, tuple)
+            or len(candidate.check_results) != len(candidate.check_app_ids)
+        ):
+            raise ApprovalError(
+                "required_checks_incomplete", "candidate check results are incomplete"
             )
         if expected is not None:
             immutable = (
@@ -3350,6 +5395,7 @@ class GovernanceCoordinationBackend:
                 "prospective_tree_sha",
                 "staging_ref",
                 "checks",
+                "check_app_ids",
             )
             if any(getattr(candidate, field) != getattr(expected, field) for field in immutable):
                 raise ApprovalError(
@@ -3380,8 +5426,42 @@ class GovernanceCoordinationBackend:
                 "merge_binding_mismatch",
                 "Git-host target-move evidence is not bound to the current integration",
             )
-        replacement = self._approval.target_moved(submission_id, candidate.target_sha)
+        self._reconcile_target_move_sha(
+            submission_id,
+            assignment,
+            submission,
+            candidate.target_sha,
+            actor_claims=actor_claims,
+            now=now,
+        )
+
+    def _reconcile_target_move_sha(
+        self,
+        submission_id: str,
+        assignment: Assignment,
+        submission: Submission,
+        observed_target_sha: str,
+        *,
+        actor_claims: Mapping[str, Any],
+        now: datetime,
+        authorization_id: str | None = None,
+    ) -> None:
+        """Persist a trusted target move and revoke every stale authority."""
+
+        moved_target = observed_target_sha.lower()
+        if not _SHA_RE.fullmatch(moved_target) or moved_target == assignment.target_sha:
+            raise ApprovalError(
+                "invalid_git_host_result", "Git-host returned an invalid target move"
+            )
+        replacement = self._approval.target_moved(submission_id, moved_target)
+        self._revoke_submission_assignment_credentials(submission_id, now)
         self._merge_candidates.pop(submission_id, None)
+        invalidated_authorizations: list[str] = []
+        for candidate_authorization_id, metadata in self._merge_authorizations.items():
+            if metadata.get("submission_id") == submission_id and metadata.get("used_at") is None:
+                metadata["invalidated_at"] = _timestamp(now)
+                metadata["invalidated_reason"] = "target_moved"
+                invalidated_authorizations.append(candidate_authorization_id)
         self._audit(
             "merge.target_moved",
             now,
@@ -3389,14 +5469,23 @@ class GovernanceCoordinationBackend:
             actor_claims,
             {
                 "submission_id": submission_id,
+                "authorization_id": authorization_id,
                 "old_target_sha": assignment.target_sha,
-                "new_target_sha": candidate.target_sha,
-                "replacement_assignment_id": replacement.assignment_id,
+                "new_target_sha": moved_target,
+                "replacement_assignment_id": (
+                    replacement.assignment_id if replacement is not None else None
+                ),
+                "fresh_review_required": replacement is None,
+                "invalidated_authorization_ids": sorted(invalidated_authorizations),
             },
         )
         raise ApprovalError(
             "target_moved",
-            "target branch moved; integration authority was reissued for the new target",
+            (
+                "target branch moved; a fresh writer acknowledgement and review round are required"
+                if replacement is None
+                else "target branch moved; integration authority was reissued for the new target"
+            ),
         )
 
     def _reconcile_expired_assignments(
@@ -3462,6 +5551,7 @@ __all__ = [
     "Phase4MergeGateway",
     "SubmissionVerificationGateway",
     "SubmissionVerificationRequest",
+    "TargetMovedError",
     "VerifiedMergeCandidate",
     "VerifiedSubmissionEvidence",
 ]

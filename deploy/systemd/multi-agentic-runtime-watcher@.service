@@ -1,0 +1,45 @@
+[Unit]
+Description=Multi-agentic durable runtime watcher (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agentic-watcher-%i
+Group=agentic-watcher-%i
+WorkingDirectory=/var/lib/multi-agentic/watcher-%i
+EnvironmentFile=/etc/multi-agentic/watchers/%i/watcher.env
+Environment=TMPDIR=/var/lib/multi-agentic/watcher-%i/tmp
+ExecStart=/opt/multi-agentic-worker-runtime/runtime/local/bin/python3.12 -I -S -B -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled /opt/multi-agentic-worker-runtime/venv/lib/python3.12/site-packages/agentic_task/verified_toolchain.py --repo ${AGENTIC_WORKER_REPOSITORY} --operator-prefix /opt/multi-agentic-worker-runtime/venv --install-profile worker --runtime-root /opt/multi-agentic-worker-runtime/runtime --git /opt/multi-agentic-worker-runtime/runtime/bin/git --author-name ${AGENTIC_WORKER_AUTHOR_NAME} --author-email ${AGENTIC_WORKER_AUTHOR_EMAIL} --trust-root /opt/multi-agentic-worker-runtime/release --release-lock /opt/multi-agentic-worker-runtime/release/toolchain-lock.json --wheel /opt/multi-agentic-worker-runtime/release/multi_agentic-0.7.0-py3-none-any.whl --governance-url ${AGENTIC_GOVERNANCE_URL} --governance-credential-root /etc/multi-agentic/watchers/%i --governance-origin-file /etc/multi-agentic/watchers/%i/origin.txt --governance-token-file /etc/multi-agentic/watchers/%i/governance.token agentic-pilot-watcher
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+UMask=0077
+
+# The watcher needs outbound HTTPS to the governance service and its private
+# handled-journal directory.  It receives no Git credential, no database
+# access, no Docker socket, and no GitHub App private key.  The wake command
+# it launches must live on a read-only path listed in the environment file.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ReadOnlyPaths=/opt/multi-agentic-worker-runtime
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ReadWritePaths=/var/lib/multi-agentic/watcher-%i
+TasksMax=64
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

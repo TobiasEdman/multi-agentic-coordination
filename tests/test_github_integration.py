@@ -1,18 +1,23 @@
 from __future__ import annotations
 
-from typing import Any, Mapping
+import base64
+import json
+from typing import Any, Callable, Mapping
 
 import pytest
 
+from agentic_task.claim_authority import CLAIM_AUTHORITY_FIELDS
 from agentic_task.github_integration import (
     GitHubError,
     GitHubIntegration,
+    GitHubTargetMoved,
     MergeCandidateSpec,
     PostMergeSignalSpec,
     StagedMergeCandidate,
     SubmissionVerificationSpec,
     branch_protection_payload,
 )
+from agentic_task.goal_contract import goal_digest
 
 
 BASE = "a" * 40
@@ -29,6 +34,7 @@ CHECK_APPS = {
     "project-check": GITHUB_ACTIONS_APP_ID,
 }
 REPOSITORY = "TobiasEdman/example-consumer"
+_DERIVE_BASE_TASK = object()
 
 
 def completed_check(
@@ -60,6 +66,19 @@ class FakeGitHub:
         self.compare_files: list[dict[str, Any]] = [
             {"filename": "src/example.py", "status": "modified"}
         ]
+        self.task_record: dict[str, Any] | None = None
+        self.authority_task_record: dict[str, Any] | None = None
+        self.base_task_record: dict[str, Any] | None | object = _DERIVE_BASE_TASK
+        self.task_response_type = "file"
+        self.after_quorum_publish: Callable[[], None] | None = None
+        self.pull_request: dict[str, Any] = {
+            "number": 42,
+            "node_id": "PR_node_42",
+            "head_sha": HEAD,
+            "base_sha": BASE,
+            "target_branch": "main",
+            "state": "OPEN",
+        }
 
     def request(
         self, method: str, path: str, *, body: Mapping[str, Any] | None = None
@@ -118,8 +137,43 @@ class FakeGitHub:
                 "commits": [{"sha": HEAD}],
                 "files": self.compare_files,
             }
+        if method == "GET" and "/contents/.agents/tasks/" in path:
+            if "?ref=agentic-task%2Fclaims%2F" in path:
+                record = self.authority_task_record
+            elif f"?ref={BASE}" in path:
+                record = self.base_task_record
+                if record is _DERIVE_BASE_TASK and self.task_record is not None:
+                    record = dict(self.task_record)
+                    record["status"] = "pending"
+                    for field in (
+                        "claimed_by",
+                        "runtime",
+                        "claimed_at",
+                        "completed_at",
+                    ):
+                        record[field] = None
+                    record.pop("writer_goal_acknowledgement", None)
+            else:
+                record = self.task_record
+            if record is None:
+                raise GitHubError("not_found")
+            assert isinstance(record, dict)
+            task_path = path.split("/contents/", 1)[1].split("?", 1)[0]
+            encoded = base64.b64encode(
+                json.dumps(record, sort_keys=True).encode("utf-8")
+            ).decode("ascii")
+            return {
+                "type": self.task_response_type,
+                "path": task_path,
+                "encoding": "base64",
+                "content": encoded,
+            }
         if method == "POST" and "/statuses/" in path:
             assert body is not None
+            if self.after_quorum_publish is not None:
+                callback = self.after_quorum_publish
+                self.after_quorum_publish = None
+                callback()
             return dict(body)
         if method == "POST" and path.endswith("/check-runs"):
             assert body is not None
@@ -127,6 +181,29 @@ class FakeGitHub:
             self.check_runs.setdefault(str(body["head_sha"]), []).append(run)
             return run
         raise AssertionError((method, path, body))
+
+    def resolve_pull_request(
+        self, *, head_sha: str, base_sha: str, target_branch: str
+    ) -> Mapping[str, Any]:
+        return dict(self.pull_request)
+
+    def resolve_merged_pull_request(
+        self,
+        *,
+        head_sha: str,
+        target_branch: str,
+        pull_request_number: int,
+        pull_request_node_id: str,
+        merge_commit_sha: str,
+    ) -> Mapping[str, Any]:
+        return {
+            "number": pull_request_number,
+            "node_id": pull_request_node_id,
+            "state": "MERGED",
+            "head_sha": head_sha,
+            "target_branch": target_branch,
+            "merge_commit_sha": merge_commit_sha,
+        }
 
     def compare_and_swap_protected_ref(self, *, before_sha: str, after_sha: str) -> str:
         self.cas_calls.append((before_sha, after_sha))
@@ -143,6 +220,96 @@ def integration(transport: FakeGitHub, *, isolated_check: str | None = None) -> 
         integration_app_id=INTEGRATION_APP_ID,
         isolated_verification_check=isolated_check,
     )
+
+
+def claimed_goal_task(
+    goal: Mapping[str, Any], *, escalations: tuple[str, ...] = ()
+) -> dict[str, Any]:
+    digest = goal_digest(goal)
+    task: dict[str, Any] = {
+        "id": "0001",
+        "subject": "Ship the exact example change",
+        "status": "claimed",
+        "created_at": "2026-08-28T08:00:00Z",
+        "updated_at": "2026-08-28T08:01:00Z",
+        "claimed_by": "te-codex",
+        "runtime": "codex",
+        "claimed_at": "2026-08-28T08:01:00Z",
+        "completed_at": None,
+        "goal": dict(goal),
+        "goal_sha256": digest,
+        "writer_goal_acknowledgement": {
+            "agent_id": "te-codex",
+            "runtime": "codex",
+            "vendor": "openai",
+            "goal_sha256": digest,
+            "acknowledged_at": "2026-08-28T08:01:00Z",
+        },
+    }
+    if escalations:
+        task["escalation_reasons"] = list(escalations)
+    return task
+
+
+def pending_task_from_claim(task: Mapping[str, Any]) -> dict[str, Any]:
+    pending = dict(task)
+    pending["status"] = "pending"
+    for field in ("claimed_by", "runtime", "claimed_at", "completed_at"):
+        pending[field] = None
+    pending.pop("writer_goal_acknowledgement", None)
+    return pending
+
+
+def pending_goal_task(goal: Mapping[str, Any], *, task_id: str = "0001") -> dict[str, Any]:
+    return {
+        "id": task_id,
+        "subject": "Establish the exact example change",
+        "status": "pending",
+        "created_at": "2026-08-28T08:00:00Z",
+        "updated_at": "2026-08-28T08:00:00Z",
+        "goal": dict(goal),
+        "goal_sha256": goal_digest(goal),
+    }
+
+
+def service_claim_authority(**overrides: object) -> dict[str, Any]:
+    authority: dict[str, Any] = {
+        "schema_version": "1",
+        "authority": "service-database",
+        "project_id": "example-consumer-pilot",
+        "task_id": "0001",
+        "claim_id": "claim-00000001",
+        "claim_version": "fencing:1",
+        "fencing_token": 1,
+        "lease_expires_at": "2026-08-28T08:31:00Z",
+        "handoff_id": "handoff-00000001",
+        "handoff_commit_sha": HEAD,
+        "handoff_paths_sha256": "1" * 64,
+        "status": "handed_off",
+        "agent_principal_id": "te-codex",
+        "session_id": "session-te-codex",
+        "runtime": "codex",
+        "vendor": "openai",
+        "claimed_at": "2026-08-28T08:01:00Z",
+    }
+    authority.update(overrides)
+    return authority
+
+
+def claimed_legacy_task() -> dict[str, Any]:
+    """Representative v3 claim: valid/readable, never autonomous."""
+
+    return {
+        "id": "0001",
+        "subject": "Legacy explicitly human-authorized bootstrap task",
+        "status": "claimed",
+        "created_at": "2026-08-28T08:00:00Z",
+        "updated_at": "2026-08-28T08:01:00Z",
+        "claimed_by": "te-codex",
+        "runtime": "codex",
+        "claimed_at": "2026-08-28T08:01:00Z",
+        "completed_at": None,
+    }
 
 
 def spec() -> MergeCandidateSpec:
@@ -423,12 +590,16 @@ def test_merge_uses_exact_cas_and_retry_reconciles_external_success() -> None:
     github = integration(transport)
     candidate = successful_candidate(transport)
 
-    assert github.merge(candidate) == MERGE
+    assert github.merge(
+        candidate, pull_request_number=42, pull_request_node_id="PR_node_42"
+    ) == MERGE
     assert transport.cas_calls == [(BASE, MERGE)]
     assert transport.target == MERGE
 
     # Simulates GitHub update success followed by service DB rollback/retry.
-    assert github.merge(candidate) == MERGE
+    assert github.merge(
+        candidate, pull_request_number=42, pull_request_node_id="PR_node_42"
+    ) == MERGE
     assert transport.cas_calls == [(BASE, MERGE)]
 
 
@@ -436,8 +607,51 @@ def test_merge_fails_closed_if_target_is_neither_old_nor_candidate() -> None:
     transport = FakeGitHub()
     candidate = successful_candidate(transport)
     transport.target = ARBITRARY
-    with pytest.raises(GitHubError, match="target_moved"):
-        integration(transport).merge(candidate)
+    with pytest.raises(GitHubTargetMoved, match="target_moved") as raised:
+        integration(transport).merge(
+            candidate, pull_request_number=42, pull_request_node_id="PR_node_42"
+        )
+    assert raised.value.observed_target_sha == ARBITRARY
+    assert transport.cas_calls == []
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("state", "CLOSED"),
+        ("base_sha", ARBITRARY),
+        ("head_sha", ARBITRARY),
+        ("node_id", "PR_replaced"),
+    ],
+)
+def test_merge_rechecks_exact_open_pr_after_quorum_publish(
+    field: str, value: object
+) -> None:
+    transport = FakeGitHub()
+    candidate = successful_candidate(transport)
+    transport.after_quorum_publish = lambda: transport.pull_request.__setitem__(field, value)
+
+    with pytest.raises(GitHubError, match="invalid_pull_request_subject"):
+        integration(transport).merge(
+            candidate, pull_request_number=42, pull_request_node_id="PR_node_42"
+        )
+
+    assert transport.cas_calls == []
+
+
+def test_merge_rechecks_app_bound_ci_after_quorum_publish() -> None:
+    transport = FakeGitHub()
+    candidate = successful_candidate(transport)
+
+    def fail_check() -> None:
+        transport.check_runs[MERGE][0]["conclusion"] = "failure"
+
+    transport.after_quorum_publish = fail_check
+    with pytest.raises(GitHubError, match="required_checks_incomplete"):
+        integration(transport).merge(
+            candidate, pull_request_number=42, pull_request_node_id="PR_node_42"
+        )
+
     assert transport.cas_calls == []
 
 
@@ -470,6 +684,487 @@ def test_submission_evidence_derives_paths_and_app_bound_checks() -> None:
     )
     assert verified.checks == tuple(CHECK_APPS)
     assert verified.evidence[0] == f"github-compare:{BASE}...{HEAD}"
+
+
+def test_submission_binds_committed_goal_escalations_and_exact_open_pr() -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": [".agents/tasks/0001.json", "src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": ["No public publication."],
+        "constraints": ["No destructive operation."],
+    }
+    transport.task_record = claimed_goal_task(
+        goal, escalations=("public_publication",)
+    )
+    transport.authority_task_record = dict(transport.task_record)
+    transport.compare_files.append(
+        {"filename": ".agents/tasks/0001.json", "status": "modified"}
+    )
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+
+    verified = integration(transport).verify_submission(
+        SubmissionVerificationSpec(
+            repository=REPOSITORY,
+            target_branch="main",
+            base_sha=BASE,
+            head_sha=HEAD,
+            target_sha=BASE,
+            required_checks=tuple(CHECK_APPS),
+            task_id="0001",
+            require_pull_request=True,
+            claim_authority=service_claim_authority(),
+        )
+    )
+
+    assert verified.goal_contract == goal
+    assert verified.goal_sha256 == goal_digest(goal)
+    assert verified.escalation_reasons == ("public_publication",)
+    assert verified.coordination_metadata_paths == (".agents/tasks/0001.json",)
+    assert verified.pull_request_number == 42
+    assert verified.pull_request_node_id == "PR_node_42"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("state", "CLOSED"),
+        ("head_sha", ARBITRARY),
+        ("base_sha", ARBITRARY),
+        ("target_branch", "release"),
+        ("number", 0),
+        ("node_id", ""),
+    ],
+)
+def test_goal_submission_rejects_changed_or_closed_pr(field: str, value: object) -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": ["src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    transport.task_record = claimed_goal_task(goal)
+    transport.authority_task_record = dict(transport.task_record)
+    transport.pull_request[field] = value
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+    with pytest.raises(GitHubError, match="invalid_pull_request_subject"):
+        integration(transport).verify_submission(
+            SubmissionVerificationSpec(
+                repository=REPOSITORY,
+                target_branch="main",
+                base_sha=BASE,
+                head_sha=HEAD,
+                target_sha=BASE,
+                required_checks=tuple(CHECK_APPS),
+                task_id="0001",
+                require_pull_request=True,
+                claim_authority=service_claim_authority(),
+            )
+        )
+
+
+def test_committed_goal_rejects_digest_or_escalation_tampering() -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": ["src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    transport.task_record = claimed_goal_task(goal)
+    transport.task_record["goal_sha256"] = "sha256:" + "0" * 64
+    transport.task_record["escalation_reasons"] = ["not-a-policy-reason"]
+    transport.authority_task_record = dict(transport.task_record)
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+    request = SubmissionVerificationSpec(
+        repository=REPOSITORY,
+        target_branch="main",
+        base_sha=BASE,
+        head_sha=HEAD,
+        target_sha=BASE,
+        required_checks=tuple(CHECK_APPS),
+        task_id="0001",
+        require_pull_request=True,
+        claim_authority=service_claim_authority(),
+    )
+    with pytest.raises(GitHubError, match="invalid_task_goal_record"):
+        integration(transport).verify_submission(request)
+    transport.task_record["goal_sha256"] = goal_digest(goal)
+    transport.authority_task_record = dict(transport.task_record)
+    with pytest.raises(GitHubError, match="invalid_task_goal_record"):
+        integration(transport).verify_submission(request)
+
+
+def test_task_proposal_establishes_one_new_pending_goal_on_protected_base() -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": [".agents/tasks/0001.json", "src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": ["Do not change governance policy."],
+        "constraints": ["Preserve existing API behavior."],
+    }
+    transport.base_task_record = None
+    transport.task_record = pending_goal_task(goal)
+    transport.compare_files = [
+        {"filename": ".agents/tasks/0001.json", "status": "added"}
+    ]
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+
+    verified = integration(transport).verify_submission(
+        SubmissionVerificationSpec(
+            repository=REPOSITORY,
+            target_branch="main",
+            base_sha=BASE,
+            head_sha=HEAD,
+            target_sha=BASE,
+            required_checks=tuple(CHECK_APPS),
+            task_id="0001",
+            require_pull_request=True,
+            claim_authority=service_claim_authority(),
+            submission_kind="task_proposal",
+        )
+    )
+
+    assert verified.submission_kind == "task_proposal"
+    assert verified.paths == (".agents/tasks/0001.json",)
+    assert verified.coordination_metadata_paths == verified.paths
+    assert verified.goal_contract == goal
+    assert verified.goal_sha256 == goal_digest(goal)
+    assert integration(transport).verify_task_proposal_metadata(
+        repository=REPOSITORY,
+        task_id="0001",
+        head_sha=HEAD,
+        base_sha=BASE,
+        claim_authority=service_claim_authority(),
+    )["goal_sha256"] == goal_digest(goal)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "error"),
+    [
+        ("mixed", "task_proposal_mixed_changes"),
+        ("existing", "task_proposal_already_exists"),
+        ("claimed", "invalid_task_proposal_lifecycle"),
+        ("symlink", "invalid_task_goal_record"),
+        ("stale_authority", "task_proposal_authority_mismatch"),
+    ],
+)
+def test_task_proposal_rejects_mixed_existing_or_mutable_authority(
+    mutation: str, error: str
+) -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": [".agents/tasks/0001.json", "src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    transport.base_task_record = None
+    transport.task_record = pending_goal_task(goal)
+    transport.compare_files = [
+        {"filename": ".agents/tasks/0001.json", "status": "added"}
+    ]
+    authority = service_claim_authority()
+    if mutation == "mixed":
+        transport.compare_files.append(
+            {"filename": "src/example.py", "status": "modified"}
+        )
+    elif mutation == "existing":
+        transport.base_task_record = pending_goal_task(goal)
+    elif mutation == "claimed":
+        transport.task_record = claimed_goal_task(goal)
+    elif mutation == "symlink":
+        transport.task_response_type = "symlink"
+    elif mutation == "stale_authority":
+        authority = service_claim_authority(handoff_commit_sha=ARBITRARY)
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+
+    with pytest.raises(GitHubError, match=error):
+        integration(transport).verify_submission(
+            SubmissionVerificationSpec(
+                repository=REPOSITORY,
+                target_branch="main",
+                base_sha=BASE,
+                head_sha=HEAD,
+                target_sha=BASE,
+                required_checks=tuple(CHECK_APPS),
+                task_id="0001",
+                require_pull_request=True,
+                claim_authority=authority,
+                submission_kind="task_proposal",
+            )
+        )
+
+
+def test_legacy_claim_is_readable_but_routes_to_human_not_autonomous() -> None:
+    transport = FakeGitHub()
+    transport.task_record = claimed_legacy_task()
+    transport.authority_task_record = dict(transport.task_record)
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+    request = SubmissionVerificationSpec(
+        repository=REPOSITORY,
+        target_branch="main",
+        base_sha=BASE,
+        head_sha=HEAD,
+        target_sha=BASE,
+        required_checks=tuple(CHECK_APPS),
+        task_id="0001",
+        require_pull_request=True,
+        claim_authority=service_claim_authority(),
+    )
+
+    verified = integration(transport).verify_submission(request)
+
+    assert verified.goal_contract is None
+    assert verified.goal_sha256 is None
+    assert verified.escalation_reasons == ("ambiguous_goal",)
+    with pytest.raises(GitHubError, match="legacy_goal_contract_required") as error:
+        integration(transport).verify_task_coordination_metadata(
+            repository=REPOSITORY,
+            task_id="0001",
+            head_sha=HEAD,
+            base_sha=BASE,
+            claim_authority=service_claim_authority(),
+        )
+    assert error.value.details == {"human_escalation_required": True}
+
+
+def test_task_coordination_metadata_rejects_extra_task_and_symlink() -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": ["src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    transport.task_record = claimed_goal_task(goal)
+    transport.authority_task_record = dict(transport.task_record)
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+    request = SubmissionVerificationSpec(
+        repository=REPOSITORY,
+        target_branch="main",
+        base_sha=BASE,
+        head_sha=HEAD,
+        target_sha=BASE,
+        required_checks=tuple(CHECK_APPS),
+        task_id="0001",
+        require_pull_request=True,
+        claim_authority=service_claim_authority(),
+    )
+
+    transport.compare_files.extend(
+        [
+            {"filename": ".agents/tasks/0001.json", "status": "modified"},
+            {"filename": ".agents/tasks/0002.json", "status": "modified"},
+        ]
+    )
+    with pytest.raises(GitHubError, match="task_coordination_metadata_mismatch"):
+        integration(transport).verify_submission(request)
+
+    transport.compare_files = [
+        {"filename": ".agents/tasks/0001.json", "status": "modified"}
+    ]
+    transport.task_response_type = "symlink"
+    with pytest.raises(GitHubError, match="invalid_task_goal_record"):
+        integration(transport).verify_submission(request)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("subject", "Unreviewed replacement objective"),
+        ("claimed_by", "other-agent"),
+        ("runtime", "claude"),
+        ("goal_sha256", "sha256:" + "0" * 64),
+    ],
+)
+def test_task_coordination_metadata_rejects_authority_tampering(
+    field: str, value: object
+) -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": ["src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    transport.task_record = claimed_goal_task(goal)
+    transport.base_task_record = pending_task_from_claim(transport.task_record)
+    transport.authority_task_record = dict(transport.task_record)
+    transport.task_record[field] = value
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+    with pytest.raises(
+        GitHubError,
+        match="(?:task_base_authority_mismatch|task_service_claim_mismatch|invalid_task_goal_record)",
+    ):
+        integration(transport).verify_submission(
+            SubmissionVerificationSpec(
+                repository=REPOSITORY,
+                target_branch="main",
+                base_sha=BASE,
+                head_sha=HEAD,
+                target_sha=BASE,
+                required_checks=tuple(CHECK_APPS),
+                task_id="0001",
+                require_pull_request=True,
+                claim_authority=service_claim_authority(),
+            )
+        )
+
+
+@pytest.mark.parametrize("missing", sorted(CLAIM_AUTHORITY_FIELDS))
+def test_autonomous_task_requires_complete_service_claim_authority(missing: str) -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": ["src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    transport.task_record = claimed_goal_task(goal)
+    transport.base_task_record = pending_task_from_claim(transport.task_record)
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+    authority = service_claim_authority()
+    del authority[missing]
+
+    with pytest.raises(GitHubError, match="service_claim_authority_required"):
+        integration(transport).verify_submission(
+            SubmissionVerificationSpec(
+                repository=REPOSITORY,
+                target_branch="main",
+                base_sha=BASE,
+                head_sha=HEAD,
+                target_sha=BASE,
+                required_checks=tuple(CHECK_APPS),
+                task_id="0001",
+                require_pull_request=True,
+                claim_authority=authority,
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "authority",
+    [
+        service_claim_authority(task_id="0002"),
+        service_claim_authority(handoff_commit_sha=ARBITRARY),
+        service_claim_authority(agent_principal_id="other-agent"),
+        service_claim_authority(runtime="claude", vendor="anthropic"),
+        service_claim_authority(claimed_at="2026-08-28T08:02:00Z"),
+    ],
+)
+def test_task_receipt_must_match_service_claim_subject(
+    authority: Mapping[str, Any],
+) -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Ship the exact example change.",
+        "scope": ["src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    transport.task_record = claimed_goal_task(goal)
+    transport.base_task_record = pending_task_from_claim(transport.task_record)
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+
+    with pytest.raises(GitHubError, match="task_service_claim_mismatch"):
+        integration(transport).verify_submission(
+            SubmissionVerificationSpec(
+                repository=REPOSITORY,
+                target_branch="main",
+                base_sha=BASE,
+                head_sha=HEAD,
+                target_sha=BASE,
+                required_checks=tuple(CHECK_APPS),
+                task_id="0001",
+                require_pull_request=True,
+                claim_authority=authority,
+            )
+        )
+
+
+def test_task_goal_must_be_canonical_on_exact_protected_base() -> None:
+    transport = FakeGitHub()
+    canonical = {
+        "schema_version": "1",
+        "objective": "Ship the protected-base goal.",
+        "scope": ["src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    rewritten = {**canonical, "objective": "Writer-rewritten feature goal."}
+    transport.base_task_record = pending_task_from_claim(claimed_goal_task(canonical))
+    transport.task_record = claimed_goal_task(rewritten)
+    transport.authority_task_record = dict(transport.task_record)
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+
+    with pytest.raises(GitHubError, match="task_base_authority_mismatch"):
+        integration(transport).verify_submission(
+            SubmissionVerificationSpec(
+                repository=REPOSITORY,
+                target_branch="main",
+                base_sha=BASE,
+                head_sha=HEAD,
+                target_sha=BASE,
+                required_checks=tuple(CHECK_APPS),
+                task_id="0001",
+                require_pull_request=True,
+                claim_authority=service_claim_authority(),
+            )
+        )
+
+
+def test_task_created_only_on_feature_branch_routes_to_human() -> None:
+    transport = FakeGitHub()
+    goal = {
+        "schema_version": "1",
+        "objective": "Create and implement a task in one PR.",
+        "scope": ["src/example.py"],
+        "acceptance_criteria": ["All required checks pass."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    transport.base_task_record = None
+    transport.task_record = claimed_goal_task(goal)
+    transport.authority_task_record = dict(transport.task_record)
+    transport.check_runs[HEAD] = [completed_check(name) for name in CHECK_APPS]
+
+    verified = integration(transport).verify_submission(
+        SubmissionVerificationSpec(
+            repository=REPOSITORY,
+            target_branch="main",
+            base_sha=BASE,
+            head_sha=HEAD,
+            target_sha=BASE,
+            required_checks=tuple(CHECK_APPS),
+            task_id="0001",
+            require_pull_request=True,
+            claim_authority=service_claim_authority(),
+        )
+    )
+
+    assert verified.goal_contract is None
+    assert verified.escalation_reasons == ("ambiguous_goal",)
 
 
 @pytest.mark.parametrize(

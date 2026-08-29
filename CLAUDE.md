@@ -4,6 +4,8 @@
 > file. This addendum contains Claude Code mechanics only and may not redefine,
 > duplicate or weaken shared policy.
 
+@AGENTS.md
+
 ## Claude-specific mechanics
 
 - The vendor-neutral policy is

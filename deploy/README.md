@@ -23,20 +23,214 @@ gateway exists before any authority route can succeed.
 
 ## Validate locally
 
-Create secret files as described in `deploy/secrets/README.md`, then render the
-fully resolved Compose model before starting anything:
+Materialize one external deployment root before Compose reads any authority
+input. The checked-in examples are inert templates; they are never mounted
+from the candidate checkout. Replace the single `/absolute/operator` prefix in
+the copied Compose env file, then replace all remaining fail-closed IDs and
+image-digest sentinels. Never `source` a Compose env file: Compose and POSIX
+shell assignment grammars differ. Host-side operator arguments are the
+separate, explicit exports below; the private env file is passed only to
+`docker compose --env-file`.
 
 ```bash
-docker compose --env-file deploy/compose.env.example config --quiet
-docker compose --env-file deploy/compose.env.example build governance
+set -eu
+umask 077
+export AGENTIC_DEPLOY_ROOT=/absolute/operator
+export AGENTIC_COMPOSE_ENV_FILE="$AGENTIC_DEPLOY_ROOT/config/compose.env"
+export OPERATOR_RELEASE_ROOT="$AGENTIC_DEPLOY_ROOT/release"
+export AGENTIC_OPERATOR_DATA_ROOT="$AGENTIC_DEPLOY_ROOT/operator-data"
+export AGENTIC_OPERATOR_AUTH_DIR="$AGENTIC_OPERATOR_DATA_ROOT/operator-authorizations"
+export AGENTIC_PRIVATE_OUTPUT_DIR="$AGENTIC_DEPLOY_ROOT/private-output"
+export AGENTIC_ACTIVE_BINDING_OUTPUT_DIR="$AGENTIC_OPERATOR_DATA_ROOT/active-bindings"
+export AGENTIC_OPERATOR_PRIVATE_KEY_FILE="$AGENTIC_OPERATOR_DATA_ROOT/secrets/operator-ed25519.pem"
+export AGENTIC_TOBIAS_DEVICE_ID=replace-with-provisioned-device-id
+export AGENTIC_PROVISIONING_MANIFEST_FILE="$AGENTIC_OPERATOR_DATA_ROOT/config/provisioning.json"
+export AGENTIC_POLICY_BUNDLE_DIR="$AGENTIC_DEPLOY_ROOT/policy-output"
+export AGENTIC_POLICY_BUNDLE_NAME=protected-policy-bundle.json
+export AGENTIC_SERVICE_SECRET_ROOT="$AGENTIC_DEPLOY_ROOT/service-secrets"
+export AGENTIC_POSTGRES_SECRET_ROOT="$AGENTIC_DEPLOY_ROOT/postgres-secrets"
+export AGENTIC_POSTGRES_BOOTSTRAP_PASSWORD_FILE="$AGENTIC_POSTGRES_SECRET_ROOT/postgres_bootstrap_password"
+export AGENTIC_POSTGRES_MIGRATION_PASSWORD_FILE="$AGENTIC_SERVICE_SECRET_ROOT/postgres_migration_password"
+export AGENTIC_POSTGRES_RUNTIME_PASSWORD_FILE="$AGENTIC_SERVICE_SECRET_ROOT/postgres_runtime_password"
+export AGENTIC_SIGNING_KEY_FILE="$AGENTIC_SERVICE_SECRET_ROOT/service_signing_key"
+export AGENTIC_SELECTION_SECRET_FILE="$AGENTIC_SERVICE_SECRET_ROOT/selection_secret"
+export AGENTIC_POLICY_EVIDENCE_KEY_FILE="$AGENTIC_SERVICE_SECRET_ROOT/policy_evidence_key"
+export AGENTIC_WORKER_ATTESTATION_KEY_FILE="$AGENTIC_SERVICE_SECRET_ROOT/worker_attestation_key"
+export AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE="$AGENTIC_SERVICE_SECRET_ROOT/github_app_private_key.pem"
+export AGENTIC_OPERATOR_POLICY_EVIDENCE_KEY_FILE="$OPERATOR_RELEASE_ROOT/policy-evidence.key"
+export AGENTIC_GITHUB_APP_ID=replace-with-positive-integer
+export AGENTIC_GITHUB_INSTALLATION_ID=replace-with-positive-integer
+export AGENTIC_POLICY_VERIFIER_APP_ID=replace-with-positive-integer
+export AGENTIC_POLICY_VERIFIER_INSTALLATION_ID=replace-with-positive-integer
+for path in \
+  "$AGENTIC_DEPLOY_ROOT" \
+  "$AGENTIC_COMPOSE_ENV_FILE" \
+  "$AGENTIC_OPERATOR_DATA_ROOT/config/provisioning.json" \
+  "$AGENTIC_DEPLOY_ROOT/private-output/worker-catalog.json" \
+  "$AGENTIC_DEPLOY_ROOT/policy-output/protected-policy-bundle.json"; do
+  test ! -e "$path"
+done
+mkdir -m 0700 "$AGENTIC_DEPLOY_ROOT"
+install -d -m 0700 "$AGENTIC_DEPLOY_ROOT/config" \
+  "$AGENTIC_DEPLOY_ROOT/private-output" "$AGENTIC_DEPLOY_ROOT/policy-output" \
+  "$AGENTIC_ACTIVE_BINDING_OUTPUT_DIR" \
+  "$AGENTIC_DEPLOY_ROOT/secrets" "$OPERATOR_RELEASE_ROOT" \
+  "$AGENTIC_OPERATOR_DATA_ROOT" "$AGENTIC_OPERATOR_DATA_ROOT/config" \
+  "$AGENTIC_OPERATOR_DATA_ROOT/secrets" "$AGENTIC_OPERATOR_AUTH_DIR"
+install -m 0600 deploy/compose.env.example "$AGENTIC_COMPOSE_ENV_FILE"
+install -m 0600 deploy/provisioning.example.json \
+  "$AGENTIC_OPERATOR_DATA_ROOT/config/provisioning.json"
+# Edit only the private copies; replace every placeholder before activation.
+${EDITOR:?Set EDITOR} "$AGENTIC_COMPOSE_ENV_FILE" \
+  "$AGENTIC_OPERATOR_DATA_ROOT/config/provisioning.json"
+test "$AGENTIC_PROVISIONING_MANIFEST_FILE" = \
+  "$AGENTIC_OPERATOR_DATA_ROOT/config/provisioning.json"
+test "$AGENTIC_POLICY_BUNDLE_DIR" = "$AGENTIC_DEPLOY_ROOT/policy-output"
+test "$AGENTIC_POLICY_BUNDLE_NAME" = protected-policy-bundle.json
+test "$AGENTIC_ACTIVE_BINDING_OUTPUT_DIR" = \
+  "$AGENTIC_OPERATOR_DATA_ROOT/active-bindings"
+test "$AGENTIC_OPERATOR_POLICY_EVIDENCE_KEY_FILE" = \
+  "$OPERATOR_RELEASE_ROOT/policy-evidence.key"
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" config --quiet
 ```
 
-No deployment was performed when these files were authored. Starting it is a
-separate deliberate action:
+Do not start Compose yet. After the verified operator runtime below is present,
+create and publish the external secret files exactly as described in
+`deploy/secrets/README.md`.
+`AGENTIC_SERVICE_IMAGE` must be the reviewed `0.7.0` linux/arm64 image by full
+digest; its SBOM and provenance receipt are release inputs, not values inferred
+from a mutable tag. Compose never builds an authority image from the live
+checkout.
+
+### Separate service-image release profile
+
+The service image is a separate trust profile from the collaborator/operator
+CLI wheel. Its only supported target is `linux/arm64` with CPython `3.12.14`.
+The Dockerfile pins that platform's Python base manifest and the uv `0.11.16`
+binary image by full manifest digest, installs the exact frozen lock
+non-editably, runs as UID/GID 10001 on a read-only filesystem, and uses the
+absolute image-internal noneditable venv interpreter. This interpreter belongs
+only to the digest-bound service-image profile; it is not the operator CLI
+launcher. Build only from the exact reviewed source commit in
+an isolated release checkout. Publish the image plus BuildKit's SBOM and
+maximal provenance attestations, then record the immutable image digest and
+source revision in the authenticated release receipt:
 
 ```bash
-docker compose --env-file deploy/compose.env.example up -d
-docker compose --env-file deploy/compose.env.example ps
+export AGENTIC_RELEASE_SOURCE_COMMIT=replace-with-reviewed-40-hex-commit
+export AGENTIC_SERVICE_IMAGE_REPOSITORY=registry.example.invalid/multi-agentic-governance-pilot
+export AGENTIC_SERVICE_IMAGE_TAG="$AGENTIC_SERVICE_IMAGE_REPOSITORY:0.7.0"
+export AGENTIC_SERVICE_BUILD_METADATA="$AGENTIC_DEPLOY_ROOT/release/service-image-metadata.json"
+export OPERATOR_RUNTIME_ROOT="$AGENTIC_DEPLOY_ROOT/runtime-profile"
+export OPERATOR_PYTHON="$OPERATOR_RUNTIME_ROOT/local/bin/python3.12"
+test -x "$OPERATOR_PYTHON"
+test ! -e "$AGENTIC_SERVICE_BUILD_METADATA"
+test "$(git rev-parse --verify HEAD)" = "$AGENTIC_RELEASE_SOURCE_COMMIT"
+test -z "$(git status --porcelain=v1 --untracked-files=all)"
+docker buildx build --platform linux/arm64 \
+  --build-arg SOURCE_COMMIT="$AGENTIC_RELEASE_SOURCE_COMMIT" \
+  --provenance=mode=max --sbom=true \
+  --metadata-file "$AGENTIC_SERVICE_BUILD_METADATA" \
+  --tag "$AGENTIC_SERVICE_IMAGE_TAG" --push .
+AGENTIC_SERVICE_IMAGE_DIGEST="$(
+  "$OPERATOR_PYTHON" -I -S -B -c \
+    'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["containerimage.digest"])' \
+    "$AGENTIC_SERVICE_BUILD_METADATA"
+)"
+case "$AGENTIC_SERVICE_IMAGE_DIGEST" in
+  sha256:[0-9a-f][0-9a-f]*) ;;
+  *) exit 2 ;;
+esac
+test "${#AGENTIC_SERVICE_IMAGE_DIGEST}" -eq 71
+case "${AGENTIC_SERVICE_IMAGE_DIGEST#sha256:}" in *[!0-9a-f]*) exit 2 ;; esac
+export AGENTIC_SERVICE_IMAGE="$AGENTIC_SERVICE_IMAGE_REPOSITORY@$AGENTIC_SERVICE_IMAGE_DIGEST"
+docker buildx imagetools inspect "$AGENTIC_SERVICE_IMAGE"
+# Put this mechanically derived immutable value in the private env file. Never
+# re-resolve the mutable release tag to choose the deployment image.
+printf '%s\n' "$AGENTIC_SERVICE_IMAGE"
+${EDITOR:?Set EDITOR} "$AGENTIC_COMPOSE_ENV_FILE"
+AGENTIC_SERVICE_IMAGE_DIGEST=${AGENTIC_SERVICE_IMAGE##*@sha256:}
+test "$AGENTIC_SERVICE_IMAGE_DIGEST" != "$AGENTIC_SERVICE_IMAGE"
+test "${#AGENTIC_SERVICE_IMAGE_DIGEST}" -eq 64
+case "$AGENTIC_SERVICE_IMAGE_DIGEST" in *[!0-9a-f]*) exit 2 ;; esac
+docker run --rm --network none --read-only --platform linux/arm64 \
+  --entrypoint /app/.venv/bin/python "$AGENTIC_SERVICE_IMAGE" -I -c \
+  'import importlib.metadata,os,platform,sys; assert sys.version_info[:3] == (3,12,14); assert platform.machine() == "aarch64"; assert importlib.metadata.version("multi-agentic") == "0.7.0"; assert os.environ["AGENTIC_SERVICE_SOURCE_COMMIT"] == sys.argv[1]' \
+  "$AGENTIC_RELEASE_SOURCE_COMMIT"
+```
+
+The runtime smoke is networkless and reads no checkout path. Retain the
+metadata receipt and registry attestations with the final image digest. A
+different platform, source revision, package version, missing attestation, or
+mutable tag is a new release and cannot reuse this activation evidence.
+
+### Verified external operator runtime
+
+Every host-side authority command below runs from the reviewed noneditable
+wheel through the exact external runtime profile; no repository shim, ambient
+`python`, `uv`, `gh`, console-script lookup, or virtualenv interpreter is an
+operator entrypoint. Derive each relative executable path from the signed
+Linux-aarch64 profile in `toolchain-lock.json`; the values below are that
+profile's exact layout. The separate policy-verifier App key is downloaded once
+through the approved GitHub App administration channel, stored as the direct
+owner-only release-root child `policy-app.pem`, and never enters the repository
+or service container:
+
+```bash
+export OPERATOR_RUNTIME_ROOT="$AGENTIC_DEPLOY_ROOT/runtime-profile"
+export OPERATOR_PYTHON="$OPERATOR_RUNTIME_ROOT/local/bin/python3.12"
+export OPERATOR_GIT="$OPERATOR_RUNTIME_ROOT/bin/git"
+export OPERATOR_PREFIX="$AGENTIC_DEPLOY_ROOT/noneditable-venv"
+export OPERATOR_SITE="$OPERATOR_PREFIX/lib/python3.12/site-packages"
+export OPERATOR_VERIFIER="$OPERATOR_SITE/agentic_task/verified_toolchain.py"
+export RELEASE_LOCK="$OPERATOR_RELEASE_ROOT/toolchain-lock.json"
+export OPERATOR_WHEEL="$OPERATOR_RELEASE_ROOT/multi_agentic-0.7.0-py3-none-any.whl"
+export AGENTIC_POLICY_VERIFIER_PRIVATE_KEY_FILE="$OPERATOR_RELEASE_ROOT/policy-app.pem"
+export PILOT_REPO=/absolute/collaborator/example-consumer
+export POLICY_OUTPUT_ROOT="$AGENTIC_DEPLOY_ROOT/policy-output"
+export AGENTIC_OPERATOR_POLICY_EVIDENCE_KEY_FILE="$OPERATOR_RELEASE_ROOT/policy-evidence.key"
+export OPERATOR_NAME='Tobias Edman'
+export OPERATOR_EMAIL='operator@example.invalid'
+chmod 0600 "$AGENTIC_POLICY_VERIFIER_PRIVATE_KEY_FILE"
+test -x "$OPERATOR_PYTHON"
+test -x "$OPERATOR_GIT"
+test -f "$OPERATOR_VERIFIER"
+test -f "$RELEASE_LOCK"
+test -f "$OPERATOR_WHEEL"
+test -f "$AGENTIC_POLICY_VERIFIER_PRIVATE_KEY_FILE"
+test "$POLICY_OUTPUT_ROOT" = "$AGENTIC_POLICY_BUNDLE_DIR"
+test "$AGENTIC_POLICY_BUNDLE_NAME" = protected-policy-bundle.json
+test "$AGENTIC_PROVISIONING_MANIFEST_FILE" = \
+  "$AGENTIC_OPERATOR_DATA_ROOT/config/provisioning.json"
+test "$AGENTIC_OPERATOR_POLICY_EVIDENCE_KEY_FILE" = \
+  "$OPERATOR_RELEASE_ROOT/policy-evidence.key"
+
+agentic_verified() {
+  "$OPERATOR_PYTHON" -I -S -B \
+    -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled \
+    "$OPERATOR_VERIFIER" \
+    --repo "$PILOT_REPO" \
+    --operator-prefix "$OPERATOR_PREFIX" \
+    --install-profile operator \
+    --runtime-root "$OPERATOR_RUNTIME_ROOT" \
+    --git "$OPERATOR_GIT" \
+    --trust-root "$OPERATOR_RELEASE_ROOT" \
+    --release-lock "$RELEASE_LOCK" \
+    --wheel "$OPERATOR_WHEEL" \
+    --author-name "$OPERATOR_NAME" --author-email "$OPERATOR_EMAIL" \
+    "$@"
+}
+```
+
+No deployment was performed when these files were authored. Before initial
+policy verification and identity provisioning, start only the database and
+run the one-shot migration. The final worker catalog and active policy bundle
+remain absent until their reviewed producers publish them atomically:
+
+```bash
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" up -d postgres
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" run --rm migrate
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" ps
 ```
 
 The API is always published only on `127.0.0.1:8443`; Compose has no public or
@@ -45,9 +239,14 @@ loopback listener. Tailscale reachability is not application identity, so all
 authority routes still require short-lived scoped bearer credentials.
 
 After Tailscale is installed, authenticated, and HTTPS is enabled for the
-tailnet, configure the private ingress deliberately:
+tailnet, start the governance container first — with the default inactive
+registration it serves only `/healthz` and rejects every authority operation —
+then configure the private ingress deliberately. The health probe below fails
+until governance is running, which is the intended order:
 
 ```bash
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" up -d governance
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" ps
 tailscale serve --bg --https=443 http://127.0.0.1:8443
 tailscale serve status --json
 pilot_dns_name="$(tailscale status --json | python3 -c \
@@ -65,7 +264,7 @@ PostgreSQL volume:
 
 ```bash
 tailscale serve --https=443 off
-docker compose --env-file deploy/compose.env.example down
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" down
 ```
 
 `/healthz` is an unauthenticated liveness/readiness probe that returns no
@@ -106,14 +305,42 @@ requirements; Claude uses an operator-controlled `~/.claude/settings.json`.
 The repository-local copies are examples only and grant no trust.
 
 The managed matcher must be `*`, and the launch profile must set the owner-only
-`AGENTIC_GOVERNANCE_ACTIVE_BINDING_FILE` created only by
-`deploy/create_active_binding.py` from the exact PostgreSQL registration,
-provisioned catalog, fresh signed protected policy, local clone, installed
-adapter hash, and pinned `agentic-task`. The generated latch lives outside the
-clone, is mode `0600`, is never overwritten, and contains no generic Bash
-executable allowlist. Manual binding JSON is invalid operationally. Once active,
-loss or drift of origin, protected `main`, policy, adapter, executable, or
-binding denies; it cannot silently fall back to the inactive no-op state.
+`AGENTIC_GOVERNANCE_ACTIVE_BINDING_FILE` created only by the wheel-owned
+`agentic-active-binding` command through the verified `operator` profile. The
+repository `deploy/create_active_binding.py` file is a refusal shim. The host
+command authenticates to the coordination service, binds the exact protected
+registration/policy, local clone, reviewed Git path/digest, installed prewrite
+module, principal/session/credential, expiry, and revocation state, then
+atomically writes the service-signed mode-`0600` receipt under
+`$AGENTIC_OPERATOR_DATA_ROOT/active-bindings`. Manual binding JSON is invalid.
+The signing secret never leaves the service.
+
+The exact full argument vector and managed-hook template are in
+`deploy/hooks/README.md`. In outline, after provisioning the direct-child
+governance origin/token files and starting the authenticated proposer session:
+
+```bash
+export AGENTIC_GOVERNANCE_URL=https://governance.tailnet.example
+export AGENTIC_GOVERNANCE_CREDENTIAL_ROOT=/absolute/operator/governance-credentials
+export AGENTIC_GOVERNANCE_ORIGIN_FILE="$AGENTIC_GOVERNANCE_CREDENTIAL_ROOT/origin.txt"
+export AGENTIC_GOVERNANCE_TOKEN_FILE="$AGENTIC_GOVERNANCE_CREDENTIAL_ROOT/governance.token"
+export ACTIVE_BINDING_FILE="$AGENTIC_ACTIVE_BINDING_OUTPUT_DIR/example-consumer-REPLACE_WITH_UNIQUE_NONCE.json"
+test ! -e "$ACTIVE_BINDING_FILE"
+
+agentic_verified \
+  --governance-url "$AGENTIC_GOVERNANCE_URL" \
+  --governance-credential-root "$AGENTIC_GOVERNANCE_CREDENTIAL_ROOT" \
+  --governance-origin-file "$AGENTIC_GOVERNANCE_ORIGIN_FILE" \
+  --governance-token-file "$AGENTIC_GOVERNANCE_TOKEN_FILE" \
+  --operator-data-root "$AGENTIC_OPERATOR_DATA_ROOT" \
+  agentic-active-binding -- \
+  --target-branch main \
+  --request-id active-binding-REPLACE_WITH_UNIQUE_NONCE \
+  --allowed-read-tool Read --allowed-read-tool Glob \
+  --allowed-read-tool Grep --allowed-read-tool view_image \
+  --allowed-read-tool update_plan \
+  --output "$ACTIVE_BINDING_FILE"
+```
 
 The guard's dual opt-in is repository-specific: unrelated repositories no-op.
 After a protected policy plus exact local origin opts this pilot in, the parent
@@ -123,29 +350,45 @@ generic shell execution, or a denied path fails closed before the tool runs.
 Do not start an active proposer with hooks disabled, bypass-hook trust, an
 unhooked mutation-capable MCP/tool, or a runtime that ignores a synchronous
 `permissionDecision: deny`. Repo-local hooks may add defense in depth but must
-not be the only copy. Generic Bash is not an active read or write path and
-cannot run Git. Active sessions use only repo-scoped intrinsic read tools plus
-the exact pinned `agentic-task governance workspace-status` and combined
-`agentic-task governance workspace-publish --subject ...` brokers once the
-publisher is present and verified. Until then, publishing from an autonomous
-proposer session remains intentionally unsupported.
+not be the only copy. Every Bash call and every direct console-script broker is
+denied. Active sessions use only repo-scoped intrinsic read tools and governed
+structured edit calls; publishing from an autonomous proposer session remains
+unsupported until a separately reviewed structured publisher exists.
 
 ## Run the autonomous workers
 
 Workers run as trusted host controllers, not as another Compose service. This
 keeps the governance container away from the Docker socket and keeps model,
 Git, bearer, policy-evidence, and attestation secrets out of the networkless
-verification container. The production entry point is
-`scripts/run_pilot_worker.py`; it always uses `DirectModelJSONAdapter` and
-never launches a model subprocess. `deploy/systemd/multi-agentic-pilot-worker@.service`
-is the hardened supervisor template and `deploy/worker.env.example` documents
-its complete non-secret configuration.
+verification container. The verified launcher ultimately replaces itself with
+the wheel-owned `agentic-pilot-worker` console script; the repository
+`scripts/run_pilot_worker.py` file is a development-only shim and is never a
+production execution path. The controller always uses
+`DirectModelJSONAdapter` and never launches a model subprocess.
 
-Install the reviewed checkout and locked environment at `/opt/multi-agentic`,
-then create one dedicated Unix account and one owner-controlled state tree per
+The worker has a separate root-owned Linux arm64/CPython 3.12.14 runtime
+profile at `/opt/multi-agentic-worker-runtime`: exact reviewed base runtime,
+Git, and Docker client under `runtime/`, the detached lock and wheel under
+`release/`, plus a noneditable wheel installation with both `operator` and
+`service` extras under `venv/`. Provision that tree from the
+same authenticated wheel/lock/wheelhouse release flow as the operator profile,
+then make it recursively non-writable by every worker account. Do not install
+or execute a repository checkout, a mutable tag, an editable package, or a
+checkout-local `.venv`. The systemd unit invokes the profile-bound base CPython
+with `-I -S -B`, the absolute wheel-owned verifier module, detached release
+lock, wheel, runtime root, and worker credential root. After every binding
+passes, the verifier uses `execve` to start the worker; it is intentionally not
+wrapped in the bounded short-command runner. The worker environment binds Git
+and Docker to exact runtime-profile executables plus their reviewed digests;
+neither executable is resolved through `PATH`.
+`deploy/systemd/multi-agentic-pilot-worker@.service` is the hardened supervisor
+template and `deploy/worker.env.example` documents its complete non-secret
+configuration.
+
+Create one dedicated Unix account and one owner-controlled state tree per
 constitutional worker. The example unit instance `correctness-a` runs as
 `agentic-correctness-a`, reads
-`/etc/multi-agentic/workers/correctness-a.env`, and writes only under
+`/etc/multi-agentic/workers/correctness-a/worker.env`, and writes only under
 `/var/lib/multi-agentic/correctness-a`. Create its `tmp` directory there so
 temporary exact-commit archives remain visible to the local Docker daemon.
 Do not enable an instance until that account can invoke the local Docker API;
@@ -206,9 +449,14 @@ verification. Rollback uses the controller-owned deterministic inverse-commit
 executor and publishes only `refs/heads/agentic-revert/<assignment>` with its
 separate write token. Neither model can access either Git credential.
 
-Before enabling a worker, render its private environment from the example,
-replace every placeholder, verify file ownership/modes and the immutable
-image digest/command against the signed policy, and run:
+A worker can only be enabled after its identity exists: run the
+constitutional provisioning described below first, so the worker's principal,
+credential, and session claim are present in PostgreSQL and its base bearer
+has been transferred into the worker's private directory. Enabling the unit
+before provisioning fail-closes on startup with no session. Then render the
+worker's private environment from the example, replace every placeholder,
+verify file ownership/modes and the immutable image digest/command against
+the signed policy, and run:
 
 ```bash
 sudo systemd-analyze verify \
@@ -224,6 +472,37 @@ and gracefully stops the session on shutdown. The offline authorization and
 supervised rotation procedure below must issue a new bearer/session before a
 stopped or expired worker restarts; there is deliberately no unattended holder
 of Tobias's operator key.
+
+### Runtime watchers — a hard precondition for autonomy
+
+`deploy/systemd/multi-agentic-runtime-watcher@.service` supervises one
+`agentic-pilot-watcher` per receiver runtime (`claude`, `codex`). The watcher
+authenticates with its own bearer, polls the signed delivery outbox on a
+bounded cadence, invokes the host-configured wake command per delivery
+(fail-closed: a non-zero exit leaves the delivery unacknowledged for
+redelivery), and maintains the durable handled journal.
+
+Every authenticated poll refreshes that runtime's watcher lease in the
+governance service. The backend refuses `authorize_merge` and `record_merge`
+with `autonomous_stack_unavailable` unless **all** of the following are live:
+the Git-host merge gateway, the signed delivery outbox, its
+external-observation gateway, and a fresh lease (default 900 s) for every
+required runtime. Leases are not persisted: after a service restart each
+watcher must poll again before autonomy resumes. Running both watcher units
+is therefore a deployment precondition for autonomous merge, not an optional
+convenience; without them every merge stays human-gated.
+
+The watcher environment file
+(`/etc/multi-agentic/watchers/<runtime>/watcher.env`) sets
+`AGENTIC_WATCHER_PROJECT_ID`, `AGENTIC_WATCHER_JOURNAL_ROOT`,
+`AGENTIC_WATCHER_WAKE_COMMAND_JSON` (absolute-path argv on a read-only path),
+`AGENTIC_WATCHER_CLONE_ID`, `AGENTIC_WATCHER_WORKTREE_ID`,
+`AGENTIC_WATCHER_ROLE`, `AGENTIC_WATCHER_RUNTIME`, `AGENTIC_WATCHER_MODEL`,
+and optionally `AGENTIC_WATCHER_POLL_SECONDS` (5–300, default 60) and
+`AGENTIC_WATCHER_WAKE_TIMEOUT_SECONDS`. The watcher receives no Git
+credential, no database access, and no App key. The legacy `tell` inbox is
+not connected to this machinery in any way and can never satisfy the lease
+or carry an approval.
 
 `deploy/provisioning.example.json` is the exact constitutional input shape for
 the pilot and already names Tobias and Colleague B's GitHub subjects. Replace every
@@ -255,9 +534,10 @@ atomically publishes a new `0600` file:
 
 ```bash
 chmod 0600 "$AGENTIC_OPERATOR_PRIVATE_KEY_FILE"
-mkdir -m 0700 "$AGENTIC_OPERATOR_AUTH_DIR"
-python scripts/sign_pilot_operator_authorization.py \
-  --manifest deploy/provisioning.json \
+test -d "$AGENTIC_OPERATOR_AUTH_DIR"
+agentic_verified --operator-data-root "$AGENTIC_OPERATOR_DATA_ROOT" \
+  agentic-operator-sign -- \
+  --manifest "$AGENTIC_PROVISIONING_MANIFEST_FILE" \
   --private-key-file "$AGENTIC_OPERATOR_PRIVATE_KEY_FILE" \
   --output "$AGENTIC_OPERATOR_AUTH_DIR/provision.json" \
   --operation pilot.identity.provision \
@@ -280,7 +560,7 @@ must be an owner-only directory outside every Git checkout. Raw tokens are
 never printed or stored in PostgreSQL:
 
 ```bash
-docker compose --env-file deploy/compose.env.example --profile operator run --rm \
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" --profile operator run --rm \
   --volume "$AGENTIC_OPERATOR_AUTH_DIR:/run/operator-authorizations:ro" \
   --volume "$AGENTIC_PRIVATE_OUTPUT_DIR:/run/operator-output" \
   operator \
@@ -294,11 +574,15 @@ docker compose --env-file deploy/compose.env.example --profile operator run --rm
   --db-host postgres --db-user agentic_migrator --db-sslmode disable
 ```
 
-Copy only the non-secret worker catalog to `deploy/runtime/`, and transfer each
-owner-only token file directly to its named human/device through the approved
-private channel. Preserve mode `0600`. Set `AGENTIC_WORKER_CATALOG_FILE` to the
-generated catalog and restart the service. Exact reruns are idempotent. A
-revoked or expired base credential is never resurrected.
+Keep the non-secret worker catalog at the external
+`$AGENTIC_DEPLOY_ROOT/private-output/worker-catalog.json` path already mounted
+by `AGENTIC_WORKER_CATALOG_FILE`, and transfer each owner-only token file
+directly to its named human/device through the approved private channel.
+Preserve mode `0600` and restart the service. Reconciliation may be repeated
+only with a new short-lived authorization and a new nonce; replaying the exact
+authorization is deliberately rejected. Existing output bytes must either be
+identical or use a separately reviewed versioned output path. A revoked or
+expired base credential is never resurrected.
 
 Before an unrevoked credential expires, gracefully stop every worker and let
 its daemon persist `stop_session` (or wait until the five-minute heartbeat
@@ -313,14 +597,24 @@ and calls `start_session`. This is a supervised one-shot interface; no online
 operator-key holder or unattended rotation broker is included:
 
 ```bash
-docker compose --env-file deploy/compose.env.example --profile operator run --rm \
+export ROTATION_AUTHORIZATION="$AGENTIC_OPERATOR_AUTH_DIR/rotation-REPLACE_WITH_UNIQUE_NONCE.json"
+test ! -e "$ROTATION_AUTHORIZATION"
+agentic_verified --operator-data-root "$AGENTIC_OPERATOR_DATA_ROOT" \
+  agentic-operator-sign -- \
+  --manifest "$AGENTIC_PROVISIONING_MANIFEST_FILE" \
+  --private-key-file "$AGENTIC_OPERATOR_PRIVATE_KEY_FILE" \
+  --output "$ROTATION_AUTHORIZATION" \
+  --operation pilot.credentials.rotate \
+  --human-principal-id human:tobias \
+  --device-id "$AGENTIC_TOBIAS_DEVICE_ID"
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" --profile operator run --rm \
   --volume "$AGENTIC_OPERATOR_AUTH_DIR:/run/operator-authorizations:ro" \
   --volume "$AGENTIC_PRIVATE_OUTPUT_DIR:/run/operator-output" \
   operator \
   --manifest /run/config/provisioning.json \
   --signing-key-file /run/secrets/service_signing_key \
   --rotate-credentials \
-  --rotation-authorization /run/operator-authorizations/rotation.json \
+  --rotation-authorization "/run/operator-authorizations/${ROTATION_AUTHORIZATION##*/}" \
   --token-directory /run/operator-output/tokens \
   --ttl-seconds 3600 \
   --db-password-file /run/secrets/postgres_migration_password \
@@ -346,17 +640,36 @@ policy to that same exact remote and commit it on protected `main`.
 
 Create a fresh evidence bundle by naming the approved owner explicitly. The
 verifier refuses another repository name, a personal owner, a redirect, or a
-different immutable repository ID:
+different immutable repository ID. Run only the verifier installed in the
+reviewed wheel through the verified launcher. The repository shim refuses to
+run, and neither ``PATH``, ``uv``, nor ``gh`` is part of this authority path.
+Every path below is an absolute path from the reviewed operator release; the
+`OPERATOR_PYTHON` value is the profile-bound base interpreter recorded in the
+release lock (never the virtual environment interpreter); the
+policy key and GitHub App key are direct owner-only children of the external
+release trust root, and the output root is a distinct external owner-only
+directory:
 
 ```bash
-uv run python deploy/verify_protected_policy.py \
-  --key-file deploy/secrets/policy_evidence_key \
-  --output deploy/runtime/rebind-policy-bundle.json \
+test "$AGENTIC_GITHUB_APP_ID" -gt 0
+test "$AGENTIC_GITHUB_INSTALLATION_ID" -gt 0
+test "$AGENTIC_POLICY_VERIFIER_APP_ID" -gt 0
+test "$AGENTIC_POLICY_VERIFIER_INSTALLATION_ID" -gt 0
+
+agentic_verified agentic-policy-verify -- \
+  --trust-root "$OPERATOR_RELEASE_ROOT" \
+  --key-file "$AGENTIC_OPERATOR_POLICY_EVIDENCE_KEY_FILE" \
+  --github-app-private-key-file "$AGENTIC_POLICY_VERIFIER_PRIVATE_KEY_FILE" \
+  --output-root "$POLICY_OUTPUT_ROOT" \
+  --output "$POLICY_OUTPUT_ROOT/rebind-policy-bundle.json" \
   --repository "<approved-org>/example-consumer" \
+  --github-app-id "$AGENTIC_POLICY_VERIFIER_APP_ID" \
+  --github-installation-id "$AGENTIC_POLICY_VERIFIER_INSTALLATION_ID" \
   --integration-app-id "$AGENTIC_GITHUB_APP_ID"
 
-python scripts/sign_pilot_operator_authorization.py \
-  --manifest deploy/provisioning.json \
+agentic_verified --operator-data-root "$AGENTIC_OPERATOR_DATA_ROOT" \
+  agentic-operator-sign -- \
+  --manifest "$AGENTIC_PROVISIONING_MANIFEST_FILE" \
   --private-key-file "$AGENTIC_OPERATOR_PRIVATE_KEY_FILE" \
   --output "$AGENTIC_OPERATOR_AUTH_DIR/rebind.json" \
   --operation pilot.repository.rebind \
@@ -373,7 +686,7 @@ new owner-only catalog whose clone remotes match the audit. It does not call
 GitHub or change any clone:
 
 ```bash
-docker compose --env-file deploy/compose.env.example --profile operator run --rm \
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" --profile operator run --rm \
   --volume "$AGENTIC_OPERATOR_AUTH_DIR:/run/operator-authorizations:ro" \
   --volume "$AGENTIC_PRIVATE_OUTPUT_DIR:/run/operator-output" \
   operator \
@@ -395,8 +708,9 @@ coordination snapshot, this one-time pre-activation path fails closed and a new
 reviewed migration plan is required.
 
 For activation, constitutional provisioning must also replace the inactive
-policy bundle with evidence produced by `deploy/verify_protected_policy.py`.
-That utility uses authenticated, read-only GitHub API calls to verify repository
+policy bundle with evidence produced by the wheel-installed
+`agentic-policy-verify` command through the verified launcher. That utility
+uses authenticated, read-only GitHub App API calls to verify repository
 ID, privacy, organization ownership, `main` branch protection, an unchanged
 branch head, and the exact policy content at that immutable commit.
 
@@ -418,40 +732,91 @@ registration disable, or emergency stop therefore fails on the next request.
 A config or environment boolean cannot make the service active.
 
 An active registration also requires the exact positive GitHub App and
-installation IDs in `deploy/compose.env.example` plus the owner-only App key
+installation IDs in the sourced private `$AGENTIC_COMPOSE_ENV_FILE` plus the owner-only App key
 described in `deploy/secrets/README.md`. The service constructs a
 repository-ID/branch-bound transport only after policy activation and passes
 it through a narrow merge adapter; no app token or merge authorization token
 is exposed to an agent. With the default inactive registration, that Git-host
 authority is not constructed and every authority operation remains rejected.
+The repository-scoped installation must grant exactly `contents: write`,
+`statuses: write`, `checks: write`, `metadata: read`, and
+`pull_requests: read`. Pull-request read access is required to bind the exact
+private-repository PR before merge and to reconcile a lost response after an
+already-applied compare-and-swap; no pull-request write grant is required.
 
 ```bash
-uv run python deploy/verify_protected_policy.py \
-  --key-file deploy/secrets/policy_evidence_key \
-  --output deploy/runtime/protected-policy-bundle.json \
+agentic_verified agentic-policy-verify -- \
+  --trust-root "$OPERATOR_RELEASE_ROOT" \
+  --key-file "$AGENTIC_OPERATOR_POLICY_EVIDENCE_KEY_FILE" \
+  --github-app-private-key-file "$AGENTIC_POLICY_VERIFIER_PRIVATE_KEY_FILE" \
+  --output-root "$POLICY_OUTPUT_ROOT" \
+  --output "$POLICY_OUTPUT_ROOT/protected-policy-bundle.json" \
   --repository "<approved-org>/example-consumer" \
+  --github-app-id "$AGENTIC_POLICY_VERIFIER_APP_ID" \
+  --github-installation-id "$AGENTIC_POLICY_VERIFIER_INSTALLATION_ID" \
   --integration-app-id "$AGENTIC_GITHUB_APP_ID"
 ```
 
-The utility only reads GitHub and writes the named local bundle. It does not
-change branch protection or activate the database registration. The same
+The policy-verifier App installation grants exactly `administration: read`,
+`contents: read`, and `metadata: read`; it has no write permission. The utility
+only reads GitHub and writes the named descriptor-bound local bundle. It does
+not change branch protection or activate the database registration. The same
 authenticated verifier must refresh the file at least once inside each
-300-second window using `--replace`; use a supervised host scheduler whose
-failure alerts an operator. Mount the containing directory, not the individual
-file, by setting `AGENTIC_POLICY_BUNDLE_DIR=./deploy/runtime` and
-`AGENTIC_POLICY_BUNDLE_NAME=protected-policy-bundle.json`, so atomic refreshes
-are visible inside the container. The service intentionally becomes inactive
-when refresh stops.
-
-After protection, the GitHub App installation, identities, and a fresh bundle
-all exist, activate the database registration through the same provisioner by
-adding these arguments to the provisioning command:
+300-second window. Before every refresh, hash the current file with the
+profile-bound base interpreter and pass that exact value as
+`--replace-if-sha256`; a stale scheduler cannot overwrite a bundle another
+operator has promoted. Use a supervised host scheduler whose failure alerts
+an operator. Mount the external output directory, not the individual file, as
+the service policy-bundle directory so atomic refreshes are visible inside the
+container. The service intentionally becomes inactive when refresh stops:
 
 ```bash
---activate-policy-bundle /run/policy/protected-policy-bundle.json \
---policy-evidence-key-file /run/secrets/policy_evidence_key \
---integration-app-id "$AGENTIC_GITHUB_APP_ID" \
---activation-authorization /run/operator-authorizations/activation.json
+CURRENT_POLICY_SHA256="$(
+  "$OPERATOR_PYTHON" -I -S -B -c \
+    'import hashlib,sys; print(hashlib.file_digest(open(sys.argv[1], "rb"), "sha256").hexdigest())' \
+    "$POLICY_OUTPUT_ROOT/protected-policy-bundle.json"
+)"
+agentic_verified agentic-policy-verify -- \
+  --trust-root "$OPERATOR_RELEASE_ROOT" \
+  --key-file "$AGENTIC_OPERATOR_POLICY_EVIDENCE_KEY_FILE" \
+  --github-app-private-key-file "$AGENTIC_POLICY_VERIFIER_PRIVATE_KEY_FILE" \
+  --output-root "$POLICY_OUTPUT_ROOT" \
+  --output "$POLICY_OUTPUT_ROOT/protected-policy-bundle.json" \
+  --replace-if-sha256 "$CURRENT_POLICY_SHA256" \
+  --repository "<approved-org>/example-consumer" \
+  --github-app-id "$AGENTIC_POLICY_VERIFIER_APP_ID" \
+  --github-installation-id "$AGENTIC_POLICY_VERIFIER_INSTALLATION_ID" \
+  --integration-app-id "$AGENTIC_GITHUB_APP_ID"
+```
+
+After protection, the GitHub App installation, identities, and a fresh bundle
+all exist, create a distinct activation authorization and run the reviewed
+one-shot operator job on PostgreSQL's internal network:
+
+```bash
+export ACTIVATION_AUTHORIZATION="$AGENTIC_OPERATOR_AUTH_DIR/activation-REPLACE_WITH_UNIQUE_NONCE.json"
+test ! -e "$ACTIVATION_AUTHORIZATION"
+agentic_verified --operator-data-root "$AGENTIC_OPERATOR_DATA_ROOT" \
+  agentic-operator-sign -- \
+  --manifest "$AGENTIC_PROVISIONING_MANIFEST_FILE" \
+  --private-key-file "$AGENTIC_OPERATOR_PRIVATE_KEY_FILE" \
+  --output "$ACTIVATION_AUTHORIZATION" \
+  --operation pilot.policy.activate \
+  --human-principal-id human:tobias \
+  --device-id "$AGENTIC_TOBIAS_DEVICE_ID"
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" --profile operator run --rm \
+  --volume "$AGENTIC_OPERATOR_AUTH_DIR:/run/operator-authorizations:ro" \
+  operator \
+  --manifest /run/config/provisioning.json \
+  --signing-key-file /run/secrets/service_signing_key \
+  --activate-policy-bundle /run/policy/protected-policy-bundle.json \
+  --policy-evidence-key-file /run/secrets/policy_evidence_key \
+  --integration-app-id "$AGENTIC_GITHUB_APP_ID" \
+  --activation-authorization "/run/operator-authorizations/${ACTIVATION_AUTHORIZATION##*/}" \
+  --db-password-file /run/secrets/postgres_migration_password \
+  --db-host postgres --db-user agentic_migrator --db-sslmode disable
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" up -d governance
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" ps
 ```
 
 Activation is an exact, idempotent PostgreSQL transition with its own immutable

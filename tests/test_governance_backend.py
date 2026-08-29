@@ -16,9 +16,11 @@ from agentic_task.approval import (
     Assignment,
     MonitorSignal,
     Role,
+    SubmissionState,
     WorkerRegistration,
 )
 from agentic_task.backend import CoordinationBackend
+from agentic_task.claim_authority import claim_authority_digest
 from agentic_task.coordination import InMemoryCoordinationBackend
 from agentic_task.governance_backend import (
     GovernanceCoordinationBackend,
@@ -28,9 +30,15 @@ from agentic_task.governance_backend import (
     MergeExecutionResult,
     MonitorVerificationRequest,
     SubmissionVerificationRequest,
+    TargetMovedError,
     VerifiedMergeCandidate,
     VerifiedMonitorSignal,
     VerifiedSubmissionEvidence,
+)
+from agentic_task.goal_contract import ESCALATION_REASONS, goal_digest
+from agentic_task.reviewer_policy import (
+    REVIEWER_SYSTEM_POLICY_SHA256,
+    REVIEWER_SYSTEM_POLICY_VERSION,
 )
 
 
@@ -46,6 +54,14 @@ SHA = {
     "revert_head": "e" * 40,
     "revert_merge": "f" * 40,
     "policy": "1" * 40,
+}
+GOAL = {
+    "schema_version": "1",
+    "objective": "Ship the bounded planner change",
+    "scope": ["src/planner/core.py"],
+    "acceptance_criteria": ["planner tests pass", "no claim overlap"],
+    "non_goals": ["No public publication"],
+    "constraints": ["No destructive action"],
 }
 
 
@@ -80,8 +96,13 @@ class FakeMergeGateway:
         self.candidates: list[MergeCandidateRequest] = []
         self.merges: list[MergeExecutionRequest] = []
         self.fail_verify = False
+        self.construct_target_move: str | None = None
+        self.verify_target_move: str | None = None
+        self.merge_target_move: str | None = None
         self.verify_error_code: str | None = None
         self.fail_merge = False
+        self.lose_first_merge_response = False
+        self.remote_merge_applied = False
         self.raced_target: str | None = None
         self.monitor_requests: list[MonitorVerificationRequest] = []
         self.monitor_error_code: str | None = None
@@ -90,6 +111,8 @@ class FakeMergeGateway:
 
     def construct_candidate(self, request: MergeCandidateRequest) -> VerifiedMergeCandidate:
         self.candidates.append(request)
+        if self.construct_target_move is not None:
+            raise TargetMovedError(self.construct_target_move)
         return VerifiedMergeCandidate(
             candidate_id=request.candidate_id,
             repository_id=request.repository_id,
@@ -101,9 +124,12 @@ class FakeMergeGateway:
             staging_ref=f"refs/heads/agentic-integration/{request.candidate_id}",
             checks=("required/ci",),
             evidence=(),
+            check_app_ids=(("required/ci", "github-app:ci"),),
         )
 
     def verify_candidate(self, request: VerifiedMergeCandidate) -> VerifiedMergeCandidate:
+        if self.verify_target_move is not None:
+            raise TargetMovedError(self.verify_target_move)
         if self.verify_error_code is not None:
             raise GatewayError(self.verify_error_code)
         if self.fail_verify:
@@ -111,16 +137,37 @@ class FakeMergeGateway:
         return replace(
             request,
             evidence=("required/ci attached to prospective SHA and passed",),
+            check_results=(("required/ci", "github-app:ci", SHA["merge"], "success"),),
         )
 
     def merge(self, request: MergeExecutionRequest) -> MergeExecutionResult:
         self.merges.append(request)
+        if self.merge_target_move is not None:
+            raise TargetMovedError(self.merge_target_move)
         if self.fail_merge:
             raise RuntimeError("GitHub unavailable")
+        if self.lose_first_merge_response and not self.remote_merge_applied:
+            self.remote_merge_applied = True
+            raise RuntimeError("response lost after protected ref update")
+        self.remote_merge_applied = True
         return MergeExecutionResult(
             observed_head_sha=request.head_sha,
             observed_target_sha=self.raced_target or request.target_sha,
             merge_commit_sha=request.prospective_merge_sha,
+            goal_sha256=request.goal_sha256,
+            policy_commit=request.policy_commit,
+            policy_hash=request.policy_hash,
+            required_ci_sha256=request.required_ci_sha256,
+            required_check_apps=request.required_check_apps,
+            successful_check_results=request.successful_check_results,
+            pull_request_number=request.pull_request_number,
+            pull_request_node_id=request.pull_request_node_id,
+            reviewer_system_policy_version=request.reviewer_system_policy_version,
+            reviewer_system_policy_sha256=request.reviewer_system_policy_sha256,
+            task_id=request.task_id,
+            coordination_metadata_paths=request.coordination_metadata_paths,
+            claim_authority_sha256=request.claim_authority_sha256,
+            submission_kind=request.submission_kind,
         )
 
     def verify_monitor_signal(self, request: MonitorVerificationRequest) -> VerifiedMonitorSignal:
@@ -144,6 +191,16 @@ class FakeMergeGateway:
         )
 
 
+class FakeDeliveryGateway:
+    """External-observation gateway stand-in; never exercised in these tests."""
+
+    def submit(self, request: object) -> object:  # pragma: no cover - unused
+        raise AssertionError("delivery submission is not exercised in these tests")
+
+    def observe(self, request: object) -> None:
+        return None
+
+
 class FakeSubmissionVerifier:
     def __init__(self) -> None:
         self.requests: list[SubmissionVerificationRequest] = []
@@ -151,6 +208,10 @@ class FakeSubmissionVerifier:
         self.error_code: str | None = None
         self.changed_paths = ("src/planner/core.py",)
         self.deterministic_checks_passed = True
+        self.goal_contract: dict[str, Any] | None = None
+        self.escalation_reasons: tuple[str, ...] = ()
+        self.required_checks = (("required/ci", "github-app:ci"),)
+        self.coordination_metadata_paths: tuple[str, ...] = ()
 
     def verify_submission(
         self, request: SubmissionVerificationRequest
@@ -185,6 +246,26 @@ class FakeSubmissionVerifier:
             changed_paths=self.changed_paths,
             deterministic_checks_passed=self.deterministic_checks_passed,
             verification_evidence=evidence,
+            goal_contract=self.goal_contract,
+            required_checks=(
+                self.required_checks
+                if self.goal_contract is not None
+                else ()
+            ),
+            check_results=(
+                tuple(
+                    (name, app_id, request.head_sha, "success")
+                    for name, app_id in self.required_checks
+                )
+                if self.goal_contract is not None
+                else ()
+            ),
+            escalation_reasons=self.escalation_reasons,
+            pull_request_number=27 if self.goal_contract is not None else None,
+            pull_request_node_id="PR_kwDO-test-27" if self.goal_contract is not None else None,
+            coordination_metadata_paths=self.coordination_metadata_paths,
+            claim_authority=request.claim_authority,
+            submission_kind=request.submission_kind,
         )
 
 
@@ -207,17 +288,19 @@ class Fixture:
             "correct-2": "family-c",
             "security": "family-b",
         }
+        openai_named = {"proposer", "integration", "monitor", "rollback"}
         self.identities = {
             name: AgentIdentity(
                 principal_id=f"agent-{name}",
                 delegation_root_id=f"root-{name}",
                 delegation_lineage=(),
                 device_id=f"device-{name}",
-                runtime="codex",
+                runtime="codex" if name in openai_named else "claude",
                 model=f"model-{families.get(name, name)}",
                 model_family=families.get(name, f"family-{name}"),
                 session_id=f"session-{name}",
                 credential_id=f"credential-{name}",
+                vendor="openai" if name in openai_named else "anthropic",
             )
             for name in roles
         }
@@ -310,6 +393,7 @@ class Fixture:
             )
 
         self.issuer = issue
+        self.active_binding_key = b"active-binding-test-signing-key-000000000"
         self.backend = GovernanceCoordinationBackend(
             core,
             approval,
@@ -320,10 +404,35 @@ class Fixture:
             merge_gateway=self.gateway,
             monitor_signal_gateway=self.gateway,
             worker_attestation_verifier=self.worker_attestor,
+            active_binding_signing_key=self.active_binding_key,
+            active_binding_ttl_seconds=30 * 60,
+            delivery_gateway=FakeDeliveryGateway(),
+            # Long lease so single-proof setup survives the clock advances the
+            # scenario tests perform; the default production lease is 900s and
+            # is exercised by the dedicated deployed-stack tests below.
+            watcher_lease_seconds=24 * 60 * 60,
         )
+        self.prove_runtime_watchers()
+
+    def prove_runtime_watchers(self) -> None:
+        """Establish live watcher leases for both required runtimes."""
+
+        for name in ("proposer", "correct"):
+            response = self.backend.read_deliveries(
+                {
+                    **self.actor(name),
+                    "request_id": f"watcher-poll-{name}-{self.clock().isoformat()}",
+                    "project_id": PROJECT,
+                }
+            )
+            assert response["ok"], response
+
+    def enable_goal(self) -> None:
+        self.submission_verifier.goal_contract = dict(GOAL)
 
     def policy(self) -> dict[str, Any]:
         return {
+            "organization_id": "pilot-org",
             "project_id": PROJECT,
             "canonical_remote": REMOTE,
             "git_host_repository_id": HOST_ID,
@@ -337,6 +446,37 @@ class Fixture:
             "registration_matches": True,
         }
 
+    def active_binding_base(self) -> dict[str, Any]:
+        return {
+            "schema_version": "1.0",
+            "repository_root": "/srv/collaborator/example-consumer",
+            "organization_id": "pilot-org",
+            "project_id": PROJECT,
+            "canonical_remote": REMOTE,
+            "git_host_repository_id": HOST_ID,
+            "service_identity": "governance-pilot-service",
+            "target_branch": "main",
+            "policy_version": "1",
+            "policy_commit": SHA["policy"],
+            "policy_hash": "2" * 64,
+            "adapter_sha256": "3" * 64,
+            "git_executable": "/usr/bin/git",
+            "git_sha256": "4" * 64,
+            "allowed_read_tools": ["Read", "Glob", "Grep"],
+        }
+
+    def register_active_binding(self, *, request_id: str = "binding-register") -> dict[str, Any]:
+        response = self.backend.register_active_binding(
+            {
+                **self.actor("proposer"),
+                "request_id": request_id,
+                "idempotency_key": request_id,
+                "binding": self.active_binding_base(),
+            }
+        )
+        assert response["ok"], response
+        return dict(response)
+
     def actor(
         self,
         name: str,
@@ -345,6 +485,8 @@ class Fixture:
         session_id: str | None = None,
         credential_id: str | None = None,
     ) -> dict[str, Any]:
+        if scoped_assignment is not None:
+            name = str(scoped_assignment["identity"]["principal_id"]).removeprefix("agent-")
         identity = self.identities[name]
         role = "correctness" if name.startswith("correct") else name
         if name == "adjudicator":
@@ -433,6 +575,8 @@ class Fixture:
         handoff_paths: tuple[str, ...] = ("src/planner/core.py",),
         trusted_paths: tuple[str, ...] | None = None,
         extra: dict[str, Any] | None = None,
+        prepare_only: bool = False,
+        submission_kind: str = "implementation",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         claim, handoff = self.handoff(
             actor_name,
@@ -455,6 +599,7 @@ class Fixture:
             "target_branch": "main",
             "target_sha": SHA["target"],
             "policy_version": "1",
+            "submission_kind": submission_kind,
             "deterministic_checks_passed": True,
             "verification_evidence": {
                 "commands": ["pytest tests/test_planner.py"],
@@ -470,8 +615,44 @@ class Fixture:
             },
             **(extra or {}),
         }
+        if self.submission_verifier.goal_contract is not None:
+            prepared_request = {**request, "action": "prepare", "request_id": f"{request_id}-prepare"}
+            prepared = self.backend.submit_change(prepared_request)
+            if not prepared["ok"]:
+                return prepared_request, dict(prepared)
+            if prepared.get("state") == "human_escalation_required":
+                return prepared_request, dict(prepared)
+            if prepare_only:
+                return prepared_request, dict(prepared)
+            acknowledgement = prepared["acknowledgement"]
+            request.update(
+                {
+                    "action": "submit",
+                    "goal_challenge_id": acknowledgement["challenge_id"],
+                    "goal_acknowledgement": acknowledgement,
+                }
+            )
         response = dict(self.backend.submit_change(request))
         return request, response
+
+    def goal_review_ack(
+        self, submission_id: str, *, head_sha: str, verdict: str
+    ) -> dict[str, str]:
+        status = self.backend.approval_status(
+            {**self.actor("proposer"), "submission_id": submission_id}
+        )
+        assert status["ok"], status
+        return {
+            "goal_sha256": str(status["goal_sha256"]),
+            "reviewed_sha": head_sha,
+            "policy_version": str(status["policy_version"]),
+            "policy_commit": str(status["policy_commit"]),
+            "policy_hash": str(status["policy_hash"]),
+            "required_ci_sha256": str(status["required_ci_sha256"]),
+            "verdict": "PASS" if verdict == "approve" else "NEEDS_CHANGES",
+            "reviewer_system_policy_version": REVIEWER_SYSTEM_POLICY_VERSION,
+            "reviewer_system_policy_sha256": REVIEWER_SYSTEM_POLICY_SHA256,
+        }
 
     def accept(self, assignment: dict[str, Any], *, request_id: str) -> dict[str, Any]:
         principal = assignment["identity"]["principal_id"]
@@ -497,6 +678,404 @@ def assert_error(response: MappingLike, code: str) -> None:
     assert response["error"]["code"] == code, response
 
 
+def finalize_prepared(
+    fixture: Fixture,
+    request: MappingLike,
+    prepared: MappingLike,
+    *,
+    request_id: str,
+    updates: MappingLike | None = None,
+) -> MappingLike:
+    acknowledgement = prepared["acknowledgement"]
+    final = {
+        **request,
+        "request_id": request_id,
+        "action": "submit",
+        "goal_challenge_id": acknowledgement["challenge_id"],
+        "goal_acknowledgement": acknowledgement,
+        **(updates or {}),
+    }
+    return dict(fixture.backend.submit_change(final))
+
+
+def test_goal_challenge_is_explicit_single_use_and_persisted() -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    request, prepared = fixture.submit(request_id="challenge", prepare_only=True)
+    assert prepared["ok"], prepared
+    contract = prepared["challenge"]["contract"]
+    assert contract["writer_principal_id"] == fixture.identities["proposer"].principal_id
+    assert contract["writer_session_id"] == fixture.identities["proposer"].session_id
+    assert contract["head_sha"] == SHA["head"]
+    assert contract["base_sha"] == SHA["base"]
+    assert contract["target_sha"] == SHA["target"]
+    assert contract["policy_commit"] == SHA["policy"]
+    assert contract["required_check_apps"] == [["required/ci", "github-app:ci"]]
+    assert contract["claim_authority_sha256"] == claim_authority_digest(
+        fixture.submission_verifier.requests[-1].claim_authority
+    )
+
+    restored = GovernanceCoordinationBackend.from_state(
+        fixture.backend.export_state(),
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+    )
+    fixture.backend = restored
+    submitted = finalize_prepared(
+        fixture, request, prepared, request_id="challenge-submit"
+    )
+    assert submitted["ok"], submitted
+    replay = finalize_prepared(fixture, request, prepared, request_id="challenge-replay")
+    assert_error(replay, "goal_challenge_used")
+
+
+@pytest.mark.parametrize("drift", ["goal", "target", "policy", "checks"])
+def test_goal_challenge_rejects_any_contract_drift(drift: str) -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    request, prepared = fixture.submit(request_id=f"challenge-{drift}", prepare_only=True)
+    updates: dict[str, Any] = {}
+    if drift == "goal":
+        assert fixture.submission_verifier.goal_contract is not None
+        fixture.submission_verifier.goal_contract["objective"] = "Changed objective"
+    elif drift == "target":
+        updates["target_sha"] = SHA["head2"]
+    elif drift == "policy":
+        evidence = dict(request["_service_policy_evidence"])
+        evidence["policy_hash"] = "4" * 64
+        updates["_service_policy_evidence"] = evidence
+    else:
+        fixture.submission_verifier.required_checks = (
+            ("required/ci", "github-app:different-ci"),
+        )
+    response = finalize_prepared(
+        fixture,
+        request,
+        prepared,
+        request_id=f"challenge-{drift}-submit",
+        updates=updates,
+    )
+    assert_error(response, "goal_challenge_mismatch")
+
+
+def test_goal_challenge_expires_and_wrong_echo_fails_closed() -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    request, prepared = fixture.submit(request_id="challenge-expiry", prepare_only=True)
+    wrong = dict(prepared)
+    wrong["acknowledgement"] = {
+        **prepared["acknowledgement"],
+        "goal_sha256": "sha256:" + "0" * 64,
+    }
+    mismatched = finalize_prepared(
+        fixture, request, wrong, request_id="challenge-wrong-echo"
+    )
+    assert_error(mismatched, "goal_acknowledgement_mismatch")
+    fixture.clock.advance(301)
+    expired = finalize_prepared(
+        fixture, request, prepared, request_id="challenge-expired"
+    )
+    assert_error(expired, "goal_challenge_expired")
+
+
+@pytest.mark.parametrize("reason", sorted(ESCALATION_REASONS))
+def test_committed_goal_escalation_never_issues_challenge_or_assignment(
+    reason: str,
+) -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    fixture.submission_verifier.escalation_reasons = (reason,)
+
+    _, response = fixture.submit(request_id=f"escalate-{reason}")
+
+    assert response["ok"] is True
+    assert response["state"] == "human_escalation_required"
+    assert response["escalation"]["reasons"] == [reason]
+    assert response["escalation"]["goal_sha256"] == goal_digest(GOAL)
+    assert response["assignments"] == []
+    assert fixture.backend._submission_challenges == {}  # type: ignore[attr-defined]
+    assert fixture.backend._submission_ids == []  # type: ignore[attr-defined]
+    restored = GovernanceCoordinationBackend.from_state(
+        fixture.backend.export_state(),
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+    )
+    fixture.backend = restored
+    fixture.submission_verifier.escalation_reasons = ()
+    _, retried = fixture.submit(request_id=f"retry-{reason}")
+    assert retried["state"] == "human_escalation_required"
+    assert retried["escalation"]["escalation_id"] == response["escalation"][
+        "escalation_id"
+    ]
+
+
+def test_goal_control_plane_path_terminally_escalates_before_challenge() -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    protected_path = "src/agentic_task/approval.py"
+    assert fixture.submission_verifier.goal_contract is not None
+    fixture.submission_verifier.goal_contract["scope"] = [protected_path]
+
+    _, response = fixture.submit(
+        request_id="protected-goal-path",
+        handoff_paths=(protected_path,),
+        trusted_paths=(protected_path,),
+    )
+
+    assert response["ok"] is True
+    assert response["state"] == "human_escalation_required"
+    assert response["escalation"]["reasons"] == ["security_or_legal"]
+    assert response["assignments"] == []
+    assert fixture.backend._submission_challenges == {}  # type: ignore[attr-defined]
+    assert fixture.backend._submission_ids == []  # type: ignore[attr-defined]
+
+    fixture.backend = GovernanceCoordinationBackend.from_state(
+        fixture.backend.export_state(),
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+    )
+    _, retry = fixture.submit(
+        request_id="protected-goal-path-retry",
+        handoff_paths=(protected_path,),
+        trusted_paths=(protected_path,),
+    )
+    assert retry["state"] == "human_escalation_required"
+    assert retry["escalation"]["escalation_id"] == response["escalation"][
+        "escalation_id"
+    ]
+
+
+def test_task_proposal_runs_challenge_cross_vendor_review_and_atomic_merge() -> None:
+    fixture = Fixture()
+    task_path = ".agents/tasks/0008.json"
+
+    submission_id, review, integration = reach_integration(
+        fixture,
+        suffix="-task-proposal",
+        task_id="0008",
+        submission_kind="task_proposal",
+        paths=(task_path,),
+    )
+
+    submission = fixture.backend._approval.submission(submission_id)  # type: ignore[attr-defined]
+    context = dict(submission.trusted_context)
+    assert context["submission_kind"] == "task_proposal"
+    assert submission.paths == (task_path,)
+    assert submission.risk_tier.value == "ordinary"
+    assert review["identity"]["vendor"] == "anthropic"
+    authorized = authorize_merge(
+        fixture,
+        submission_id,
+        integration,
+        suffix="-task-proposal",
+    )
+    assert authorized["authorization"]["autonomous"] is True
+    assert fixture.backend._merge_authorizations[  # type: ignore[attr-defined]
+        authorized["authorization"]["authorization_id"]
+    ]["submission_kind"] == "task_proposal"
+    merged = record_merge(
+        fixture,
+        submission_id,
+        integration,
+        authorized,
+        request_id="record-task-proposal",
+    )
+    assert merged["ok"], merged
+    assert fixture.gateway.merges[-1].submission_kind == "task_proposal"
+
+
+def test_task_proposal_protected_future_scope_terminally_escalates_before_review() -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    task_path = ".agents/tasks/0008.json"
+    assert fixture.submission_verifier.goal_contract is not None
+    fixture.submission_verifier.goal_contract["scope"] = [
+        task_path,
+        "src/agentic_task/approval.py",
+    ]
+    fixture.submission_verifier.coordination_metadata_paths = (task_path,)
+
+    _, response = fixture.submit(
+        request_id="task-proposal-protected-scope",
+        task_id="0008",
+        handoff_paths=(task_path,),
+        trusted_paths=(task_path,),
+        submission_kind="task_proposal",
+    )
+
+    assert response["ok"] is True
+    assert response["state"] == "human_escalation_required"
+    assert response["assignments"] == []
+    assert response["escalation"]["reasons"] == ["security_or_legal"]
+    assert fixture.backend._submission_challenges == {}  # type: ignore[attr-defined]
+
+
+def test_phase_b_keeps_task_metadata_in_scope_but_excludes_it_from_risk() -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    task_path = ".agents/tasks/0008.json"
+    fixture.submission_verifier.coordination_metadata_paths = (task_path,)
+    assert fixture.submission_verifier.goal_contract is not None
+    fixture.submission_verifier.goal_contract["scope"] = [
+        task_path,
+        "src/planner/core.py",
+    ]
+
+    _, response = fixture.submit(
+        request_id="phase-b-after-task-proposal",
+        task_id="0008",
+        handoff_paths=(task_path, "src/planner/core.py"),
+        trusted_paths=(task_path, "src/planner/core.py"),
+        submission_kind="implementation",
+    )
+
+    assert response["ok"], response
+    assert response["state"] == "reviewing"
+    submission = response["submission"]
+    assert submission["risk_tier"] == "ordinary"
+    assert submission["paths"] == [task_path, "src/planner/core.py"]
+    assert response["assignments"]
+
+
+def test_goal_review_limitation_is_terminal_and_survives_restart() -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    _, submitted = fixture.submit(request_id="review-limitation")
+    submission_id = submitted["submission"]["submission_id"]
+    assignment = submitted["assignments"][0]
+    scoped = fixture.accept(assignment, request_id="accept-review-limitation")
+    reviewer = scoped["identity"]["principal_id"].removeprefix("agent-")
+
+    limited = fixture.backend.record_review(
+        {
+            **fixture.actor(reviewer, scoped_assignment=scoped),
+            "request_id": "record-review-limitation",
+            "submission_id": submission_id,
+            "assignment_id": scoped["assignment_id"],
+            "head_sha": SHA["head"],
+            "verdict": "approve",
+            "limitations": ["One acceptance criterion could not be established."],
+        }
+    )
+
+    assert limited["ok"] is True
+    assert limited["state"] == "human_escalation_required"
+    assert limited["escalation_reasons"] == ["ambiguous_goal"]
+    assert limited["assignments"] == []
+
+    fixture.backend = GovernanceCoordinationBackend.from_state(
+        fixture.backend.export_state(),
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+    )
+    retried = fixture.backend.record_review(
+        {
+            **fixture.actor(reviewer, scoped_assignment=scoped),
+            "request_id": "retry-review-without-limitation",
+            "submission_id": submission_id,
+            "assignment_id": scoped["assignment_id"],
+            "head_sha": SHA["head"],
+            "verdict": "approve",
+            "goal_acknowledgement": fixture.goal_review_ack(
+                submission_id, head_sha=SHA["head"], verdict="approve"
+            ),
+        }
+    )
+    assert retried["ok"] is False
+    status = fixture.backend.approval_status(
+        {**fixture.actor("proposer"), "submission_id": submission_id}
+    )
+    assert status["state"] == "human_escalation_required"
+    assert status["escalation_reasons"] == ["ambiguous_goal"]
+    assert status["assignments"] == []
+
+
+@pytest.mark.parametrize("reason", sorted(ESCALATION_REASONS))
+def test_authenticated_reviewer_escalation_is_terminal_and_durable(reason: str) -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    _, submitted = fixture.submit(request_id=f"review-escalate-{reason}")
+    assert submitted["ok"], submitted
+    submission_id = submitted["submission"]["submission_id"]
+    assignment = submitted["assignments"][0]
+    scoped = fixture.accept(assignment, request_id=f"accept-escalate-{reason}")
+    reviewer = scoped["identity"]["principal_id"].removeprefix("agent-")
+
+    escalated = fixture.backend.record_review(
+        {
+            **fixture.actor(reviewer, scoped_assignment=scoped),
+            "request_id": f"record-escalate-{reason}",
+            "submission_id": submission_id,
+            "assignment_id": scoped["assignment_id"],
+            "head_sha": SHA["head"],
+            "verdict": "reject",
+            "escalation_reasons": [reason],
+        }
+    )
+
+    assert escalated["ok"] is True
+    assert escalated["state"] == "human_escalation_required"
+    assert escalated["escalation_reasons"] == [reason]
+    assert escalated["assignments"] == []
+    status = fixture.backend.approval_status(
+        {**fixture.actor("proposer"), "submission_id": submission_id}
+    )
+    assert status["state"] == "human_escalation_required"
+    assert status["escalation_reasons"] == [reason]
+    assert status["assignments"] == []
+    restored = GovernanceCoordinationBackend.from_state(
+        fixture.backend.export_state(),
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+    )
+    restored_status = restored.approval_status(
+        {**fixture.actor("proposer"), "submission_id": submission_id}
+    )
+    assert restored_status["state"] == "human_escalation_required"
+    assert restored_status["escalation_reasons"] == [reason]
+    assert restored_status["assignments"] == []
+
+
 def worker_verification_evidence(
     fixture: Fixture,
     submission_id: str,
@@ -505,8 +1084,15 @@ def worker_verification_evidence(
     *,
     exit_code: int = 0,
     timed_out: bool = False,
-    actor_name: str = "integration",
+    actor_name: str | None = None,
 ) -> dict[str, Any]:
+    if actor_name is None:
+        assignment = next(
+            item
+            for item in fixture.backend._approval.assignments(submission_id)
+            if item.assignment_id == assignment_id
+        )
+        actor_name = assignment.identity.principal_id.removeprefix("agent-")
     return fixture.worker_attestor.sign(
         {
             "commit_sha": commit_sha,
@@ -548,11 +1134,26 @@ def reach_integration(
     suffix: str = "",
     task_id: str = "task-1",
     head_sha: str = SHA["head"],
+    submission_kind: str = "implementation",
+    paths: tuple[str, ...] = ("src/planner/core.py",),
 ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    fixture.enable_goal()
+    if submission_kind == "task_proposal":
+        assert fixture.submission_verifier.goal_contract is not None
+        fixture.submission_verifier.goal_contract["scope"] = [
+            paths[0],
+            *GOAL["scope"],
+        ]
+    fixture.submission_verifier.coordination_metadata_paths = (
+        paths if submission_kind == "task_proposal" else ()
+    )
     _, submitted = fixture.submit(
         request_id=f"submit-ordinary{suffix}",
         task_id=task_id,
         head_sha=head_sha,
+        handoff_paths=paths,
+        trusted_paths=paths,
+        submission_kind=submission_kind,
     )
     assert submitted["ok"], submitted
     submission_id = submitted["submission"]["submission_id"]
@@ -569,6 +1170,9 @@ def reach_integration(
             "verdict": "approve",
             "checks": ["pytest"],
             "review_evidence": ["12 tests passed"],
+            "goal_acknowledgement": fixture.goal_review_ack(
+                submission_id, head_sha=head_sha, verdict="approve"
+            ),
         }
     )
     assert reviewed["ok"], reviewed
@@ -585,9 +1189,10 @@ def authorize_merge(
     suffix: str = "",
     head_sha: str = SHA["head"],
 ) -> dict[str, Any]:
+    integration_name = integration["identity"]["principal_id"].removeprefix("agent-")
     prepared = fixture.backend.authorize_merge(
         {
-            **fixture.actor("integration", scoped_assignment=integration),
+            **fixture.actor(integration_name, scoped_assignment=integration),
             "request_id": f"prepare-merge{suffix}",
             "submission_id": submission_id,
             "assignment_id": integration["assignment_id"],
@@ -600,14 +1205,17 @@ def authorize_merge(
     assert prepared["candidate"]["prospective_merge_sha"] == SHA["merge"]
     response = fixture.backend.authorize_merge(
         {
-            **fixture.actor("integration", scoped_assignment=integration),
+            **fixture.actor(integration_name, scoped_assignment=integration),
             "request_id": f"authorize-merge{suffix}",
             "submission_id": submission_id,
             "assignment_id": integration["assignment_id"],
             "head_sha": head_sha,
             "target_sha": SHA["target"],
             "worker_verification": worker_verification_evidence(
-                fixture, submission_id, integration["assignment_id"]
+                fixture,
+                submission_id,
+                integration["assignment_id"],
+                actor_name=integration_name,
             ),
         }
     )
@@ -624,10 +1232,11 @@ def record_merge(
     request_id: str = "record-merge",
 ) -> dict[str, Any]:
     authorization = authorized["authorization"]
+    integration_name = integration["identity"]["principal_id"].removeprefix("agent-")
     return dict(
         fixture.backend.record_merge(
             {
-                **fixture.actor("integration", scoped_assignment=integration),
+                **fixture.actor(integration_name, scoped_assignment=integration),
                 "request_id": request_id,
                 "submission_id": submission_id,
                 "assignment_id": integration["assignment_id"],
@@ -649,6 +1258,7 @@ def reach_monitor(fixture: Fixture) -> tuple[str, dict[str, Any], dict[str, Any]
 
 def test_ordinary_change_runs_end_to_end_with_scoped_credentials_and_git_gateway() -> None:
     fixture = Fixture()
+    fixture.enable_goal()
     submit_request, submitted = fixture.submit()
 
     assert submitted["ok"] is True
@@ -704,6 +1314,9 @@ def test_ordinary_change_runs_end_to_end_with_scoped_credentials_and_git_gateway
             "verdict": "approve",
             "checks": ["pytest"],
             "review_evidence": ["12 passed"],
+            "goal_acknowledgement": fixture.goal_review_ack(
+                submission_id, head_sha=SHA["head"], verdict="approve"
+            ),
         }
     )
     assert reviewed["ok"] is True
@@ -716,7 +1329,9 @@ def test_ordinary_change_runs_end_to_end_with_scoped_credentials_and_git_gateway
     merged = record_merge(fixture, submission_id, scoped_integration, authorized)
     assert merged["ok"] is True
     assert merged["merge"]["merge_commit_sha"] == SHA["merge"]
-    assert fixture.gateway.merges[0].required_checks == ("required/ci",)
+    assert fixture.gateway.merges[0].required_check_apps == (
+        ("required/ci", "github-app:ci"),
+    )
 
     status = fixture.backend.approval_status(
         {**fixture.actor("proposer"), "submission_id": submission_id}
@@ -731,6 +1346,121 @@ def test_ordinary_change_runs_end_to_end_with_scoped_credentials_and_git_gateway
     conflict = dict(submit_request)
     conflict["head_sha"] = SHA["revert_head"]
     assert_error(fixture.backend.submit_change(conflict), "idempotency_conflict")
+
+
+def test_claim_task_metadata_is_verified_but_not_misclassified_as_governance() -> None:
+    fixture = Fixture()
+    task_id = "0001"
+    task_path = f".agents/tasks/{task_id}.json"
+    paths = (task_path, "src/planner/core.py")
+    fixture.enable_goal()
+    fixture.submission_verifier.goal_contract = {
+        **GOAL,
+        "scope": list(paths),
+    }
+    fixture.submission_verifier.coordination_metadata_paths = (task_path,)
+
+    _, submitted = fixture.submit(
+        request_id="claim-metadata-submit",
+        task_id=task_id,
+        handoff_paths=paths,
+        trusted_paths=paths,
+    )
+
+    assert submitted["ok"], submitted
+    assert submitted["submission"]["risk_tier"] == "ordinary"
+    submission_id = submitted["submission"]["submission_id"]
+    review = submitted["assignments"][0]
+    scoped_review = fixture.accept(review, request_id="claim-metadata-review-accept")
+    reviewer = scoped_review["identity"]["principal_id"].removeprefix("agent-")
+    reviewed = fixture.backend.record_review(
+        {
+            **fixture.actor(reviewer, scoped_assignment=scoped_review),
+            "request_id": "claim-metadata-review",
+            "submission_id": submission_id,
+            "assignment_id": scoped_review["assignment_id"],
+            "head_sha": SHA["head"],
+            "verdict": "approve",
+            "checks": ["pytest"],
+            "review_evidence": ["exact task authority and candidate reviewed"],
+            "goal_acknowledgement": fixture.goal_review_ack(
+                submission_id, head_sha=SHA["head"], verdict="approve"
+            ),
+        }
+    )
+    assert reviewed["ok"], reviewed
+    integration = next(
+        item for item in reviewed["assignments"] if item["purpose"] == "integration"
+    )
+    scoped_integration = fixture.accept(
+        integration, request_id="claim-metadata-integration-accept"
+    )
+    authorized = authorize_merge(
+        fixture, submission_id, scoped_integration, suffix="-claim-metadata"
+    )
+    assert authorized["authorization"]["autonomous"] is True
+    metadata = next(iter(fixture.backend._merge_authorizations.values()))  # type: ignore[attr-defined]
+    assert metadata["coordination_metadata_paths"] == [task_path]
+
+
+@pytest.mark.parametrize(
+    ("record", "field", "value"),
+    [
+        ("claim", "claim_id", "claim-stale"),
+        ("claim", "fencing_token", 999),
+        ("claim", "lease_expires_at", "2026-08-21T12:31:00.000000Z"),
+        ("claim", "handoff_id", "handoff-stale"),
+        ("handoff", "commit_sha", SHA["head2"]),
+        ("handoff", "changed_paths", ["src/other.py"]),
+    ],
+)
+def test_atomic_merge_rejects_stale_service_claim_after_restart(
+    record: str, field: str, value: object
+) -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    submission_id, _, integration = reach_integration(
+        fixture, suffix=f"-claim-stale-{field}"
+    )
+    authorized = authorize_merge(
+        fixture,
+        submission_id,
+        integration,
+        suffix=f"-claim-stale-{field}",
+    )
+    state = fixture.backend.export_state()
+    if record == "claim":
+        state["coordination"]["claims"][f"{PROJECT}\0task-1"][field] = value
+    else:
+        state["coordination"]["handoffs"][0][field] = value
+    fixture.backend = GovernanceCoordinationBackend.from_state(
+        state,
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+        active_binding_signing_key=fixture.active_binding_key,
+        delivery_gateway=FakeDeliveryGateway(),
+        watcher_lease_seconds=24 * 60 * 60,
+    )
+    fixture.prove_runtime_watchers()
+
+    rejected = record_merge(
+        fixture,
+        submission_id,
+        integration,
+        authorized,
+        request_id=f"record-claim-stale-{field}",
+    )
+
+    assert_error(rejected, "claim_authority_mismatch")
+    assert fixture.gateway.merges == []
 
 
 def test_high_risk_reviews_require_exact_signed_isolated_worker_evidence() -> None:
@@ -1092,6 +1822,93 @@ def test_adjudication_uses_scoped_fresh_actor_then_replacement_review() -> None:
     assert replacement["identity"]["principal_id"] != review["identity"]["principal_id"]
 
 
+def test_goal_disagreement_terminally_escalates_and_survives_restore() -> None:
+    fixture = Fixture()
+    fixture.enable_goal()
+    _, submitted = fixture.submit(request_id="goal-disagreement")
+    submission_id = submitted["submission"]["submission_id"]
+    assignment = submitted["assignments"][0]
+    scoped = fixture.accept(assignment, request_id="accept-goal-disagreement")
+    reviewer = scoped["identity"]["principal_id"].removeprefix("agent-")
+    rejected = fixture.backend.record_review(
+        {
+            **fixture.actor(reviewer, scoped_assignment=scoped),
+            "request_id": "reject-goal-disagreement",
+            "submission_id": submission_id,
+            "assignment_id": scoped["assignment_id"],
+            "head_sha": SHA["head"],
+            "verdict": "reject",
+            "findings": [
+                {"finding_id": "goal-conflict", "summary": "Goal is ambiguous", "blocking": True}
+            ],
+            "goal_acknowledgement": fixture.goal_review_ack(
+                submission_id, head_sha=SHA["head"], verdict="reject"
+            ),
+        }
+    )
+    assert rejected["state"] == "rejected_for_revision"
+    escalated = fixture.backend.adjudicate(
+        {
+            **fixture.actor("proposer"),
+            "request_id": "dispute-goal-review",
+            "action": "request",
+            "submission_id": submission_id,
+            "disputed_finding_ids": ["goal-conflict"],
+            "counterevidence": ["Writer disagrees with reviewer."],
+        }
+    )
+    assert escalated["state"] == "human_escalation_required"
+    assert escalated["escalation_reasons"] == ["agent_disagreement"]
+    assert escalated["assignments"] == []
+
+    restored = GovernanceCoordinationBackend.from_state(
+        fixture.backend.export_state(),
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+    )
+    status = restored.approval_status(
+        {**fixture.actor("proposer"), "submission_id": submission_id}
+    )
+    assert status["state"] == "human_escalation_required"
+    assert status["escalation_reasons"] == ["agent_disagreement"]
+
+    _, restart = fixture.submit(
+        request_id="restart-after-goal-disagreement",
+        head_sha=SHA["head2"],
+        extra={"revision_of_submission_id": submission_id},
+    )
+    assert restart["state"] == "human_escalation_required"
+    assert restart["escalation_reasons"] == ["agent_disagreement"]
+    assert restart["assignments"] == []
+
+    fixture.backend._approval._records[submission_id].state = (  # type: ignore[attr-defined]
+        SubmissionState.REJECTED_FOR_REVISION
+    )
+    tampered = fixture.backend.export_state()
+    with pytest.raises(ApprovalError, match="human escalation state"):
+        GovernanceCoordinationBackend.from_state(
+            tampered,
+            selection_secret=b"approval-selection-secret-0000000",
+            principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+            coordination_clock=fixture.clock,
+            approval_clock=fixture.clock,
+            nonce_source=fixture.nonces,
+            assignment_credential_issuer=fixture.issuer,
+            submission_verification_gateway=fixture.submission_verifier,
+            merge_gateway=fixture.gateway,
+            monitor_signal_gateway=fixture.gateway,
+            worker_attestation_verifier=fixture.worker_attestor,
+        )
+
+
 def test_merge_gateway_failure_does_not_create_or_consume_authority() -> None:
     fixture = Fixture()
     submission_id, _, integration = reach_integration(fixture)
@@ -1125,12 +1942,55 @@ def test_merge_gateway_failure_does_not_create_or_consume_authority() -> None:
     assert len(fixture.gateway.candidates) == 1
     fixture.gateway.fail_merge = True
     merge_failed = record_merge(
-        fixture, submission_id, integration, authorized, request_id="merge-failed"
+        fixture, submission_id, integration, authorized, request_id="merge-retry"
     )
     assert_error(merge_failed, "git_host_unavailable")
+    assert "merge-retry" not in fixture.backend.export_state()["idempotency"]
     fixture.gateway.fail_merge = False
     merged = record_merge(fixture, submission_id, integration, authorized, request_id="merge-retry")
     assert merged["ok"] is True
+
+
+def test_lost_merge_response_reconciles_with_same_request_after_restart() -> None:
+    fixture = Fixture()
+    submission_id, _, integration = reach_integration(fixture)
+    authorized = authorize_merge(fixture, submission_id, integration)
+    fixture.gateway.lose_first_merge_response = True
+
+    first = record_merge(
+        fixture, submission_id, integration, authorized, request_id="merge-lost-response"
+    )
+    assert_error(first, "git_host_unavailable")
+    assert fixture.gateway.remote_merge_applied is True
+    state = fixture.backend.export_state()
+    assert "merge-lost-response" not in state["idempotency"]
+
+    fixture.backend = GovernanceCoordinationBackend.from_state(
+        state,
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+        active_binding_signing_key=fixture.active_binding_key,
+        delivery_gateway=FakeDeliveryGateway(),
+        watcher_lease_seconds=24 * 60 * 60,
+    )
+    fixture.prove_runtime_watchers()
+    replay = record_merge(
+        fixture, submission_id, integration, authorized, request_id="merge-lost-response"
+    )
+    assert replay["ok"] is True
+    assert replay["merge"]["merge_commit_sha"] == SHA["merge"]
+    assert len(fixture.gateway.merges) == 2
+    assert fixture.backend.export_state()["recorded_merges"][submission_id] == replay["merge"][
+        "merge_id"
+    ]
 
 
 def test_pending_merge_checks_are_retriable_but_host_failure_remains_idempotent() -> None:
@@ -1252,13 +2112,75 @@ def test_executor_reported_target_race_invalidates_authorization() -> None:
     status = fixture.backend.approval_status(
         {**fixture.actor("proposer"), "submission_id": submission_id}
     )
-    assert status["state"] == "integration_pending"
-    replacement = next(item for item in status["assignments"] if item["purpose"] == "integration")
-    assert replacement["target_sha"] == "9" * 40
-    assert replacement["assignment_id"] != integration["assignment_id"]
+    assert status["state"] == "rejected_for_revision"
+    assert status["target_sha"] == "9" * 40
+    assert status["assignments"] == []
 
 
-def test_governed_revert_is_bound_to_monitor_assignment_and_recorded_merge() -> None:
+@pytest.mark.parametrize("phase", ["construct", "verify", "merge"])
+def test_typed_target_move_from_every_gateway_phase_requires_fresh_round(
+    phase: str,
+) -> None:
+    fixture = Fixture()
+    submission_id, _, integration = reach_integration(fixture)
+    moved_target = "9" * 40
+    integration_name = integration["identity"]["principal_id"].removeprefix("agent-")
+    base = {
+        **fixture.actor(integration_name, scoped_assignment=integration),
+        "submission_id": submission_id,
+        "assignment_id": integration["assignment_id"],
+        "head_sha": SHA["head"],
+        "target_sha": SHA["target"],
+    }
+
+    if phase == "construct":
+        fixture.gateway.construct_target_move = moved_target
+        response = fixture.backend.authorize_merge(
+            {**base, "request_id": "typed-target-construct"}
+        )
+    elif phase == "verify":
+        prepared = fixture.backend.authorize_merge(
+            {**base, "request_id": "typed-target-prepare"}
+        )
+        assert prepared["ok"] is True
+        fixture.gateway.verify_target_move = moved_target
+        response = fixture.backend.authorize_merge(
+            {
+                **base,
+                "request_id": "typed-target-verify",
+                "worker_verification": worker_verification_evidence(
+                    fixture, submission_id, integration["assignment_id"]
+                ),
+            }
+        )
+    else:
+        authorized = authorize_merge(fixture, submission_id, integration)
+        fixture.gateway.merge_target_move = moved_target
+        response = record_merge(
+            fixture,
+            submission_id,
+            integration,
+            authorized,
+            request_id="typed-target-merge",
+        )
+
+    assert_error(response, "target_moved")
+    status = fixture.backend.approval_status(
+        {**fixture.actor("proposer"), "submission_id": submission_id}
+    )
+    assert status["state"] == "rejected_for_revision"
+    assert status["target_sha"] == moved_target
+    assert status["assignments"] == []
+    state = fixture.backend.export_state()
+    assert submission_id not in state["merge_candidates"]
+    if phase == "merge":
+        authorization_id = authorized["authorization"]["authorization_id"]
+        assert state["merge_authorizations"][authorization_id]["invalidated_reason"] == (
+            "target_moved"
+        )
+
+
+def test_governed_revert_terminally_requires_explicit_human_resolution() -> None:
     fixture = Fixture()
     submission_id, _, integration = reach_integration(fixture)
     authorized = authorize_merge(fixture, submission_id, integration)
@@ -1274,7 +2196,10 @@ def test_governed_revert_is_bound_to_monitor_assignment_and_recorded_merge() -> 
             "signal": "required_ci_failure",
         }
     )
-    assert authorized_revert["revert_authorized"] is True
+    assert authorized_revert["revert_authorized"] is False
+    assert authorized_revert["state"] == "human_escalation_required"
+    assert authorized_revert["escalation_reasons"] == ["destructive_action"]
+    assert authorized_revert["rollback_assignment"] is None
     assert authorized_revert["monitor_attestation"]["evidence"] == list(
         fixture.gateway.monitor_evidence
     )
@@ -1294,38 +2219,14 @@ def test_governed_revert_is_bound_to_monitor_assignment_and_recorded_merge() -> 
             claimed_signal=MonitorSignal.REQUIRED_CI_FAILURE,
         )
     ]
-    rollback = authorized_revert["rollback_assignment"]
-    scoped_rollback = fixture.accept(rollback, request_id="accept-rollback")
-    claim, handoff = fixture.handoff(
-        "rollback", "revert:task-1", SHA["revert_head"], request_prefix="revert"
+    _, restart = fixture.submit(
+        request_id="restart-after-destructive-signal",
+        head_sha=SHA["head2"],
+        extra={"revision_of_submission_id": submission_id},
     )
-    revert_request = {
-        **fixture.actor("rollback", scoped_assignment=scoped_rollback),
-        "request_id": "submit-revert",
-        "organization_id": "pilot-org",
-        "task_id": "revert:task-1",
-        "handoff_id": handoff["handoff_id"],
-        "fencing_token": claim["fencing_token"],
-        "head_sha": SHA["revert_head"],
-        "base_sha": SHA["merge"],
-        "target_branch": "main",
-        "target_sha": SHA["merge"],
-        "policy_version": "1",
-        "deterministic_checks_passed": True,
-        "verification_evidence": {"results": {"revert_applies": True}},
-        "revert_of_submission_id": submission_id,
-        "merge_id": merged["merge"]["merge_id"],
-        "assignment_id": scoped_rollback["assignment_id"],
-        "reason": "required CI regressed",
-    }
-    reverted = fixture.backend.submit_change(revert_request)
-    assert reverted["ok"] is True
-    assert reverted["submission"]["reverts_merge_id"] == merged["merge"]["merge_id"]
-
-    wrong_merge = copy.deepcopy(revert_request)
-    wrong_merge["request_id"] = "submit-revert-wrong-merge"
-    wrong_merge["merge_id"] = "merge-wrong"
-    assert_error(fixture.backend.submit_change(wrong_merge), "merge_binding_mismatch")
+    assert restart["state"] == "human_escalation_required"
+    assert restart["escalation_reasons"] == ["destructive_action"]
+    assert restart["assignments"] == []
 
 
 def test_monitor_signal_rejects_missing_gateway_and_client_supplied_evidence() -> None:
@@ -1393,7 +2294,9 @@ def test_pending_monitor_signal_is_retriable_but_generic_failure_is_terminal() -
     fixture.gateway.monitor_error_code = None
     authorized = fixture.backend.authorize_revert(request)
     assert authorized["ok"] is True
-    assert authorized["revert_authorized"] is True
+    assert authorized["revert_authorized"] is False
+    assert authorized["state"] == "human_escalation_required"
+    assert authorized["escalation_reasons"] == ["destructive_action"]
 
     fixture = Fixture()
     submission_id, _, scoped_monitor = reach_monitor(fixture)
@@ -1867,3 +2770,260 @@ def test_legacy_catalog_live_fields_are_discarded_from_constitutional_identity()
     assert catalog[duplicate.principal_id].principal_id == duplicate.principal_id
     assert not hasattr(catalog[duplicate.principal_id], "session_id")
     assert not hasattr(catalog[duplicate.principal_id], "credential_id")
+
+
+def _active_binding_authorize_request(
+    fixture: Fixture, receipt: MappingLike, *, request_id: str
+) -> dict[str, Any]:
+    return {
+        **fixture.actor("proposer"),
+        "request_id": request_id,
+        "session_id": fixture.identities["proposer"].session_id,
+        "task_id": "binding-task",
+        "fencing_token": 1,
+        "paths": ["src/planner/core.py"],
+        "active_binding_id": receipt["active_binding_id"],
+        "active_binding_sha256": receipt["active_binding_sha256"],
+        "active_binding_signature_algorithm": receipt[
+            "active_binding_signature_algorithm"
+        ],
+        "active_binding_signing_key_id": receipt["active_binding_signing_key_id"],
+        "active_binding_signature": receipt["active_binding_signature"],
+    }
+
+
+def test_active_binding_is_signed_principal_bound_restart_safe_and_revocable() -> None:
+    fixture = Fixture()
+    receipt = fixture.register_active_binding()
+    assert receipt["active_binding_status"] == "active"
+    assert receipt["active_binding_signature_algorithm"] == "hmac-sha256-v1"
+    assert receipt["active_binding_signature"].startswith("hmac-sha256:")
+    assert receipt["bound_agent_principal_id"] == "agent-proposer"
+    assert receipt["bound_human_principal_id"] == "human-proposer"
+    assert receipt["bound_session_id"] == "session-proposer"
+
+    claim = fixture.backend.claim(
+        {
+            "project_id": PROJECT,
+            "session_id": fixture.identities["proposer"].session_id,
+            "credential_id": fixture.identities["proposer"].credential_id,
+            "request_id": "binding-claim",
+            "task_id": "binding-task",
+            "paths": ["src/planner/core.py"],
+            "lease_seconds": 60,
+        }
+    )
+    assert claim["ok"], claim
+    authorized = fixture.backend.authorize_write(
+        _active_binding_authorize_request(
+            fixture, receipt, request_id="binding-authorize"
+        )
+    )
+    assert authorized["ok"] is True
+    assert authorized["authorized"] is True
+
+    restored = GovernanceCoordinationBackend.from_state(
+        fixture.backend.export_state(),
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        active_binding_signing_key=fixture.active_binding_key,
+        active_binding_ttl_seconds=30 * 60,
+    )
+    replay = restored.authorize_write(
+        _active_binding_authorize_request(
+            fixture, receipt, request_id="binding-authorize-restored"
+        )
+    )
+    assert replay["ok"] is True
+
+    revoked = restored.revoke_active_binding(
+        {
+            **fixture.actor("proposer"),
+            "request_id": "binding-revoke",
+            "active_binding_id": receipt["active_binding_id"],
+            "active_binding_sha256": receipt["active_binding_sha256"],
+        }
+    )
+    assert revoked["ok"] is True
+    assert revoked["status"] == "revoked"
+    assert_error(
+        restored.authorize_write(
+            _active_binding_authorize_request(
+                fixture, receipt, request_id="binding-after-revoke"
+            )
+        ),
+        "active_binding_expired",
+    )
+
+
+def test_active_binding_rejects_forgery_wrong_principal_expiry_and_state_tamper() -> None:
+    fixture = Fixture()
+    receipt = fixture.register_active_binding()
+
+    forged = _active_binding_authorize_request(
+        fixture, receipt, request_id="binding-forged"
+    )
+    forged["active_binding_signature"] = "hmac-sha256:" + "0" * 64
+    assert_error(fixture.backend.authorize_write(forged), "active_binding_mismatch")
+
+    state = fixture.backend.export_state()
+    state["active_bindings"][receipt["active_binding_id"]]["binding"][
+        "allowed_read_tools"
+    ] = ["Read", "update_plan"]
+    with pytest.raises(ApprovalError, match="active binding receipt integrity"):
+        GovernanceCoordinationBackend.from_state(
+            state,
+            selection_secret=b"approval-selection-secret-0000000",
+            principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+            coordination_clock=fixture.clock,
+            active_binding_signing_key=fixture.active_binding_key,
+            active_binding_ttl_seconds=30 * 60,
+        )
+
+    fixture.clock.advance(30 * 60 + 1)
+    assert_error(
+        fixture.backend.authorize_write(
+            _active_binding_authorize_request(
+                fixture, receipt, request_id="binding-expired"
+            )
+        ),
+        "active_binding_expired",
+    )
+
+    replacement_fixture = Fixture()
+    replacement_receipt = replacement_fixture.register_active_binding()
+    assert replacement_fixture.backend.stop_session(
+        {
+            "request_id": "binding-stop-original-session",
+            "session_id": replacement_fixture.identities["proposer"].session_id,
+            "credential_id": replacement_fixture.identities["proposer"].credential_id,
+        }
+    )["ok"]
+    assert replacement_fixture.backend.start_session(
+        {
+            "request_id": "binding-start-replacement-session",
+            "session_id": "session-proposer-replacement",
+            "project_id": PROJECT,
+            "agent_principal_id": replacement_fixture.identities["proposer"].principal_id,
+            "credential_id": replacement_fixture.identities["proposer"].credential_id,
+            "clone_id": "clone-proposer",
+            "worktree_id": "main",
+            "roles": ["proposer"],
+            "runtime": replacement_fixture.identities["proposer"].runtime,
+            "model": replacement_fixture.identities["proposer"].model,
+        }
+    )["ok"]
+    wrong_principal = _active_binding_authorize_request(
+        replacement_fixture,
+        replacement_receipt,
+        request_id="binding-wrong-principal",
+    )
+    wrong_principal.update(
+        replacement_fixture.actor(
+            "proposer", session_id="session-proposer-replacement"
+        )
+    )
+    assert_error(
+        replacement_fixture.backend.authorize_write(wrong_principal),
+        "active_binding_principal_mismatch",
+    )
+
+
+def _degraded_authorize(
+    fixture: Fixture,
+    backend: GovernanceCoordinationBackend,
+    submission_id: str,
+    integration: dict[str, Any],
+    label: str,
+) -> dict[str, Any]:
+    integration_name = integration["identity"]["principal_id"].removeprefix("agent-")
+    return dict(
+        backend.authorize_merge(
+            {
+                **fixture.actor(integration_name, scoped_assignment=integration),
+                "request_id": f"authorize-degraded-{label}",
+                "submission_id": submission_id,
+                "assignment_id": integration["assignment_id"],
+                "head_sha": SHA["head"],
+                "target_sha": SHA["target"],
+            }
+        )
+    )
+
+
+def test_autonomous_merge_is_impossible_without_the_deployed_stack() -> None:
+    fixture = Fixture()
+    submission_id, _, integration = reach_integration(fixture)
+    state = fixture.backend.export_state()
+    catalog = {item.principal_id: item for item in fixture.identities.values()}
+    base_kwargs: dict[str, Any] = dict(
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog=catalog,
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+        active_binding_signing_key=fixture.active_binding_key,
+        delivery_gateway=FakeDeliveryGateway(),
+    )
+
+    no_observation = GovernanceCoordinationBackend.from_state(
+        state, **{**base_kwargs, "delivery_gateway": None}
+    )
+    assert_error(
+        _degraded_authorize(fixture, no_observation, submission_id, integration, "no-gateway"),
+        "autonomous_stack_unavailable",
+    )
+
+    unsigned = GovernanceCoordinationBackend.from_state(
+        state, **{**base_kwargs, "active_binding_signing_key": None}
+    )
+    assert_error(
+        _degraded_authorize(fixture, unsigned, submission_id, integration, "unsigned"),
+        "autonomous_stack_unavailable",
+    )
+
+    # A restart wipes every watcher lease: liveness must be re-proven.
+    unproven = GovernanceCoordinationBackend.from_state(state, **base_kwargs)
+    assert_error(
+        _degraded_authorize(fixture, unproven, submission_id, integration, "no-watchers"),
+        "autonomous_stack_unavailable",
+    )
+
+    # A single runtime polling can never satisfy the cross-runtime lease.
+    half_proven = GovernanceCoordinationBackend.from_state(state, **base_kwargs)
+    polled = half_proven.read_deliveries(
+        {
+            **fixture.actor("proposer"),
+            "request_id": "half-proven-poll",
+            "project_id": PROJECT,
+        }
+    )
+    assert polled["ok"], polled
+    assert_error(
+        _degraded_authorize(fixture, half_proven, submission_id, integration, "half-proven"),
+        "autonomous_stack_unavailable",
+    )
+
+    # With the full stack live, the same authorization succeeds.
+    live = GovernanceCoordinationBackend.from_state(state, **base_kwargs)
+    fixture.backend = live
+    fixture.prove_runtime_watchers()
+    assert set(live.capabilities()["features"]["live_runtime_watchers"]) == {
+        "claude",
+        "codex",
+    }
+    authorized = authorize_merge(fixture, submission_id, integration, suffix="-stack-live")
+    assert authorized["ok"] is True
+
+    # Leases expire: a watcher that stops polling re-blocks autonomy.
+    fixture.clock.advance(901)
+    assert live.capabilities()["features"]["live_runtime_watchers"] == []
+    with pytest.raises(ApprovalError) as expired:
+        live._require_deployed_autonomous_stack(fixture.clock())
+    assert expired.value.code == "autonomous_stack_unavailable"

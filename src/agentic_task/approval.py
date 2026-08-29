@@ -23,6 +23,17 @@ from enum import Enum
 from itertools import product
 from typing import Callable, Iterable, Mapping, Sequence
 
+from agentic_task.goal_contract import (
+    ESCALATION_REASONS,
+    GoalContractError,
+    canonical_goal,
+)
+from agentic_task.protected_paths import is_protected_control_path
+from agentic_task.reviewer_policy import (
+    REVIEWER_SYSTEM_POLICY_SHA256,
+    REVIEWER_SYSTEM_POLICY_VERSION,
+)
+
 
 class ApprovalError(RuntimeError):
     """A stable, machine-readable state-machine rejection."""
@@ -81,6 +92,7 @@ class SubmissionState(str, Enum):
     ROLLBACK_PROPOSING = "rollback_proposing"
     BLOCKED_QUORUM = "blocked_quorum"
     BLOCKED_CAPACITY = "blocked_capacity"
+    HUMAN_ESCALATION_REQUIRED = "human_escalation_required"
     SUPERSEDED = "superseded"
     REVERTED = "reverted"
     CLOSED = "closed"
@@ -101,6 +113,7 @@ _SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TRUSTED_CONTEXT_KEYS = frozenset(
     {
+        "submission_kind",
         "policy_commit",
         "policy_hash",
         "verification_evidence_sha256",
@@ -111,6 +124,20 @@ _TRUSTED_CONTEXT_KEYS = frozenset(
         "handoff_summary_sha256",
         "acceptance_criteria_sha256",
         "acceptance_criteria_json",
+        "goal_contract_sha256",
+        "goal_contract_json",
+        "writer_goal_acknowledgement_json",
+        "required_ci_sha256",
+        "required_ci_json",
+        "successful_ci_json",
+        "escalation_reasons_json",
+        "pull_request_number",
+        "pull_request_node_id",
+        "reviewer_system_policy_version",
+        "reviewer_system_policy_sha256",
+        "coordination_metadata_paths_json",
+        "claim_authority_json",
+        "claim_authority_sha256",
     }
 )
 
@@ -170,6 +197,7 @@ class AgentIdentity:
     model_family: str
     session_id: str
     credential_id: str
+    vendor: str = ""
 
     def __post_init__(self) -> None:
         required = (
@@ -212,6 +240,7 @@ class ConstitutionalIdentity:
     model: str
     model_family: str
     roles: frozenset[str]
+    vendor: str = ""
 
     def __post_init__(self) -> None:
         required = (
@@ -252,6 +281,7 @@ class ConstitutionalIdentity:
             model=identity.model,
             model_family=identity.model_family,
             roles=frozenset(roles),
+            vendor=identity.vendor,
         )
 
     def bind(self, *, session_id: str, credential_id: str) -> AgentIdentity:
@@ -267,6 +297,7 @@ class ConstitutionalIdentity:
             model_family=self.model_family,
             session_id=session_id,
             credential_id=credential_id,
+            vendor=self.vendor,
         )
 
     def matches(self, identity: AgentIdentity) -> bool:
@@ -436,6 +467,15 @@ class ReviewAttestation:
     expires_at: datetime
     request_id: str
     integrity_hash: str
+    goal_sha256: str | None = None
+    reviewed_sha: str | None = None
+    goal_acknowledgement_verdict: str | None = None
+    reviewer_vendor: str | None = None
+    required_ci_sha256: str | None = None
+    policy_commit: str | None = None
+    policy_hash: str | None = None
+    reviewer_system_policy_version: str | None = None
+    reviewer_system_policy_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -506,6 +546,12 @@ class IntegrationAttestation:
     expires_at: datetime
     request_id: str
     integrity_hash: str
+    goal_sha256: str | None = None
+    required_ci_sha256: str | None = None
+    policy_commit: str | None = None
+    policy_hash: str | None = None
+    reviewer_system_policy_version: str | None = None
+    reviewer_system_policy_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -518,6 +564,13 @@ class MergeAuthorization:
     integration_assignment_id: str
     issued_at: datetime
     expires_at: datetime
+    goal_sha256: str | None = None
+    required_ci_sha256: str | None = None
+    policy_commit: str | None = None
+    policy_hash: str | None = None
+    autonomous: bool = False
+    reviewer_system_policy_version: str | None = None
+    reviewer_system_policy_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -582,15 +635,66 @@ def classify_risk(
             return RiskTier.SECURITY_GOVERNANCE, f"ambiguous changed path: {raw!r}"
         normalized.append(path.lower())
     for path in normalized:
+        if is_protected_control_path(path):
+            return (
+                RiskTier.SECURITY_GOVERNANCE,
+                f"{path} is a protected control-plane path",
+            )
         for pattern in high_risk_patterns:
             if fnmatch.fnmatchcase(path, pattern.lower()):
                 return RiskTier.SECURITY_GOVERNANCE, f"{path} matches {pattern}"
     return RiskTier.ORDINARY, "no security or governance policy surface matched"
 
 
+def _risk_paths(
+    paths: Sequence[str],
+    trusted_context: Sequence[tuple[str, str]],
+    task_id: str,
+) -> tuple[str, ...]:
+    """Exclude only service-verified claim metadata from risk classification."""
+
+    context = dict(trusted_context)
+    encoded = context.get("coordination_metadata_paths_json")
+    if encoded is None:
+        return tuple(paths)
+    try:
+        coordination_paths = json.loads(encoded)
+    except (TypeError, ValueError) as exc:
+        raise ApprovalError(
+            "invalid_submission", "coordination metadata binding is malformed"
+        ) from exc
+    expected = f".agents/tasks/{task_id}.json"
+    if (
+        "goal_contract_sha256" not in context
+        or coordination_paths not in ([], [expected])
+        or any(path not in paths for path in coordination_paths)
+    ):
+        raise ApprovalError(
+            "invalid_submission", "coordination metadata binding is not exact"
+        )
+    submission_kind = context.get("submission_kind", "implementation")
+    if submission_kind == "task_proposal":
+        if coordination_paths != [expected] or list(paths) != [expected]:
+            raise ApprovalError(
+                "invalid_submission", "task proposal is not an exact task-only change"
+            )
+        try:
+            goal = json.loads(context["goal_contract_json"])
+            scope = canonical_goal(goal)["scope"]
+        except (KeyError, TypeError, ValueError, GoalContractError) as exc:
+            raise ApprovalError(
+                "invalid_submission", "task proposal goal scope is malformed"
+            ) from exc
+        return tuple(path for path in scope if path != expected)
+    if submission_kind != "implementation":
+        raise ApprovalError("invalid_submission", "submission kind is malformed")
+    excluded = set(coordination_paths)
+    return tuple(path for path in paths if path not in excluded)
+
+
 def _constitutional_key(
     identity: AgentIdentity | ConstitutionalIdentity,
-) -> tuple[str, str, tuple[str, ...], str, str, str]:
+) -> tuple[str, str, tuple[str, ...], str, str, str, str]:
     """Canonical stable identity key; excludes session, credential and roles."""
 
     return (
@@ -600,6 +704,7 @@ def _constitutional_key(
         identity.device_id,
         identity.runtime,
         identity.model_family,
+        identity.vendor,
     )
 
 
@@ -622,9 +727,20 @@ def _independent(
     *,
     require_model_diversity: bool = False,
 ) -> bool:
+    """Structural independence; vendor labels never enter this decision.
+
+    Vendor is deliberately absent: a vendor relabel of an otherwise shared
+    identity must never manufacture independence.  Cross-vendor review is a
+    separate additive gate layered on top of this check.
+    """
+
     if _related(a, b):
         return False
     if a.session_id == b.session_id or a.credential_id == b.credential_id:
+        return False
+    if a.device_id == b.device_id and a.model_family == b.model_family:
+        # The same model family running on the same device is one runtime
+        # installation regardless of what vendor string it claims.
         return False
     if require_model_diversity and a.model_family == b.model_family:
         return False
@@ -668,6 +784,7 @@ class _SubmissionRecord:
     revert_submission_id: str | None = None
     capacity_reassignments: dict[str, int] = field(default_factory=dict)
     selection_audits: list[SelectionAudit] = field(default_factory=list)
+    human_escalation_reasons: set[str] = field(default_factory=set)
 
     @property
     def submission(self) -> Submission:
@@ -778,6 +895,13 @@ class ApprovalEngine:
             raise ApprovalError("invalid_state", "submission records are malformed")
         engine._records = records
         for submission_id, record in records.items():
+            if bool(record.human_escalation_reasons) != (
+                record.state is SubmissionState.HUMAN_ESCALATION_REQUIRED
+            ):
+                raise ApprovalError(
+                    "invalid_state",
+                    "human escalation state and durable reasons are inconsistent",
+                )
             for assignment_id in record.assignments:
                 try:
                     engine.assignment_input_bundle(str(submission_id), assignment_id)
@@ -823,7 +947,11 @@ class ApprovalEngine:
                 "revision_required",
                 "an existing task lineage must be revised instead of submitted again",
             )
-        risk_tier, reason = classify_risk(request.paths, self._high_risk_patterns)
+        trusted_context = _trusted_context(request.trusted_context)
+        risk_tier, reason = classify_risk(
+            _risk_paths(request.paths, trusted_context, request.task_id),
+            self._high_risk_patterns,
+        )
         now = self._now()
         submission_id = self._next_id("submission")
         nonce = self._nonce_source()
@@ -853,8 +981,15 @@ class ApprovalEngine:
             review_round=1,
             accepted_at=now,
             reverts_merge_id=request.reverts_merge_id,
-            trusted_context=_trusted_context(request.trusted_context),
+            trusted_context=trusted_context,
         )
+        if "goal_contract_sha256" in dict(submission.trusted_context) and any(
+            not actor.vendor for actor in submission.code_actors
+        ):
+            raise ApprovalError(
+                "vendor_provenance_required",
+                "every code actor needs a service-verified vendor for autonomous merge",
+            )
         record = _SubmissionRecord(
             snapshots=[submission],
             state=SubmissionState.SUBMITTED,
@@ -864,7 +999,12 @@ class ApprovalEngine:
             current_target_sha=target_sha,
         )
         self._records[submission_id] = record
-        if not request.evidence.pre_review_valid:
+        if (
+            "goal_contract_sha256" in dict(submission.trusted_context)
+            and risk_tier is RiskTier.SECURITY_GOVERNANCE
+        ):
+            self._terminalize_human_escalation(record, ("security_or_legal",))
+        elif not request.evidence.pre_review_valid:
             record.state = SubmissionState.REJECTED_FOR_REVISION
         else:
             self._start_review_round(record)
@@ -885,17 +1025,48 @@ class ApprovalEngine:
         record = self._record(submission_id)
         current = record.submission
         if (
+            record.state is SubmissionState.HUMAN_ESCALATION_REQUIRED
+            or record.human_escalation_reasons
+        ):
+            raise ApprovalError(
+                "human_escalation_required",
+                "terminal human escalation requires a new human-resolved task lineage",
+            )
+        if (
             not _related(acting, current.proposer)
             or acting.principal_id != current.proposer.principal_id
         ):
             raise ApprovalError("not_proposer", "only the persistent proposer may revise")
         new_head = _require_sha(head_sha, "head_sha")
-        if new_head == current.head_sha:
-            raise ApprovalError("unchanged_sha", "a revision requires a new immutable head SHA")
         new_base = _require_sha(base_sha or current.base_sha, "base_sha")
         new_target = _require_sha(target_sha or record.current_target_sha, "target_sha")
         new_paths = tuple(paths) if paths is not None else current.paths
-        risk_tier, reason = classify_risk(new_paths, self._high_risk_patterns)
+        new_context = (
+            _trusted_context(trusted_context)
+            if trusted_context is not None
+            else current.trusted_context
+        )
+        if (
+            new_head,
+            new_base,
+            new_target,
+            new_paths,
+            new_context,
+        ) == (
+            current.head_sha,
+            current.base_sha,
+            record.current_target_sha,
+            current.paths,
+            current.trusted_context,
+        ):
+            raise ApprovalError(
+                "unchanged_revision",
+                "a revision requires a new head, target, paths, or trusted goal binding",
+            )
+        risk_tier, reason = classify_risk(
+            _risk_paths(new_paths, new_context, current.task_id),
+            self._high_risk_patterns,
+        )
         snapshot = replace(
             current,
             head_sha=new_head,
@@ -905,14 +1076,17 @@ class ApprovalEngine:
             risk_tier=risk_tier,
             risk_reason=reason,
             evidence=evidence or current.evidence,
-            trusted_context=(
-                _trusted_context(trusted_context)
-                if trusted_context is not None
-                else current.trusted_context
-            ),
+            trusted_context=new_context,
             review_round=current.review_round + 1,
             accepted_at=self._now(),
         )
+        if "goal_contract_sha256" in dict(snapshot.trusted_context) and any(
+            not actor.vendor for actor in snapshot.code_actors
+        ):
+            raise ApprovalError(
+                "vendor_provenance_required",
+                "every code actor needs a service-verified vendor for autonomous merge",
+            )
         record.snapshots.append(snapshot)
         record.current_target_sha = new_target
         record.state = SubmissionState.SUBMITTED
@@ -933,7 +1107,12 @@ class ApprovalEngine:
         record.monitor_attestation = None
         record.rollback_assignment_id = None
         record.revert_submission_id = None
-        if not snapshot.evidence.pre_review_valid:
+        if (
+            "goal_contract_sha256" in dict(snapshot.trusted_context)
+            and risk_tier is RiskTier.SECURITY_GOVERNANCE
+        ):
+            self._terminalize_human_escalation(record, ("security_or_legal",))
+        elif not snapshot.evidence.pre_review_valid:
             record.state = SubmissionState.REJECTED_FOR_REVISION
         else:
             self._start_review_round(record)
@@ -972,6 +1151,9 @@ class ApprovalEngine:
 
     def state(self, submission_id: str) -> SubmissionState:
         return self._record(submission_id).state
+
+    def human_escalation_reasons(self, submission_id: str) -> tuple[str, ...]:
+        return tuple(sorted(self._record(submission_id).human_escalation_reasons))
 
     def current_target_sha(self, submission_id: str) -> str:
         return self._record(submission_id).current_target_sha
@@ -1188,6 +1370,8 @@ class ApprovalEngine:
 
     def _eligible(self, record: _SubmissionRecord, role: Role) -> list[WorkerRegistration]:
         submission = record.submission
+        goal_mode = "goal_contract_sha256" in dict(submission.trusted_context)
+        code_actor_vendors = {actor.vendor for actor in submission.code_actors if actor.vendor}
         result: list[WorkerRegistration] = []
         for worker in self._workers.values():
             identity = worker.identity
@@ -1203,6 +1387,10 @@ class ApprovalEngine:
             ):
                 continue
             if any(_related(identity, actor) for actor in submission.code_actors):
+                continue
+            if goal_mode and role in self._review_roles(submission.risk_tier) and (
+                not identity.vendor or identity.vendor in code_actor_vendors
+            ):
                 continue
             result.append(worker)
         return sorted(result, key=lambda worker: worker.worker_id)
@@ -1256,7 +1444,11 @@ class ApprovalEngine:
             fixed = record.slot_workers.get(role)
             if fixed:
                 worker = self._workers.get(fixed)
-                if worker is None or role not in worker.roles:
+                if (
+                    worker is None
+                    or role not in worker.roles
+                    or worker not in self._eligible(record, role)
+                ):
                     return False
                 candidates[role] = [worker]
             else:
@@ -1359,6 +1551,15 @@ class ApprovalEngine:
                 "evidence": list(review.evidence),
                 "limitations": list(review.limitations),
                 "integrity_hash": review.integrity_hash,
+                "goal_sha256": review.goal_sha256,
+                "reviewed_sha": review.reviewed_sha,
+                "goal_acknowledgement_verdict": review.goal_acknowledgement_verdict,
+                "reviewer_vendor": review.reviewer_vendor,
+                "required_ci_sha256": review.required_ci_sha256,
+                "policy_commit": review.policy_commit,
+                "policy_hash": review.policy_hash,
+                "reviewer_system_policy_version": review.reviewer_system_policy_version,
+                "reviewer_system_policy_sha256": review.reviewer_system_policy_sha256,
             }
             for review in sorted(
                 reviews,
@@ -1468,6 +1669,7 @@ class ApprovalEngine:
                 "organization_id": submission.organization_id,
                 "repository_id": submission.repository_id,
                 "task_id": submission.task_id,
+                "submission_kind": context.get("submission_kind", "implementation"),
             },
             "checkout": {
                 "target_branch": submission.target_branch,
@@ -1499,6 +1701,29 @@ class ApprovalEngine:
             "acceptance_criteria": {
                 "sha256": context.get("acceptance_criteria_sha256"),
                 "value": json.loads(context.get("acceptance_criteria_json", "null")),
+            },
+            "goal_contract": {
+                "sha256": context.get("goal_contract_sha256"),
+                "value": json.loads(context.get("goal_contract_json", "null")),
+                "writer_acknowledgement": json.loads(
+                    context.get("writer_goal_acknowledgement_json", "null")
+                ),
+                "pull_request": {
+                    "number": context.get("pull_request_number"),
+                    "node_id": context.get("pull_request_node_id"),
+                },
+            },
+            "required_ci": {
+                "sha256": context.get("required_ci_sha256"),
+                "required": json.loads(context.get("required_ci_json", "null")),
+                "successful": json.loads(context.get("successful_ci_json", "null")),
+            },
+            "escalation_reasons": json.loads(
+                context.get("escalation_reasons_json", "[]")
+            ),
+            "reviewer_system_policy": {
+                "version": context.get("reviewer_system_policy_version"),
+                "sha256": context.get("reviewer_system_policy_sha256"),
             },
             "workflow": ApprovalEngine._workflow_input(record, purpose),
         }
@@ -1612,6 +1837,14 @@ class ApprovalEngine:
         evidence: Sequence[str] = (),
         limitations: Sequence[str] = (),
         request_id: str,
+        goal_sha256: str | None = None,
+        reviewed_candidate_sha: str | None = None,
+        goal_acknowledgement_verdict: str | None = None,
+        required_ci_sha256: str | None = None,
+        policy_commit: str | None = None,
+        policy_hash: str | None = None,
+        reviewer_system_policy_version: str | None = None,
+        reviewer_system_policy_sha256: str | None = None,
     ) -> ReviewAttestation:
         record = self._record(submission_id)
         assignment = self._assert_live_assignment(
@@ -1634,6 +1867,68 @@ class ApprovalEngine:
             )
         if not request_id:
             raise ApprovalError("missing_request_id", "mutations require an idempotency request ID")
+        context_goal = dict(record.submission.trusted_context).get("goal_contract_sha256")
+        if context_goal is not None:
+            if limitations:
+                self._terminalize_human_escalation(record, ("ambiguous_goal",))
+                raise ApprovalError(
+                    "human_escalation_required",
+                    "a limited goal review requires terminal human escalation",
+                )
+            if goal_sha256 != context_goal:
+                raise ApprovalError(
+                    "goal_acknowledgement_mismatch", "review did not bind the canonical goal"
+                )
+            if required_ci_sha256 != dict(record.submission.trusted_context).get(
+                "required_ci_sha256"
+            ):
+                raise ApprovalError(
+                    "required_ci_mismatch", "review did not bind the required CI set"
+                )
+            if (
+                policy_commit
+                != dict(record.submission.trusted_context).get("policy_commit")
+                or policy_hash
+                != dict(record.submission.trusted_context).get("policy_hash")
+            ):
+                raise ApprovalError(
+                    "policy_binding_mismatch",
+                    "review did not bind the exact protected policy bytes",
+                )
+            if (
+                reviewer_system_policy_version
+                != dict(record.submission.trusted_context).get(
+                    "reviewer_system_policy_version"
+                )
+                or reviewer_system_policy_sha256
+                != dict(record.submission.trusted_context).get(
+                    "reviewer_system_policy_sha256"
+                )
+                or reviewer_system_policy_version != REVIEWER_SYSTEM_POLICY_VERSION
+                or reviewer_system_policy_sha256 != REVIEWER_SYSTEM_POLICY_SHA256
+            ):
+                raise ApprovalError(
+                    "reviewer_policy_binding_mismatch",
+                    "review did not bind the immutable reviewer system policy",
+                )
+            if reviewed_candidate_sha != record.submission.head_sha:
+                raise ApprovalError("stale_approval", "REVIEWED-SHA differs from candidate SHA")
+            expected_goal_verdict = (
+                "PASS" if verdict is Verdict.APPROVE else "NEEDS_CHANGES"
+            )
+            if goal_acknowledgement_verdict != expected_goal_verdict:
+                raise ApprovalError(
+                    "goal_acknowledgement_mismatch",
+                    "structured goal verdict differs from the review verdict",
+                )
+            code_actor_vendors = {
+                actor.vendor for actor in record.submission.code_actors if actor.vendor
+            }
+            if not acting.vendor or acting.vendor in code_actor_vendors:
+                raise ApprovalError(
+                    "cross_vendor_review_required",
+                    "autonomous merge requires another verified vendor",
+                )
         now = self._now()
         content = {
             "submission": submission_id,
@@ -1649,6 +1944,15 @@ class ApprovalEngine:
             "evidence": list(evidence),
             "limitations": list(limitations),
             "request": request_id,
+            "goal_sha256": goal_sha256,
+            "reviewed_sha": reviewed_candidate_sha,
+            "goal_acknowledgement_verdict": goal_acknowledgement_verdict,
+            "reviewer_vendor": acting.vendor or None,
+            "required_ci_sha256": required_ci_sha256,
+            "policy_commit": policy_commit,
+            "policy_hash": policy_hash,
+            "reviewer_system_policy_version": reviewer_system_policy_version,
+            "reviewer_system_policy_sha256": reviewer_system_policy_sha256,
         }
         submission = record.submission
         attestation = ReviewAttestation(
@@ -1673,6 +1977,15 @@ class ApprovalEngine:
             expires_at=now + self._attestation_ttl,
             request_id=request_id,
             integrity_hash=self._integrity_tag(content),
+            goal_sha256=goal_sha256,
+            reviewed_sha=reviewed_candidate_sha,
+            goal_acknowledgement_verdict=goal_acknowledgement_verdict,
+            reviewer_vendor=acting.vendor or None,
+            required_ci_sha256=required_ci_sha256,
+            policy_commit=policy_commit,
+            policy_hash=policy_hash,
+            reviewer_system_policy_version=reviewer_system_policy_version,
+            reviewer_system_policy_sha256=reviewer_system_policy_sha256,
         )
         record.review_attestations[attestation.attestation_id] = attestation
         record.terminal_assignments.add(assignment_id)
@@ -1688,6 +2001,56 @@ class ApprovalEngine:
         else:
             self._evaluate_primary_reviews(record)
         return attestation
+
+    def require_human_escalation(
+        self,
+        submission_id: str,
+        assignment_id: str,
+        *,
+        acting: AgentIdentity,
+        reasons: Sequence[str],
+    ) -> tuple[str, ...]:
+        """Terminally stop agent authority when a reviewer raises an exception."""
+
+        record = self._record(submission_id)
+        self._assert_live_assignment(
+            record,
+            assignment_id,
+            acting,
+            frozenset(
+                (AssignmentPurpose.PRIMARY_REVIEW, AssignmentPurpose.REPLACEMENT_REVIEW)
+            ),
+        )
+        normalized = tuple(sorted(set(reasons)))
+        if (
+            not normalized
+            or len(normalized) != len(tuple(reasons))
+            or any(reason not in ESCALATION_REASONS for reason in normalized)
+        ):
+            raise ApprovalError(
+                "invalid_escalation_reason", "review escalation reasons are malformed"
+            )
+        if "goal_contract_sha256" not in dict(record.submission.trusted_context):
+            raise ApprovalError(
+                "goal_contract_required", "legacy review cannot create autonomous escalation"
+            )
+        self._terminalize_human_escalation(record, normalized)
+        return tuple(sorted(record.human_escalation_reasons))
+
+    @staticmethod
+    def _terminalize_human_escalation(
+        record: _SubmissionRecord, reasons: Sequence[str]
+    ) -> None:
+        record.human_escalation_reasons.update(reasons)
+        record.terminal_assignments.update(record.assignments)
+        record.current_assignments.clear()
+        record.adjudication_assignment_id = None
+        record.integration_assignment_id = None
+        record.monitor_assignment_id = None
+        record.rollback_assignment_id = None
+        record.authorization = None
+        record.authorization_used = False
+        record.state = SubmissionState.HUMAN_ESCALATION_REQUIRED
 
     def _evaluate_primary_reviews(self, record: _SubmissionRecord) -> None:
         assignment_ids = [
@@ -1739,7 +2102,7 @@ class ApprovalEngine:
         acting: AgentIdentity,
         disputed_finding_ids: Iterable[str],
         counterevidence: Sequence[str],
-    ) -> Assignment:
+    ) -> Assignment | None:
         record = self._record(submission_id)
         submission = record.submission
         if acting.principal_id != submission.proposer.principal_id or not _related(
@@ -1748,6 +2111,9 @@ class ApprovalEngine:
             raise ApprovalError("not_proposer", "only the persistent proposer may dispute blockers")
         if record.state is not SubmissionState.REJECTED_FOR_REVISION:
             raise ApprovalError("adjudication_not_available", record.state.value)
+        if "goal_contract_sha256" in dict(submission.trusted_context):
+            self._terminalize_human_escalation(record, ("agent_disagreement",))
+            return None
         round_number = submission.review_round
         if round_number in record.adjudication_used_rounds:
             raise ApprovalError(
@@ -2104,6 +2470,39 @@ class ApprovalEngine:
         return selected
 
     def _assign_integration(self, record: _SubmissionRecord) -> None:
+        if "goal_contract_sha256" in dict(record.submission.trusted_context):
+            # A cross-vendor PASS reviewer may execute the already-governed
+            # integration stage.  Requiring a third independent vendor would
+            # deadlock the intended Codex/Claude two-vendor topology.  This is
+            # a fresh, narrowly scoped assignment; the terminal review
+            # credential is never reused.
+            reviews = self._effective_review_objects(record)
+            if not reviews:
+                record.state = SubmissionState.BLOCKED_CAPACITY
+                return
+            review = min(reviews, key=lambda item: item.attestation_id)
+            worker = next(
+                (
+                    candidate
+                    for candidate in self._workers.values()
+                    if _same_constitutional_identity(candidate.identity, review.reviewer)
+                    and candidate.available
+                ),
+                None,
+            )
+            if worker is None:
+                record.state = SubmissionState.BLOCKED_CAPACITY
+                return
+            record.integration_worker_id = worker.worker_id
+            assignment = self._new_assignment(
+                record,
+                worker,
+                review.role,
+                AssignmentPurpose.INTEGRATION,
+            )
+            record.integration_assignment_id = assignment.assignment_id
+            record.state = SubmissionState.INTEGRATION_PENDING
+            return
         worker = self._select_special_worker(
             record,
             Role.INTEGRATION,
@@ -2183,6 +2582,20 @@ class ApprovalEngine:
             "evidence": list(evidence),
             "worker_verification": _encode_state(worker_verification),
             "request": request_id,
+            "goal_sha256": dict(record.submission.trusted_context).get(
+                "goal_contract_sha256"
+            ),
+            "required_ci_sha256": dict(record.submission.trusted_context).get(
+                "required_ci_sha256"
+            ),
+            "policy_commit": dict(record.submission.trusted_context).get("policy_commit"),
+            "policy_hash": dict(record.submission.trusted_context).get("policy_hash"),
+            "reviewer_system_policy_version": dict(record.submission.trusted_context).get(
+                "reviewer_system_policy_version"
+            ),
+            "reviewer_system_policy_sha256": dict(record.submission.trusted_context).get(
+                "reviewer_system_policy_sha256"
+            ),
         }
         attestation = IntegrationAttestation(
             attestation_id=self._next_id("integration"),
@@ -2198,6 +2611,16 @@ class ApprovalEngine:
             expires_at=now + self._attestation_ttl,
             request_id=request_id,
             integrity_hash=self._integrity_tag(content),
+            goal_sha256=dict(record.submission.trusted_context).get("goal_contract_sha256"),
+            required_ci_sha256=dict(record.submission.trusted_context).get("required_ci_sha256"),
+            policy_commit=dict(record.submission.trusted_context).get("policy_commit"),
+            policy_hash=dict(record.submission.trusted_context).get("policy_hash"),
+            reviewer_system_policy_version=dict(record.submission.trusted_context).get(
+                "reviewer_system_policy_version"
+            ),
+            reviewer_system_policy_sha256=dict(record.submission.trusted_context).get(
+                "reviewer_system_policy_sha256"
+            ),
         )
         record.integration_attestation = attestation
         record.terminal_assignments.add(assignment_id)
@@ -2229,6 +2652,14 @@ class ApprovalEngine:
         return assignment
 
     def _assert_current_quorum(self, record: _SubmissionRecord) -> None:
+        if (
+            record.state is SubmissionState.HUMAN_ESCALATION_REQUIRED
+            or record.human_escalation_reasons
+        ):
+            raise ApprovalError(
+                "human_escalation_required",
+                "terminal human escalation cannot authorize an agent merge",
+            )
         if not record.submission.evidence.merge_valid:
             raise ApprovalError(
                 "deterministic_gate_failed", "non-review merge gates are not satisfied"
@@ -2242,6 +2673,37 @@ class ApprovalEngine:
             for review in reviews
         ):
             raise ApprovalError("stale_approval", "review approval is stale or expired")
+        goal_sha256 = dict(record.submission.trusted_context).get("goal_contract_sha256")
+        if goal_sha256 is not None and any(
+            review.goal_sha256 != goal_sha256
+            or review.reviewed_sha != record.submission.head_sha
+            or review.base_sha != record.submission.base_sha
+            or review.target_sha != record.current_target_sha
+            or review.goal_acknowledgement_verdict != "PASS"
+            or review.required_ci_sha256
+            != dict(record.submission.trusted_context).get("required_ci_sha256")
+            or review.policy_commit
+            != dict(record.submission.trusted_context).get("policy_commit")
+            or review.policy_hash
+            != dict(record.submission.trusted_context).get("policy_hash")
+            or review.reviewer_system_policy_version
+            != dict(record.submission.trusted_context).get(
+                "reviewer_system_policy_version"
+            )
+            or review.reviewer_system_policy_sha256
+            != dict(record.submission.trusted_context).get(
+                "reviewer_system_policy_sha256"
+            )
+            or bool(review.limitations)
+            or not review.reviewer_vendor
+            or review.reviewer_vendor
+            in {actor.vendor for actor in record.submission.code_actors if actor.vendor}
+            for review in reviews
+        ):
+            raise ApprovalError(
+                "goal_acknowledgement_mismatch",
+                "review quorum is not bound to the current goal and candidate",
+            )
 
     def authorize_merge(
         self,
@@ -2270,6 +2732,21 @@ class ApprovalEngine:
         now = self._now()
         if now > attestation.expires_at:
             raise ApprovalError("integration_expired", "integration attestation expired")
+        context = dict(record.submission.trusted_context)
+        if "goal_contract_sha256" in context and (
+            attestation.goal_sha256 != context.get("goal_contract_sha256")
+            or attestation.required_ci_sha256 != context.get("required_ci_sha256")
+            or attestation.policy_commit != context.get("policy_commit")
+            or attestation.policy_hash != context.get("policy_hash")
+            or attestation.reviewer_system_policy_version
+            != context.get("reviewer_system_policy_version")
+            or attestation.reviewer_system_policy_sha256
+            != context.get("reviewer_system_policy_sha256")
+        ):
+            raise ApprovalError(
+                "policy_binding_mismatch",
+                "integration attestation is not bound to the current goal and policy",
+            )
         if (head, target, prospective) != (
             record.submission.head_sha,
             record.current_target_sha,
@@ -2285,14 +2762,29 @@ class ApprovalEngine:
             integration_assignment_id=assignment_id,
             issued_at=now,
             expires_at=now + self._merge_authorization_ttl,
+            goal_sha256=context.get("goal_contract_sha256"),
+            required_ci_sha256=context.get("required_ci_sha256"),
+            policy_commit=context.get("policy_commit"),
+            policy_hash=context.get("policy_hash"),
+            autonomous="goal_contract_sha256" in context,
+            reviewer_system_policy_version=context.get("reviewer_system_policy_version"),
+            reviewer_system_policy_sha256=context.get("reviewer_system_policy_sha256"),
         )
         record.authorization = authorization
         record.authorization_used = False
         record.state = SubmissionState.MERGE_AUTHORIZED
         return authorization
 
-    def target_moved(self, submission_id: str, new_target_sha: str) -> Assignment:
+    def target_moved(self, submission_id: str, new_target_sha: str) -> Assignment | None:
         record = self._record(submission_id)
+        if (
+            record.state is SubmissionState.HUMAN_ESCALATION_REQUIRED
+            or record.human_escalation_reasons
+        ):
+            raise ApprovalError(
+                "human_escalation_required",
+                "terminal human escalation cannot restart after a target move",
+            )
         target = _require_sha(new_target_sha, "target_sha")
         if target == record.current_target_sha:
             raise ApprovalError("target_unchanged", target)
@@ -2300,6 +2792,17 @@ class ApprovalEngine:
         record.integration_attestation = None
         record.authorization = None
         record.authorization_used = False
+        if "goal_contract_sha256" in dict(record.submission.trusted_context):
+            # The writer acknowledgement and every review attest the old
+            # target SHA.  A target move therefore requires a new immutable
+            # submission round (the head may stay unchanged) and a fresh
+            # authenticated writer challenge before any reviewer is reissued.
+            record.current_assignments.clear()
+            record.effective_reviews.clear()
+            record.rejected_reviews.clear()
+            record.integration_assignment_id = None
+            record.state = SubmissionState.REJECTED_FOR_REVISION
+            return None
         if record.integration_worker_id is None:
             raise ApprovalError("integration_missing", "no sticky integration role slot exists")
         worker = self._workers[record.integration_worker_id]
@@ -2337,6 +2840,21 @@ class ApprovalEngine:
         if self._now() > authorization.expires_at:
             raise ApprovalError("authorization_expired", authorization_id)
         self._assert_current_quorum(record)
+        context = dict(record.submission.trusted_context)
+        if authorization.autonomous and (
+            authorization.goal_sha256 != context.get("goal_contract_sha256")
+            or authorization.required_ci_sha256 != context.get("required_ci_sha256")
+            or authorization.policy_commit != context.get("policy_commit")
+            or authorization.policy_hash != context.get("policy_hash")
+            or authorization.reviewer_system_policy_version
+            != context.get("reviewer_system_policy_version")
+            or authorization.reviewer_system_policy_sha256
+            != context.get("reviewer_system_policy_sha256")
+        ):
+            raise ApprovalError(
+                "authorization_invalid",
+                "merge authorization is not bound to the current goal and policy",
+            )
         head = _require_sha(observed_head_sha, "observed_head_sha")
         target = _require_sha(observed_target_sha, "observed_target_sha")
         prospective = _require_sha(prospective_merge_sha, "prospective_merge_sha")
@@ -2360,6 +2878,7 @@ class ApprovalEngine:
         merge_commit_sha: str,
     ) -> MergeRecord:
         record = self._record(submission_id)
+        self._assert_current_quorum(record)
         authorization = record.authorization
         if authorization is None or authorization.authorization_id != authorization_id:
             raise ApprovalError("authorization_invalid", authorization_id)
@@ -2374,6 +2893,21 @@ class ApprovalEngine:
         if now > authorization.expires_at:
             record.authorization = None
             raise ApprovalError("authorization_expired", authorization_id)
+        context = dict(record.submission.trusted_context)
+        if authorization.autonomous and (
+            authorization.goal_sha256 != context.get("goal_contract_sha256")
+            or authorization.required_ci_sha256 != context.get("required_ci_sha256")
+            or authorization.policy_commit != context.get("policy_commit")
+            or authorization.policy_hash != context.get("policy_hash")
+            or authorization.reviewer_system_policy_version
+            != context.get("reviewer_system_policy_version")
+            or authorization.reviewer_system_policy_sha256
+            != context.get("reviewer_system_policy_sha256")
+        ):
+            raise ApprovalError(
+                "authorization_invalid",
+                "merge authorization is not bound to the current goal and policy",
+            )
         head = _require_sha(observed_head_sha, "observed_head_sha")
         target = _require_sha(observed_target_sha, "observed_target_sha")
         merge_sha = _require_sha(merge_commit_sha, "merge_commit_sha")
@@ -2385,6 +2919,16 @@ class ApprovalEngine:
             record.authorization = None
             record.authorization_used = False
             record.integration_attestation = None
+            if "goal_contract_sha256" in context:
+                record.current_assignments.clear()
+                record.effective_reviews.clear()
+                record.rejected_reviews.clear()
+                record.integration_assignment_id = None
+                record.state = SubmissionState.REJECTED_FOR_REVISION
+                raise ApprovalError(
+                    "merge_race",
+                    "merge subject moved; a fresh writer acknowledgement and review round are required",
+                )
             # Re-arm the sticky integration slot exactly as target_moved does;
             # clearing state without a fresh assignment would wedge the
             # submission because the prior assignment is already terminal.
@@ -2484,8 +3028,7 @@ class ApprovalEngine:
         record.monitor_attestation = attestation
         record.terminal_assignments.add(assignment_id)
         if signal.qualifies_for_rollback:
-            record.state = SubmissionState.ROLLBACK_PENDING
-            self._assign_rollback(record)
+            self._terminalize_human_escalation(record, ("destructive_action",))
         else:
             record.state = SubmissionState.CLOSED
         return attestation
@@ -2531,33 +3074,14 @@ class ApprovalEngine:
         reason: str,
         trusted_context: tuple[tuple[str, str], ...] = (),
     ) -> Submission:
+        del assignment_id, acting, head_sha, base_sha, target_sha, paths, evidence, reason
+        del trusted_context
         record = self._record(submission_id)
-        assignment = self._assert_live_assignment(
-            record, assignment_id, acting, frozenset((AssignmentPurpose.ROLLBACK,))
+        self._terminalize_human_escalation(record, ("destructive_action",))
+        raise ApprovalError(
+            "human_escalation_required",
+            "a governed revert is destructive and requires explicit human resolution",
         )
-        if record.merge is None or not reason.strip():
-            raise ApprovalError("invalid_revert", "a governed revert requires its merge and reason")
-        record.terminal_assignments.add(assignment.assignment_id)
-        request = SubmissionRequest(
-            organization_id=record.submission.organization_id,
-            repository_id=record.submission.repository_id,
-            task_id=f"revert:{record.submission.task_id}",
-            proposer=acting,
-            head_sha=head_sha,
-            base_sha=base_sha,
-            target_branch=record.submission.target_branch,
-            target_sha=target_sha,
-            policy_version=record.submission.policy_version,
-            paths=tuple(paths),
-            evidence=evidence,
-            code_actors=(acting,),
-            reverts_merge_id=record.merge.merge_id,
-            trusted_context=trusted_context,
-        )
-        revert = self.submit(request)
-        record.revert_submission_id = revert.submission_id
-        record.state = SubmissionState.ROLLBACK_PROPOSING
-        return revert
 
 
 _STATE_TYPES = {

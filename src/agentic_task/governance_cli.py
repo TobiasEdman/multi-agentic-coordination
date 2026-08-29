@@ -17,11 +17,13 @@ from agentic_task.governance_client import (
     changed_paths,
     full_sha,
     load_json_input,
-    require_new_secret_path,
+    prepare_new_secret_path,
+    PreparedSecretOutput,
     write_new_secret_text_file,
 )
 from agentic_task.remote import RemoteCoordinationError
 from agentic_task.prewrite import main as prewrite_hook_main
+from agentic_task.verified_context import require_verified_repo
 
 
 assignment_app = typer.Typer(help="Service-selected governance assignments.", no_args_is_help=True)
@@ -78,6 +80,7 @@ def _call(
     """Bootstrap once, invoke one exact backend method, and emit one JSON line."""
 
     try:
+        require_verified_repo(repo)
         if not session.strip() or session != session.strip():
             raise GovernanceClientError(
                 "invalid_session", "--session must be a normalized non-empty identifier"
@@ -95,6 +98,31 @@ def _call(
         payload["request_id"] = effective_request_id
         if mutation:
             payload["idempotency_key"] = effective_request_id
+            # Re-resolve the protected policy and repository binding after all
+            # request factories/Git reads.  No authenticated mutation consumes
+            # metadata from a repository or config that changed mid-command.
+            confirmed = activate_remote(repo, active.target_branch)
+            if (
+                confirmed.target_branch != active.target_branch
+                or dict(confirmed.policy) != dict(active.policy)
+            ):
+                raise GovernanceClientError(
+                    "governance_state_changed",
+                    "protected governance policy changed while building the request",
+                )
+            expected_target = payload.get("target_sha")
+            if (
+                isinstance(expected_target, str)
+                and full_sha(repo, confirmed.target_branch) != expected_target
+            ):
+                raise GovernanceClientError(
+                    "governance_state_changed",
+                    "protected target changed while building the request",
+                )
+            require_verified_repo(repo)
+            active = confirmed
+            if preflight is not None:
+                preflight()
         result = getattr(active.backend, operation)(payload)
         if not isinstance(result, Mapping):
             raise GovernanceClientError(
@@ -146,6 +174,11 @@ def _submission_request(
     evidence: str,
     code_actors: Optional[list[str]],
     revision_of_submission_id: Optional[str],
+    task_proposal: bool = False,
+    action: str = "submit",
+    goal_challenge_id: Optional[str] = None,
+    goal_sha256: Optional[str] = None,
+    acknowledge_goal: bool = False,
 ) -> dict[str, Any]:
     if not checks_passed:
         raise GovernanceClientError(
@@ -170,10 +203,89 @@ def _submission_request(
         "paths": exact_paths,
         "verification_evidence": _json_object(evidence, "verification evidence"),
         "code_actor_principal_ids": list(code_actors or []),
+        "action": action,
+        "submission_kind": "task_proposal" if task_proposal else "implementation",
     }
+    if task_proposal and revision_of_submission_id is not None:
+        raise GovernanceClientError(
+            "invalid_submission_kind",
+            "a task proposal cannot revise an existing submission lineage",
+        )
     if revision_of_submission_id is not None:
         request["revision_of_submission_id"] = revision_of_submission_id
+    goal_values = (goal_challenge_id, goal_sha256)
+    if action == "prepare":
+        if acknowledge_goal or any(value is not None for value in goal_values):
+            raise GovernanceClientError(
+                "invalid_goal_acknowledgement",
+                "prepare does not accept a prior goal acknowledgement",
+            )
+    elif acknowledge_goal or any(value is not None for value in goal_values):
+        if not acknowledge_goal or not all(
+            isinstance(value, str) and value.strip() for value in goal_values
+        ):
+            raise GovernanceClientError(
+                "invalid_goal_acknowledgement",
+                "goal submit requires --goal-challenge-id, --goal-sha256, and --acknowledge-goal",
+            )
+        request["goal_challenge_id"] = goal_challenge_id
+        request["goal_acknowledgement"] = {
+            "challenge_id": goal_challenge_id,
+            "goal_sha256": goal_sha256,
+            "verdict": "ACKNOWLEDGED",
+        }
     return request
+
+
+def submit_prepare(
+    repo: Path = typer.Argument(..., exists=True, file_okay=False, resolve_path=True),
+    task_id: str = typer.Option(..., "--task-id"),
+    handoff_id: str = typer.Option(..., "--handoff-id"),
+    fencing_token: int = typer.Option(..., "--fencing-token", min=1),
+    session: str = typer.Option(..., "--session"),
+    evidence: str = typer.Option(..., "--evidence", help="JSON object or @path."),
+    checks_passed: bool = typer.Option(False, "--checks-passed"),
+    head: str = typer.Option("HEAD", "--head"),
+    base: Optional[str] = typer.Option(None, "--base"),
+    path: Optional[list[str]] = typer.Option(None, "--path"),
+    code_actor: Optional[list[str]] = typer.Option(None, "--code-actor"),
+    revision_of_submission_id: Optional[str] = typer.Option(
+        None, "--revision-of-submission-id"
+    ),
+    task_proposal: bool = typer.Option(
+        False,
+        "--task-proposal",
+        help="Establish exactly one new pending GoalContract task on protected base.",
+    ),
+    target_branch: Optional[str] = typer.Option(None, "--target-branch"),
+    request_id: Optional[str] = typer.Option(None, "--request-id"),
+) -> None:
+    """Prepare the exact one-time writer challenge for a goal submission."""
+
+    _call(
+        "submit_change",
+        repo=repo,
+        target_branch=target_branch,
+        session=session,
+        mutation=True,
+        request_id=request_id,
+        request=lambda active: _submission_request(
+            active,
+            repo=repo,
+            task_id=task_id,
+            handoff_id=handoff_id,
+            fencing_token=fencing_token,
+            head=head,
+            base=base,
+            paths=path,
+            checks_passed=checks_passed,
+            evidence=evidence,
+            code_actors=code_actor,
+            revision_of_submission_id=revision_of_submission_id,
+            task_proposal=task_proposal,
+            action="prepare",
+        ),
+    )
 
 
 def submit(
@@ -193,8 +305,16 @@ def submit(
         "--revision-of-submission-id",
         help="Prior submission in this task lineage; required for a revised head.",
     ),
+    task_proposal: bool = typer.Option(
+        False,
+        "--task-proposal",
+        help="Submit the prepared task-only GoalContract proposal.",
+    ),
     target_branch: Optional[str] = typer.Option(None, "--target-branch"),
     request_id: Optional[str] = typer.Option(None, "--request-id"),
+    goal_challenge_id: Optional[str] = typer.Option(None, "--goal-challenge-id"),
+    goal_sha256: Optional[str] = typer.Option(None, "--goal-sha256"),
+    acknowledge_goal: bool = typer.Option(False, "--acknowledge-goal"),
 ) -> None:
     """Submit the immutable current change for autonomous review."""
 
@@ -218,6 +338,10 @@ def submit(
             evidence=evidence,
             code_actors=code_actor,
             revision_of_submission_id=revision_of_submission_id,
+            task_proposal=task_proposal,
+            goal_challenge_id=goal_challenge_id,
+            goal_sha256=goal_sha256,
+            acknowledge_goal=acknowledge_goal,
         ),
     )
 
@@ -263,6 +387,17 @@ def assignment_accept(
     target_branch: Optional[str] = typer.Option(None, "--target-branch"),
     request_id: Optional[str] = typer.Option(None, "--request-id"),
 ) -> None:
+    prepared_output: PreparedSecretOutput | None = None
+
+    def preflight_credential_output() -> None:
+        nonlocal prepared_output
+        if prepared_output is None:
+            prepared_output = prepare_new_secret_path(
+                credential_file, label="assignment credential"
+            )
+        else:
+            prepared_output.recheck_absent()
+
     def store_credential(result: Mapping[str, Any]) -> Mapping[str, Any]:
         credential = result.get("credential")
         if not isinstance(credential, str) or not credential:
@@ -270,23 +405,37 @@ def assignment_accept(
                 "invalid_remote_response",
                 "assignment acceptance did not return a scoped credential",
             )
-        write_new_secret_text_file(credential_file, credential, label="assignment credential")
+        if prepared_output is None:
+            raise GovernanceClientError(
+                "credential_unavailable",
+                "assignment credential output was not retained before mutation",
+            )
+        write_new_secret_text_file(
+            credential_file,
+            credential,
+            label="assignment credential",
+            prepared=prepared_output,
+        )
         public = dict(result)
         del public["credential"]
         public["credential_file"] = str(credential_file)
         return public
 
-    _call(
-        "assignment_accept",
-        repo=repo,
-        target_branch=target_branch,
-        session=session,
-        request={"submission_id": submission_id, "assignment_id": assignment_id},
-        mutation=True,
-        request_id=request_id,
-        response_handler=store_credential,
-        preflight=lambda: require_new_secret_path(credential_file, label="assignment credential"),
-    )
+    try:
+        _call(
+            "assignment_accept",
+            repo=repo,
+            target_branch=target_branch,
+            session=session,
+            request={"submission_id": submission_id, "assignment_id": assignment_id},
+            mutation=True,
+            request_id=request_id,
+            response_handler=store_credential,
+            preflight=preflight_credential_output,
+        )
+    finally:
+        if prepared_output is not None:
+            prepared_output.close()
 
 
 @review_app.command("record")
@@ -300,9 +449,14 @@ def review_record(
     checks: str = typer.Option("[]", "--checks", help="JSON array or @path."),
     evidence: str = typer.Option("[]", "--evidence", help="JSON array or @path."),
     limitations: str = typer.Option("[]", "--limitations", help="JSON array or @path."),
+    escalations: str = typer.Option(
+        "[]", "--escalations", help="Human-escalation reason JSON array or @path."
+    ),
     head: str = typer.Option("HEAD", "--head"),
     target_branch: Optional[str] = typer.Option(None, "--target-branch"),
     request_id: Optional[str] = typer.Option(None, "--request-id"),
+    goal_sha256: Optional[str] = typer.Option(None, "--goal-sha256"),
+    required_ci_sha256: Optional[str] = typer.Option(None, "--required-ci-sha256"),
 ) -> None:
     _call(
         "record_review",
@@ -311,17 +465,69 @@ def review_record(
         session=session,
         mutation=True,
         request_id=request_id,
-        request=lambda _: {
-            "submission_id": submission_id,
-            "assignment_id": assignment_id,
-            "head_sha": full_sha(repo, head),
-            "verdict": verdict,
-            "findings": _json_list(findings, "review findings"),
-            "checks": _json_list(checks, "review checks"),
-            "review_evidence": _json_list(evidence, "review evidence"),
-            "limitations": _json_list(limitations, "review limitations"),
-        },
+        request=lambda active: _review_request(
+            active,
+            repo=repo,
+            submission_id=submission_id,
+            assignment_id=assignment_id,
+            head=head,
+            verdict=verdict,
+            findings=findings,
+            checks=checks,
+            evidence=evidence,
+            limitations=limitations,
+            escalations=escalations,
+            goal_sha256=goal_sha256,
+            required_ci_sha256=required_ci_sha256,
+        ),
     )
+
+
+def _review_request(
+    active: ActivatedRemote,
+    *,
+    repo: Path,
+    submission_id: str,
+    assignment_id: str,
+    head: str,
+    verdict: str,
+    findings: str,
+    checks: str,
+    evidence: str,
+    limitations: str,
+    escalations: str,
+    goal_sha256: Optional[str],
+    required_ci_sha256: Optional[str],
+) -> dict[str, Any]:
+    head_sha = full_sha(repo, head)
+    request: dict[str, Any] = {
+        "submission_id": submission_id,
+        "assignment_id": assignment_id,
+        "head_sha": head_sha,
+        "verdict": verdict,
+        "findings": _json_list(findings, "review findings"),
+        "checks": _json_list(checks, "review checks"),
+        "review_evidence": _json_list(evidence, "review evidence"),
+        "limitations": _json_list(limitations, "review limitations"),
+        "escalation_reasons": _json_list(escalations, "review escalation reasons"),
+    }
+    goal_values = (goal_sha256, required_ci_sha256)
+    if any(value is not None for value in goal_values):
+        if not all(isinstance(value, str) and value.strip() for value in goal_values):
+            raise GovernanceClientError(
+                "invalid_goal_acknowledgement",
+                "goal review requires --goal-sha256 and --required-ci-sha256",
+            )
+        request["goal_acknowledgement"] = {
+            "goal_sha256": goal_sha256,
+            "reviewed_sha": head_sha,
+            "policy_version": str(active.policy["policy_version"]),
+            "policy_commit": str(active.policy["policy_commit"]),
+            "policy_hash": str(active.policy["policy_hash"]),
+            "required_ci_sha256": required_ci_sha256,
+            "verdict": "PASS" if verdict == "approve" else "NEEDS_CHANGES",
+        }
+    return request
 
 
 def adjudicate(
@@ -839,6 +1045,7 @@ def register_governance_cli(root: typer.Typer) -> None:
     """Attach versioned remote commands without changing legacy command names."""
 
     root.command("submit")(submit)
+    root.command("submit-prepare")(submit_prepare)
     root.command("adjudicate")(adjudicate)
     root.add_typer(assignment_app, name="assignment")
     root.add_typer(review_app, name="review")

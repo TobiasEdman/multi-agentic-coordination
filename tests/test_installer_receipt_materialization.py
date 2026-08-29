@@ -769,7 +769,9 @@ def test_exclusive_create_preserves_destination_raced_at_final_link(
         **kwargs: object,
     ) -> None:
         nonlocal reached_final_link
-        if Path(destination) == linked_install.target_receipt:
+        # The atomic writer links via dir_fd with a bare name; match on the
+        # unique receipt filename rather than a resolved path.
+        if Path(destination).name == linked_install.target_receipt.name:
             reached_final_link = True
             linked_install.target_receipt.write_bytes(raced_bytes)
             linked_install.target_receipt.chmod(0o600)
@@ -795,20 +797,23 @@ def test_failure_after_atomic_destination_commit_rolls_back_only_new_binding(
         linked_install.source_receipt,
     )
     source_before = _file_identity(linked_install.source_receipt)
-    original_fsync_directory = installer._fsync_directory
+    original_fsync_directory_fd = installer._fsync_directory_fd
+    parent_identity = linked_install.target_receipt.parent.stat()
     observed_atomic_commit = False
 
-    def fail_durability_after_commit(directory: Path) -> None:
+    def fail_durability_after_commit(descriptor: int) -> None:
         nonlocal observed_atomic_commit
+        current = os.fstat(descriptor)
         if (
-            directory == linked_install.target_receipt.parent
+            (current.st_dev, current.st_ino)
+            == (parent_identity.st_dev, parent_identity.st_ino)
             and linked_install.target_receipt.exists()
         ):
             observed_atomic_commit = True
             raise OSError("injected directory fsync failure")
-        original_fsync_directory(directory)
+        original_fsync_directory_fd(descriptor)
 
-    monkeypatch.setattr(installer, "_fsync_directory", fail_durability_after_commit)
+    monkeypatch.setattr(installer, "_fsync_directory_fd", fail_durability_after_commit)
 
     with pytest.raises(InstallerError, match="could not write managed artifact"):
         apply_plan(plan)

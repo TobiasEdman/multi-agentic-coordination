@@ -18,6 +18,7 @@ from pathlib import PurePosixPath
 from typing import Any
 
 from agentic_task.backend import PROTOCOL_VERSION
+from agentic_task.record_policy import AUTHORITY_DECISION_KEYS, SECRET_IDENTITY_KEYS
 from agentic_task.governance_policy import normalize_remote
 
 
@@ -55,24 +56,7 @@ _CANONICAL_ROLES = {
     "monitor",
     "rollback",
 }
-_FORBIDDEN_RECORD_KEYS = {
-    "access_token",
-    "api_key",
-    "api_token",
-    "chain_of_thought",
-    "credential_secret",
-    "credentials",
-    "environment_dump",
-    "password",
-    "private_reasoning",
-    "prompt",
-    "prompts",
-    "raw_environment",
-    "reasoning",
-    "secret",
-    "transcript",
-    "transcripts",
-}
+_FORBIDDEN_RECORD_KEYS = SECRET_IDENTITY_KEYS
 
 
 def _utc_now() -> datetime:
@@ -119,17 +103,21 @@ def _positive_seconds(
 
 
 def _contains_forbidden_record_key(value: Any) -> str | None:
+    return _contains_key_from(value, _FORBIDDEN_RECORD_KEYS)
+
+
+def _contains_key_from(value: Any, forbidden: frozenset[str] | set[str]) -> str | None:
     if isinstance(value, Mapping):
         for key, nested in value.items():
             normalized = str(key).strip().lower()
-            if normalized in _FORBIDDEN_RECORD_KEYS:
+            if normalized in forbidden:
                 return normalized
-            found = _contains_forbidden_record_key(nested)
+            found = _contains_key_from(nested, forbidden)
             if found:
                 return found
     elif isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         for nested in value:
-            found = _contains_forbidden_record_key(nested)
+            found = _contains_key_from(nested, forbidden)
             if found:
                 return found
     return None
@@ -898,6 +886,15 @@ class InMemoryCoordinationBackend:
                     "message payload contains a prohibited field",
                     field=forbidden,
                 )
+            decision = _contains_key_from(payload, AUTHORITY_DECISION_KEYS)
+            if decision:
+                # Live messages wake and coordinate; they never carry
+                # approval, verdicts, or merge authority.
+                return _error(
+                    "message_cannot_carry_authority",
+                    "message payload contains an approval or decision field",
+                    field=decision,
+                )
             try:
                 json.dumps(payload)
             except (TypeError, ValueError):
@@ -1055,6 +1052,30 @@ class InMemoryCoordinationBackend:
 
     def approval_status(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._unsupported("approval_status")
+
+    def register_active_binding(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._unsupported("register_active_binding")
+
+    def revoke_active_binding(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._unsupported("revoke_active_binding")
+
+    def request_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._unsupported("request_delivery")
+
+    def submit_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._unsupported("submit_delivery")
+
+    def observe_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._unsupported("observe_delivery")
+
+    def acknowledge_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._unsupported("acknowledge_delivery")
+
+    def retry_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._unsupported("retry_delivery")
+
+    def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._unsupported("read_deliveries")
 
     def audit_query(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         with self._lock:

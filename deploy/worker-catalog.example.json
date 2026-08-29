@@ -18,8 +18,9 @@
       "device_id": "replace-with-registered-device-id",
       "clone_id": "replace-with-service-issued-clone-id",
       "runtime": "codex",
-      "model": "replace-with-verified-model-id",
-      "model_family": "replace-with-verified-model-family",
+      "model": "gpt-5",
+      "model_family": "openai-gpt-5",
+      "vendor": "openai",
       "roles": [
         "correctness"
       ],

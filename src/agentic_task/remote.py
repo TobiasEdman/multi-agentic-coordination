@@ -29,12 +29,20 @@ OPERATION_PATHS: Mapping[str, str] = {
     "stop_session": "/v1/stop_session",
     "claim": "/v1/claim",
     "authorize_write": "/v1/authorize_write",
+    "register_active_binding": "/v1/register_active_binding",
+    "revoke_active_binding": "/v1/revoke_active_binding",
     "renew": "/v1/renew",
     "release": "/v1/release",
     "takeover": "/v1/takeover",
     "send_message": "/v1/send_message",
     "read_messages": "/v1/read_messages",
     "create_handoff": "/v1/create_handoff",
+    "request_delivery": "/v1/deliveries/request",
+    "submit_delivery": "/v1/deliveries/submit",
+    "observe_delivery": "/v1/deliveries/observe",
+    "acknowledge_delivery": "/v1/deliveries/acknowledge",
+    "retry_delivery": "/v1/deliveries/retry",
+    "read_deliveries": "/v1/deliveries/read",
     "submit_change": "/v1/submit_change",
     "record_review": "/v1/record_review",
     "adjudicate": "/v1/adjudicate",
@@ -48,7 +56,13 @@ OPERATION_PATHS: Mapping[str, str] = {
 }
 
 READ_ONLY_OPERATIONS = frozenset(
-    {"read_messages", "audit_query", "assignment_next", "approval_status"}
+    {
+        "read_messages",
+        "read_deliveries",
+        "audit_query",
+        "assignment_next",
+        "approval_status",
+    }
 )
 
 
@@ -558,6 +572,12 @@ class RemoteCoordinationBackend:
     def authorize_write(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._invoke("authorize_write", request)
 
+    def register_active_binding(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("register_active_binding", request)
+
+    def revoke_active_binding(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("revoke_active_binding", request)
+
     def renew(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._invoke("renew", request)
 
@@ -575,6 +595,24 @@ class RemoteCoordinationBackend:
 
     def create_handoff(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._invoke("create_handoff", request)
+
+    def request_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("request_delivery", request)
+
+    def submit_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("submit_delivery", request)
+
+    def observe_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("observe_delivery", request)
+
+    def acknowledge_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("acknowledge_delivery", request)
+
+    def retry_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("retry_delivery", request)
+
+    def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("read_deliveries", request)
 
     def submit_change(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._invoke("submit_change", request)

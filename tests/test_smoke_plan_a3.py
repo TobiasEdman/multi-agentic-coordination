@@ -58,6 +58,10 @@ def test_pending_claim_complete_yields_three_commits(
         "id": "0001",
         "subject": "test",
         "status": "pending",
+        "claimed_by": None,
+        "runtime": None,
+        "claimed_at": None,
+        "completed_at": None,
         "created_at": "2026-04-27T13:00:00Z",
         "updated_at": "2026-04-27T13:00:00Z",
     }

@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from agentic_task.continuity import (
+from agentic_task.continuity_migration import (
     _atomic_write_migration_file,
     _atomic_write_trusted_migration_file,
     _capture_provisional_migration_evidence,

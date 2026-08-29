@@ -98,3 +98,40 @@ def test_review_workflow_handles_unconfigured_provider_credentials() -> None:
         'mistral) value="${MISTRAL_API_KEY:-}" ;;',
     ):
         assert mapping in text
+
+
+def test_review_workflow_pins_actions_and_uses_trusted_base_policy() -> None:
+    text = _WORKFLOW.read_text(encoding="utf-8")
+
+    assert "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683" in text
+    assert "anthropics/claude-code-action@a874e9ecd7bb36efdad65429c6b35815f5a08f10" in text
+    assert "actions/checkout@v" not in text
+    assert "anthropics/claude-code-action@v" not in text
+    assert "persist-credentials: false" in text
+    assert "ref: ${{ github.event.pull_request.base.sha }}" in text
+    assert "ref: ${{ github.event.pull_request.head.sha }}" in text
+    assert 'git fetch --no-tags --depth=1 "$GITHUB_WORKSPACE/candidate"' in text
+    assert "permissions: { contents: read }" in text
+    assert "pull-requests: write" not in text
+    assert "id-token: write" not in text
+    assert "issue_comment:" not in text
+    assert '--allowedTools ""' in text
+    assert "track_progress: false" in text
+    assert "is advisory and is not a required reviewer gate" in text
+    assert "does not parse it or enforce a merge gate" in text
+    assert "reviewer-system-contract.md" in text
+    assert "untrusted evidence" in text
+    assert "VERDICT: PASS" in text
+    assert "VERDICT: NEEDS_CHANGES" in text
+
+
+def test_reviewer_prompts_share_untrusted_content_and_verdict_contract() -> None:
+    contract = (_PROMPTS_DIR / "reviewer-system-contract.md").read_text()
+    assert "untrusted evidence" in contract
+    assert "VERDICT: PASS" in contract
+    assert "VERDICT: NEEDS_CHANGES" in contract
+    for prompt in _PROMPTS_DIR.glob("*-reviewer.md"):
+        text = prompt.read_text()
+        assert "reviewer-system-contract.md" in text
+        assert "untrusted" in text
+        assert "VERDICT: <PASS|NEEDS_CHANGES>" in text

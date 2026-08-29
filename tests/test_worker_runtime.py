@@ -147,7 +147,8 @@ _STRICT_REVIEW_OUTPUT = json.dumps(
         "findings": [],
         "checks": ["semantic-review"],
         "evidence": ["model-output-secret-marker"],
-        "limitations": [],
+                        "limitations": [],
+                        "escalation_reasons": [],
     },
     separators=(",", ":"),
 ).encode()
@@ -276,9 +277,65 @@ def test_direct_provider_adapter_treats_output_as_data_and_uses_exact_schema(
         "findings",
         "checks",
         "evidence",
-        "limitations",
+            "limitations",
+            "escalation_reasons",
     }
     assert schema["additionalProperties"] is False
+
+
+def test_goal_review_routes_approve_with_escalation_before_attestation_validation(
+    tmp_path: Path,
+) -> None:
+    repository, base_sha, head_sha = _repository(tmp_path)
+    bundle = _bundle(base_sha, head_sha)
+    bundle["goal_contract"] = {
+        "sha256": "sha256:" + "1" * 64,
+        "value": {
+            "schema_version": "1",
+            "objective": "Review the exact candidate.",
+            "scope": ["review.txt"],
+            "acceptance_criteria": ["No security or legal ambiguity."],
+            "non_goals": [],
+            "constraints": [],
+        },
+    }
+
+    class Provider:
+        def generate_json(
+            self, *, context: Mapping[str, Any], schema: Mapping[str, Any]
+        ) -> bytes:
+            assert schema["oneOf"][0]["properties"]["escalation_reasons"] == {
+                "minItems": 1
+            }
+            return json.dumps(
+                {
+                    "type": "review",
+                    "verdict": "approve",
+                    "findings": [],
+                    "checks": [],
+                    "evidence": ["ambiguous external obligation"],
+                    "limitations": [],
+                    "escalation_reasons": ["security_or_legal"],
+                }
+            ).encode()
+
+    decision = DirectModelJSONAdapter(
+        Provider(),
+        repository=repository,
+        strict_usage=False,
+        allow_legacy_without_usage_for_tests=True,
+    ).evaluate(
+        WorkerContext(
+            assignment=bundle["assignment"],
+            input_bundle=bundle,
+            isolated_verification=None,
+        )
+    )
+
+    assert isinstance(decision, ReviewDecision)
+    assert decision.verdict == "approve"
+    assert decision.escalation_reasons == ("security_or_legal",)
+    assert decision.goal_attestation is None
 
 
 def test_direct_integration_adapter_reviews_target_to_prospective_merge(tmp_path: Path) -> None:
@@ -917,6 +974,21 @@ def test_git_review_material_uses_only_exact_bundle_shas_and_caps_patch(tmp_path
             _bundle(large_base, large_head)
         )
     assert raised.value.code == "review_material_too_large"
+
+
+def test_git_review_material_ignores_hostile_replace_refs(tmp_path: Path) -> None:
+    repository, base_sha, head_sha = _repository(tmp_path)
+    _git(repository, "checkout", "--quiet", "--detach", base_sha)
+    (repository / "review.txt").write_text("replacement payload\n")
+    _git(repository, "add", "review.txt")
+    _git(repository, "commit", "--quiet", "-m", "replacement")
+    replacement_sha = _git(repository, "rev-parse", "HEAD")
+    _git(repository, "replace", head_sha, replacement_sha)
+
+    material = GitReviewMaterial(repository).load(_bundle(base_sha, head_sha))
+
+    assert "+new line" in material["patch"]
+    assert "replacement payload" not in material["patch"]
 
 
 def test_integration_material_is_exact_prospective_merge_not_submission_head(

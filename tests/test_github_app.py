@@ -10,6 +10,7 @@ from agentic_task.github_app import (
     GITHUB_API_ORIGIN,
     GITHUB_API_VERSION,
     INSTALLATION_PERMISSIONS,
+    POLICY_VERIFIER_PERMISSIONS,
     GitHubAppTransport,
     HTTPResponse,
 )
@@ -102,6 +103,7 @@ def make_transport(
     api_url: str = GITHUB_API_ORIGIN,
     max_response_bytes: int = 1024 * 1024,
     isolated_verification_check: str | None = None,
+    access_profile: str = "integration",
 ) -> GitHubAppTransport:
     return GitHubAppTransport(
         owner="TobiasEdman",
@@ -117,7 +119,36 @@ def make_transport(
         clock=clock or MutableClock(),
         api_url=api_url,
         max_response_bytes=max_response_bytes,
+        access_profile=access_profile,
     )
+
+
+def test_policy_verifier_profile_is_read_only_and_permission_exact() -> None:
+    class PolicySender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            call = self.calls[-1]
+            if call["url"].endswith("/access_tokens"):
+                payload = token_response(permissions=POLICY_VERIFIER_PERMISSIONS)
+                return HTTPResponse(201, {}, json.dumps(payload).encode(), call["url"])
+            return response
+
+    sender = PolicySender()
+    transport = make_transport(sender, access_profile="policy-verifier")
+    for suffix in (
+        "",
+        "/branches/main",
+        "/branches/main/protection",
+        f"/contents/.agents/agent-governance.json?ref={SHA}",
+    ):
+        transport.request("GET", f"/repos/TobiasEdman/example-consumer{suffix}")
+    exchange = json.loads(sender.calls[0]["body"])
+    assert exchange["permissions"] == dict(POLICY_VERIFIER_PERMISSIONS)
+
+    with pytest.raises(GitHubError, match="github_request_not_allowed"):
+        transport.request("POST", "/repos/TobiasEdman/example-consumer/git/refs", body={})
+    with pytest.raises(GitHubError, match="github_request_not_allowed"):
+        transport.compare_and_swap_protected_ref(before_sha=SHA, after_sha=MERGE_SHA)
 
 
 def test_token_exchange_is_repository_and_permission_narrowed() -> None:
@@ -143,6 +174,7 @@ def test_token_exchange_is_repository_and_permission_narrowed() -> None:
             "checks": "write",
             "contents": "write",
             "metadata": "read",
+            "pull_requests": "read",
             "statuses": "write",
         },
     }
@@ -171,6 +203,15 @@ def test_token_exchange_is_repository_and_permission_narrowed() -> None:
         (
             1_000_000_001,
             {**INSTALLATION_PERMISSIONS, "contents": "read"},
+            "installation_token_permission_mismatch",
+        ),
+        (
+            1_000_000_001,
+            {
+                name: permission
+                for name, permission in INSTALLATION_PERMISSIONS.items()
+                if name != "pull_requests"
+            },
             "installation_token_permission_mismatch",
         ),
     ],
@@ -333,6 +374,134 @@ def test_cas_errors_are_redacted_and_never_report_success() -> None:
     rendered = f"{raised.value!s} {raised.value.details!r}"
     assert "installation-1" not in rendered
     assert "private-key-value" not in rendered
+
+
+def test_pull_request_resolution_binds_unique_open_exact_subject() -> None:
+    class PullSender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            call = self.calls[-1]
+            if call["url"].endswith("/graphql"):
+                result = {
+                    "data": {
+                        "repository": {
+                            "databaseId": 1_000_000_001,
+                            "pullRequests": {
+                                "pageInfo": {"hasNextPage": False},
+                                "nodes": [
+                                    {
+                                        "number": 42,
+                                        "id": "PR_node_42",
+                                        "state": "OPEN",
+                                        "headRefOid": MERGE_SHA,
+                                        "baseRefOid": SHA,
+                                        "baseRefName": "main",
+                                    }
+                                ],
+                            },
+                        }
+                    }
+                }
+                return HTTPResponse(200, {}, json.dumps(result).encode(), call["url"])
+            return response
+
+    resolved = make_transport(PullSender()).resolve_pull_request(
+        head_sha=MERGE_SHA, base_sha=SHA, target_branch="main"
+    )
+    assert resolved == {
+        "number": 42,
+        "node_id": "PR_node_42",
+        "state": "OPEN",
+        "head_sha": MERGE_SHA,
+        "base_sha": SHA,
+        "target_branch": "main",
+    }
+
+
+def test_merged_pull_request_resolution_binds_exact_post_cas_subject() -> None:
+    class PullSender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            call = self.calls[-1]
+            if call["url"].endswith("/graphql"):
+                result = {
+                    "data": {
+                        "repository": {
+                            "databaseId": 1_000_000_001,
+                            "pullRequest": {
+                                "number": 42,
+                                "id": "PR_node_42",
+                                "state": "MERGED",
+                                "headRefOid": SHA,
+                                "baseRefName": "main",
+                                "mergeCommit": {"oid": MERGE_SHA},
+                            },
+                        }
+                    }
+                }
+                return HTTPResponse(200, {}, json.dumps(result).encode(), call["url"])
+            return response
+
+    resolved = make_transport(PullSender()).resolve_merged_pull_request(
+        head_sha=SHA,
+        target_branch="main",
+        pull_request_number=42,
+        pull_request_node_id="PR_node_42",
+        merge_commit_sha=MERGE_SHA,
+    )
+    assert resolved == {
+        "number": 42,
+        "node_id": "PR_node_42",
+        "state": "MERGED",
+        "head_sha": SHA,
+        "target_branch": "main",
+        "merge_commit_sha": MERGE_SHA,
+    }
+
+
+@pytest.mark.parametrize("mutation", ["pagination", "duplicate", "repository", "errors"])
+def test_pull_request_resolution_fails_closed_on_ambiguous_graph_state(
+    mutation: str,
+) -> None:
+    class PullSender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            call = self.calls[-1]
+            if not call["url"].endswith("/graphql"):
+                return response
+            node = {
+                "number": 42,
+                "id": "PR_node_42",
+                "state": "OPEN",
+                "headRefOid": MERGE_SHA,
+                "baseRefOid": SHA,
+                "baseRefName": "main",
+            }
+            result: dict[str, Any] = {
+                "data": {
+                    "repository": {
+                        "databaseId": 1_000_000_001,
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": mutation == "pagination"},
+                            "nodes": [node, dict(node)] if mutation == "duplicate" else [node],
+                        },
+                    }
+                }
+            }
+            if mutation == "repository":
+                result["data"]["repository"]["databaseId"] = 99
+            if mutation == "errors":
+                result["errors"] = [{"message": "partial response"}]
+            return HTTPResponse(200, {}, json.dumps(result).encode(), call["url"])
+
+    with pytest.raises(GitHubError) as raised:
+        make_transport(PullSender()).resolve_pull_request(
+            head_sha=MERGE_SHA, base_sha=SHA, target_branch="main"
+        )
+    assert raised.value.code in {
+        "invalid_pull_request_subject",
+        "pull_request_subject_not_unique",
+    }
 
 
 @pytest.mark.parametrize(

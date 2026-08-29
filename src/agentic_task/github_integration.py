@@ -7,10 +7,26 @@ advances the protected ref with an exact-before-OID compare-and-swap.
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
+import json
 import re
 from typing import Any, Mapping, Protocol
 from urllib.parse import quote
+
+from jsonschema import ValidationError
+
+from agentic_task.claim_authority import (
+    ClaimAuthorityError,
+    canonical_claim_authority,
+)
+from agentic_task.goal_contract import (
+    GoalContractError,
+    canonical_goal,
+    goal_digest,
+    validate_escalations,
+)
+from agentic_task.schema import validate_task
 
 
 _SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
@@ -21,6 +37,23 @@ _COMPARE_QUERY = "?per_page=100&page=1"
 _TRUSTED_CI_CONTROL_PREFIXES = (
     ".github/workflows/",
     ".github/scripts/",
+)
+_TASK_RECORD_MAX_BYTES = 256 * 1024
+_TASK_MUTABLE_AFTER_CLAIM = frozenset(
+    {"status", "completed_at", "updated_at", "branch", "pr"}
+)
+_TASK_MUTABLE_ON_CLAIM = frozenset(
+    {
+        "status",
+        "updated_at",
+        "claimed_by",
+        "runtime",
+        "claimed_at",
+        "completed_at",
+        "branch",
+        "pr",
+        "writer_goal_acknowledgement",
+    }
 )
 
 
@@ -36,6 +69,21 @@ class GitHubError(RuntimeError):
         super().__init__(code)
         self.code = code
         self.details = dict(details or {})
+
+
+class GitHubTargetMoved(GitHubError):
+    """Typed target-ref race carrying the trusted newly observed object ID."""
+
+    def __init__(self, observed_target_sha: str) -> None:
+        if not isinstance(observed_target_sha, str) or not _SHA_RE.fullmatch(
+            observed_target_sha
+        ):
+            raise GitHubError("invalid_target_move_observation")
+        self.observed_target_sha = observed_target_sha
+        super().__init__(
+            "target_moved",
+            details={"observed_target_sha": observed_target_sha},
+        )
 
 
 class GitHubTransport(Protocol):
@@ -56,6 +104,24 @@ class GitHubTransport(Protocol):
         after_sha: str,
     ) -> str: ...
 
+    def resolve_pull_request(
+        self,
+        *,
+        head_sha: str,
+        base_sha: str,
+        target_branch: str,
+    ) -> Mapping[str, Any]: ...
+
+    def resolve_merged_pull_request(
+        self,
+        *,
+        head_sha: str,
+        target_branch: str,
+        pull_request_number: int,
+        pull_request_node_id: str,
+        merge_commit_sha: str,
+    ) -> Mapping[str, Any]: ...
+
 
 @dataclass(frozen=True)
 class SubmissionVerificationSpec:
@@ -67,6 +133,10 @@ class SubmissionVerificationSpec:
     head_sha: str
     target_sha: str
     required_checks: tuple[str, ...]
+    task_id: str | None = None
+    require_pull_request: bool = False
+    claim_authority: Mapping[str, Any] | None = None
+    submission_kind: str = "implementation"
 
 
 @dataclass(frozen=True)
@@ -79,6 +149,14 @@ class VerifiedSubmission:
     paths: tuple[str, ...]
     checks: tuple[str, ...]
     evidence: tuple[str, ...]
+    goal_contract: Mapping[str, Any] | None = None
+    goal_sha256: str | None = None
+    escalation_reasons: tuple[str, ...] = ()
+    coordination_metadata_paths: tuple[str, ...] = ()
+    pull_request_number: int | None = None
+    pull_request_node_id: str | None = None
+    claim_authority: Mapping[str, Any] | None = None
+    submission_kind: str = "implementation"
 
 
 @dataclass(frozen=True)
@@ -258,12 +336,15 @@ class GitHubIntegration:
         _require_sha(spec.head_sha, "head_sha")
         _require_sha(spec.target_sha, "target_sha")
         self._validate_required_checks(spec.required_checks)
+        if spec.submission_kind not in {"implementation", "task_proposal"}:
+            raise GitHubError("invalid_submission_kind")
         if spec.base_sha != spec.target_sha:
             raise GitHubError("submission_base_target_mismatch")
         if spec.head_sha == spec.base_sha:
             raise GitHubError("submission_has_no_changes")
-        if self._current_target(owner_repo, spec.target_branch) != spec.target_sha:
-            raise GitHubError("target_moved")
+        observed_target = self._current_target(owner_repo, spec.target_branch)
+        if observed_target != spec.target_sha:
+            raise GitHubTargetMoved(observed_target)
 
         derived_paths = self._derive_changed_paths(
             owner_repo, base_sha=spec.base_sha, head_sha=spec.head_sha
@@ -277,14 +358,428 @@ class GitHubIntegration:
         check_evidence = tuple(
             f"github-check:{name}:app:{app_id}:success" for name, app_id in check_apps.items()
         )
+        goal: Mapping[str, Any] | None = None
+        goal_sha256: str | None = None
+        escalation_reasons: tuple[str, ...] = ()
+        coordination_metadata_paths: tuple[str, ...] = ()
+        pull_request_number: int | None = None
+        pull_request_node_id: str | None = None
+        subject_evidence: tuple[str, ...] = ()
+        if spec.task_id is not None:
+            expected_task_path = f".agents/tasks/{spec.task_id}.json"
+            if spec.submission_kind == "task_proposal":
+                if derived_paths != (expected_task_path,):
+                    raise GitHubError("task_proposal_mixed_changes")
+                goal, goal_sha256, escalation_reasons = self._committed_task_proposal(
+                    owner_repo,
+                    task_id=spec.task_id,
+                    head_sha=spec.head_sha,
+                    base_sha=spec.base_sha,
+                    claim_authority=spec.claim_authority,
+                )
+                coordination_metadata_paths = (expected_task_path,)
+            else:
+                goal, goal_sha256, escalation_reasons = self._committed_task_goal(
+                    owner_repo,
+                    task_id=spec.task_id,
+                    head_sha=spec.head_sha,
+                    base_sha=spec.base_sha,
+                    claim_authority=spec.claim_authority,
+                )
+                task_paths = tuple(
+                    path for path in derived_paths if path.startswith(".agents/tasks/")
+                )
+                if task_paths and task_paths != (expected_task_path,):
+                    raise GitHubError("task_coordination_metadata_mismatch")
+                if expected_task_path in derived_paths:
+                    coordination_metadata_paths = (expected_task_path,)
+        elif spec.submission_kind == "task_proposal":
+            raise GitHubError("task_proposal_requires_task_id")
+        if spec.require_pull_request:
+            resolver = getattr(self._transport, "resolve_pull_request", None)
+            if resolver is None:
+                raise GitHubError("pull_request_verifier_unavailable")
+            pull = resolver(
+                head_sha=spec.head_sha,
+                base_sha=spec.target_sha,
+                target_branch=spec.target_branch,
+            )
+            if not isinstance(pull, Mapping):
+                raise GitHubError("invalid_pull_request_subject")
+            number = pull.get("number")
+            node_id = pull.get("node_id")
+            if (
+                not isinstance(number, int)
+                or isinstance(number, bool)
+                or number <= 0
+                or not isinstance(node_id, str)
+                or not node_id
+                or pull.get("head_sha") != spec.head_sha
+                or pull.get("base_sha") != spec.target_sha
+                or pull.get("target_branch") != spec.target_branch
+                or pull.get("state") != "OPEN"
+            ):
+                raise GitHubError("invalid_pull_request_subject")
+            pull_request_number = number
+            pull_request_node_id = node_id
+            subject_evidence = (f"github-pr:{number}:node:{node_id}",)
         return VerifiedSubmission(
             base_sha=spec.base_sha,
             head_sha=spec.head_sha,
             target_sha=spec.target_sha,
             paths=derived_paths,
             checks=tuple(checks),
-            evidence=(f"github-compare:{spec.base_sha}...{spec.head_sha}", *check_evidence),
+            evidence=(
+                f"github-compare:{spec.base_sha}...{spec.head_sha}",
+                *check_evidence,
+                *subject_evidence,
+                *(
+                    (f"service-claim:{spec.claim_authority['claim_id']}",)
+                    if spec.claim_authority is not None
+                    else ()
+                ),
+            ),
+            goal_contract=goal,
+            goal_sha256=goal_sha256,
+            escalation_reasons=escalation_reasons,
+            coordination_metadata_paths=coordination_metadata_paths,
+            pull_request_number=pull_request_number,
+            pull_request_node_id=pull_request_node_id,
+            claim_authority=(
+                canonical_claim_authority(spec.claim_authority)
+                if spec.claim_authority is not None
+                else None
+            ),
+            submission_kind=spec.submission_kind,
         )
+
+    def _committed_task_proposal(
+        self,
+        owner_repo: str,
+        *,
+        task_id: str,
+        head_sha: str,
+        base_sha: str,
+        claim_authority: Mapping[str, Any] | None,
+    ) -> tuple[Mapping[str, Any], str, tuple[str, ...]]:
+        """Validate a task-only proposal before it becomes protected-base authority."""
+
+        if re.fullmatch(r"[0-9]{4}", task_id) is None:
+            raise GitHubError("invalid_task_id")
+        try:
+            self._committed_task_record(owner_repo, task_id=task_id, ref=base_sha)
+        except GitHubError as exc:
+            if exc.code != "not_found":
+                raise GitHubError("task_proposal_base_ambiguous") from exc
+        else:
+            raise GitHubError("task_proposal_already_exists")
+        task = self._committed_task_record(owner_repo, task_id=task_id, ref=head_sha)
+        forbidden = {
+            "claimed_by",
+            "runtime",
+            "coordination_authority",
+            "claimed_at",
+            "completed_at",
+            "branch",
+            "pr",
+            "writer_goal_acknowledgement",
+        }
+        if task.get("status") != "pending" or forbidden.intersection(task):
+            raise GitHubError("invalid_task_proposal_lifecycle")
+        goal = task.get("goal")
+        raw_escalations = task.get("escalation_reasons", [])
+        try:
+            if not isinstance(goal, Mapping):
+                raise GoalContractError("goal contract is missing")
+            goal = canonical_goal(goal)
+            if f".agents/tasks/{task_id}.json" not in goal["scope"]:
+                raise GoalContractError("task proposal scope omits its claim metadata")
+            digest = goal_digest(goal)
+            escalations = validate_escalations(raw_escalations)
+        except GoalContractError:
+            raise GitHubError("invalid_task_goal_record") from None
+        if task.get("goal_sha256") != digest:
+            raise GitHubError("invalid_task_goal_record")
+        self._require_task_proposal_authority(
+            claim_authority,
+            task_id=task_id,
+            head_sha=head_sha,
+        )
+        return goal, digest, escalations
+
+    @staticmethod
+    def _require_task_proposal_authority(
+        claim_authority: Mapping[str, Any] | None,
+        *,
+        task_id: str,
+        head_sha: str,
+    ) -> None:
+        try:
+            authority = canonical_claim_authority(claim_authority or {})
+        except ClaimAuthorityError:
+            raise GitHubError("service_claim_authority_required") from None
+        if (
+            authority.get("task_id") != task_id
+            or authority.get("handoff_commit_sha") != head_sha
+            or authority.get("status") != "handed_off"
+        ):
+            raise GitHubError("task_proposal_authority_mismatch")
+
+    def _committed_task_goal(
+        self,
+        owner_repo: str,
+        *,
+        task_id: str,
+        head_sha: str,
+        base_sha: str,
+        claim_authority: Mapping[str, Any] | None,
+    ) -> tuple[Mapping[str, Any] | None, str | None, tuple[str, ...]]:
+        if re.fullmatch(r"[0-9]{4}", task_id) is None:
+            raise GitHubError("invalid_task_id")
+        task = self._committed_task_record(
+            owner_repo, task_id=task_id, ref=head_sha
+        )
+        try:
+            base = self._committed_task_record(
+                owner_repo,
+                task_id=task_id,
+                ref=base_sha,
+            )
+        except GitHubError as exc:
+            if exc.code in {"invalid_task_goal_record", "not_found"}:
+                return None, None, ("ambiguous_goal",)
+            raise
+        if base.get("status") != "pending":
+            return None, None, ("ambiguous_goal",)
+        immutable_fields = (set(base) | set(task)) - _TASK_MUTABLE_ON_CLAIM
+        if any(
+            task.get(field) != base.get(field)
+            for field in immutable_fields
+        ):
+            raise GitHubError("task_base_authority_mismatch")
+        if "goal" not in task:
+            # Legacy tasks remain readable and explicitly human-routable, but
+            # can never be upgraded in place into autonomous authority.
+            return None, None, ("ambiguous_goal",)
+        goal = task.get("goal")
+        raw_escalations = task.get("escalation_reasons", [])
+        try:
+            if not isinstance(goal, Mapping):
+                raise GoalContractError("goal contract is missing")
+            digest = goal_digest(goal)
+            escalations = validate_escalations(raw_escalations)
+        except GoalContractError:
+            raise GitHubError("invalid_task_goal_record") from None
+        self._require_service_claim_authority(
+            task,
+            claim_authority=claim_authority,
+            goal_sha256=digest,
+            task_id=task_id,
+            head_sha=head_sha,
+        )
+        return goal, digest, escalations
+
+    @staticmethod
+    def _require_service_claim_authority(
+        task: Mapping[str, Any],
+        *,
+        claim_authority: Mapping[str, Any] | None,
+        goal_sha256: str,
+        task_id: str,
+        head_sha: str,
+    ) -> None:
+        """Bind task lifecycle metadata to the authenticated service claim.
+
+        Git claim refs are cooperative receipts only. Autonomous authority comes
+        from the coordination service's transactional claim and immutable handoff.
+        """
+
+        if not isinstance(claim_authority, Mapping):
+            raise GitHubError("service_claim_authority_required")
+        try:
+            claim_authority = canonical_claim_authority(claim_authority)
+        except ClaimAuthorityError:
+            raise GitHubError("service_claim_authority_required") from None
+        if (
+            claim_authority.get("task_id") != task_id
+            or claim_authority.get("handoff_commit_sha") != head_sha
+            or task.get("status") not in {"claimed", "in_progress", "completed"}
+            or task.get("claimed_by") != claim_authority["agent_principal_id"]
+            or task.get("runtime") != claim_authority["runtime"]
+            or task.get("claimed_at") != claim_authority["claimed_at"]
+        ):
+            raise GitHubError("task_service_claim_mismatch")
+        acknowledgement = task.get("writer_goal_acknowledgement")
+        expected_acknowledgement = {
+            "agent_id": claim_authority["agent_principal_id"],
+            "runtime": claim_authority["runtime"],
+            "vendor": claim_authority["vendor"],
+            "goal_sha256": goal_sha256,
+            "acknowledged_at": task.get("claimed_at"),
+        }
+        if acknowledgement != expected_acknowledgement:
+            raise GitHubError("task_service_claim_mismatch")
+
+    def _committed_task_record(
+        self,
+        owner_repo: str,
+        *,
+        task_id: str,
+        ref: str,
+    ) -> dict[str, Any]:
+        encoded_ref = quote(ref, safe="")
+        path = f".agents/tasks/{task_id}.json"
+        response = self._transport.request(
+            "GET",
+            f"/repos/{owner_repo}/contents/{path}?ref={encoded_ref}",
+        )
+        content = response.get("content")
+        if (
+            response.get("type") != "file"
+            or response.get("path") != path
+            or response.get("encoding") != "base64"
+            or not isinstance(content, str)
+            or len(content) > ((_TASK_RECORD_MAX_BYTES + 2) // 3 * 4)
+        ):
+            raise GitHubError("invalid_task_goal_record")
+        try:
+            decoded = base64.b64decode(content, validate=True)
+            if len(decoded) > _TASK_RECORD_MAX_BYTES:
+                raise ValueError
+            task = json.loads(decoded)
+        except (ValueError, UnicodeError, json.JSONDecodeError):
+            raise GitHubError("invalid_task_goal_record") from None
+        if not isinstance(task, dict) or task.get("id") != task_id:
+            raise GitHubError("invalid_task_goal_record")
+        try:
+            validate_task(task)
+        except ValidationError:
+            raise GitHubError("invalid_task_goal_record") from None
+        return task
+
+    def resolve_pull_request_subject(
+        self,
+        *,
+        head_sha: str,
+        base_sha: str,
+        target_branch: str,
+    ) -> Mapping[str, Any]:
+        """Reconcile the exact open PR immediately before a governed merge."""
+
+        resolver = getattr(self._transport, "resolve_pull_request", None)
+        if resolver is None:
+            raise GitHubError("pull_request_verifier_unavailable")
+        subject = resolver(
+            head_sha=head_sha,
+            base_sha=base_sha,
+            target_branch=target_branch,
+        )
+        if (
+            not isinstance(subject, Mapping)
+            or subject.get("state") != "OPEN"
+            or subject.get("head_sha") != head_sha
+            or subject.get("base_sha") != base_sha
+            or subject.get("target_branch") != target_branch
+        ):
+            raise GitHubError("invalid_pull_request_subject")
+        return subject
+
+    def resolve_merged_pull_request_subject(
+        self,
+        *,
+        head_sha: str,
+        target_branch: str,
+        pull_request_number: int,
+        pull_request_node_id: str,
+        merge_commit_sha: str,
+    ) -> Mapping[str, Any]:
+        """Reconcile the exact merged PR after a lost merge response."""
+
+        resolver = getattr(self._transport, "resolve_merged_pull_request", None)
+        if resolver is None:
+            raise GitHubError("pull_request_verifier_unavailable")
+        subject = resolver(
+            head_sha=head_sha,
+            target_branch=target_branch,
+            pull_request_number=pull_request_number,
+            pull_request_node_id=pull_request_node_id,
+            merge_commit_sha=merge_commit_sha,
+        )
+        if (
+            not isinstance(subject, Mapping)
+            or subject.get("state") != "MERGED"
+            or subject.get("number") != pull_request_number
+            or subject.get("node_id") != pull_request_node_id
+            or subject.get("head_sha") != head_sha
+            or subject.get("target_branch") != target_branch
+            or subject.get("merge_commit_sha") != merge_commit_sha
+        ):
+            raise GitHubError("invalid_pull_request_subject")
+        return subject
+
+    def observe_target(self, *, repository: str, target_branch: str) -> str:
+        """Return the exact protected-ref object ID through the trusted transport."""
+
+        owner_repo = self._repository(repository)
+        self._ref_segment(target_branch)
+        return self._current_target(owner_repo, target_branch)
+
+    def verify_task_coordination_metadata(
+        self,
+        *,
+        repository: str,
+        task_id: str,
+        head_sha: str,
+        base_sha: str,
+        claim_authority: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Re-read the exact claimed task and its authority ref before merge."""
+
+        owner_repo = self._repository(repository)
+        goal, digest, escalations = self._committed_task_goal(
+            owner_repo,
+            task_id=task_id,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            claim_authority=claim_authority,
+        )
+        if goal is None or digest is None:
+            raise GitHubError(
+                "legacy_goal_contract_required",
+                details={"human_escalation_required": True},
+            )
+        return {
+            "path": f".agents/tasks/{task_id}.json",
+            "goal_sha256": digest,
+            "escalation_reasons": list(escalations),
+            "goal_contract": dict(goal),
+        }
+
+    def verify_task_proposal_metadata(
+        self,
+        *,
+        repository: str,
+        task_id: str,
+        head_sha: str,
+        base_sha: str,
+        claim_authority: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Re-read the exact task-only proposal at the final merge boundary."""
+
+        owner_repo = self._repository(repository)
+        goal, digest, escalations = self._committed_task_proposal(
+            owner_repo,
+            task_id=task_id,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            claim_authority=claim_authority,
+        )
+        return {
+            "path": f".agents/tasks/{task_id}.json",
+            "goal_sha256": digest,
+            "escalation_reasons": list(escalations),
+            "goal_contract": dict(goal),
+        }
 
     def _derive_changed_paths(
         self, owner_repo: str, *, base_sha: str, head_sha: str
@@ -356,8 +851,9 @@ class GitHubIntegration:
 
         owner_repo, staging_ref = self._validate_spec(spec)
         staging_branch = self._staging_branch(spec.candidate_id)
-        if self._current_target(owner_repo, spec.target_branch) != spec.target_sha:
-            raise GitHubError("target_moved")
+        observed_target = self._current_target(owner_repo, spec.target_branch)
+        if observed_target != spec.target_sha:
+            raise GitHubTargetMoved(observed_target)
 
         encoded_staging = self._ref_segment(staging_branch)
         staging_path = f"/repos/{owner_repo}/git/ref/heads/{encoded_staging}"
@@ -508,7 +1004,7 @@ class GitHubIntegration:
         if allow_merged_target:
             allowed_targets.add(candidate.prospective_merge_sha)
         if current_target not in allowed_targets:
-            raise GitHubError("target_moved")
+            raise GitHubTargetMoved(current_target)
 
         staging_branch = candidate.staging_ref.removeprefix("refs/heads/")
         encoded = self._ref_segment(staging_branch)
@@ -648,20 +1144,81 @@ class GitHubIntegration:
         if result.get("state") != "success" or result.get("context") != self._governance_check:
             raise GitHubError("governance_check_publish_mismatch")
 
-    def merge(self, candidate: StagedMergeCandidate) -> str:
-        """CAS the protected ref, with post-side-effect retry reconciliation."""
+    def _require_open_pull_request_binding(
+        self,
+        candidate: StagedMergeCandidate,
+        *,
+        pull_request_number: int,
+        pull_request_node_id: str,
+    ) -> None:
+        subject = self.resolve_pull_request_subject(
+            head_sha=candidate.head_sha,
+            base_sha=candidate.target_sha,
+            target_branch=candidate.target_branch,
+        )
+        if (
+            subject.get("number") != pull_request_number
+            or subject.get("node_id") != pull_request_node_id
+        ):
+            raise GitHubError("invalid_pull_request_subject")
+
+    def merge(
+        self,
+        candidate: StagedMergeCandidate,
+        *,
+        pull_request_number: int,
+        pull_request_node_id: str,
+    ) -> str:
+        """CAS the protected ref after the final live PR/check revalidation.
+
+        GitHub does not expose one transaction spanning PR state, check runs and
+        a low-level ref CAS.  The App therefore re-reads app-bound checks and
+        the exact PR subject after publishing quorum, immediately before the
+        CAS, and fails closed on every observed mismatch.
+        """
+
+        if (
+            isinstance(pull_request_number, bool)
+            or not isinstance(pull_request_number, int)
+            or pull_request_number <= 0
+            or not isinstance(pull_request_node_id, str)
+            or not pull_request_node_id
+        ):
+            raise GitHubError("invalid_pull_request_subject")
 
         current_target = self._verify_candidate_identity(candidate, allow_merged_target=True)
         self.verify_required_checks(candidate)
         if current_target == candidate.prospective_merge_sha:
+            self.resolve_merged_pull_request_subject(
+                head_sha=candidate.head_sha,
+                target_branch=candidate.target_branch,
+                pull_request_number=pull_request_number,
+                pull_request_node_id=pull_request_node_id,
+                merge_commit_sha=candidate.prospective_merge_sha,
+            )
             return candidate.prospective_merge_sha
 
         self._publish_quorum(candidate)
         current_target = self._verify_candidate_identity(candidate, allow_merged_target=True)
         if current_target == candidate.prospective_merge_sha:
+            self.resolve_merged_pull_request_subject(
+                head_sha=candidate.head_sha,
+                target_branch=candidate.target_branch,
+                pull_request_number=pull_request_number,
+                pull_request_node_id=pull_request_node_id,
+                merge_commit_sha=candidate.prospective_merge_sha,
+            )
             return candidate.prospective_merge_sha
         if current_target != candidate.target_sha:
-            raise GitHubError("target_moved")
+            raise GitHubTargetMoved(current_target)
+        # Final cross-resource boundary: checks first, PR last, then the exact
+        # protected-ref CAS without any intervening service/model action.
+        self.verify_required_checks(candidate)
+        self._require_open_pull_request_binding(
+            candidate,
+            pull_request_number=pull_request_number,
+            pull_request_node_id=pull_request_node_id,
+        )
         updated = self._transport.compare_and_swap_protected_ref(
             before_sha=candidate.target_sha,
             after_sha=candidate.prospective_merge_sha,

@@ -41,9 +41,58 @@ When work moves between runtimes or machines, write one immutable record with
 be committed with the task branch. Personal checkpoints, session snapshots,
 and live messages stay outside Git in `~/.agents/continuity/`.
 
+**When a handoff is required.** A handoff record is mandatory exactly when
+task ownership moves before completion — to another runtime, another machine,
+or another session that will continue the work. A task carried by one runtime
+from claim to completion needs no handoff; the task file, branch, and PR are
+its complete record. Historical tasks without handoffs (0002–0006) fall under
+this rule and are not backfilled retroactively: a handoff written after the
+fact by someone who was not the executing session would be fabricated
+provenance, not evidence.
+
 Do not create `.agents/checkpoints/LATEST.md`: one mutable pointer races across
 concurrent tasks and worktrees and encourages raw session narrative to leak
 into the repository.
+
+## Structured shared goals
+
+New autonomous work uses a complete `goal` object (`schema_version`,
+`objective`, exact `scope`, `acceptance_criteria`, `non_goals`, `constraints`)
+and matching `goal_sha256`. The pending task and GoalContract must already be
+present on the exact protected base before claim; task creation and code
+implementation are separate changes. A candidate-created task, feature-branch
+goal rewrite, legacy no-goal task, or mismatched claim ref is human-routed and
+cannot receive autonomous merge authority.
+
+`coordination_authority` in a task file is a repository discriminator — a
+credential-free sha256 receipt of the canonical remote transport that names
+where claim arbitration happened. It authenticates nothing and grants no
+authority; autonomous flows require the governance service's claim authority
+(claim id, fencing token, lease, handoff binding) instead.
+
+The online governance service, not local task JSON, is authoritative for
+autonomous merge. The writer explicitly echoes a short-lived prepared challenge
+that binds authenticated identity/vendor, exact goal/head/base/target, protected
+policy, pull request, and App-bound CI set. A different-vendor reviewer must
+return structured `PASS` for those same bytes and SHA. Any change invalidates
+the acknowledgement and review; the GitHub App rechecks them at merge CAS.
+`writer_goal_acknowledgement` written by local claim is cooperative continuity
+metadata only and grants no authority.
+
+Ambiguity, disagreement, security/legal work, public publication, destructive
+or revert work, and protected control-plane changes terminally require a human.
+Committed task/PR/service evidence is the cross-machine source of truth; live
+messages are notification only. See the installed `.agents/README.md` resource
+and `docs/specs/tier2_multi_agent.md` for the full challenge/review flow.
+
+## Trivial lane
+
+Doc/evidence-only changes within the bounds defined in
+[`docs/conventions-multi-agent.md` → Trivial lane](../docs/conventions-multi-agent.md)
+(≤ 2 files, ≤ 100 lines, no code/schema/workflow/governance paths, no policy
+meaning change) go straight to branch + PR without a task file, claim, or
+handoff. Everything else claims a task first. Legal, privacy, publication,
+and security clearances always take the full lane.
 
 ## Cleanup
 

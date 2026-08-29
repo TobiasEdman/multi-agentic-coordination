@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import subprocess
 import sys
@@ -68,19 +69,31 @@ def portable_rollout_runtime(
         shutil.copytree(source_root, portable_source)
         installer_path = portable_source / "installer.py"
         installer_text = installer_path.read_text(encoding="utf-8")
-        version_marker = 'INSTALLER_VERSION = "3"'
-        if installer_text.count(version_marker) != 1:
+        # These operator tests exercise rollout mechanics (environment
+        # scrubbing, pinning, isolation), not published resource bytes, so
+        # the version constant is rewritten to the pinned v2 regardless of
+        # the current live installer version. Published v2/v3 resource bytes
+        # are separately locked to hardcoded hashes in test_installer.py.
+        markers = re.findall(r'^INSTALLER_VERSION = "\d+"$', installer_text, flags=re.M)
+        if len(markers) != 1:
             raise AssertionError("portable v2 installer version marker changed")
         installer_path.write_text(
-            installer_text.replace(version_marker, 'INSTALLER_VERSION = "2"', 1),
+            installer_text.replace(markers[0], 'INSTALLER_VERSION = "2"', 1),
             encoding="utf-8",
         )
+        # The synthesized v2 archive runs the CURRENT installer module (with
+        # a rewritten version constant), so it must carry the module's full
+        # import closure and every resource the v4 code can reference.
         pinned_names.update(
             {
-                "agentic_task/resources/agents-block-installer-v2.md",
-                "agentic_task/resources/agents-readme-installer-v2.md",
-                "agentic_task/resources/claude-block-installer-v2.md",
+                "agentic_task/governance_git.py",
+                "agentic_task/verified_context.py",
             }
+        )
+        pinned_names.update(
+            f"agentic_task/resources/{path.name}"
+            for path in (portable_source / "resources").iterdir()
+            if path.is_file()
         )
         source_root = portable_source
     source_parent = source_root.parent
