@@ -71,6 +71,10 @@ jobs:
     needs: classify
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    # id-token is deliberately NOT granted here: the hardened review contract
+    # (86ced28) keeps this reviewer advisory and unable to mint an app token.
+    # tests/test_reviewer_prompts.py asserts its absence. Repos that want a
+    # functioning reviewer must decide that trade-off explicitly.
     permissions: { contents: read, pull-requests: read }
     strategy:
       fail-fast: false
@@ -205,7 +209,6 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           track_progress: false
-          timeout_minutes: 30
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
