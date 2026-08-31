@@ -7,6 +7,7 @@ from typing import Any, Mapping
 import pytest
 
 from agentic_task.github_app import (
+    COORDINATION_AUTHOR_PERMISSIONS,
     GITHUB_API_ORIGIN,
     GITHUB_API_VERSION,
     INSTALLATION_PERMISSIONS,
@@ -766,3 +767,126 @@ def test_sender_exception_is_redacted() -> None:
     rendered = f"{raised.value!s} {raised.value.details!r}"
     assert "app-jwt-value" not in rendered
     assert "private-key-value" not in rendered
+
+
+# --- Coordination authorship profile (task 0010) ---------------------------
+
+
+class _AuthorSender(RecordingSender):
+    """Mint tokens with the coordination-author permission map."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+        response = super().__call__(*args, **kwargs)
+        call = self.calls[-1]
+        if call["url"].endswith("/access_tokens"):
+            payload = token_response(permissions=COORDINATION_AUTHOR_PERMISSIONS)
+            return HTTPResponse(201, {}, json.dumps(payload).encode(), call["url"])
+        if call["url"].endswith("/pulls"):
+            body = json.dumps({"number": 24, "html_url": "https://example.invalid/pr/24"})
+            return HTTPResponse(201, {}, body.encode(), call["url"])
+        if call["url"].endswith("/comments"):
+            body = json.dumps({"id": 9, "html_url": "https://example.invalid/c/9"})
+            return HTTPResponse(201, {}, body.encode(), call["url"])
+        return response
+
+
+def _author_transport(sender: Any) -> GitHubAppTransport:
+    return make_transport(sender, access_profile="coordination-author")
+
+
+def test_coordination_author_permission_map_is_exact() -> None:
+    assert dict(COORDINATION_AUTHOR_PERMISSIONS) == {
+        "issues": "write",
+        "metadata": "read",
+        "pull_requests": "write",
+    }
+
+
+def test_coordination_author_opens_pull_request_from_agent_head() -> None:
+    sender = _AuthorSender()
+    transport = _author_transport(sender)
+    response = transport.request(
+        "POST",
+        "/repos/TobiasEdman/example-consumer/pulls",
+        body={
+            "title": "task 0010: completed",
+            "head": "agent/te/claude/coordination-author",
+            "base": "main",
+            "body": "Ledger reconciliation.",
+        },
+    )
+    assert response["number"] == 24
+    exchange = json.loads(sender.calls[0]["body"])
+    assert exchange["permissions"] == dict(COORDINATION_AUTHOR_PERMISSIONS)
+
+
+def test_coordination_author_posts_issue_comment() -> None:
+    sender = _AuthorSender()
+    transport = _author_transport(sender)
+    response = transport.request(
+        "POST",
+        "/repos/TobiasEdman/example-consumer/issues/24/comments",
+        body={"body": "Coordination note."},
+    )
+    assert response["id"] == 9
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"title": "t", "head": "main", "base": "main", "body": ""},
+        {"title": "t", "head": "agentic-integration/x", "base": "main", "body": ""},
+        {"title": "t", "head": "agent/te/../main", "base": "main", "body": ""},
+        {"title": "t", "head": "agent/te/claude/x", "base": "develop", "body": ""},
+        {"title": "t", "head": "agent/te/claude/x", "base": "main"},
+        {"title": "t", "head": "agent/te/claude/x", "base": "main", "body": "", "draft": True},
+        {"title": "", "head": "agent/te/claude/x", "base": "main", "body": ""},
+        {"title": "bad\x00title", "head": "agent/te/claude/x", "base": "main", "body": ""},
+    ],
+)
+def test_coordination_author_rejects_invalid_pull_bodies(body: Mapping[str, Any]) -> None:
+    transport = _author_transport(_AuthorSender())
+    with pytest.raises(GitHubError, match="github_request_not_allowed"):
+        transport.request("POST", "/repos/TobiasEdman/example-consumer/pulls", body=dict(body))
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "body"),
+    [
+        ("GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main", None),
+        ("POST", "/repos/TobiasEdman/example-consumer/git/refs", {"ref": "x", "sha": SHA}),
+        ("POST", "/repos/TobiasEdman/example-consumer/merges", {}),
+        ("POST", f"/repos/TobiasEdman/example-consumer/statuses/{SHA}", {}),
+        ("POST", "/repos/TobiasEdman/example-consumer/check-runs", {}),
+        ("POST", "/repos/TobiasEdman/example-consumer/issues/0/comments", {"body": "x"}),
+        ("POST", "/repos/OtherOwner/other-repo/pulls", {"title": "t", "head": "agent/x", "base": "main", "body": ""}),
+    ],
+)
+def test_coordination_author_rejects_integration_surface(
+    method: str, path: str, body: Mapping[str, Any] | None
+) -> None:
+    transport = _author_transport(_AuthorSender())
+    with pytest.raises(GitHubError, match="github_request_not_allowed"):
+        transport.request(method, path, body=None if body is None else dict(body))
+
+
+def test_coordination_author_cannot_compare_and_swap() -> None:
+    transport = _author_transport(_AuthorSender())
+    with pytest.raises(GitHubError):
+        transport.compare_and_swap_protected_ref(before_sha=SHA, after_sha=MERGE_SHA)
+
+
+def test_integration_profile_rejects_authorship_paths() -> None:
+    transport = make_transport(RecordingSender())
+    with pytest.raises(GitHubError, match="github_request_not_allowed"):
+        transport.request(
+            "POST",
+            "/repos/TobiasEdman/example-consumer/pulls",
+            body={"title": "t", "head": "agent/x", "base": "main", "body": ""},
+        )
+    with pytest.raises(GitHubError, match="github_request_not_allowed"):
+        transport.request(
+            "POST",
+            "/repos/TobiasEdman/example-consumer/issues/24/comments",
+            body={"body": "x"},
+        )
