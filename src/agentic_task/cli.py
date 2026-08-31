@@ -40,6 +40,7 @@ from jsonschema import ValidationError
 
 from agentic_task.authorship import authorship_app
 from agentic_task.coordination import paths_overlap
+from agentic_task.doctor import findings_as_json, run_doctor
 from agentic_task.dryrun import dry_run
 from agentic_task.governance_cli import register_governance_cli
 from agentic_task.installer import (
@@ -241,6 +242,39 @@ def claim(
             _report_unconfirmed_publication("claim", task["id"], commit_sha, publication)
 
         typer.echo(task["id"])
+
+
+@app.command()
+def doctor(
+    repo: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        resolve_path=True,
+        help="Path to a repository to examine.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit findings as JSON."),
+) -> None:
+    """Verify agent-collaboration posture mechanically (task 0012).
+
+    Checks workflow action pinning, declared reviewer profile versus granted
+    workflow permissions, toolchain-lock provenance, agent branch naming, and
+    Verified-by / Co-Authored-By trailers on agent-branch commits. Errors exit
+    1; warnings report without failing so known fleet-wide gaps (task 0011)
+    do not turn every repo red on day one.
+    """
+    findings = run_doctor(repo)
+    if json_output:
+        typer.echo(findings_as_json(findings))
+    else:
+        for finding in findings:
+            typer.echo(f"{finding.severity.upper():7} {finding.code}: {finding.message}")
+        errors = sum(1 for f in findings if f.severity == "error")
+        warnings = sum(1 for f in findings if f.severity == "warning")
+        typer.echo(f"doctor: {errors} error(s), {warnings} warning(s)")
+    if any(finding.severity == "error" for finding in findings):
+        raise typer.Exit(1)
 
 
 @app.command(name="list")
