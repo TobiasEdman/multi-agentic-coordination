@@ -37,9 +37,12 @@ POLICY_VERIFIER_PERMISSIONS: Mapping[str, str] = {
 }
 # Task 0010: coordination posts (ledger pull requests, coordination comments)
 # authored as the Coordinator app instead of the human whose CLI token the
-# session rides.  Deliberately excludes contents, checks and statuses — this
-# profile can say things, never change git state or verification results.
+# session rides.  contents is READ because GitHub's create-pull-request
+# endpoint rejects (422) a head branch the token cannot see; write remains
+# deliberately excluded, as do checks and statuses — this profile can say
+# things, never change git state or verification results.
 COORDINATION_AUTHOR_PERMISSIONS: Mapping[str, str] = {
+    "contents": "read",
     "issues": "write",
     "metadata": "read",
     "pull_requests": "write",

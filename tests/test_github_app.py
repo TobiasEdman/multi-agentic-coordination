@@ -796,6 +796,7 @@ def _author_transport(sender: Any) -> GitHubAppTransport:
 
 def test_coordination_author_permission_map_is_exact() -> None:
     assert dict(COORDINATION_AUTHOR_PERMISSIONS) == {
+        "contents": "read",
         "issues": "write",
         "metadata": "read",
         "pull_requests": "write",
