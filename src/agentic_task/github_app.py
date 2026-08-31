@@ -35,6 +35,15 @@ POLICY_VERIFIER_PERMISSIONS: Mapping[str, str] = {
     "contents": "read",
     "metadata": "read",
 }
+# Task 0010: coordination posts (ledger pull requests, coordination comments)
+# authored as the Coordinator app instead of the human whose CLI token the
+# session rides.  Deliberately excludes contents, checks and statuses — this
+# profile can say things, never change git state or verification results.
+COORDINATION_AUTHOR_PERMISSIONS: Mapping[str, str] = {
+    "issues": "write",
+    "metadata": "read",
+    "pull_requests": "write",
+}
 
 _MAX_JWT_LIFETIME_SECONDS = 10 * 60
 _JWT_CLOCK_SKEW_SECONDS = 60
@@ -47,6 +56,12 @@ _DEFAULT_TIMEOUT_SECONDS = 15.0
 _SHA_PATTERN = r"[0-9A-Fa-f]{40}(?:[0-9A-Fa-f]{24})?"
 _REPOSITORY_COMPONENT = re.compile(r"[A-Za-z0-9_.-]+")
 _STAGING_SUFFIX = re.compile(r"[A-Za-z0-9._-]+")
+# Coordination authorship may open pull requests only from agent branches
+# (branch-per-agent convention: agent/<initials>/<runtime>/<area>-<slug>).
+_AGENT_HEAD = re.compile(r"agent/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
+_ISSUE_COMMENTS_SUFFIX = re.compile(r"/issues/[1-9][0-9]{0,9}/comments$")
+_TITLE_PATTERN = re.compile(r"[^\x00-\x1f\x7f]{1,256}")
+_MAX_AUTHOR_BODY_CHARS = 65_536
 
 
 @dataclass(frozen=True)
@@ -147,7 +162,7 @@ class GitHubAppTransport:
             raise ValueError("timeout is outside the safe range")
         if not 1024 <= max_response_bytes <= _DEFAULT_MAX_RESPONSE_BYTES:
             raise ValueError("max_response_bytes is outside the safe range")
-        if access_profile not in {"integration", "policy-verifier"}:
+        if access_profile not in {"integration", "policy-verifier", "coordination-author"}:
             raise ValueError("GitHub App access profile is unsupported")
 
         parsed_api = urlsplit(api_url)
@@ -553,6 +568,21 @@ class GitHubAppTransport:
             ):
                 raise GitHubError("github_request_not_allowed")
             return
+        if self._access_profile == "coordination-author":
+            author_rules: tuple[tuple[str, re.Pattern[str]], ...] = (
+                ("POST", re.compile(rf"{re.escape(repo_prefix)}/pulls")),
+                (
+                    "POST",
+                    re.compile(rf"{re.escape(repo_prefix)}/issues/[1-9][0-9]{{0,9}}/comments"),
+                ),
+            )
+            if not any(
+                candidate == method and pattern.fullmatch(path)
+                for candidate, pattern in author_rules
+            ):
+                raise GitHubError("github_request_not_allowed")
+            self._validate_request_body(method, path, body)
+            return
         target = quote(self._protected_branch, safe="")
         staging = r"agentic-integration%2F[A-Za-z0-9._-]+"
         checks_query = r"\?filter=latest&per_page=100"
@@ -590,11 +620,11 @@ class GitHubAppTransport:
         self._validate_request_body(method, path, body)
 
     def _installation_permissions(self) -> Mapping[str, str]:
-        return (
-            POLICY_VERIFIER_PERMISSIONS
-            if self._access_profile == "policy-verifier"
-            else INSTALLATION_PERMISSIONS
-        )
+        if self._access_profile == "policy-verifier":
+            return POLICY_VERIFIER_PERMISSIONS
+        if self._access_profile == "coordination-author":
+            return COORDINATION_AUTHOR_PERMISSIONS
+        return INSTALLATION_PERMISSIONS
 
     def _require_integration_profile(self) -> None:
         if self._access_profile != "integration":
@@ -696,6 +726,39 @@ class GitHubAppTransport:
                     r"producer=[A-Za-z0-9][A-Za-z0-9._:-]{0,127};output_sha256=[0-9a-f]{64}",
                     str(output["summary"]),
                 )
+            ):
+                raise GitHubError("github_request_not_allowed")
+            return
+
+        if method == "POST" and path.endswith("/pulls"):
+            if not isinstance(body, Mapping) or set(body) != {"title", "head", "base", "body"}:
+                raise GitHubError("github_request_not_allowed")
+            title = body.get("title")
+            head = body.get("head")
+            base = body.get("base")
+            text = body.get("body")
+            if (
+                not isinstance(title, str)
+                or not _TITLE_PATTERN.fullmatch(title)
+                or not isinstance(head, str)
+                or not _AGENT_HEAD.fullmatch(head)
+                or ".." in head
+                or base != self._protected_branch
+                or not isinstance(text, str)
+                or len(text) > _MAX_AUTHOR_BODY_CHARS
+                or "\x00" in text
+            ):
+                raise GitHubError("github_request_not_allowed")
+            return
+
+        if method == "POST" and _ISSUE_COMMENTS_SUFFIX.search(path):
+            if not isinstance(body, Mapping) or set(body) != {"body"}:
+                raise GitHubError("github_request_not_allowed")
+            text = body.get("body")
+            if (
+                not isinstance(text, str)
+                or not 1 <= len(text) <= _MAX_AUTHOR_BODY_CHARS
+                or "\x00" in text
             ):
                 raise GitHubError("github_request_not_allowed")
             return
