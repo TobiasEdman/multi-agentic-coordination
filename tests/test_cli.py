@@ -1178,6 +1178,22 @@ def test_stale_completion_cannot_overwrite_authoritative_remote_ref(
         ],
         check=True,
     )
+    # Runtime-bound identity makes simultaneous idempotent completions converge
+    # to one commit SHA. Give the stale branch a distinct parent so this test
+    # exercises a genuinely divergent completion attempting the CAS update.
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone_b),
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "diverge stale completion branch",
+        ],
+        check=True,
+    )
     completed = runner.invoke(app, ["complete", str(clone_a), "0001", "--remote", "origin"])
     assert completed.exit_code == 0, completed.output
     winner_sha = _remote_claim_sha(clone_a, "0001")
