@@ -59,10 +59,13 @@ from agentic_task.verified_context import (
 )
 
 _VALID_RUNTIMES = {"claude", "codex", "mistral"}
+_RUNTIME_AGENT_IDENTITIES = {
+    "claude": ("claude-agent", "noreply@anthropic.com"),
+    "codex": ("codex-agent", "noreply@openai.com"),
+    "mistral": ("mistral-agent", "noreply@mistral.ai"),
+}
 _RUNTIME_VENDOR_EMAILS = {
-    "claude": "noreply@anthropic.com",
-    "codex": "noreply@openai.com",
-    "mistral": "noreply@mistral.ai",
+    runtime: email for runtime, (_, email) in _RUNTIME_AGENT_IDENTITIES.items()
 }
 # Known model families per runtime. A model naming another runtime's family
 # under this runtime's vendor domain is the cross-vendor mismatch global rule
@@ -1559,6 +1562,7 @@ def _git_plumbing(
     repo: Path,
     *arguments: str,
     input_data: bytes | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run non-interactive Git plumbing under the verified repository binding."""
 
@@ -1577,9 +1581,30 @@ def _git_plumbing(
             *arguments,
         ],
         input=input_data,
+        env=environment,
         capture_output=True,
         check=True,
     )
+
+
+def _agent_commit_environment(agent_runtime: str) -> dict[str, str]:
+    """Bind commit-tree identity to the runtime, not ambient human config."""
+
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+    }
+    name, email = _RUNTIME_AGENT_IDENTITIES[agent_runtime]
+    environment.update(
+        {
+            "GIT_AUTHOR_NAME": name,
+            "GIT_AUTHOR_EMAIL": email,
+            "GIT_COMMITTER_NAME": name,
+            "GIT_COMMITTER_EMAIL": email,
+        }
+    )
+    return environment
 
 
 def _tree_entries(repo: Path, tree_oid: str) -> dict[bytes, bytes]:
@@ -1679,6 +1704,7 @@ def _commit_task(
         "-p",
         old_head,
         input_data=commit_message,
+        environment=_agent_commit_environment(agent_runtime),
     ).stdout.decode("ascii", "strict").strip()
     _require_task_directory_bound(directory)
     current = _read_task_record(directory, task_name)
