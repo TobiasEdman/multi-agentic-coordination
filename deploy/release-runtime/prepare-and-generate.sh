@@ -34,7 +34,7 @@ main() {
   fi
 
   umask 077
-  temporary_root=$(/usr/bin/mktemp -d "$stage_root/.Linux-aarch64-cpython-312.staging.XXXXXXXX")
+  temporary_root=$(/usr/bin/mktemp -d "$stage_root/.L.XXXXXXXX")
   input_parent=
   cleanup() {
     rm -rf "$temporary_root"
@@ -43,7 +43,7 @@ main() {
     fi
   }
   trap cleanup 0 1 2 15
-  input_parent=$(/usr/bin/mktemp -d "$stage_root/.Linux-aarch64-cpython-312.inputs.XXXXXXXX")
+  input_parent=$(/usr/bin/mktemp -d "$stage_root/.LI.XXXXXXXX")
   input_root="$input_parent/inputs"
 
   /usr/local/bin/python3.12 -I -S -B \

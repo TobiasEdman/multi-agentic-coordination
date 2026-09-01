@@ -794,14 +794,24 @@ def test_release_build_command_is_offline_hash_constrained_and_config_free() -> 
 
 
 def test_release_preparation_scripts_validate_before_writing_and_clean_partial_state() -> None:
-    for relative in (
-        "deploy/release-runtime/prepare-and-generate-darwin.sh",
-        "deploy/release-runtime/prepare-and-generate.sh",
-    ):
+    scripts = {
+        "deploy/release-runtime/prepare-and-generate-darwin.sh": (".D", ".DI"),
+        "deploy/release-runtime/prepare-and-generate.sh": (".L", ".LI"),
+    }
+    for relative, (stage_prefix, input_prefix) in scripts.items():
         script = REPO_ROOT.joinpath(relative).read_text()
         assert "exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C LANG=C" in script
         assert "temporary_root=$(/usr/bin/mktemp -d" in script
         assert "input_parent=$(/usr/bin/mktemp -d" in script
+        assert (
+            f'temporary_root=$(/usr/bin/mktemp -d "$stage_root/{stage_prefix}.XXXXXXXX")'
+            in script
+        )
+        assert (
+            f'input_parent=$(/usr/bin/mktemp -d "$stage_root/{input_prefix}.XXXXXXXX")'
+            in script
+        )
+        assert ".staging.XXXXXXXX" not in script
         assert script.index("temporary_root=$(/usr/bin/mktemp -d") < script.index(
             "trap cleanup 0 1 2 15"
         )

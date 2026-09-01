@@ -42,7 +42,7 @@ main() {
   fi
 
   umask 077
-  temporary_root=$(/usr/bin/mktemp -d "$stage_root/.Darwin-arm64-cpython-314.staging.XXXXXXXX")
+  temporary_root=$(/usr/bin/mktemp -d "$stage_root/.D.XXXXXXXX")
   input_parent=
   cleanup() {
     rm -rf "$temporary_root"
@@ -51,7 +51,7 @@ main() {
     fi
   }
   trap cleanup 0 1 2 15
-  input_parent=$(/usr/bin/mktemp -d "$stage_root/.Darwin-arm64-cpython-314.inputs.XXXXXXXX")
+  input_parent=$(/usr/bin/mktemp -d "$stage_root/.DI.XXXXXXXX")
   input_root="$input_parent/inputs"
 
   "$base_python" -I -S -B \
