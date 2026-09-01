@@ -145,10 +145,6 @@ def _bound_python() -> Path:
         raise SyncError(f"installer Python interpreter is unavailable: {executable}") from exc
     if not stat.S_ISREG(metadata.st_mode) or not os.access(executable, os.X_OK):
         raise SyncError(f"installer Python interpreter is not executable: {executable}")
-    if stat.S_IMODE(metadata.st_mode) & 0o022:
-        raise SyncError(
-            f"installer Python interpreter is group/world writable: {executable}"
-        )
     # Preserve the venv launcher path instead of resolving its symlink. Python
     # uses that path to select the reviewed environment's site-packages.
     return executable
