@@ -58,7 +58,7 @@ agentic-pilot-provision = "agentic_task.pilot_provisioning:main"
 agentic-active-binding = "agentic_task.active_binding:main"
 
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools==84.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.package-dir]

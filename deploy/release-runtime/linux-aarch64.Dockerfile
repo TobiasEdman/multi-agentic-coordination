@@ -5,11 +5,9 @@ FROM --platform=linux/arm64 docker.io/library/docker:29.2.1-cli@sha256:cab69e2d0
 
 FROM --platform=linux/arm64 docker.io/library/python:3.12.14-slim-bookworm@sha256:782412e85d0f0984994c290652577d4018aff08145c85b262bb63dc0c7522254
 
-ARG DEBIAN_SNAPSHOT=20260824T000000Z
-
 RUN sed -i \
-      -e "s|URIs: http://deb.debian.org/debian-security|URIs: http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT}|" \
-      -e "s|URIs: http://deb.debian.org/debian|URIs: http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT}|" \
+      -e "s|URIs: http://deb.debian.org/debian-security|URIs: http://snapshot.debian.org/archive/debian-security/20260824T000000Z|" \
+      -e "s|URIs: http://deb.debian.org/debian|URIs: http://snapshot.debian.org/archive/debian/20260824T000000Z|" \
       -e '/^URIs:/a Check-Valid-Until: no' \
       /etc/apt/sources.list.d/debian.sources \
     && apt-get update \
@@ -28,4 +26,3 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never
 
 WORKDIR /release
-

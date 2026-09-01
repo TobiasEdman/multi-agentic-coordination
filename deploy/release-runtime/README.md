@@ -26,6 +26,19 @@ runtime root must hold the reviewed uv-managed CPython 3.14.3 tree and explicit
 
 Inside the Linux image, `prepare-and-generate.sh SOURCE_ROOT STAGE_ROOT`
 creates and chains the four Linux profiles from the reviewed Darwin output at
-`templates/04-darwin-worker.json`. Both scripts require the provisional wheel
-and three hash-locked exported requirements files under `requirements/`.
-Existing profile or template output is never replaced.
+`Darwin-arm64-cpython-314/templates/04-darwin-worker.json`; that handoff must be
+byte-identical to the committed template. Both scripts clear the ambient
+environment and snapshot the exact validated wheel, verifier, template, uv
+lock, and committed hash-locked requirements below a private sibling root.
+Every install and lock-generation step reads only that snapshot, so changing a
+source path after validation cannot change an installed byte. Each platform
+matrix is published with the platform's atomic no-replace rename primitive; a
+concurrent winner is an error and can never become a nesting destination.
+
+`build-constraints.txt` at the repository root pins and hashes the PEP 517
+backend. `release-bundle` supplies it to uv with `--require-hashes`,
+`--no-config`, and `--offline`; a populated cache is transport only and is not
+authority for build code. The complete Git tree at the reviewed commit is
+materialised below the owner-only build staging root, and both wheel builds use
+that snapshot as source and working directory rather than executing worktree
+content.
