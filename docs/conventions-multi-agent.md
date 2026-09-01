@@ -34,15 +34,19 @@ When in doubt: would this convention still make sense if the only runtime were C
 
 ## <a id="attribution-extended"></a>2. Attribution — multi-vendor trailers
 
-Replaces base §4. The base form (`Co-Authored-By: Claude Opus 4.6 …`) is the single-runtime case. With multiple runtimes, every commit ends with one of the trailers below — the human stays as `author`, the agent identity goes in the trailer.
+Replaces base §4. The base form (`Co-Authored-By: Claude Opus 4.6 …`) is the single-runtime case. With multiple runtimes, every commit ends with one of the trailers below — the **agent** is `author` and committer (`claude-agent`, `codex-agent`, …), and the trailer names the exact model that wrote it.
 
 Per [spec §G](specs/tier2_multi_agent.md#g-trailer):
 
 | Runtime | Trailer |
 |---|---|
 | Claude  | `Co-Authored-By: Claude Opus 4.6 <noreply@anthropic.com>` (or `Assisted-by:` per anthropics/claude-code#36105) |
-| Codex   | `Co-Authored-By: Codex <noreply@openai.com>`, `Assisted-by: Codex …`, or `Codex-Generated: <model-id>` |
-| Mistral | `Co-Authored-By: Mistral <noreply@mistral.ai>` (TBD — Mistral has no first-party convention yet) |
+| Codex   | `Co-Authored-By: Codex GPT-5 <noreply@openai.com>`, `Assisted-by: Codex GPT-5 …`, or `Codex-Generated: <model-id>` |
+| Mistral | `Co-Authored-By: Mistral Large 3 <noreply@mistral.ai>` (TBD — Mistral has no first-party convention yet) |
+
+The trailer names the **exact model** as the runtime reports it, not the
+generic vendor name — a generic `Co-Authored-By: Claude` under-specifies who
+wrote the change and defeats the point of the trailer.
 
 Validation: [`hooks/co-authored-by-dual.sh`](../hooks/co-authored-by-dual.sh) accepts any of the patterns above. Use it as a `git commit-msg` hook (per agent session) or as a CI check (per PR commit). Single-vendor repos can keep using `~/.claude/hooks/co-authored-by.sh`; this hook is what survives the move to multi-vendor.
 

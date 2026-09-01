@@ -44,7 +44,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
     "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
     "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
-    "agentic_task/resources/agents-readme.md": "97e1f5782e0178d2fafd30d4d366d7968632eaa3b010d62784ac6e6e1ad15509",
+    "agentic_task/resources/agents-readme.md": "a42e68e9329efb1edaae33db6ac4e86080fbc167206e316ee2f343139302a671",
     "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
     "agentic_task/resources/claude-block-installer-v2.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
     "agentic_task/resources/claude-block-installer-v3.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
@@ -105,7 +105,7 @@ def _v4_expected_content_from_receipt(
 
 rollout.expected_content_from_receipt = _v4_expected_content_from_receipt
 
-COMMIT_MESSAGE = """Harden multimodel continuity baseline
+COMMIT_MESSAGE_TEMPLATE = """Harden multimodel continuity baseline
 
 Upgrade the shared coordination baseline to installer v4. Bind the installed
 review contract to reviewed immutable provenance, add the verified toolchain
@@ -117,8 +117,13 @@ Not in this commit: pushes, merges, or primary-worktree changes.
 
 Verified-by: agentic-task init --apply --json — unchanged on repeat
 Verified-by: agentic-task uninit --json — original rollback planned
-Co-Authored-By: Claude <noreply@anthropic.com>
+Co-Authored-By: {model} <{email}>
 """
+
+
+def commit_message() -> str:
+    _, email, model = rollout.rollout_attribution()
+    return COMMIT_MESSAGE_TEMPLATE.format(model=model, email=email)
 
 
 def _head_manifest_version(worktree: Path, head: str) -> str | None:
@@ -201,7 +206,7 @@ def _verify_commit(
 ) -> None:
     raw = rollout.bytes_output(rollout.git_bytes(worktree, "cat-file", "commit", commit))
     headers, separator, message = raw.partition(b"\n\n")
-    if not separator or message != COMMIT_MESSAGE.encode():
+    if not separator or message != commit_message().encode():
         raise rollout.RolloutError("multimodel commit message or trailers changed")
     lines = headers.splitlines()
     if len(lines) != 4 or [line.split(b" ", 1)[0] for line in lines] != [
@@ -214,7 +219,8 @@ def _verify_commit(
     tree = lines[0].removeprefix(b"tree ").decode()
     if lines[1].removeprefix(b"parent ").decode() != parent:
         raise rollout.RolloutError("multimodel commit parent changed")
-    identity = f"{rollout.COMMIT_AUTHOR_NAME} <{rollout.COMMIT_AUTHOR_EMAIL}> ".encode()
+    author_name, author_email, _ = rollout.rollout_attribution()
+    identity = f"{author_name} <{author_email}> ".encode()
     for line in lines[2:]:
         value = line.split(b" ", 1)[1]
         if not value.startswith(identity) or re.fullmatch(
@@ -240,7 +246,7 @@ def _commit(
                 tree,
                 "-p",
                 parent,
-                input_data=COMMIT_MESSAGE.encode(),
+                input_data=commit_message().encode(),
                 attribute_source=parent,
             )
         )
@@ -335,7 +341,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument(
+        "--runtime",
+        choices=sorted(rollout.AGENT_IDENTITIES),
+        required=True,
+        help="runtime performing the upgrade; binds the commit author identity",
+    )
+    parser.add_argument(
+        "--model",
+        required=True,
+        metavar="NAME",
+        help="exact model as the runtime reports it, e.g. 'Claude Opus 5'",
+    )
     args = parser.parse_args()
+    try:
+        rollout.set_rollout_attribution(args.runtime, args.model)
+    except rollout.RolloutError as exc:
+        parser.error(str(exc))
     try:
         with rollout.termination_signal_handlers(), rollout.pinned_installer() as installer:
             result = apply(installer, args.repo) if args.apply else plan(installer, args.repo)

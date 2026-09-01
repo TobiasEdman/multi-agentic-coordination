@@ -76,8 +76,144 @@ LEGACY_INSTALLER_PROVENANCE_SHA256 = (
     "069295145f8c670c42a3b6aa32c1c8e279fa6832e46d42d38b37b7234ec63695"
 )
 COMMAND_TIMEOUT_SECONDS = 55
-COMMIT_AUTHOR_NAME = "Tobias Edman"
-COMMIT_AUTHOR_EMAIL = "15126971+TobiasEdman@users.noreply.github.com"
+# Closed registry of agent identities. The vendor domain is bound to the
+# runtime rather than supplied by the caller, so a commit can never claim one
+# vendor's model under another vendor's domain — the cross-vendor mismatch
+# global rule §7 exists to prevent. Only the exact model string is supplied,
+# because no process can infer which model is running it.
+AGENT_IDENTITIES: dict[str, tuple[str, str]] = {
+    "claude": ("claude-agent", "noreply@anthropic.com"),
+    "codex": ("codex-agent", "noreply@openai.com"),
+    "mistral": ("mistral-agent", "noreply@mistral.ai"),
+}
+# Duplicated from agentic_task.cli by design: this operator runs standalone
+# under /usr/bin/python3 -I against pinned digests and must not import the
+# working-tree package. Keep the two maps in sync.
+MODEL_FAMILY_RUNTIMES: dict[str, str] = {
+    "claude": "claude",
+    "opus": "claude",
+    "sonnet": "claude",
+    "haiku": "claude",
+    "fable": "claude",
+    "mythos": "claude",
+    "gpt": "codex",
+    "codex": "codex",
+    "chatgpt": "codex",
+    "mistral": "mistral",
+    "mixtral": "mistral",
+    "codestral": "mistral",
+    "devstral": "mistral",
+    "magistral": "mistral",
+    "ministral": "mistral",
+    "pixtral": "mistral",
+}
+_AGENT_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
+# Recorded author of operator commits created before the 2026-09-01
+# true-contributor ruling (task 0014). History, not policy: verification of
+# preserved rollouts must accept what was legitimately written at the time,
+# while commits created from now on are held to the bound agent identity.
+LEGACY_COMMIT_IDENTITY = ("Tobias Edman", "15126971+TobiasEdman@users.noreply.github.com")
+KNOWN_COMMIT_IDENTITIES: tuple[tuple[str, str], ...] = (
+    LEGACY_COMMIT_IDENTITY,
+    *AGENT_IDENTITIES.values(),
+)
+_ROLLOUT_ATTRIBUTION: tuple[str, str, str] | None = None
+
+
+def set_rollout_attribution(runtime: str, model: str) -> tuple[str, str, str]:
+    """Bind the true agent identity for this rollout run.
+
+    The vendor domain comes from the runtime registry, never the caller. The
+    model string is constrained to one safe line (no newline can reach the
+    commit-message template, foreclosing trailer injection), and any token
+    naming a *known* other-vendor model family is rejected — the measured §7
+    incident class ("Codex Fable 5 <noreply@anthropic.com>" on 82 commits).
+    Unknown families pass: future model names cannot be enumerated, so this
+    rejects known contradictions rather than proving truth.
+    """
+    global _ROLLOUT_ATTRIBUTION
+    identity = AGENT_IDENTITIES.get(runtime)
+    if identity is None:
+        known = ", ".join(sorted(AGENT_IDENTITIES))
+        raise RolloutError(f"unknown rollout runtime {runtime!r}; known: {known}")
+    exact_model = model.strip()
+    if _AGENT_MODEL_PATTERN.fullmatch(exact_model) is None:
+        raise RolloutError(
+            "rollout attribution requires an exact single-line model name "
+            "(1-64 chars: letters, digits, space, . _ / -)"
+        )
+    conflict = _model_family_conflict(runtime, exact_model)
+    if conflict is not None:
+        raise RolloutError(
+            f"model {exact_model!r} names a {conflict} model family "
+            f"but the rollout runtime is {runtime}"
+        )
+    _ROLLOUT_ATTRIBUTION = (identity[0], identity[1], exact_model)
+    return _ROLLOUT_ATTRIBUTION
+
+
+def rollout_attribution() -> tuple[str, str, str]:
+    """Return (author_name, vendor_email, exact_model); never fall back to a human."""
+    if _ROLLOUT_ATTRIBUTION is None:
+        raise RolloutError("rollout attribution is unbound; pass --runtime and --model")
+    return _ROLLOUT_ATTRIBUTION
+
+
+def commit_message() -> str:
+    _, email, model = rollout_attribution()
+    return COMMIT_MESSAGE_TEMPLATE.format(model=model, email=email)
+
+
+def _model_family_conflict(runtime: str, model: str) -> str | None:
+    """Return the conflicting runtime when the model names another vendor's family."""
+    for token in re.split(r"[^a-z0-9]+", model.lower()):
+        expected = MODEL_FAMILY_RUNTIMES.get(token)
+        if expected is not None and expected != runtime:
+            return expected
+    return None
+
+
+def _template_render_parts(template: str, message: bytes) -> tuple[str, str] | None:
+    """Extract (model, email) when the message is a rendering of the template."""
+    pattern = (
+        re.escape(template)
+        .replace(re.escape("{model}"), r"([A-Za-z0-9][A-Za-z0-9 ._/-]{0,63})")
+        .replace(re.escape("{email}"), r"([A-Za-z0-9@.\-]{1,64})")
+    )
+    match = re.fullmatch(pattern.encode("utf-8"), message)
+    if match is None:
+        return None
+    return match.group(1).decode("utf-8"), match.group(2).decode("utf-8")
+
+
+def preserved_attribution_ok(
+    name: str, email: str, message: bytes, template: str
+) -> bool:
+    """One preserved commit is one era: identity and message must agree.
+
+    Validating identity and message independently accepted their
+    cross-product — a human author with a post-ruling agent trailer, an
+    agent author with the pre-ruling literal, or one vendor's model under
+    another vendor's domain. The pairing closes that: the recorded legacy
+    human identity may carry only the exact pre-ruling literal, and each
+    registered agent identity only its own vendor email plus a model that
+    passes the same known-family check as new commits.
+    """
+    legacy_render = template.format(
+        model="Codex GPT-5", email="noreply@openai.com"
+    ).encode("utf-8")
+    if (name, email) == LEGACY_COMMIT_IDENTITY:
+        return message == legacy_render
+    for runtime, identity in AGENT_IDENTITIES.items():
+        if (name, email) == identity:
+            parts = _template_render_parts(template, message)
+            if parts is None:
+                return False
+            model, message_email = parts
+            if message_email != email:
+                return False
+            return _model_family_conflict(runtime, model) is None
+    return False
 ALLOWED_PATHS = {
     ".agents/README.md",
     ".agents/install-manifest.json",
@@ -126,7 +262,7 @@ SAFE_GIT_CONFIG = (
     "-c",
     "core.attributesFile=/dev/null",
 )
-COMMIT_MESSAGE = """Install coordination protection
+COMMIT_MESSAGE_TEMPLATE = """Install coordination protection
 
 Concurrent Codex and Claude sessions need a shared, reversible baseline before
 they can safely coordinate task claims in this repository.
@@ -139,7 +275,7 @@ Not in this commit: pushes, merges, or remote branch-protection changes.
 
 Verified-by: agentic-task init --apply --json — unchanged on repeat
 Verified-by: agentic-task uninit --json — rollback planned; diff check clean
-Co-Authored-By: Codex GPT-5 <noreply@openai.com>
+Co-Authored-By: {model} <{email}>
 """
 INSTALLER_RUNNER = r"""
 import hashlib
@@ -462,12 +598,20 @@ def command_environment(*, attribute_source: str | None = None) -> dict[str, str
         "GIT_EDITOR": str(FALSE),
         "GIT_SEQUENCE_EDITOR": str(FALSE),
         "GIT_SSH_COMMAND": f"{SSH} -F /dev/null -o BatchMode=yes",
-        "GIT_AUTHOR_NAME": COMMIT_AUTHOR_NAME,
-        "GIT_AUTHOR_EMAIL": COMMIT_AUTHOR_EMAIL,
-        "GIT_COMMITTER_NAME": COMMIT_AUTHOR_NAME,
-        "GIT_COMMITTER_EMAIL": COMMIT_AUTHOR_EMAIL,
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
     }
+    # Read-only Git invocations must work without a bound runtime, so author
+    # variables are exported only once one is bound. The hardened environment
+    # disables system and global config, so an unbound commit attempt fails
+    # for want of any identity rather than silently inheriting a human's.
+    if _ROLLOUT_ATTRIBUTION is not None:
+        author_name, author_email, _ = _ROLLOUT_ATTRIBUTION
+        environment |= {
+            "GIT_AUTHOR_NAME": author_name,
+            "GIT_AUTHOR_EMAIL": author_email,
+            "GIT_COMMITTER_NAME": author_name,
+            "GIT_COMMITTER_EMAIL": author_email,
+        }
     assignments = SAFE_GIT_CONFIG[1::2]
     if len(SAFE_GIT_CONFIG) % 2 or SAFE_GIT_CONFIG[::2] != ("-c",) * len(assignments):
         raise RolloutError("internal error: malformed safe Git configuration")
@@ -1667,7 +1811,17 @@ def verify_commit(
     commit: str,
     expected_paths: set[str],
     expected_content: Mapping[str, str],
+    expected_identity: tuple[str, str] | None = None,
 ) -> None:
+    """Verify a rollout commit's structure, message, identity and content.
+
+    ``expected_identity`` distinguishes the two callers: pass the bound
+    attribution when verifying a commit created by this run (exact match);
+    pass ``None`` when verifying a preserved commit from an earlier run,
+    which is held to the identities and messages legitimate at creation
+    time (``KNOWN_COMMIT_IDENTITIES`` / ``_historical_message_ok``) rather
+    than to whatever runtime happens to be bound today.
+    """
     for name, identifier in (("base", base_sha), ("commit", commit)):
         if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", identifier) is None:
             raise RolloutError(f"rollout {name} identity is invalid")
@@ -1675,7 +1829,7 @@ def verify_commit(
         raise RolloutError("rollout commit object is not a commit")
     raw_commit = bytes_output(git_bytes(worktree, "cat-file", "commit", commit))
     headers, separator, message = raw_commit.partition(b"\n\n")
-    if not separator or message != COMMIT_MESSAGE.encode("utf-8"):
+    if not separator:
         raise RolloutError("rollout commit message or required trailers changed")
     header_lines = headers.splitlines()
     if len(header_lines) != 4 or [line.split(b" ", 1)[0] for line in header_lines] != [
@@ -1698,19 +1852,38 @@ def verify_commit(
         raise RolloutError("rollout commit tree header is invalid")
     if len(parent_headers) != 1 or parent_headers[0].decode() != base_sha:
         raise RolloutError("rollout commit must have exactly the frozen base as parent")
-    expected_identity = f"{COMMIT_AUTHOR_NAME} <{COMMIT_AUTHOR_EMAIL}> ".encode()
+    identities: dict[bytes, tuple[str, str]] = {}
     for header_name in (b"author", b"committer"):
         matches = [
             line.removeprefix(header_name + b" ")
             for line in header_lines
             if line.startswith(header_name + b" ")
         ]
-        if (
-            len(matches) != 1
-            or not matches[0].startswith(expected_identity)
-            or re.fullmatch(rb"[0-9]+ [+-][0-9]{4}", matches[0][len(expected_identity) :]) is None
-        ):
+        parsed = (
+            re.fullmatch(rb"(.+) <([^<>]+)> [0-9]+ [+-][0-9]{4}", matches[0])
+            if len(matches) == 1
+            else None
+        )
+        if parsed is None:
             raise RolloutError(f"rollout commit {header_name.decode()} identity changed")
+        identities[header_name] = (
+            parsed.group(1).decode("utf-8"),
+            parsed.group(2).decode("utf-8"),
+        )
+    if expected_identity is not None:
+        for header_name in (b"author", b"committer"):
+            if identities[header_name] != expected_identity:
+                raise RolloutError(
+                    f"rollout commit {header_name.decode()} identity changed"
+                )
+        if message != commit_message().encode("utf-8"):
+            raise RolloutError("rollout commit message or required trailers changed")
+    else:
+        if identities[b"author"] != identities[b"committer"]:
+            raise RolloutError("rollout commit author identity changed")
+        name, email = identities[b"author"]
+        if not preserved_attribution_ok(name, email, message, COMMIT_MESSAGE_TEMPLATE):
+            raise RolloutError("rollout commit author identity changed")
     verify_tree_contract(
         worktree,
         base_sha,
@@ -2103,7 +2276,7 @@ def reconcile_commit(
                     expected_tree,
                     "-p",
                     base_sha,
-                    input_data=COMMIT_MESSAGE.encode(),
+                    input_data=commit_message().encode(),
                 )
             )
             .decode("ascii", errors="strict")
@@ -2115,6 +2288,7 @@ def reconcile_commit(
             commit,
             expected_paths,
             expected_content,
+            expected_identity=rollout_attribution()[:2],
         )
         verify_direct_rollout_branch(worktree, base_sha)
         git(
@@ -2655,9 +2829,25 @@ def main() -> int:
         action="store_true",
         help="explicitly ignore origin and bind exactly refs/heads/main^{commit}",
     )
+    parser.add_argument(
+        "--runtime",
+        choices=sorted(AGENT_IDENTITIES),
+        required=True,
+        help="runtime performing the rollout; binds the commit author identity",
+    )
+    parser.add_argument(
+        "--model",
+        required=True,
+        metavar="NAME",
+        help="exact model as the runtime reports it, e.g. 'Claude Opus 5'",
+    )
     args = parser.parse_args()
     if not args.apply:
         parser.error("rollout mutation requires --apply")
+    try:
+        set_rollout_attribution(args.runtime, args.model)
+    except RolloutError as exc:
+        parser.error(str(exc))
     try:
         with termination_signal_handlers():
             result = rollout(args.repo, args.resume, local_base=args.local_base)

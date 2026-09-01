@@ -24,6 +24,16 @@ SPEC.loader.exec_module(upgrade)
 pytestmark = pytest.mark.usefixtures("portable_rollout_runtime")
 
 
+@pytest.fixture(autouse=True)
+def _bound_rollout_attribution(monkeypatch) -> None:
+    """Bind a runtime identity; commit creation refuses to run unbound."""
+    monkeypatch.setattr(
+        upgrade.rollout,
+        "_ROLLOUT_ATTRIBUTION",
+        ("claude-agent", "noreply@anthropic.com", "Claude Opus 5"),
+    )
+
+
 def test_full_v1_upgrade_and_repeat_preserve_primary_worktree(
     tmp_path: Path,
     monkeypatch,
@@ -60,7 +70,7 @@ def test_full_v1_upgrade_and_repeat_preserve_primary_worktree(
         check=True,
     ).stdout
     assert "Verified-by: agentic-task init --apply --json — unchanged on repeat" in trailers
-    assert "Co-Authored-By: Codex GPT-5 <noreply@openai.com>" in trailers
+    assert "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>" in trailers
 
 
 def test_resume_after_apply_before_state_persistence(

@@ -57,7 +57,7 @@ Evidence: post-rework-evidence, continuous-analysis.
 
 ## 8. Agent attribution
 
-Keep the human as commit author and identify the actual assisting runtime or model in a trailer. Never use a stale pinned identity.
+Keep the agent as commit author and identify the exact assisting model in a trailer. The Coordinator App identity is scoped to pull-request and comment authorship and is never a git author. Never use a stale pinned identity.
 
 Mechanism: **policy+hook**. Supporting skills: none.
 Evidence: post-rework-evidence.

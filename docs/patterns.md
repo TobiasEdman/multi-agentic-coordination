@@ -90,7 +90,7 @@ The unsolved governance issue. The community has converged on a workaround, not 
 
 **The unifying claim:** attribution tooling is retrofitted onto git via signed commits + trailers. It works, but it's unusual for a well-understood problem to still be in the workaround phase.
 
-**How this toolkit applies it:** [`hooks/co-authored-by-dual.sh`](../hooks/co-authored-by-dual.sh) accepts `Co-Authored-By:`, `Assisted-by:`, or `Codex-Generated:` trailer forms (spec §G). Human stays as `author`; the agent vendor goes in the trailer. This is a workaround, not a final solution — see [anthropics/claude-code#36105](https://github.com/anthropics/claude-code/issues/36105) for the upstream discussion.
+**How this toolkit applies it:** [`hooks/co-authored-by-dual.sh`](../hooks/co-authored-by-dual.sh) accepts `Co-Authored-By:`, `Assisted-by:`, or `Codex-Generated:` trailer forms (spec §G). The agent is `author`; the trailer names the exact model. This is a workaround, not a final solution — see [anthropics/claude-code#36105](https://github.com/anthropics/claude-code/issues/36105) for the upstream discussion.
 
 ---
 

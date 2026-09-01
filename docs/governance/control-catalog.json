@@ -173,7 +173,7 @@
       "id": "agent-attribution",
       "status": "graduated",
       "mechanism": "policy+hook",
-      "policy": "Keep the human as commit author and identify the actual assisting runtime or model in a trailer. Never use a stale pinned identity.",
+      "policy": "Keep the agent as commit author and identify the exact assisting model in a trailer. The Coordinator App identity is scoped to pull-request and comment authorship and is never a git author. Never use a stale pinned identity.",
       "evidence": [
         "post-rework-evidence"
       ],
