@@ -108,6 +108,15 @@ MODEL_FAMILY_RUNTIMES: dict[str, str] = {
     "pixtral": "mistral",
 }
 _AGENT_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
+# Recorded author of operator commits created before the 2026-09-01
+# true-contributor ruling (task 0014). History, not policy: verification of
+# preserved rollouts must accept what was legitimately written at the time,
+# while commits created from now on are held to the bound agent identity.
+LEGACY_COMMIT_IDENTITY = ("Tobias Edman", "15126971+TobiasEdman@users.noreply.github.com")
+KNOWN_COMMIT_IDENTITIES: tuple[tuple[str, str], ...] = (
+    LEGACY_COMMIT_IDENTITY,
+    *AGENT_IDENTITIES.values(),
+)
 _ROLLOUT_ATTRIBUTION: tuple[str, str, str] | None = None
 
 
@@ -154,6 +163,27 @@ def rollout_attribution() -> tuple[str, str, str]:
 def commit_message() -> str:
     _, email, model = rollout_attribution()
     return COMMIT_MESSAGE_TEMPLATE.format(model=model, email=email)
+
+
+def _historical_message_ok(message: bytes) -> bool:
+    """Accept the message of a preserved rollout commit.
+
+    Pre-ruling commits carry the old hardcoded trailer; post-ruling commits
+    carry the template rendered with some safe model under a registered
+    vendor domain. Neither depends on which runtime is bound today.
+    """
+    legacy = COMMIT_MESSAGE_TEMPLATE.format(
+        model="Codex GPT-5", email="noreply@openai.com"
+    ).encode("utf-8")
+    if message == legacy:
+        return True
+    emails = "|".join(re.escape(email) for _, email in AGENT_IDENTITIES.values())
+    pattern = (
+        re.escape(COMMIT_MESSAGE_TEMPLATE)
+        .replace(re.escape("{model}"), r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
+        .replace(re.escape("{email}"), f"(?:{emails})")
+    )
+    return re.fullmatch(pattern.encode("utf-8"), message) is not None
 ALLOWED_PATHS = {
     ".agents/README.md",
     ".agents/install-manifest.json",
@@ -1751,7 +1781,17 @@ def verify_commit(
     commit: str,
     expected_paths: set[str],
     expected_content: Mapping[str, str],
+    expected_identity: tuple[str, str] | None = None,
 ) -> None:
+    """Verify a rollout commit's structure, message, identity and content.
+
+    ``expected_identity`` distinguishes the two callers: pass the bound
+    attribution when verifying a commit created by this run (exact match);
+    pass ``None`` when verifying a preserved commit from an earlier run,
+    which is held to the identities and messages legitimate at creation
+    time (``KNOWN_COMMIT_IDENTITIES`` / ``_historical_message_ok``) rather
+    than to whatever runtime happens to be bound today.
+    """
     for name, identifier in (("base", base_sha), ("commit", commit)):
         if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", identifier) is None:
             raise RolloutError(f"rollout {name} identity is invalid")
@@ -1759,7 +1799,11 @@ def verify_commit(
         raise RolloutError("rollout commit object is not a commit")
     raw_commit = bytes_output(git_bytes(worktree, "cat-file", "commit", commit))
     headers, separator, message = raw_commit.partition(b"\n\n")
-    if not separator or message != commit_message().encode("utf-8"):
+    if expected_identity is not None:
+        message_ok = message == commit_message().encode("utf-8")
+    else:
+        message_ok = _historical_message_ok(message)
+    if not separator or not message_ok:
         raise RolloutError("rollout commit message or required trailers changed")
     header_lines = headers.splitlines()
     if len(header_lines) != 4 or [line.split(b" ", 1)[0] for line in header_lines] != [
@@ -1782,18 +1826,22 @@ def verify_commit(
         raise RolloutError("rollout commit tree header is invalid")
     if len(parent_headers) != 1 or parent_headers[0].decode() != base_sha:
         raise RolloutError("rollout commit must have exactly the frozen base as parent")
-    author_name, author_email, _ = rollout_attribution()
-    expected_identity = f"{author_name} <{author_email}> ".encode()
+    if expected_identity is not None:
+        allowed_identities = [f"{expected_identity[0]} <{expected_identity[1]}> ".encode()]
+    else:
+        allowed_identities = [
+            f"{name} <{email}> ".encode() for name, email in KNOWN_COMMIT_IDENTITIES
+        ]
     for header_name in (b"author", b"committer"):
         matches = [
             line.removeprefix(header_name + b" ")
             for line in header_lines
             if line.startswith(header_name + b" ")
         ]
-        if (
-            len(matches) != 1
-            or not matches[0].startswith(expected_identity)
-            or re.fullmatch(rb"[0-9]+ [+-][0-9]{4}", matches[0][len(expected_identity) :]) is None
+        if len(matches) != 1 or not any(
+            matches[0].startswith(prefix)
+            and re.fullmatch(rb"[0-9]+ [+-][0-9]{4}", matches[0][len(prefix) :]) is not None
+            for prefix in allowed_identities
         ):
             raise RolloutError(f"rollout commit {header_name.decode()} identity changed")
     verify_tree_contract(
@@ -2200,6 +2248,7 @@ def reconcile_commit(
             commit,
             expected_paths,
             expected_content,
+            expected_identity=rollout_attribution()[:2],
         )
         verify_direct_rollout_branch(worktree, base_sha)
         git(

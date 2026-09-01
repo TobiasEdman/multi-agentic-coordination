@@ -37,7 +37,7 @@ PHASES = (
     "committed",
     "preserved",
 )
-UPGRADE_MESSAGE = """Upgrade coordination protection
+UPGRADE_MESSAGE_TEMPLATE = """Upgrade coordination protection
 
 The first rollout described path-level arbitration that its CLI did not
 actually enforce. Upgrade the managed protocol to authoritative per-task refs
@@ -49,8 +49,32 @@ Not in this commit: pushes, merges, or primary-worktree changes.
 
 Verified-by: agentic-task init --apply --json — unchanged on repeat
 Verified-by: agentic-task uninit --json — original rollback planned
-Co-Authored-By: Codex GPT-5 <noreply@openai.com>
+Co-Authored-By: {model} <{email}>
 """
+
+
+def upgrade_message() -> str:
+    _, email, model = rollout.rollout_attribution()
+    return UPGRADE_MESSAGE_TEMPLATE.format(model=model, email=email)
+
+
+def _upgrade_message_ok(message: bytes) -> bool:
+    """Accept a preserved upgrade commit's message: the pre-ruling literal or
+    the template rendered with a safe model under a registered vendor domain."""
+    legacy = UPGRADE_MESSAGE_TEMPLATE.format(
+        model="Codex GPT-5", email="noreply@openai.com"
+    ).encode("utf-8")
+    if message == legacy:
+        return True
+    emails = "|".join(
+        re.escape(email) for _, email in rollout.AGENT_IDENTITIES.values()
+    )
+    pattern = (
+        re.escape(UPGRADE_MESSAGE_TEMPLATE)
+        .replace(re.escape("{model}"), r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
+        .replace(re.escape("{email}"), f"(?:{emails})")
+    )
+    return re.fullmatch(pattern.encode("utf-8"), message) is not None
 
 
 def _upgrade_runs(common: Path) -> Path:
@@ -316,7 +340,7 @@ def _verify_upgrade_commit(
 ) -> None:
     raw = rollout.bytes_output(rollout.git_bytes(worktree, "cat-file", "commit", commit))
     headers, separator, message = raw.partition(b"\n\n")
-    if not separator or message != UPGRADE_MESSAGE.encode():
+    if not separator or not _upgrade_message_ok(message):
         raise rollout.RolloutError("upgrade commit message or trailers changed")
     lines = headers.splitlines()
     if len(lines) != 4 or [line.split(b" ", 1)[0] for line in lines] != [
@@ -330,12 +354,18 @@ def _verify_upgrade_commit(
     parent = lines[1].removeprefix(b"parent ").decode()
     if parent != source_commit:
         raise rollout.RolloutError("upgrade commit parent changed")
-    identity = f"{rollout.COMMIT_AUTHOR_NAME} <{rollout.COMMIT_AUTHOR_EMAIL}> ".encode()
+    # A verified upgrade commit may predate the 2026-09-01 true-contributor
+    # ruling (human-authored) or postdate it (agent-authored): accept every
+    # identity that was legitimate at some creation time.
+    identities = [
+        f"{name} <{email}> ".encode() for name, email in rollout.KNOWN_COMMIT_IDENTITIES
+    ]
     for line in lines[2:]:
         value = line.split(b" ", 1)[1]
-        if (
-            not value.startswith(identity)
-            or re.fullmatch(rb"[0-9]+ [+-][0-9]{4}", value[len(identity) :]) is None
+        if not any(
+            value.startswith(prefix)
+            and re.fullmatch(rb"[0-9]+ [+-][0-9]{4}", value[len(prefix) :]) is not None
+            for prefix in identities
         ):
             raise rollout.RolloutError("upgrade commit author identity changed")
     rollout.verify_tree_contract(
@@ -429,7 +459,7 @@ def _commit_or_reconcile(
                     expected_tree,
                     "-p",
                     source_commit,
-                    input_data=UPGRADE_MESSAGE.encode(),
+                    input_data=upgrade_message().encode(),
                 )
             )
             .decode("ascii", errors="strict")
@@ -773,9 +803,25 @@ def main() -> int:
     parser.add_argument("repo", type=Path)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--resume", metavar="RUN_ID")
+    parser.add_argument(
+        "--runtime",
+        choices=sorted(rollout.AGENT_IDENTITIES),
+        required=True,
+        help="runtime performing the upgrade; binds the commit author identity",
+    )
+    parser.add_argument(
+        "--model",
+        required=True,
+        metavar="NAME",
+        help="exact model as the runtime reports it, e.g. 'Claude Opus 5'",
+    )
     args = parser.parse_args()
     if not args.apply:
         parser.error("upgrade mutation requires --apply")
+    try:
+        rollout.set_rollout_attribution(args.runtime, args.model)
+    except rollout.RolloutError as exc:
+        parser.error(str(exc))
     try:
         with rollout.termination_signal_handlers():
             result = upgrade(args.repo, args.resume)

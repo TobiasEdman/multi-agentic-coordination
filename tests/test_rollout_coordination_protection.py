@@ -1873,3 +1873,115 @@ def test_commit_message_carries_the_exact_model_and_bound_domain(
     message = rollout.commit_message()
     assert "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>" in message
     assert "Tobias" not in message
+
+
+def _commit_as(repo: Path, name: str, email: str, message: str) -> str:
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "GIT_AUTHOR_NAME": name,
+            "GIT_AUTHOR_EMAIL": email,
+            "GIT_COMMITTER_NAME": name,
+            "GIT_COMMITTER_EMAIL": email,
+        }
+    )
+    subprocess.run(
+        [
+            "/usr/bin/git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-C",
+            repo,
+            "commit",
+            "-q",
+            "--cleanup=verbatim",
+            "-F",
+            "-",
+        ],
+        check=True,
+        env=environment,
+        input=message,
+        text=True,
+    )
+    return rollout.text(rollout.git(repo, "rev-parse", "HEAD")).strip()
+
+
+def _staged_change(tmp_path: Path) -> tuple[Path, str]:
+    repo = tmp_path / "repo"
+    subprocess.run(["/usr/bin/git", "init", "-q", repo], check=True)
+    write_managed_files(repo, agents="base\n")
+    rollout.git(repo, "add", "--", *sorted(rollout.ALLOWED_PATHS))
+    rollout.git(repo, "commit", "-q", "-m", "base")
+    base = rollout.text(rollout.git(repo, "rev-parse", "HEAD")).strip()
+    (repo / "AGENTS.md").write_text("protected\n", encoding="utf-8")
+    rollout.git(repo, "add", "AGENTS.md")
+    return repo, base
+
+
+def test_verify_commit_accepts_preserved_human_authored_history(tmp_path: Path) -> None:
+    """A pre-ruling rollout commit — human identity, old hardcoded trailer —
+    must keep verifying: the ruling is not retroactive, and imposing today's
+    bound identity on preserved history would brick every existing rollout."""
+    repo, base = _staged_change(tmp_path)
+    legacy_message = rollout.COMMIT_MESSAGE_TEMPLATE.format(
+        model="Codex GPT-5", email="noreply@openai.com"
+    )
+    name, email = rollout.LEGACY_COMMIT_IDENTITY
+    commit = _commit_as(repo, name, email, legacy_message)
+    rollout.verify_commit(
+        repo, base, commit, {"AGENTS.md"}, managed_content_sha256(repo)
+    )
+
+
+def test_verify_commit_strict_rejects_preserved_human_identity(tmp_path: Path) -> None:
+    """The same commit must FAIL when verified as created-this-run: strict
+    mode exists so a freshly created commit cannot hide behind history."""
+    repo, base = _staged_change(tmp_path)
+    legacy_message = rollout.COMMIT_MESSAGE_TEMPLATE.format(
+        model="Codex GPT-5", email="noreply@openai.com"
+    )
+    name, email = rollout.LEGACY_COMMIT_IDENTITY
+    commit = _commit_as(repo, name, email, legacy_message)
+    with pytest.raises(rollout.RolloutError):
+        rollout.verify_commit(
+            repo,
+            base,
+            commit,
+            {"AGENTS.md"},
+            managed_content_sha256(repo),
+            expected_identity=rollout.rollout_attribution()[:2],
+        )
+
+
+def test_verify_commit_historical_still_rejects_foreign_identity(tmp_path: Path) -> None:
+    repo, base = _staged_change(tmp_path)
+    commit = _commit_as(
+        repo,
+        "Mallory",
+        "mallory@example.invalid",
+        rollout.COMMIT_MESSAGE_TEMPLATE.format(
+            model="Codex GPT-5", email="noreply@openai.com"
+        ),
+    )
+    with pytest.raises(rollout.RolloutError, match="identity changed"):
+        rollout.verify_commit(
+            repo, base, commit, {"AGENTS.md"}, managed_content_sha256(repo)
+        )
+
+
+def test_verify_commit_historical_accepts_current_template_rendering(
+    tmp_path: Path,
+) -> None:
+    """Post-ruling preserved commits render the template with an arbitrary
+    safe model; historical verification must accept them without knowing
+    which runtime is bound today."""
+    repo, base = _staged_change(tmp_path)
+    message = rollout.COMMIT_MESSAGE_TEMPLATE.format(
+        model="Future Model 12", email="noreply@mistral.ai"
+    )
+    commit = _commit_as(repo, "mistral-agent", "noreply@mistral.ai", message)
+    rollout.verify_commit(
+        repo, base, commit, {"AGENTS.md"}, managed_content_sha256(repo)
+    )
