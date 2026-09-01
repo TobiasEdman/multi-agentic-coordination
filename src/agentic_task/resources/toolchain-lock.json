@@ -4,28 +4,28 @@
     "name": "multi-agentic",
     "preflight": {
       "filename": "verified_toolchain.py",
-      "sha256": "c917b40ee530aa0d9722851609611cff14c8fb59ecf26f06a662262d27f6f802"
+      "sha256": "d97051579a26ec1329e360cd650aeb86a8fcef96d216290775c1006974b33ec4"
     },
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",
       "repository": "https://github.com/TobiasEdman/multi-agentic.git",
-      "uv_lock_sha256": "0e6c443255913e7c1a03c9230d1816cffafd9b772104f6f6e5e956a5f137bb15"
+      "uv_lock_sha256": "6fad53db1ab5b27c95f7ef2593225e51d5c297562d100f49c25d463141c74ea9"
     },
     "version": "0.7.0",
     "wheel": {
       "embedded_lock_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "filename": "multi_agentic-0.7.0-py3-none-any.whl",
       "metadata_sha256": {
-        "METADATA": "88233afc2fa7c8d4e9a98763cecd911521550cbb3233b36b498668c9e549e0dc",
+        "METADATA": "d7df4a8d3b490c2eb5eeb92ba07dcac576f0faca96b3c73275e54aee2bfe8344",
         "WHEEL": "61532836a2b3111b7ec23519c09df7c41180c27165fb872a6d8913b566b88ad1",
-        "entry_points.txt": "0a6efa0e3a1eb9d5e62c522ae9931d40a24e7edf8b795a6a303c5e6f66a63f4a",
+        "entry_points.txt": "ede627430ee0934b4169fc40cc5efc573e833871ed2031cdc0647f9c4a5bdfce",
         "top_level.txt": "6409d146d1f6ce742b0338d1be33f8da344a0cadfef1c24467cc71d706cbe332"
       },
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
-  "package_file_count": 72,
-  "package_tree_sha256": "125d81d69f369db63e21dc3cde746f12b41a6d0b3ab896d60d96a83ba7efc2e7",
+  "package_file_count": 84,
+  "package_tree_sha256": "7379ca96daeba4e3c873c66a3b5fba19a4428b21005b056d3b1c93ef53931c40",
   "runtime_profiles": {
     "Darwin-arm64-cpython-314": {
       "authentication": {
@@ -41,7 +41,56 @@
           "extras": []
         },
         "operator": {
-          "additional_distributions": {},
+          "additional_distributions": {
+            "cffi": {
+              "artifact": {
+                "filename": "cffi-2.1.1-cp314-cp314-macosx_11_0_arm64.whl",
+                "sha256": "661c298b4821edebead0c91edd2b00374d67ad7c5a1f7a91d4442633b79d6a72"
+              },
+              "tree_sha256": "46dd656e8aeb5553ab4222e95b4924a91a1ee2df1a2602382618e39398e2f8e2",
+              "version": "2.1.1"
+            },
+            "cryptography": {
+              "artifact": {
+                "filename": "cryptography-50.0.0-cp311-abi3-macosx_11_0_arm64.whl",
+                "sha256": "031e2d5dd4bb9caa3ca9c82e5a197fd8ae680232cee62603d1a813f3f07e3d03"
+              },
+              "tree_sha256": "2d2871ab4a233037923237c5c2d198095953f7d09428708b70010ce02af244ab",
+              "version": "50.0.0"
+            },
+            "psycopg": {
+              "artifact": {
+                "filename": "psycopg-3.3.4-py3-none-any.whl",
+                "sha256": "b6bbc25ccf05c8fad3b061d9db2ef0909a555171b84b07f29458a447253d679a"
+              },
+              "tree_sha256": "47570323390d210ade2071e4fa8aa60e25aedfcca6cbc70f0330105e33d285a0",
+              "version": "3.3.4"
+            },
+            "psycopg-binary": {
+              "artifact": {
+                "filename": "psycopg_binary-3.3.4-cp314-cp314-macosx_11_0_arm64.whl",
+                "sha256": "1fbaa292a3c8bb61b45df1ad3da1908ccee7cb889db9425e3557d9e34e2a4829"
+              },
+              "tree_sha256": "37a6091098656181cd16616f6cc9038fb2df15e7e02be91d68e63f57c61684ae",
+              "version": "3.3.4"
+            },
+            "pycparser": {
+              "artifact": {
+                "filename": "pycparser-3.0-py3-none-any.whl",
+                "sha256": "b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992"
+              },
+              "tree_sha256": "17738cf2e71c4c138d5fb5460a752e483efca2514d7d54bda0626b84691682a4",
+              "version": "3.0"
+            },
+            "pyjwt": {
+              "artifact": {
+                "filename": "pyjwt-2.13.0-py3-none-any.whl",
+                "sha256": "66adcc2aff09b3f1bbd95fc1e1577df8ac8723c978552fd43304c8a290ac5728"
+              },
+              "tree_sha256": "272e413c062cd658b55a6ea36fbfef86167e8e546b4d626be5bb4721dd76e1e5",
+              "version": "2.13.0"
+            }
+          },
           "entrypoints": [
             "agentic-active-binding",
             "agentic-operator-sign",
@@ -52,7 +101,72 @@
           ]
         },
         "service": {
-          "additional_distributions": {},
+          "additional_distributions": {
+            "cffi": {
+              "artifact": {
+                "filename": "cffi-2.1.1-cp314-cp314-macosx_11_0_arm64.whl",
+                "sha256": "661c298b4821edebead0c91edd2b00374d67ad7c5a1f7a91d4442633b79d6a72"
+              },
+              "tree_sha256": "46dd656e8aeb5553ab4222e95b4924a91a1ee2df1a2602382618e39398e2f8e2",
+              "version": "2.1.1"
+            },
+            "cryptography": {
+              "artifact": {
+                "filename": "cryptography-50.0.0-cp311-abi3-macosx_11_0_arm64.whl",
+                "sha256": "031e2d5dd4bb9caa3ca9c82e5a197fd8ae680232cee62603d1a813f3f07e3d03"
+              },
+              "tree_sha256": "2d2871ab4a233037923237c5c2d198095953f7d09428708b70010ce02af244ab",
+              "version": "50.0.0"
+            },
+            "h11": {
+              "artifact": {
+                "filename": "h11-0.16.0-py3-none-any.whl",
+                "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86"
+              },
+              "tree_sha256": "b62f504337b4e3cc5b4aaf2c09cfa634d0a379c4deca56a1d068e19000dd9edd",
+              "version": "0.16.0"
+            },
+            "psycopg": {
+              "artifact": {
+                "filename": "psycopg-3.3.4-py3-none-any.whl",
+                "sha256": "b6bbc25ccf05c8fad3b061d9db2ef0909a555171b84b07f29458a447253d679a"
+              },
+              "tree_sha256": "47570323390d210ade2071e4fa8aa60e25aedfcca6cbc70f0330105e33d285a0",
+              "version": "3.3.4"
+            },
+            "psycopg-binary": {
+              "artifact": {
+                "filename": "psycopg_binary-3.3.4-cp314-cp314-macosx_11_0_arm64.whl",
+                "sha256": "1fbaa292a3c8bb61b45df1ad3da1908ccee7cb889db9425e3557d9e34e2a4829"
+              },
+              "tree_sha256": "37a6091098656181cd16616f6cc9038fb2df15e7e02be91d68e63f57c61684ae",
+              "version": "3.3.4"
+            },
+            "pycparser": {
+              "artifact": {
+                "filename": "pycparser-3.0-py3-none-any.whl",
+                "sha256": "b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992"
+              },
+              "tree_sha256": "17738cf2e71c4c138d5fb5460a752e483efca2514d7d54bda0626b84691682a4",
+              "version": "3.0"
+            },
+            "pyjwt": {
+              "artifact": {
+                "filename": "pyjwt-2.13.0-py3-none-any.whl",
+                "sha256": "66adcc2aff09b3f1bbd95fc1e1577df8ac8723c978552fd43304c8a290ac5728"
+              },
+              "tree_sha256": "272e413c062cd658b55a6ea36fbfef86167e8e546b4d626be5bb4721dd76e1e5",
+              "version": "2.13.0"
+            },
+            "uvicorn": {
+              "artifact": {
+                "filename": "uvicorn-0.52.4-py3-none-any.whl",
+                "sha256": "f86e41a149d7d05a9969337e3946a9c171c06a5d42680896daaba624aeac8da1"
+              },
+              "tree_sha256": "303f0bcf5c62a3ea51b4e1ece2f621bb83aecce1ea0cae0782fc6dd60c8bd7ea",
+              "version": "0.52.4"
+            }
+          },
           "entrypoints": [
             "agentic-pilot-provision",
             "agentic-pilot-service"
@@ -62,7 +176,72 @@
           ]
         },
         "worker": {
-          "additional_distributions": {},
+          "additional_distributions": {
+            "cffi": {
+              "artifact": {
+                "filename": "cffi-2.1.1-cp314-cp314-macosx_11_0_arm64.whl",
+                "sha256": "661c298b4821edebead0c91edd2b00374d67ad7c5a1f7a91d4442633b79d6a72"
+              },
+              "tree_sha256": "46dd656e8aeb5553ab4222e95b4924a91a1ee2df1a2602382618e39398e2f8e2",
+              "version": "2.1.1"
+            },
+            "cryptography": {
+              "artifact": {
+                "filename": "cryptography-50.0.0-cp311-abi3-macosx_11_0_arm64.whl",
+                "sha256": "031e2d5dd4bb9caa3ca9c82e5a197fd8ae680232cee62603d1a813f3f07e3d03"
+              },
+              "tree_sha256": "2d2871ab4a233037923237c5c2d198095953f7d09428708b70010ce02af244ab",
+              "version": "50.0.0"
+            },
+            "h11": {
+              "artifact": {
+                "filename": "h11-0.16.0-py3-none-any.whl",
+                "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86"
+              },
+              "tree_sha256": "b62f504337b4e3cc5b4aaf2c09cfa634d0a379c4deca56a1d068e19000dd9edd",
+              "version": "0.16.0"
+            },
+            "psycopg": {
+              "artifact": {
+                "filename": "psycopg-3.3.4-py3-none-any.whl",
+                "sha256": "b6bbc25ccf05c8fad3b061d9db2ef0909a555171b84b07f29458a447253d679a"
+              },
+              "tree_sha256": "47570323390d210ade2071e4fa8aa60e25aedfcca6cbc70f0330105e33d285a0",
+              "version": "3.3.4"
+            },
+            "psycopg-binary": {
+              "artifact": {
+                "filename": "psycopg_binary-3.3.4-cp314-cp314-macosx_11_0_arm64.whl",
+                "sha256": "1fbaa292a3c8bb61b45df1ad3da1908ccee7cb889db9425e3557d9e34e2a4829"
+              },
+              "tree_sha256": "37a6091098656181cd16616f6cc9038fb2df15e7e02be91d68e63f57c61684ae",
+              "version": "3.3.4"
+            },
+            "pycparser": {
+              "artifact": {
+                "filename": "pycparser-3.0-py3-none-any.whl",
+                "sha256": "b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992"
+              },
+              "tree_sha256": "17738cf2e71c4c138d5fb5460a752e483efca2514d7d54bda0626b84691682a4",
+              "version": "3.0"
+            },
+            "pyjwt": {
+              "artifact": {
+                "filename": "pyjwt-2.13.0-py3-none-any.whl",
+                "sha256": "66adcc2aff09b3f1bbd95fc1e1577df8ac8723c978552fd43304c8a290ac5728"
+              },
+              "tree_sha256": "272e413c062cd658b55a6ea36fbfef86167e8e546b4d626be5bb4721dd76e1e5",
+              "version": "2.13.0"
+            },
+            "uvicorn": {
+              "artifact": {
+                "filename": "uvicorn-0.52.4-py3-none-any.whl",
+                "sha256": "f86e41a149d7d05a9969337e3946a9c171c06a5d42680896daaba624aeac8da1"
+              },
+              "tree_sha256": "303f0bcf5c62a3ea51b4e1ece2f621bb83aecce1ea0cae0782fc6dd60c8bd7ea",
+              "version": "0.52.4"
+            }
+          },
           "entrypoints": [
             "agentic-pilot-watcher",
             "agentic-pilot-worker"
@@ -82,9 +261,9 @@
         "base_executable_sha256": "fe027e1504df20b6b93b1c9dbc2695a3dc592cd0dc7916b1a3349c97d9104527",
         "implementation": "cpython",
         "runtime_library_relative_path": "lib/libpython3.14.dylib",
-        "runtime_library_sha256": "ce1242fddad73feaf09dfb269cfab590e5f7f01819933a3d9db2076f1d8b3691",
+        "runtime_library_sha256": "83510b4092a4b3fa79e2c7cbb5342da229c403f827911b9202d265f755531598",
         "stdlib_file_count": 704,
-        "stdlib_tree_sha256": "8d4274aa2f090e6cc1bed73ce9e91e63e4ae42b13220e26ba237fc78511b421e",
+        "stdlib_tree_sha256": "b3c3a689d845dd4347ab8808a9d717fc8b9fdd49d3df7cac487d8af7c34da16a",
         "venv_python_names": [
           "python",
           "python3",
@@ -95,11 +274,11 @@
       "tools": {
         "docker": {
           "relative_path": "tools/docker",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          "sha256": "d65cbcacef3db7341341eaf4d367a27dd026b90f671bdd1aa1fedf0dde7ed8b3"
         },
         "git": {
           "relative_path": "tools/git",
-          "sha256": "4c5ca299b5311572b4f948d11efd7c66dcadf30950fbf260688ee32f4a63f6a4"
+          "sha256": "757d680693a1889040fce7f5b62230b4edd1e8a082bb198a2a13386decae8011"
         },
         "hash": {
           "relative_path": "tools/hash",
@@ -173,7 +352,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "version": "0.7.0",
-          "tree_sha256": "7e6f74cab72ff8a0e7bb57acedb6e97ddd5dc1d789ee5cee8342fba04098d673"
+          "tree_sha256": "2cc88f78ca670080d106166f5c8f141ee84ab2b2e6c7a2a935df01445a5c212e"
         },
         "pygments": {
           "artifact": {
@@ -239,7 +418,56 @@
           "extras": []
         },
         "operator": {
-          "additional_distributions": {},
+          "additional_distributions": {
+            "cffi": {
+              "artifact": {
+                "filename": "cffi-2.1.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+                "sha256": "68e62fe11f30d5ca8289242866f0a5291402d8529ca2178ab8afc5c9694ae890"
+              },
+              "tree_sha256": "f2f75bdb53ae6e0b50ad1e96cbe616d1ee03ed9cd752b5e7129e1d5afe43c5c5",
+              "version": "2.1.1"
+            },
+            "cryptography": {
+              "artifact": {
+                "filename": "cryptography-50.0.0-cp311-abi3-manylinux_2_34_aarch64.whl",
+                "sha256": "07949c449a1abcf60d1ee6e88956d89404c7df3c8258f46589e912988e551987"
+              },
+              "tree_sha256": "cf1eb6431b9920d641f38ec3eaf1af812c57636949b23945e663789a3d77e392",
+              "version": "50.0.0"
+            },
+            "psycopg": {
+              "artifact": {
+                "filename": "psycopg-3.3.4-py3-none-any.whl",
+                "sha256": "b6bbc25ccf05c8fad3b061d9db2ef0909a555171b84b07f29458a447253d679a"
+              },
+              "tree_sha256": "47570323390d210ade2071e4fa8aa60e25aedfcca6cbc70f0330105e33d285a0",
+              "version": "3.3.4"
+            },
+            "psycopg-binary": {
+              "artifact": {
+                "filename": "psycopg_binary-3.3.4-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+                "sha256": "77df19583501ea288eaf15ac0fe7ad01e6d8091a91d5c41df5c718f307d8e31b"
+              },
+              "tree_sha256": "aa673949df062a040afc0015ecc81f978c476519f67c372e03727bfda0055439",
+              "version": "3.3.4"
+            },
+            "pycparser": {
+              "artifact": {
+                "filename": "pycparser-3.0-py3-none-any.whl",
+                "sha256": "b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992"
+              },
+              "tree_sha256": "17738cf2e71c4c138d5fb5460a752e483efca2514d7d54bda0626b84691682a4",
+              "version": "3.0"
+            },
+            "pyjwt": {
+              "artifact": {
+                "filename": "pyjwt-2.13.0-py3-none-any.whl",
+                "sha256": "66adcc2aff09b3f1bbd95fc1e1577df8ac8723c978552fd43304c8a290ac5728"
+              },
+              "tree_sha256": "272e413c062cd658b55a6ea36fbfef86167e8e546b4d626be5bb4721dd76e1e5",
+              "version": "2.13.0"
+            }
+          },
           "entrypoints": [
             "agentic-active-binding",
             "agentic-operator-sign",
@@ -250,7 +478,72 @@
           ]
         },
         "service": {
-          "additional_distributions": {},
+          "additional_distributions": {
+            "cffi": {
+              "artifact": {
+                "filename": "cffi-2.1.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+                "sha256": "68e62fe11f30d5ca8289242866f0a5291402d8529ca2178ab8afc5c9694ae890"
+              },
+              "tree_sha256": "f2f75bdb53ae6e0b50ad1e96cbe616d1ee03ed9cd752b5e7129e1d5afe43c5c5",
+              "version": "2.1.1"
+            },
+            "cryptography": {
+              "artifact": {
+                "filename": "cryptography-50.0.0-cp311-abi3-manylinux_2_34_aarch64.whl",
+                "sha256": "07949c449a1abcf60d1ee6e88956d89404c7df3c8258f46589e912988e551987"
+              },
+              "tree_sha256": "cf1eb6431b9920d641f38ec3eaf1af812c57636949b23945e663789a3d77e392",
+              "version": "50.0.0"
+            },
+            "h11": {
+              "artifact": {
+                "filename": "h11-0.16.0-py3-none-any.whl",
+                "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86"
+              },
+              "tree_sha256": "b62f504337b4e3cc5b4aaf2c09cfa634d0a379c4deca56a1d068e19000dd9edd",
+              "version": "0.16.0"
+            },
+            "psycopg": {
+              "artifact": {
+                "filename": "psycopg-3.3.4-py3-none-any.whl",
+                "sha256": "b6bbc25ccf05c8fad3b061d9db2ef0909a555171b84b07f29458a447253d679a"
+              },
+              "tree_sha256": "47570323390d210ade2071e4fa8aa60e25aedfcca6cbc70f0330105e33d285a0",
+              "version": "3.3.4"
+            },
+            "psycopg-binary": {
+              "artifact": {
+                "filename": "psycopg_binary-3.3.4-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+                "sha256": "77df19583501ea288eaf15ac0fe7ad01e6d8091a91d5c41df5c718f307d8e31b"
+              },
+              "tree_sha256": "aa673949df062a040afc0015ecc81f978c476519f67c372e03727bfda0055439",
+              "version": "3.3.4"
+            },
+            "pycparser": {
+              "artifact": {
+                "filename": "pycparser-3.0-py3-none-any.whl",
+                "sha256": "b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992"
+              },
+              "tree_sha256": "17738cf2e71c4c138d5fb5460a752e483efca2514d7d54bda0626b84691682a4",
+              "version": "3.0"
+            },
+            "pyjwt": {
+              "artifact": {
+                "filename": "pyjwt-2.13.0-py3-none-any.whl",
+                "sha256": "66adcc2aff09b3f1bbd95fc1e1577df8ac8723c978552fd43304c8a290ac5728"
+              },
+              "tree_sha256": "272e413c062cd658b55a6ea36fbfef86167e8e546b4d626be5bb4721dd76e1e5",
+              "version": "2.13.0"
+            },
+            "uvicorn": {
+              "artifact": {
+                "filename": "uvicorn-0.52.4-py3-none-any.whl",
+                "sha256": "f86e41a149d7d05a9969337e3946a9c171c06a5d42680896daaba624aeac8da1"
+              },
+              "tree_sha256": "303f0bcf5c62a3ea51b4e1ece2f621bb83aecce1ea0cae0782fc6dd60c8bd7ea",
+              "version": "0.52.4"
+            }
+          },
           "entrypoints": [
             "agentic-pilot-provision",
             "agentic-pilot-service"
@@ -260,7 +553,72 @@
           ]
         },
         "worker": {
-          "additional_distributions": {},
+          "additional_distributions": {
+            "cffi": {
+              "artifact": {
+                "filename": "cffi-2.1.1-cp312-cp312-manylinux2014_aarch64.manylinux_2_17_aarch64.whl",
+                "sha256": "68e62fe11f30d5ca8289242866f0a5291402d8529ca2178ab8afc5c9694ae890"
+              },
+              "tree_sha256": "f2f75bdb53ae6e0b50ad1e96cbe616d1ee03ed9cd752b5e7129e1d5afe43c5c5",
+              "version": "2.1.1"
+            },
+            "cryptography": {
+              "artifact": {
+                "filename": "cryptography-50.0.0-cp311-abi3-manylinux_2_34_aarch64.whl",
+                "sha256": "07949c449a1abcf60d1ee6e88956d89404c7df3c8258f46589e912988e551987"
+              },
+              "tree_sha256": "cf1eb6431b9920d641f38ec3eaf1af812c57636949b23945e663789a3d77e392",
+              "version": "50.0.0"
+            },
+            "h11": {
+              "artifact": {
+                "filename": "h11-0.16.0-py3-none-any.whl",
+                "sha256": "63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86"
+              },
+              "tree_sha256": "b62f504337b4e3cc5b4aaf2c09cfa634d0a379c4deca56a1d068e19000dd9edd",
+              "version": "0.16.0"
+            },
+            "psycopg": {
+              "artifact": {
+                "filename": "psycopg-3.3.4-py3-none-any.whl",
+                "sha256": "b6bbc25ccf05c8fad3b061d9db2ef0909a555171b84b07f29458a447253d679a"
+              },
+              "tree_sha256": "47570323390d210ade2071e4fa8aa60e25aedfcca6cbc70f0330105e33d285a0",
+              "version": "3.3.4"
+            },
+            "psycopg-binary": {
+              "artifact": {
+                "filename": "psycopg_binary-3.3.4-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl",
+                "sha256": "77df19583501ea288eaf15ac0fe7ad01e6d8091a91d5c41df5c718f307d8e31b"
+              },
+              "tree_sha256": "aa673949df062a040afc0015ecc81f978c476519f67c372e03727bfda0055439",
+              "version": "3.3.4"
+            },
+            "pycparser": {
+              "artifact": {
+                "filename": "pycparser-3.0-py3-none-any.whl",
+                "sha256": "b727414169a36b7d524c1c3e31839a521725078d7b2ff038656844266160a992"
+              },
+              "tree_sha256": "17738cf2e71c4c138d5fb5460a752e483efca2514d7d54bda0626b84691682a4",
+              "version": "3.0"
+            },
+            "pyjwt": {
+              "artifact": {
+                "filename": "pyjwt-2.13.0-py3-none-any.whl",
+                "sha256": "66adcc2aff09b3f1bbd95fc1e1577df8ac8723c978552fd43304c8a290ac5728"
+              },
+              "tree_sha256": "272e413c062cd658b55a6ea36fbfef86167e8e546b4d626be5bb4721dd76e1e5",
+              "version": "2.13.0"
+            },
+            "uvicorn": {
+              "artifact": {
+                "filename": "uvicorn-0.52.4-py3-none-any.whl",
+                "sha256": "f86e41a149d7d05a9969337e3946a9c171c06a5d42680896daaba624aeac8da1"
+              },
+              "tree_sha256": "303f0bcf5c62a3ea51b4e1ece2f621bb83aecce1ea0cae0782fc6dd60c8bd7ea",
+              "version": "0.52.4"
+            }
+          },
           "entrypoints": [
             "agentic-pilot-watcher",
             "agentic-pilot-worker"
@@ -277,12 +635,12 @@
       },
       "python": {
         "base_executable_relative_path": "local/bin/python3.12",
-        "base_executable_sha256": "36727872f3be3469d83c23705431d90ab2b408a0ba1e3008ba3d4dd337b7f481",
+        "base_executable_sha256": "7863a4d5e03fde7791c7f8c2c304cf3522f435e19745364ad18a6b7a0458af57",
         "implementation": "cpython",
         "runtime_library_relative_path": "lib/libpython3.12.so.1.0",
-        "runtime_library_sha256": "1ea073ad912bd6ff546c73c084026ac0401a7cb23593f0142e2958784b3f5a29",
-        "stdlib_file_count": 809,
-        "stdlib_tree_sha256": "af02526071b73da54ec9be3ea84a1f9b2d9ea0437574e0f90472d76b7ed8d1b4",
+        "runtime_library_sha256": "dc5f17db4a7f65dbcc0fbda0b210825186bf6e4eeb5782b3f8c4bf157908a074",
+        "stdlib_file_count": 810,
+        "stdlib_tree_sha256": "20c1f9b9a443300e3c8269161db63ac8e1229273cb2a47d34d3f6579aa1e82f7",
         "venv_python_names": [
           "python",
           "python3",
@@ -293,15 +651,15 @@
       "tools": {
         "docker": {
           "relative_path": "bin/docker",
-          "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+          "sha256": "40d58e22859256b9f62a67b436387242e86b0c7c47bf1bfa8326541b6bc06d86"
         },
         "git": {
           "relative_path": "bin/git",
-          "sha256": "a0e562e4bd3c4c79379e91d8c07a10104b2cefe8fac966dc6bd4874a57a807f3"
+          "sha256": "54af380ba6ca1b36305358e99427a31ae4b0af5dc5cb6d0198c6f2f16e97651d"
         },
         "hash": {
           "relative_path": "bin/sha256sum",
-          "sha256": "7911a1f0aec4678c540bd78ff886f48d42790c8689a82ed0ae25ed79ed5dd512"
+          "sha256": "d72f4681a531bd27e3deaed5cbe4b1df0f87a4d69b9c12d5772712321405d709"
         },
         "provisioner": {
           "relative_path": "local/bin/uv",
@@ -371,7 +729,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "version": "0.7.0",
-          "tree_sha256": "7e6f74cab72ff8a0e7bb57acedb6e97ddd5dc1d789ee5cee8342fba04098d673"
+          "tree_sha256": "2cc88f78ca670080d106166f5c8f141ee84ab2b2e6c7a2a935df01445a5c212e"
         },
         "pygments": {
           "artifact": {
