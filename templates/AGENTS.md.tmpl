@@ -28,7 +28,7 @@
 
 - **Per-task commits.** Each scaffolding step, each feature, each fix is its own commit. No "init everything" or "WIP" commits.
 - **Verify-artefakt before declaring done.** Per global rule §6: every non-trivial change ships with a passing test, a confirming command output, or an explicit "I cannot verify in this environment" note.
-- **Co-Authored-By trailer on every agent-authored commit** (global rule §7). The trailer identifies the agent vendor; the human stays as `author`.
+- **Attribution names the true contributor** (global rule §7). The agent is `author` *and* committer of work it wrote — `claude-agent <noreply@anthropic.com>`, `codex-agent <noreply@openai.com>` — and the `Co-Authored-By` trailer names the exact model.
 <!--IF multi-agent-->
 - **Multi-vendor trailers.** This repo coordinates more than one runtime; see `hooks/co-authored-by-dual.sh` for the validation hook that accepts Claude / Codex / Mistral trailer forms.
 <!--/IF multi-agent-->

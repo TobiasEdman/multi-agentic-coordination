@@ -34,7 +34,7 @@ When in doubt: would this convention still make sense if the only runtime were C
 
 ## <a id="attribution-extended"></a>2. Attribution — multi-vendor trailers
 
-Replaces base §4. The base form (`Co-Authored-By: Claude Opus 4.6 …`) is the single-runtime case. With multiple runtimes, every commit ends with one of the trailers below — the human stays as `author`, the agent identity goes in the trailer.
+Replaces base §4. The base form (`Co-Authored-By: Claude Opus 4.6 …`) is the single-runtime case. With multiple runtimes, every commit ends with one of the trailers below — the **agent** is `author` and committer (`claude-agent`, `codex-agent`, …), and the trailer names the exact model that wrote it.
 
 Per [spec §G](specs/tier2_multi_agent.md#g-trailer):
 
