@@ -832,6 +832,7 @@ def test_release_preparation_scripts_validate_before_writing_and_clean_partial_s
         assert script.index('rmdir "$input_root"') < script.index('rmdir "$input_parent"')
         assert 'mv "$temporary_root" "$output_root"' not in script
         assert "--no-config" in script
+        assert script.count("UV_LINK_MODE=copy") == 2
         for reviewed_input in toolchain._RELEASE_REQUIREMENT_INPUTS:
             assert f"--reviewed-input {reviewed_input}" in script
 

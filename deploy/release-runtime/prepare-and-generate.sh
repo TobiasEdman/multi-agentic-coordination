@@ -99,11 +99,13 @@ main() {
       "$prefix/bin/activate.fish"
 
     HOME="$temporary_root/home" UV_CACHE_DIR="$temporary_root/uv-cache" \
+      UV_LINK_MODE=copy \
       /usr/local/bin/uv --no-config pip install \
         --python "$prefix/bin/python" \
         --require-hashes --no-deps \
         --requirement "$requirements_root/$requirements.txt"
     HOME="$temporary_root/home" UV_CACHE_DIR="$temporary_root/uv-cache" \
+      UV_LINK_MODE=copy \
       /usr/local/bin/uv --no-config pip install \
         --python "$prefix/bin/python" \
         --no-deps "$wheel"
