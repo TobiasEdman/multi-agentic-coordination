@@ -1985,3 +1985,83 @@ def test_verify_commit_historical_accepts_current_template_rendering(
     rollout.verify_commit(
         repo, base, commit, {"AGENTS.md"}, managed_content_sha256(repo)
     )
+
+
+@pytest.mark.parametrize(
+    ("description", "name", "email", "model", "message_email", "expect"),
+    [
+        ("claude-agent + own render", "claude-agent", "noreply@anthropic.com", "Claude Opus 5", "noreply@anthropic.com", True),
+        ("mistral-agent + unknown future model", "mistral-agent", "noreply@mistral.ai", "Future Model 12", "noreply@mistral.ai", True),
+        ("review repro: codex-agent + claude model @ openai", "codex-agent", "noreply@openai.com", "Claude Opus 5", "noreply@openai.com", False),
+        ("claude-agent + codex model @ anthropic", "claude-agent", "noreply@anthropic.com", "Codex GPT-5", "noreply@anthropic.com", False),
+        ("trailer email is another vendor's", "codex-agent", "noreply@openai.com", "Codex GPT-5", "noreply@anthropic.com", False),
+        ("unknown identity + valid render", "Mallory", "mallory@example.invalid", "Codex GPT-5", "noreply@openai.com", False),
+    ],
+)
+def test_preserved_attribution_pairs_identity_with_message(
+    description: str, name: str, email: str, model: str, message_email: str, expect: bool
+) -> None:
+    """The review's cross-product finding: identity and message validated
+    independently accepted combinations never legitimate. One preserved
+    commit is one era — the pair must agree."""
+    message = rollout.COMMIT_MESSAGE_TEMPLATE.format(
+        model=model, email=message_email
+    ).encode("utf-8")
+    assert (
+        rollout.preserved_attribution_ok(
+            name, email, message, rollout.COMMIT_MESSAGE_TEMPLATE
+        )
+        is expect
+    ), description
+
+
+def test_preserved_attribution_binds_legacy_identity_to_legacy_literal() -> None:
+    legacy = rollout.COMMIT_MESSAGE_TEMPLATE.format(
+        model="Codex GPT-5", email="noreply@openai.com"
+    ).encode("utf-8")
+    name, email = rollout.LEGACY_COMMIT_IDENTITY
+    assert rollout.preserved_attribution_ok(
+        name, email, legacy, rollout.COMMIT_MESSAGE_TEMPLATE
+    )
+    # human + post-ruling template: never legitimate
+    templated = rollout.COMMIT_MESSAGE_TEMPLATE.format(
+        model="Claude Opus 5", email="noreply@anthropic.com"
+    ).encode("utf-8")
+    assert not rollout.preserved_attribution_ok(
+        name, email, templated, rollout.COMMIT_MESSAGE_TEMPLATE
+    )
+    # agent + pre-ruling literal: never legitimate
+    assert not rollout.preserved_attribution_ok(
+        "claude-agent", "noreply@anthropic.com", legacy, rollout.COMMIT_MESSAGE_TEMPLATE
+    )
+
+
+def test_verify_commit_rejects_mixed_author_and_committer(tmp_path: Path) -> None:
+    """Both headers must name the same era identity; a commit half-signed by
+    two agents was never produced by any legitimate operator run."""
+    repo = tmp_path / "repo"
+    subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", repo], check=True)
+    expected_content = write_managed_files(repo, agents="base\n")
+    rollout.git(repo, "add", "--", *sorted(rollout.ALLOWED_PATHS))
+    rollout.git(repo, "commit", "-q", "-m", "base")
+    base = rollout.text(rollout.git(repo, "rev-parse", "HEAD")).strip()
+    tree = rollout.text(rollout.git(repo, "rev-parse", f"{base}^{{tree}}")).strip()
+    raw = (
+        f"tree {tree}\n"
+        f"parent {base}\n"
+        f"author claude-agent <noreply@anthropic.com> 1700000000 +0000\n"
+        f"committer codex-agent <noreply@openai.com> 1700000000 +0000\n\n"
+    ).encode() + rollout.COMMIT_MESSAGE_TEMPLATE.format(
+        model="Claude Opus 5", email="noreply@anthropic.com"
+    ).encode()
+    commit = (
+        rollout.bytes_output(
+            rollout.git_bytes(
+                repo, "hash-object", "-t", "commit", "-w", "--stdin", input_data=raw
+            )
+        )
+        .decode()
+        .strip()
+    )
+    with pytest.raises(rollout.RolloutError, match="identity changed"):
+        rollout.verify_commit(repo, base, commit, set(), expected_content)

@@ -58,23 +58,9 @@ def upgrade_message() -> str:
     return UPGRADE_MESSAGE_TEMPLATE.format(model=model, email=email)
 
 
-def _upgrade_message_ok(message: bytes) -> bool:
-    """Accept a preserved upgrade commit's message: the pre-ruling literal or
-    the template rendered with a safe model under a registered vendor domain."""
-    legacy = UPGRADE_MESSAGE_TEMPLATE.format(
-        model="Codex GPT-5", email="noreply@openai.com"
-    ).encode("utf-8")
-    if message == legacy:
-        return True
-    emails = "|".join(
-        re.escape(email) for _, email in rollout.AGENT_IDENTITIES.values()
-    )
-    pattern = (
-        re.escape(UPGRADE_MESSAGE_TEMPLATE)
-        .replace(re.escape("{model}"), r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
-        .replace(re.escape("{email}"), f"(?:{emails})")
-    )
-    return re.fullmatch(pattern.encode("utf-8"), message) is not None
+# Message/identity pairing is delegated to rollout.preserved_attribution_ok:
+# one preserved upgrade commit is one era, so author, committer and trailer
+# must agree, exactly as for rollout commits.
 
 
 def _upgrade_runs(common: Path) -> Path:
@@ -340,7 +326,7 @@ def _verify_upgrade_commit(
 ) -> None:
     raw = rollout.bytes_output(rollout.git_bytes(worktree, "cat-file", "commit", commit))
     headers, separator, message = raw.partition(b"\n\n")
-    if not separator or not _upgrade_message_ok(message):
+    if not separator:
         raise rollout.RolloutError("upgrade commit message or trailers changed")
     lines = headers.splitlines()
     if len(lines) != 4 or [line.split(b" ", 1)[0] for line in lines] != [
@@ -355,19 +341,26 @@ def _verify_upgrade_commit(
     if parent != source_commit:
         raise rollout.RolloutError("upgrade commit parent changed")
     # A verified upgrade commit may predate the 2026-09-01 true-contributor
-    # ruling (human-authored) or postdate it (agent-authored): accept every
-    # identity that was legitimate at some creation time.
-    identities = [
-        f"{name} <{email}> ".encode() for name, email in rollout.KNOWN_COMMIT_IDENTITIES
-    ]
+    # ruling (human-authored, pre-ruling literal) or postdate it
+    # (agent-authored, templated trailer). One commit is one era: author and
+    # committer must be the same identity, and the message must be the one
+    # that identity could legitimately have written.
+    parsed_identities = []
     for line in lines[2:]:
         value = line.split(b" ", 1)[1]
-        if not any(
-            value.startswith(prefix)
-            and re.fullmatch(rb"[0-9]+ [+-][0-9]{4}", value[len(prefix) :]) is not None
-            for prefix in identities
-        ):
+        parsed = re.fullmatch(rb"(.+) <([^<>]+)> [0-9]+ [+-][0-9]{4}", value)
+        if parsed is None:
             raise rollout.RolloutError("upgrade commit author identity changed")
+        parsed_identities.append(
+            (parsed.group(1).decode("utf-8"), parsed.group(2).decode("utf-8"))
+        )
+    if parsed_identities[0] != parsed_identities[1]:
+        raise rollout.RolloutError("upgrade commit author identity changed")
+    name, email = parsed_identities[0]
+    if not rollout.preserved_attribution_ok(
+        name, email, message, UPGRADE_MESSAGE_TEMPLATE
+    ):
+        raise rollout.RolloutError("upgrade commit author identity changed")
     rollout.verify_tree_contract(
         worktree,
         source_commit,
