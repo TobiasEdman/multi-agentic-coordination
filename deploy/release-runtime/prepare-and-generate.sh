@@ -55,12 +55,12 @@ do
 
   HOME="$stage_root/home" UV_CACHE_DIR="$stage_root/uv-cache" \
     /usr/local/bin/uv pip install \
-      --python "$prefix/bin/python3.12" \
+      --python "$prefix/bin/python" \
       --require-hashes --no-deps \
       --requirement "$stage_root/requirements/$requirements.txt"
   HOME="$stage_root/home" UV_CACHE_DIR="$stage_root/uv-cache" \
     /usr/local/bin/uv pip install \
-      --python "$prefix/bin/python3.12" \
+      --python "$prefix/bin/python" \
       --no-deps "$wheel"
 
   /usr/local/bin/python3.12 -I -S -B \
