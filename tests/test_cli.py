@@ -25,6 +25,16 @@ from agentic_task.cli import app
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _agent_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mutation commands require AGENT_MODEL naming the exact model.
+
+    "Test Model 1" carries no known vendor family token, so it is valid under
+    every runtime; tests exercising model validation override it explicitly.
+    """
+    monkeypatch.setenv("AGENT_MODEL", "Test Model 1")
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """Initialise a tmp git repo with .agents/tasks/ scaffold."""
@@ -145,7 +155,7 @@ def test_claim_picks_lowest_id_pending(repo: Path, monkeypatch: pytest.MonkeyPat
     assert "claimed by te-claude" in _git_log(repo)
     trailers = _parsed_trailers(repo)
     assert "Verified-by: agentic-task claim — task schema validated" in trailers
-    assert "Co-Authored-By: Claude <noreply@anthropic.com>" in trailers
+    assert "Co-Authored-By: Test Model 1 <noreply@anthropic.com>" in trailers
 
 
 def test_claim_warns_when_goal_scope_overlaps_active_claim(
@@ -931,7 +941,7 @@ def test_complete_marks_claimed_task_done(repo: Path, monkeypatch: pytest.Monkey
     assert "task 0001: completed" in _git_log(repo)
     trailers = _parsed_trailers(repo)
     assert "Verified-by: agentic-task complete — task schema validated" in trailers
-    assert "Co-Authored-By: Claude <noreply@anthropic.com>" in trailers
+    assert "Co-Authored-By: Test Model 1 <noreply@anthropic.com>" in trailers
 
 
 def test_complete_unknown_id_exits_1(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1273,3 +1283,64 @@ def _git_status(repo: Path) -> str:
         text=True,
         check=True,
     ).stdout
+
+
+# ── AGENT_MODEL binding (task 0014) ─────────────────────────────────────────
+
+
+def test_claim_requires_agent_model(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 2
+    assert "AGENT_MODEL" in result.output
+    # fail-early: nothing was mutated
+    assert _read_task(repo, "0001")["status"] == "pending"
+
+
+def test_claim_rejects_cross_vendor_model_family(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'Claude Opus 5' under a codex runtime is the measured §7 incident class."""
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, runtime="codex")
+    monkeypatch.setenv("AGENT_MODEL", "Claude Opus 5")
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 2
+    assert "claude model family" in result.output
+    assert _read_task(repo, "0001")["status"] == "pending"
+
+
+def test_claim_rejects_model_with_newline_trailer_injection(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, runtime="claude")
+    monkeypatch.setenv("AGENT_MODEL", "Claude Opus 5\nEvil-Trailer: yes")
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 2
+    assert _read_task(repo, "0001")["status"] == "pending"
+
+
+@pytest.mark.parametrize(
+    ("runtime", "model", "email"),
+    [
+        ("claude", "Claude Opus 5", "noreply@anthropic.com"),
+        ("codex", "Codex GPT-5", "noreply@openai.com"),
+        ("mistral", "Mistral Large 3", "noreply@mistral.ai"),
+    ],
+)
+def test_claim_trailer_names_exact_model_under_vendor_domain(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: str,
+    model: str,
+    email: str,
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, agent_id=f"te-{runtime}", runtime=runtime)
+    monkeypatch.setenv("AGENT_MODEL", model)
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 0, result.output
+    assert f"Co-Authored-By: {model} <{email}>" in _parsed_trailers(repo)

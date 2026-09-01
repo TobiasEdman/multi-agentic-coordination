@@ -119,7 +119,7 @@ and human contributors.
      --runtime-root "$OPERATOR_RUNTIME_ROOT" --git "$OPERATOR_GIT" \
      --trust-root "$OPERATOR_RELEASE_ROOT" \
      --wheel "$OPERATOR_WHEEL" --release-lock "$RELEASE_LOCK" \
-     --author-name "claude-agent" --author-email noreply@anthropic.com \
+     --author-name "${AGENT_AUTHOR_NAME:?this runtime's agent author}" --author-email "${AGENT_AUTHOR_EMAIL:?this runtime's vendor noreply address}" \
      verify
    ~~~
 
@@ -137,7 +137,7 @@ and human contributors.
      --runtime-root "$OPERATOR_RUNTIME_ROOT" --git "$OPERATOR_GIT" \
      --trust-root "$OPERATOR_RELEASE_ROOT" \
      --wheel "$OPERATOR_WHEEL" --release-lock "$RELEASE_LOCK" \
-     --author-name "claude-agent" --author-email noreply@anthropic.com \
+     --author-name "${AGENT_AUTHOR_NAME:?this runtime's agent author}" --author-email "${AGENT_AUTHOR_EMAIL:?this runtime's vendor noreply address}" \
      agentic-task -- init "$REPOSITORY" --profile coordination --apply
    ~~~
 
@@ -202,7 +202,7 @@ and human contributors.
      --runtime-root "$OPERATOR_RUNTIME_ROOT" --git "$OPERATOR_GIT" \
      --trust-root "$OPERATOR_RELEASE_ROOT" \
      --release-lock "$RELEASE_LOCK" --wheel "$OPERATOR_WHEEL" \
-     --author-name "claude-agent" --author-email noreply@anthropic.com \
+     --author-name "${AGENT_AUTHOR_NAME:?this runtime's agent author}" --author-email "${AGENT_AUTHOR_EMAIL:?this runtime's vendor noreply address}" \
      --governance-url "$GOVERNANCE_URL" \
      --governance-credential-root "$GOVERNANCE_CREDENTIAL_ROOT" \
      --governance-origin-file "$GOVERNANCE_ORIGIN_FILE" \
@@ -282,7 +282,7 @@ and human contributors.
      --runtime-root "$OPERATOR_RUNTIME_ROOT" --git "$OPERATOR_GIT" \
      --trust-root "$OPERATOR_RELEASE_ROOT" \
      --release-lock "$RELEASE_LOCK" --wheel "$OPERATOR_WHEEL" \
-     --author-name "claude-agent" --author-email noreply@anthropic.com \
+     --author-name "${AGENT_AUTHOR_NAME:?this runtime's agent author}" --author-email "${AGENT_AUTHOR_EMAIL:?this runtime's vendor noreply address}" \
      --governance-url "$GOVERNANCE_URL" \
      --governance-credential-root "$GOVERNANCE_CREDENTIAL_ROOT" \
      --governance-origin-file "$GOVERNANCE_ORIGIN_FILE" \
@@ -334,7 +334,7 @@ and human contributors.
      --runtime-root "$OPERATOR_RUNTIME_ROOT" --git "$OPERATOR_GIT" \
      --trust-root "$OPERATOR_RELEASE_ROOT" \
      --release-lock "$RELEASE_LOCK" --wheel "$OPERATOR_WHEEL" \
-     --author-name "claude-agent" --author-email noreply@anthropic.com \
+     --author-name "${AGENT_AUTHOR_NAME:?this runtime's agent author}" --author-email "${AGENT_AUTHOR_EMAIL:?this runtime's vendor noreply address}" \
      agentic-policy-verify -- \
      --trust-root "$OPERATOR_RELEASE_ROOT" \
      --key-file "$OPERATOR_RELEASE_ROOT/policy-evidence.key" \

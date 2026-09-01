@@ -76,6 +76,7 @@ def test_pending_claim_complete_yields_three_commits(
     # ── 2. Claim (plan: jq pipeline; here: CLI) ──────────────────────────
     monkeypatch.setenv("AGENT_ID", "te-claude")
     monkeypatch.setenv("AGENT_RUNTIME", "claude")
+    monkeypatch.setenv("AGENT_MODEL", "Test Model 1")
     r1 = runner.invoke(app, ["claim", str(repo)])
     assert r1.exit_code == 0, r1.output
     assert r1.output.strip() == "0001"

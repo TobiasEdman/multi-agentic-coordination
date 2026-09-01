@@ -1786,6 +1786,7 @@ def test_rollout_attribution_is_unbound_by_default_and_never_falls_back_to_a_hum
     [
         ("claude", "claude-agent", "noreply@anthropic.com"),
         ("codex", "codex-agent", "noreply@openai.com"),
+        ("mistral", "mistral-agent", "noreply@mistral.ai"),
     ],
 )
 def test_known_runtime_binds_its_own_vendor_identity(
@@ -1801,30 +1802,66 @@ def test_known_runtime_binds_its_own_vendor_identity(
         assert environment[key] == expected_email
 
 
-def test_vendor_domain_cannot_be_chosen_by_the_caller(
+@pytest.mark.parametrize(
+    ("runtime", "model"),
+    [
+        ("codex", "Claude Opus 5"),
+        ("codex", "Codex Fable 5"),  # the measured 82-commit incident, verbatim
+        ("claude", "Codex GPT-5"),
+        ("claude", "Mistral Large 3"),
+        ("mistral", "Claude Haiku 4.5"),
+    ],
+)
+def test_known_cross_vendor_model_family_is_rejected(
+    monkeypatch: pytest.MonkeyPatch, runtime: str, model: str
+) -> None:
+    """Round 1 asserted codex+'Claude Opus 5' was fine while calling the
+    mismatch unrepresentable; Codex's re-review caught the contradiction.
+    Known other-vendor families are now rejected outright. Unknown families
+    still pass — the claim is narrowed, not the check inverted."""
+    monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
+    with pytest.raises(rollout.RolloutError, match="model family"):
+        rollout.set_rollout_attribution(runtime, model)
+    assert rollout._ROLLOUT_ATTRIBUTION is None
+
+
+def test_unknown_model_family_is_accepted_under_the_bound_domain(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The cross-vendor mismatch of global rule 7 must be unrepresentable.
-
-    Only the model string is caller-supplied; the domain is bound to the
-    runtime, so naming an Anthropic model under a Codex rollout still yields
-    the OpenAI domain rather than a commit that contradicts itself.
-    """
     monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
-    rollout.set_rollout_attribution("codex", "Claude Opus 5")
-    _, email, _ = rollout.rollout_attribution()
-    assert email == "noreply@openai.com"
-    assert "anthropic" not in rollout.commit_message()
+    _, email, model = rollout.set_rollout_attribution("codex", "Some Model 9")
+    assert (email, model) == ("noreply@openai.com", "Some Model 9")
 
 
-def test_unknown_runtime_and_empty_model_are_rejected(
+@pytest.mark.parametrize(
+    "model",
+    [
+        "Claude Opus 5\nEvil-Trailer: yes",
+        "Claude Opus 5\n\nCo-Authored-By: fake <x@y>",
+        "Model\rCR",
+        "",
+        "   ",
+        "x" * 65,
+        "<script>",
+    ],
+)
+def test_unsafe_model_strings_are_rejected(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    """No newline can reach the commit-message template: trailer injection
+    is foreclosed structurally, not sanitized after the fact."""
+    monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
+    with pytest.raises(rollout.RolloutError, match="model name"):
+        rollout.set_rollout_attribution("claude", model)
+    assert rollout._ROLLOUT_ATTRIBUTION is None
+
+
+def test_unknown_runtime_is_rejected(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
     with pytest.raises(rollout.RolloutError, match="unknown rollout runtime"):
-        rollout.set_rollout_attribution("mistral", "Some Model 9")
-    with pytest.raises(rollout.RolloutError, match="exact model name"):
-        rollout.set_rollout_attribution("claude", "   ")
+        rollout.set_rollout_attribution("bard", "Some Model 9")
     assert rollout._ROLLOUT_ATTRIBUTION is None
 
 

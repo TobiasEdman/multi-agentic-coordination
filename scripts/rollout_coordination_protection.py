@@ -84,20 +84,62 @@ COMMAND_TIMEOUT_SECONDS = 55
 AGENT_IDENTITIES: dict[str, tuple[str, str]] = {
     "claude": ("claude-agent", "noreply@anthropic.com"),
     "codex": ("codex-agent", "noreply@openai.com"),
+    "mistral": ("mistral-agent", "noreply@mistral.ai"),
 }
+# Duplicated from agentic_task.cli by design: this operator runs standalone
+# under /usr/bin/python3 -I against pinned digests and must not import the
+# working-tree package. Keep the two maps in sync.
+MODEL_FAMILY_RUNTIMES: dict[str, str] = {
+    "claude": "claude",
+    "opus": "claude",
+    "sonnet": "claude",
+    "haiku": "claude",
+    "fable": "claude",
+    "mythos": "claude",
+    "gpt": "codex",
+    "codex": "codex",
+    "chatgpt": "codex",
+    "mistral": "mistral",
+    "mixtral": "mistral",
+    "codestral": "mistral",
+    "devstral": "mistral",
+    "magistral": "mistral",
+    "ministral": "mistral",
+    "pixtral": "mistral",
+}
+_AGENT_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
 _ROLLOUT_ATTRIBUTION: tuple[str, str, str] | None = None
 
 
 def set_rollout_attribution(runtime: str, model: str) -> tuple[str, str, str]:
-    """Bind the true agent identity for this rollout run."""
+    """Bind the true agent identity for this rollout run.
+
+    The vendor domain comes from the runtime registry, never the caller. The
+    model string is constrained to one safe line (no newline can reach the
+    commit-message template, foreclosing trailer injection), and any token
+    naming a *known* other-vendor model family is rejected — the measured §7
+    incident class ("Codex Fable 5 <noreply@anthropic.com>" on 82 commits).
+    Unknown families pass: future model names cannot be enumerated, so this
+    rejects known contradictions rather than proving truth.
+    """
     global _ROLLOUT_ATTRIBUTION
     identity = AGENT_IDENTITIES.get(runtime)
     if identity is None:
         known = ", ".join(sorted(AGENT_IDENTITIES))
         raise RolloutError(f"unknown rollout runtime {runtime!r}; known: {known}")
     exact_model = model.strip()
-    if not exact_model:
-        raise RolloutError("rollout attribution requires an exact model name")
+    if _AGENT_MODEL_PATTERN.fullmatch(exact_model) is None:
+        raise RolloutError(
+            "rollout attribution requires an exact single-line model name "
+            "(1-64 chars: letters, digits, space, . _ / -)"
+        )
+    for token in re.split(r"[^a-z0-9]+", exact_model.lower()):
+        expected = MODEL_FAMILY_RUNTIMES.get(token)
+        if expected is not None and expected != runtime:
+            raise RolloutError(
+                f"model {exact_model!r} names a {expected} model family "
+                f"but the rollout runtime is {runtime}"
+            )
     _ROLLOUT_ATTRIBUTION = (identity[0], identity[1], exact_model)
     return _ROLLOUT_ATTRIBUTION
 
