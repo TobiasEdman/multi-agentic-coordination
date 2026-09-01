@@ -176,6 +176,38 @@ def test_real_lock_digests_are_clean(tmp_path: Path) -> None:
     assert check_toolchain_provenance(repo) == []
 
 
+def test_nested_profile_placeholder_warns(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _manifest(repo)
+    (repo / ".agents" / "toolchain-lock.json").write_text(
+        json.dumps(
+            {
+                "package": {
+                    "reviewed_source": {"commit": "58fae794" + "a" * 32},
+                    "wheel": {"sha256": "c917b40e" + "b" * 56},
+                },
+                "runtime_profiles": {
+                    "Darwin-arm64-cpython-314": {
+                        "tools": {"docker": {"sha256": "0" * 64}}
+                    }
+                },
+            }
+        )
+    )
+    assert _codes(check_toolchain_provenance(repo)) == [
+        ("warning", "toolchain-lock-placeholder")
+    ]
+
+
+def test_non_object_lock_is_unreadable(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _manifest(repo)
+    (repo / ".agents" / "toolchain-lock.json").write_text("[]")
+    assert _codes(check_toolchain_provenance(repo)) == [
+        ("error", "toolchain-lock-unreadable")
+    ]
+
+
 def test_manifest_without_lock_warns_variance(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _manifest(repo)

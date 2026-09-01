@@ -46,7 +46,7 @@ _VENDOR_DOMAINS: tuple[tuple[str, str], ...] = (
     ("mistral", "mistral.ai"),
 )
 _AGENT_RUNTIMES = {"claude", "codex", "mistral"}
-_ZERO_DIGEST = re.compile(r"^0+$")
+_ZERO_DIGEST = re.compile(r"^(?:0{40}|0{64})$")
 
 
 @dataclass(frozen=True)
@@ -181,13 +181,20 @@ def check_toolchain_provenance(repo: Path) -> list[Finding]:
         )
         return findings
     try:
-        package = json.loads(lock.read_text(encoding="utf-8")).get("package", {})
+        value = json.loads(lock.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         findings.append(Finding("error", "toolchain-lock-unreadable", "toolchain-lock.json is not valid JSON"))
         return findings
-    commit = str(package.get("reviewed_source", {}).get("commit", ""))
-    wheel_sha = str(package.get("wheel", {}).get("sha256", ""))
-    if _ZERO_DIGEST.fullmatch(commit) or _ZERO_DIGEST.fullmatch(wheel_sha):
+    if not isinstance(value, dict):
+        findings.append(
+            Finding(
+                "error",
+                "toolchain-lock-unreadable",
+                "toolchain-lock.json must contain a JSON object",
+            )
+        )
+        return findings
+    if _contains_placeholder_digest(value):
         findings.append(
             Finding(
                 "warning",
@@ -197,6 +204,17 @@ def check_toolchain_provenance(repo: Path) -> list[Finding]:
             )
         )
     return findings
+
+
+def _contains_placeholder_digest(value: object) -> bool:
+    """Find zero SHA-1/SHA-256 sentinels anywhere in release provenance."""
+    if isinstance(value, str):
+        return _ZERO_DIGEST.fullmatch(value) is not None
+    if isinstance(value, dict):
+        return any(_contains_placeholder_digest(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_placeholder_digest(item) for item in value)
+    return False
 
 
 def check_branch_and_trailers(repo: Path) -> list[Finding]:
