@@ -52,7 +52,11 @@ Trivial changes (typo fix, log line added, single-file rename) are exempt but sh
 
 ## <a id="attribution"></a>4. Attribution — single trailer
 
-Every agent-authored commit ends with an attribution trailer. The human stays as `author` (so `git blame` and `git log --author=` resolve to the human who asked for the change). The agent identity goes in the trailer.
+Every agent-authored commit names its true contributor. The **agent** is `author` and committer of work it wrote (`claude-agent <noreply@anthropic.com>`); the trailer names the exact model.
+
+Cost accepted knowingly: `git blame` and `git log --author=` no longer resolve agent work to the human who asked for it. That traceability was the original rule's purpose; truthful attribution now outranks it. Add a `Requested-by:` trailer where per-commit traceability of who asked is wanted.
+
+Git authorship is unauthenticated by construction — any value can be set. This is therefore a truthfulness convention, not a security control.
 
 Single-runtime form (Claude shown; substitute your runtime's vendor):
 

@@ -59,11 +59,65 @@ from agentic_task.verified_context import (
 )
 
 _VALID_RUNTIMES = {"claude", "codex", "mistral"}
-_RUNTIME_COAUTHORS = {
-    "claude": "Claude <noreply@anthropic.com>",
-    "codex": "Codex <noreply@openai.com>",
-    "mistral": "Mistral <noreply@mistral.ai>",
+_RUNTIME_AGENT_IDENTITIES = {
+    "claude": ("claude-agent", "noreply@anthropic.com"),
+    "codex": ("codex-agent", "noreply@openai.com"),
+    "mistral": ("mistral-agent", "noreply@mistral.ai"),
 }
+_RUNTIME_VENDOR_EMAILS = {
+    runtime: email for runtime, (_, email) in _RUNTIME_AGENT_IDENTITIES.items()
+}
+# Known model families per runtime. A model naming another runtime's family
+# under this runtime's vendor domain is the cross-vendor mismatch global rule
+# §7 exists to prevent (the measured incident: "Codex Fable 5
+# <noreply@anthropic.com>" on 82 commits). Unknown families are accepted —
+# future model names cannot be enumerated — so this rejects known
+# contradictions rather than proving truth.
+_MODEL_FAMILY_RUNTIMES = {
+    "claude": "claude",
+    "opus": "claude",
+    "sonnet": "claude",
+    "haiku": "claude",
+    "fable": "claude",
+    "mythos": "claude",
+    "gpt": "codex",
+    "codex": "codex",
+    "chatgpt": "codex",
+    "mistral": "mistral",
+    "mixtral": "mistral",
+    "codestral": "mistral",
+    "devstral": "mistral",
+    "magistral": "mistral",
+    "ministral": "mistral",
+    "pixtral": "mistral",
+}
+_AGENT_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
+
+
+def _require_agent_model(agent_runtime: str) -> str:
+    """Return the exact model for trailers; reject unsafe or cross-vendor names.
+
+    Single-line by construction (the pattern admits no newline), which also
+    forecloses trailer injection through the commit-message template.
+    """
+    agent_model = os.environ.get("AGENT_MODEL", "").strip()
+    if _AGENT_MODEL_PATTERN.fullmatch(agent_model) is None:
+        typer.echo(
+            "AGENT_MODEL must name the exact running model "
+            "(1-64 chars: letters, digits, space, . _ / -)",
+            err=True,
+        )
+        raise typer.Exit(2)
+    for token in re.split(r"[^a-z0-9]+", agent_model.lower()):
+        expected = _MODEL_FAMILY_RUNTIMES.get(token)
+        if expected is not None and expected != agent_runtime:
+            typer.echo(
+                f"AGENT_MODEL {agent_model!r} names a {expected} model family "
+                f"but AGENT_RUNTIME is {agent_runtime}",
+                err=True,
+            )
+            raise typer.Exit(2)
+    return agent_model
 _RUNTIME_VENDORS = {"claude": "anthropic", "codex": "openai", "mistral": "mistral"}
 _REMOTE_CLAIM_PREFIX = "refs/heads/agentic-task/claims"
 _LOCAL_CLAIM_PREFIX = "refs/agentic-task/claims"
@@ -136,7 +190,8 @@ app = typer.Typer(
     name="agentic-task",
     help=(
         "Vendor-neutral CLI for the .agents/tasks/ task-claim protocol. "
-        "Set AGENT_ID + AGENT_RUNTIME (claude|codex|mistral) before mutation."
+        "Set AGENT_ID + AGENT_RUNTIME (claude|codex|mistral) + AGENT_MODEL "
+        "(exact model, e.g. 'Claude Opus 5') before mutation."
     ),
     no_args_is_help=True,
     add_completion=False,
@@ -176,6 +231,7 @@ def claim(
     explicit recovery.
     """
     agent_id, agent_runtime = _require_agent_identity()
+    _require_agent_model(agent_runtime)  # fail before any local mutation
 
     remote = _resolve_coordination_remote(repo, coordination_remote)
 
@@ -374,6 +430,7 @@ def complete(
 ) -> None:
     """Complete an authoritatively claimed task owned by this agent."""
     agent_id, agent_runtime = _require_agent_identity()
+    _require_agent_model(agent_runtime)  # fail before any local mutation
     if re.fullmatch(r"[0-9]{4}", task_id) is None:
         typer.echo("task id must be exactly four digits", err=True)
         raise typer.Exit(2)
@@ -1484,6 +1541,7 @@ def _git_plumbing(
     repo: Path,
     *arguments: str,
     input_data: bytes | None = None,
+    environment: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run non-interactive Git plumbing under the verified repository binding."""
 
@@ -1502,9 +1560,30 @@ def _git_plumbing(
             *arguments,
         ],
         input=input_data,
+        env=environment,
         capture_output=True,
         check=True,
     )
+
+
+def _agent_commit_environment(agent_runtime: str) -> dict[str, str]:
+    """Bind commit-tree identity to the runtime, not ambient human config."""
+
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+    }
+    name, email = _RUNTIME_AGENT_IDENTITIES[agent_runtime]
+    environment.update(
+        {
+            "GIT_AUTHOR_NAME": name,
+            "GIT_AUTHOR_EMAIL": email,
+            "GIT_COMMITTER_NAME": name,
+            "GIT_COMMITTER_EMAIL": email,
+        }
+    )
+    return environment
 
 
 def _tree_entries(repo: Path, tree_oid: str) -> dict[bytes, bytes]:
@@ -1591,7 +1670,11 @@ def _commit_task(
         input_data=expected.encode("utf-8"),
     ).stdout.decode("ascii", "strict").strip()
     tree = _tree_with_blob(repo, old_head, relative, blob)
-    trailers = f"Verified-by: {verification}\nCo-Authored-By: {_RUNTIME_COAUTHORS[agent_runtime]}"
+    agent_model = _require_agent_model(agent_runtime)
+    trailers = (
+        f"Verified-by: {verification}\n"
+        f"Co-Authored-By: {agent_model} <{_RUNTIME_VENDOR_EMAILS[agent_runtime]}>"
+    )
     commit_message = f"{message}\n\n{trailers}\n".encode("utf-8")
     commit_sha = _git_plumbing(
         repo,
@@ -1600,6 +1683,7 @@ def _commit_task(
         "-p",
         old_head,
         input_data=commit_message,
+        environment=_agent_commit_environment(agent_runtime),
     ).stdout.decode("ascii", "strict").strip()
     _require_task_directory_bound(directory)
     current = _read_task_record(directory, task_name)

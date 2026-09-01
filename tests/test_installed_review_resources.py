@@ -2167,3 +2167,22 @@ def test_bounded_subprocess_kills_live_output_floods() -> None:
         )
     with pytest.raises(VerifiedContextError, match="output limit"):
         verified_context._run_git_bounded(["/usr/bin/yes"])
+
+
+def test_agents_readme_hardcodes_no_agent_identity() -> None:
+    """The shared readme serves every runtime; a literal agent name in an
+    executable command would misattribute the other vendors (task 0014
+    re-review blocker: five sites hardcoded claude-agent)."""
+    readme = (
+        Path(__file__).resolve().parents[1]
+        / "src/agentic_task/resources/agents-readme.md"
+    ).read_text()
+    for literal in ("claude-agent", "codex-agent", "mistral-agent"):
+        for line in readme.splitlines():
+            if literal in line and "--author-name" in line:
+                raise AssertionError(f"hardcoded identity in command: {line.strip()}")
+    author_sites = [line for line in readme.splitlines() if "--author-name" in line]
+    assert len(author_sites) == 5
+    for line in author_sites:
+        assert "${AGENT_AUTHOR_NAME" in line, line
+        assert "${AGENT_AUTHOR_EMAIL" in line, line

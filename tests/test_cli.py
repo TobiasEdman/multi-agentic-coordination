@@ -25,6 +25,16 @@ from agentic_task.cli import app
 runner = CliRunner()
 
 
+@pytest.fixture(autouse=True)
+def _agent_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mutation commands require AGENT_MODEL naming the exact model.
+
+    "Test Model 1" carries no known vendor family token, so it is valid under
+    every runtime; tests exercising model validation override it explicitly.
+    """
+    monkeypatch.setenv("AGENT_MODEL", "Test Model 1")
+
+
 @pytest.fixture
 def repo(tmp_path: Path) -> Path:
     """Initialise a tmp git repo with .agents/tasks/ scaffold."""
@@ -87,13 +97,17 @@ def _set_identity(
     monkeypatch.setenv("AGENT_RUNTIME", runtime)
 
 
-def _parsed_trailers(repo: Path) -> str:
-    message = subprocess.run(
-        ["git", "-C", str(repo), "log", "-1", "--format=%B"],
+def _latest_commit_format(repo: Path, format_string: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), "log", "-1", f"--format={format_string}"],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
+
+
+def _parsed_trailers(repo: Path) -> str:
+    message = _latest_commit_format(repo, "%B")
     return subprocess.run(
         ["git", "interpret-trailers", "--parse"],
         input=message,
@@ -145,7 +159,7 @@ def test_claim_picks_lowest_id_pending(repo: Path, monkeypatch: pytest.MonkeyPat
     assert "claimed by te-claude" in _git_log(repo)
     trailers = _parsed_trailers(repo)
     assert "Verified-by: agentic-task claim — task schema validated" in trailers
-    assert "Co-Authored-By: Claude <noreply@anthropic.com>" in trailers
+    assert "Co-Authored-By: Test Model 1 <noreply@anthropic.com>" in trailers
 
 
 def test_claim_warns_when_goal_scope_overlaps_active_claim(
@@ -804,6 +818,7 @@ def test_claim_head_update_is_exact_compare_and_swap(
         target: Path,
         *arguments: str,
         input_data: bytes | None = None,
+        environment: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         nonlocal advanced
         if arguments and arguments[0] == "update-ref" and advanced is None:
@@ -821,7 +836,12 @@ def test_claim_head_update_is_exact_compare_and_swap(
                 check=True,
             )
             advanced = _head_sha(repo)
-        return original(target, *arguments, input_data=input_data)
+        return original(
+            target,
+            *arguments,
+            input_data=input_data,
+            environment=environment,
+        )
 
     monkeypatch.setattr(cli, "_git_plumbing", advance_before_cas)
 
@@ -918,6 +938,10 @@ def test_complete_marks_claimed_task_done(repo: Path, monkeypatch: pytest.Monkey
     _set_identity(monkeypatch, "te-claude", "claude")
     claimed = runner.invoke(app, ["claim", str(repo)])
     assert claimed.exit_code == 0, claimed.output
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Stale Human")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "stale-human@example.invalid")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Stale Coordinator")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "stale-app@example.invalid")
     result = runner.invoke(app, ["complete", str(repo), "0001"])
     assert result.exit_code == 0, result.output
     assert "0001" in result.output
@@ -929,9 +953,13 @@ def test_complete_marks_claimed_task_done(repo: Path, monkeypatch: pytest.Monkey
     assert task["claimed_by"] == "te-claude"
     assert task["runtime"] == "claude"
     assert "task 0001: completed" in _git_log(repo)
+    assert _latest_commit_format(repo, "%an <%ae>%n%cn <%ce>").splitlines() == [
+        "claude-agent <noreply@anthropic.com>",
+        "claude-agent <noreply@anthropic.com>",
+    ]
     trailers = _parsed_trailers(repo)
     assert "Verified-by: agentic-task complete — task schema validated" in trailers
-    assert "Co-Authored-By: Claude <noreply@anthropic.com>" in trailers
+    assert "Co-Authored-By: Test Model 1 <noreply@anthropic.com>" in trailers
 
 
 def test_complete_unknown_id_exits_1(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1150,6 +1178,22 @@ def test_stale_completion_cannot_overwrite_authoritative_remote_ref(
         ],
         check=True,
     )
+    # Runtime-bound identity makes simultaneous idempotent completions converge
+    # to one commit SHA. Give the stale branch a distinct parent so this test
+    # exercises a genuinely divergent completion attempting the CAS update.
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(clone_b),
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "diverge stale completion branch",
+        ],
+        check=True,
+    )
     completed = runner.invoke(app, ["complete", str(clone_a), "0001", "--remote", "origin"])
     assert completed.exit_code == 0, completed.output
     winner_sha = _remote_claim_sha(clone_a, "0001")
@@ -1273,3 +1317,76 @@ def _git_status(repo: Path) -> str:
         text=True,
         check=True,
     ).stdout
+
+
+# ── AGENT_MODEL binding (task 0014) ─────────────────────────────────────────
+
+
+def test_claim_requires_agent_model(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    monkeypatch.delenv("AGENT_MODEL", raising=False)
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 2
+    assert "AGENT_MODEL" in result.output
+    # fail-early: nothing was mutated
+    assert _read_task(repo, "0001")["status"] == "pending"
+
+
+def test_claim_rejects_cross_vendor_model_family(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """'Claude Opus 5' under a codex runtime is the measured §7 incident class."""
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, runtime="codex")
+    monkeypatch.setenv("AGENT_MODEL", "Claude Opus 5")
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 2
+    assert "claude model family" in result.output
+    assert _read_task(repo, "0001")["status"] == "pending"
+
+
+def test_claim_rejects_model_with_newline_trailer_injection(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, runtime="claude")
+    monkeypatch.setenv("AGENT_MODEL", "Claude Opus 5\nEvil-Trailer: yes")
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 2
+    assert _read_task(repo, "0001")["status"] == "pending"
+
+
+@pytest.mark.parametrize(
+    ("runtime", "model", "agent_name", "email"),
+    [
+        ("claude", "Claude Opus 5", "claude-agent", "noreply@anthropic.com"),
+        ("codex", "Codex GPT-5", "codex-agent", "noreply@openai.com"),
+        ("mistral", "Mistral Large 3", "mistral-agent", "noreply@mistral.ai"),
+    ],
+)
+def test_claim_binds_runtime_identity_and_exact_model(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime: str,
+    model: str,
+    agent_name: str,
+    email: str,
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, agent_id=f"te-{runtime}", runtime=runtime)
+    monkeypatch.setenv("AGENT_MODEL", model)
+    monkeypatch.setenv("GIT_AUTHOR_NAME", "Stale Human")
+    monkeypatch.setenv("GIT_AUTHOR_EMAIL", "stale-human@example.invalid")
+    monkeypatch.setenv("GIT_COMMITTER_NAME", "Stale Coordinator")
+    monkeypatch.setenv("GIT_COMMITTER_EMAIL", "stale-app@example.invalid")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2000-01-01T00:00:00 +0000")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2000-01-01T00:00:00 +0000")
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 0, result.output
+    assert _latest_commit_format(repo, "%an <%ae>%n%cn <%ce>").splitlines() == [
+        f"{agent_name} <{email}>",
+        f"{agent_name} <{email}>",
+    ]
+    assert "2000-01-01" not in _latest_commit_format(repo, "%aI%n%cI")
+    assert f"Co-Authored-By: {model} <{email}>" in _parsed_trailers(repo)
