@@ -26,6 +26,19 @@ SPEC.loader.exec_module(rollout)
 pytestmark = pytest.mark.usefixtures("portable_rollout_runtime")
 
 
+@pytest.fixture(autouse=True)
+def _bound_rollout_attribution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bind a runtime identity so tests exercising git do not fail unbound.
+
+    Tests that assert the unbound behaviour override this explicitly.
+    """
+    monkeypatch.setattr(
+        rollout,
+        "_ROLLOUT_ATTRIBUTION",
+        ("claude-agent", "noreply@anthropic.com", "Claude Opus 5"),
+    )
+
+
 def init_repository(repo: Path) -> str:
     subprocess.run(["/usr/bin/git", "init", "-q", "-b", "main", repo], check=True)
     subprocess.run(
@@ -99,8 +112,8 @@ def test_command_environment_scrubs_inherited_git_and_prompt_state(
     assert environment["GIT_CONFIG_GLOBAL"] == "/dev/null"
     assert environment["GIT_NO_REPLACE_OBJECTS"] == "1"
     assert environment["GIT_NO_LAZY_FETCH"] == "1"
-    assert environment["GIT_AUTHOR_NAME"] == "Tobias Edman"
-    assert environment["GIT_AUTHOR_EMAIL"] == "15126971+TobiasEdman@users.noreply.github.com"
+    assert environment["GIT_AUTHOR_NAME"] == "claude-agent"
+    assert environment["GIT_AUTHOR_EMAIL"] == "noreply@anthropic.com"
     assert environment["GIT_COMMITTER_NAME"] == environment["GIT_AUTHOR_NAME"]
     assert environment["GIT_COMMITTER_EMAIL"] == environment["GIT_AUTHOR_EMAIL"]
     assert environment["GIT_SSH_COMMAND"].startswith("/usr/bin/ssh -F /dev/null")
@@ -1514,7 +1527,7 @@ def test_commit_message_survives_hostile_cleanup_configuration(tmp_path: Path) -
         check=True,
         capture_output=True,
     ).stdout
-    assert raw.partition(b"\n\n")[2] == rollout.COMMIT_MESSAGE.encode()
+    assert raw.partition(b"\n\n")[2] == rollout.commit_message().encode()
     identity = subprocess.run(
         [
             "/usr/bin/git",
@@ -1530,8 +1543,8 @@ def test_commit_message_survives_hostile_cleanup_configuration(tmp_path: Path) -
         text=True,
     ).stdout.splitlines()
     assert identity == [
-        f"{rollout.COMMIT_AUTHOR_NAME} <{rollout.COMMIT_AUTHOR_EMAIL}>",
-        f"{rollout.COMMIT_AUTHOR_NAME} <{rollout.COMMIT_AUTHOR_EMAIL}>",
+        "{0} <{1}>".format(*rollout.rollout_attribution()[:2]),
+        "{0} <{1}>".format(*rollout.rollout_attribution()[:2]),
     ]
 
 
@@ -1571,7 +1584,7 @@ def test_verify_commit_rejects_forged_author_and_committer(tmp_path: Path) -> No
         ],
         check=True,
         env=forged_environment,
-        input=rollout.COMMIT_MESSAGE,
+        input=rollout.commit_message(),
         text=True,
     )
     forged = rollout.text(rollout.git(repo, "rev-parse", "HEAD")).strip()
@@ -1611,7 +1624,7 @@ def test_verify_commit_rejects_merge_even_with_empty_expected_paths(
                 base,
                 "-p",
                 second_parent,
-                input_data=rollout.COMMIT_MESSAGE.encode(),
+                input_data=rollout.commit_message().encode(),
             )
         )
         .decode()
@@ -1630,14 +1643,14 @@ def test_verify_commit_rejects_extra_raw_headers(tmp_path: Path) -> None:
     rollout.git(repo, "commit", "-q", "-m", "base")
     base = rollout.text(rollout.git(repo, "rev-parse", "HEAD")).strip()
     tree = rollout.text(rollout.git(repo, "rev-parse", f"{base}^{{tree}}")).strip()
-    identity = f"{rollout.COMMIT_AUTHOR_NAME} <{rollout.COMMIT_AUTHOR_EMAIL}>"
+    identity = "{0} <{1}>".format(*rollout.rollout_attribution()[:2])
     raw = (
         f"tree {tree}\n"
         f"parent {base}\n"
         f"author {identity} 1700000000 +0000\n"
         f"committer {identity} 1700000000 +0000\n"
         "encoding UTF-8\n\n"
-    ).encode() + rollout.COMMIT_MESSAGE.encode()
+    ).encode() + rollout.commit_message().encode()
     commit = (
         rollout.bytes_output(
             rollout.git_bytes(
@@ -1739,3 +1752,87 @@ def test_no_inherited_git_state_leaks_from_current_process() -> None:
         - controlled
     )
     assert not inherited_git_keys.intersection(environment)
+
+
+def test_rollout_attribution_is_unbound_by_default_and_never_falls_back_to_a_human(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unbound rollout must never commit as anyone — but reads still work.
+
+    Read-only Git needs no author, so ``command_environment`` stays usable and
+    simply exports no identity. Because the hardened environment disables
+    system and global config, an unbound commit then fails for want of any
+    identity rather than silently inheriting the human running the process.
+    """
+    monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
+    with pytest.raises(rollout.RolloutError, match="unbound"):
+        rollout.rollout_attribution()
+    with pytest.raises(rollout.RolloutError, match="unbound"):
+        rollout.commit_message()
+    environment = rollout.command_environment()
+    for key in (
+        "GIT_AUTHOR_NAME",
+        "GIT_AUTHOR_EMAIL",
+        "GIT_COMMITTER_NAME",
+        "GIT_COMMITTER_EMAIL",
+    ):
+        assert key not in environment
+    assert environment["GIT_CONFIG_NOSYSTEM"] == "1"
+    assert environment["GIT_CONFIG_GLOBAL"] == "/dev/null"
+
+
+@pytest.mark.parametrize(
+    ("runtime", "expected_name", "expected_email"),
+    [
+        ("claude", "claude-agent", "noreply@anthropic.com"),
+        ("codex", "codex-agent", "noreply@openai.com"),
+    ],
+)
+def test_known_runtime_binds_its_own_vendor_identity(
+    monkeypatch: pytest.MonkeyPatch, runtime: str, expected_name: str, expected_email: str
+) -> None:
+    monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
+    name, email, model = rollout.set_rollout_attribution(runtime, "Some Model 9")
+    assert (name, email, model) == (expected_name, expected_email, "Some Model 9")
+    environment = rollout.command_environment()
+    for key in ("GIT_AUTHOR_NAME", "GIT_COMMITTER_NAME"):
+        assert environment[key] == expected_name
+    for key in ("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"):
+        assert environment[key] == expected_email
+
+
+def test_vendor_domain_cannot_be_chosen_by_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The cross-vendor mismatch of global rule 7 must be unrepresentable.
+
+    Only the model string is caller-supplied; the domain is bound to the
+    runtime, so naming an Anthropic model under a Codex rollout still yields
+    the OpenAI domain rather than a commit that contradicts itself.
+    """
+    monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
+    rollout.set_rollout_attribution("codex", "Claude Opus 5")
+    _, email, _ = rollout.rollout_attribution()
+    assert email == "noreply@openai.com"
+    assert "anthropic" not in rollout.commit_message()
+
+
+def test_unknown_runtime_and_empty_model_are_rejected(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
+    with pytest.raises(rollout.RolloutError, match="unknown rollout runtime"):
+        rollout.set_rollout_attribution("mistral", "Some Model 9")
+    with pytest.raises(rollout.RolloutError, match="exact model name"):
+        rollout.set_rollout_attribution("claude", "   ")
+    assert rollout._ROLLOUT_ATTRIBUTION is None
+
+
+def test_commit_message_carries_the_exact_model_and_bound_domain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(rollout, "_ROLLOUT_ATTRIBUTION", None)
+    rollout.set_rollout_attribution("claude", "Claude Opus 5")
+    message = rollout.commit_message()
+    assert "Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>" in message
+    assert "Tobias" not in message

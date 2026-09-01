@@ -76,8 +76,42 @@ LEGACY_INSTALLER_PROVENANCE_SHA256 = (
     "069295145f8c670c42a3b6aa32c1c8e279fa6832e46d42d38b37b7234ec63695"
 )
 COMMAND_TIMEOUT_SECONDS = 55
-COMMIT_AUTHOR_NAME = "Tobias Edman"
-COMMIT_AUTHOR_EMAIL = "15126971+TobiasEdman@users.noreply.github.com"
+# Closed registry of agent identities. The vendor domain is bound to the
+# runtime rather than supplied by the caller, so a commit can never claim one
+# vendor's model under another vendor's domain — the cross-vendor mismatch
+# global rule §7 exists to prevent. Only the exact model string is supplied,
+# because no process can infer which model is running it.
+AGENT_IDENTITIES: dict[str, tuple[str, str]] = {
+    "claude": ("claude-agent", "noreply@anthropic.com"),
+    "codex": ("codex-agent", "noreply@openai.com"),
+}
+_ROLLOUT_ATTRIBUTION: tuple[str, str, str] | None = None
+
+
+def set_rollout_attribution(runtime: str, model: str) -> tuple[str, str, str]:
+    """Bind the true agent identity for this rollout run."""
+    global _ROLLOUT_ATTRIBUTION
+    identity = AGENT_IDENTITIES.get(runtime)
+    if identity is None:
+        known = ", ".join(sorted(AGENT_IDENTITIES))
+        raise RolloutError(f"unknown rollout runtime {runtime!r}; known: {known}")
+    exact_model = model.strip()
+    if not exact_model:
+        raise RolloutError("rollout attribution requires an exact model name")
+    _ROLLOUT_ATTRIBUTION = (identity[0], identity[1], exact_model)
+    return _ROLLOUT_ATTRIBUTION
+
+
+def rollout_attribution() -> tuple[str, str, str]:
+    """Return (author_name, vendor_email, exact_model); never fall back to a human."""
+    if _ROLLOUT_ATTRIBUTION is None:
+        raise RolloutError("rollout attribution is unbound; pass --runtime and --model")
+    return _ROLLOUT_ATTRIBUTION
+
+
+def commit_message() -> str:
+    _, email, model = rollout_attribution()
+    return COMMIT_MESSAGE_TEMPLATE.format(model=model, email=email)
 ALLOWED_PATHS = {
     ".agents/README.md",
     ".agents/install-manifest.json",
@@ -126,7 +160,7 @@ SAFE_GIT_CONFIG = (
     "-c",
     "core.attributesFile=/dev/null",
 )
-COMMIT_MESSAGE = """Install coordination protection
+COMMIT_MESSAGE_TEMPLATE = """Install coordination protection
 
 Concurrent Codex and Claude sessions need a shared, reversible baseline before
 they can safely coordinate task claims in this repository.
@@ -139,7 +173,7 @@ Not in this commit: pushes, merges, or remote branch-protection changes.
 
 Verified-by: agentic-task init --apply --json — unchanged on repeat
 Verified-by: agentic-task uninit --json — rollback planned; diff check clean
-Co-Authored-By: Codex GPT-5 <noreply@openai.com>
+Co-Authored-By: {model} <{email}>
 """
 INSTALLER_RUNNER = r"""
 import hashlib
@@ -462,12 +496,20 @@ def command_environment(*, attribute_source: str | None = None) -> dict[str, str
         "GIT_EDITOR": str(FALSE),
         "GIT_SEQUENCE_EDITOR": str(FALSE),
         "GIT_SSH_COMMAND": f"{SSH} -F /dev/null -o BatchMode=yes",
-        "GIT_AUTHOR_NAME": COMMIT_AUTHOR_NAME,
-        "GIT_AUTHOR_EMAIL": COMMIT_AUTHOR_EMAIL,
-        "GIT_COMMITTER_NAME": COMMIT_AUTHOR_NAME,
-        "GIT_COMMITTER_EMAIL": COMMIT_AUTHOR_EMAIL,
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
     }
+    # Read-only Git invocations must work without a bound runtime, so author
+    # variables are exported only once one is bound. The hardened environment
+    # disables system and global config, so an unbound commit attempt fails
+    # for want of any identity rather than silently inheriting a human's.
+    if _ROLLOUT_ATTRIBUTION is not None:
+        author_name, author_email, _ = _ROLLOUT_ATTRIBUTION
+        environment |= {
+            "GIT_AUTHOR_NAME": author_name,
+            "GIT_AUTHOR_EMAIL": author_email,
+            "GIT_COMMITTER_NAME": author_name,
+            "GIT_COMMITTER_EMAIL": author_email,
+        }
     assignments = SAFE_GIT_CONFIG[1::2]
     if len(SAFE_GIT_CONFIG) % 2 or SAFE_GIT_CONFIG[::2] != ("-c",) * len(assignments):
         raise RolloutError("internal error: malformed safe Git configuration")
@@ -1675,7 +1717,7 @@ def verify_commit(
         raise RolloutError("rollout commit object is not a commit")
     raw_commit = bytes_output(git_bytes(worktree, "cat-file", "commit", commit))
     headers, separator, message = raw_commit.partition(b"\n\n")
-    if not separator or message != COMMIT_MESSAGE.encode("utf-8"):
+    if not separator or message != commit_message().encode("utf-8"):
         raise RolloutError("rollout commit message or required trailers changed")
     header_lines = headers.splitlines()
     if len(header_lines) != 4 or [line.split(b" ", 1)[0] for line in header_lines] != [
@@ -1698,7 +1740,8 @@ def verify_commit(
         raise RolloutError("rollout commit tree header is invalid")
     if len(parent_headers) != 1 or parent_headers[0].decode() != base_sha:
         raise RolloutError("rollout commit must have exactly the frozen base as parent")
-    expected_identity = f"{COMMIT_AUTHOR_NAME} <{COMMIT_AUTHOR_EMAIL}> ".encode()
+    author_name, author_email, _ = rollout_attribution()
+    expected_identity = f"{author_name} <{author_email}> ".encode()
     for header_name in (b"author", b"committer"):
         matches = [
             line.removeprefix(header_name + b" ")
@@ -2103,7 +2146,7 @@ def reconcile_commit(
                     expected_tree,
                     "-p",
                     base_sha,
-                    input_data=COMMIT_MESSAGE.encode(),
+                    input_data=commit_message().encode(),
                 )
             )
             .decode("ascii", errors="strict")
@@ -2655,9 +2698,25 @@ def main() -> int:
         action="store_true",
         help="explicitly ignore origin and bind exactly refs/heads/main^{commit}",
     )
+    parser.add_argument(
+        "--runtime",
+        choices=sorted(AGENT_IDENTITIES),
+        required=True,
+        help="runtime performing the rollout; binds the commit author identity",
+    )
+    parser.add_argument(
+        "--model",
+        required=True,
+        metavar="NAME",
+        help="exact model as the runtime reports it, e.g. 'Claude Opus 5'",
+    )
     args = parser.parse_args()
     if not args.apply:
         parser.error("rollout mutation requires --apply")
+    try:
+        set_rollout_attribution(args.runtime, args.model)
+    except RolloutError as exc:
+        parser.error(str(exc))
     try:
         with termination_signal_handlers():
             result = rollout(args.repo, args.resume, local_base=args.local_base)
