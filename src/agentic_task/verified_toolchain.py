@@ -964,13 +964,23 @@ def _artifact_matches_profile(filename: str, runtime_platform: dict[str, str]) -
     """Require each advertised wheel tag to be usable by its named profile."""
     implementation_tag = runtime_platform["python_cache_tag"].removeprefix("cpython-")
     expected_python = f"cp{implementation_tag}"
+    expected_cpython = re.fullmatch(r"cp([0-9])([0-9]+)", expected_python)
     machine = runtime_platform["machine"].lower().replace("-", "_")
     system = runtime_platform["system"]
     for tag in _wheel_filename_tags(filename):
         python_tag, abi_tag, platform_tag = tag.split("-", 2)
         if python_tag in {"py3", "py2"} and abi_tag == "none" and platform_tag == "any":
             return True
-        if python_tag != expected_python or abi_tag not in {expected_python, "abi3"}:
+        if abi_tag == "abi3":
+            artifact_cpython = re.fullmatch(r"cp([0-9])([0-9]+)", python_tag)
+            if (
+                artifact_cpython is None
+                or expected_cpython is None
+                or tuple(map(int, artifact_cpython.groups()))
+                > tuple(map(int, expected_cpython.groups()))
+            ):
+                continue
+        elif python_tag != expected_python or abi_tag != expected_python:
             continue
         if system == "Darwin" and "macosx" in platform_tag and machine in platform_tag:
             return True

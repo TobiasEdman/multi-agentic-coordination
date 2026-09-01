@@ -629,6 +629,49 @@ def test_synthetic_complete_profile_matrix_is_publishable() -> None:
     toolchain._require_published_lock(_synthetic_published_lock())
 
 
+@pytest.mark.parametrize(
+    ("filename", "runtime_platform", "expected"),
+    [
+        (
+            "cryptography-50.0.0-cp311-abi3-macosx_11_0_arm64.whl",
+            {"python_cache_tag": "cpython-314", "machine": "arm64", "system": "Darwin"},
+            True,
+        ),
+        (
+            "cryptography-50.0.0-cp311-abi3-manylinux_2_34_aarch64.whl",
+            {
+                "python_cache_tag": "cpython-312",
+                "machine": "aarch64",
+                "system": "Linux",
+            },
+            True,
+        ),
+        (
+            "future-1.0.0-cp314-abi3-manylinux_2_34_aarch64.whl",
+            {
+                "python_cache_tag": "cpython-312",
+                "machine": "aarch64",
+                "system": "Linux",
+            },
+            False,
+        ),
+        (
+            "exact-1.0.0-cp311-cp311-manylinux_2_34_aarch64.whl",
+            {
+                "python_cache_tag": "cpython-312",
+                "machine": "aarch64",
+                "system": "Linux",
+            },
+            False,
+        ),
+    ],
+)
+def test_artifact_profile_accepts_only_compatible_abi(
+    filename: str, runtime_platform: dict[str, str], expected: bool
+) -> None:
+    assert toolchain._artifact_matches_profile(filename, runtime_platform) is expected
+
+
 @pytest.mark.parametrize("field_path", _published_security_fields())
 def test_published_lock_rejects_every_placeholder(field_path: tuple[str, ...]) -> None:
     lock = _synthetic_published_lock()
