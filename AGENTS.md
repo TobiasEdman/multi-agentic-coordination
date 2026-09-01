@@ -44,7 +44,7 @@ When you start in a fresh `.claude/worktrees/<slug>/` (created by `claude -w "<s
 
 - **Per-task commits.** Each scaffolding step, each feature, each fix is its own commit. No "init everything" or "WIP" commits.
 - **Verify-artefakt before declaring done.** Per global rule §6: every non-trivial change ships with a passing test, a confirming command output, or an explicit "I cannot verify in this environment" note.
-- **Co-Authored-By trailer on every agent-authored commit** (global rule §7). The trailer identifies the agent vendor; the human stays as `author`. See `hooks/co-authored-by-dual.sh` for the multi-vendor extension.
+- **Attribution names the true contributor** (global rule §7). The agent is `author` *and* committer of work it wrote — `claude-agent <noreply@anthropic.com>`, `codex-agent <noreply@openai.com>` — and the `Co-Authored-By` trailer names the exact model. The Coordinator App identity is scoped to PR/comment authorship (task 0010) and is never a git author, because a local commit does not authenticate as the App. See `hooks/co-authored-by-dual.sh` for the multi-vendor extension; it validates trailers only and cannot enforce the author line.
 - **Dogfooding.** This repo's own `AGENTS.md` (this file) is the canonical example of what the toolkit produces. If the template in `templates/AGENTS.md.tmpl` drifts from this file, fix the template.
 
 ## Convention spec

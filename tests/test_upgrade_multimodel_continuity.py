@@ -24,6 +24,16 @@ SPEC.loader.exec_module(upgrade)
 pytestmark = pytest.mark.usefixtures("portable_rollout_runtime")
 
 
+@pytest.fixture(autouse=True)
+def _bound_rollout_attribution(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bind a runtime identity; the upgrade operator refuses to commit unbound."""
+    monkeypatch.setattr(
+        upgrade.rollout,
+        "_ROLLOUT_ATTRIBUTION",
+        ("claude-agent", "noreply@anthropic.com", "Claude Opus 5"),
+    )
+
+
 def test_operator_is_directly_executable() -> None:
     assert os.access(SCRIPT, os.X_OK)
     result = subprocess.run(
@@ -71,7 +81,7 @@ def test_plan_upgrade_and_repeat_preserve_primary_worktree(
         capture_output=True,
         text=True,
     ).stdout
-    assert message.rstrip() + "\n" == upgrade.COMMIT_MESSAGE
+    assert message.rstrip() + "\n" == upgrade.commit_message()
 
 
 def test_plan_finds_one_registered_legacy_worktree_path(
