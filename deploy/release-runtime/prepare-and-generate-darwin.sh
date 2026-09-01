@@ -57,7 +57,8 @@ do
     "$prefix/bin/Activate.ps1" \
     "$prefix/bin/activate" \
     "$prefix/bin/activate.csh" \
-    "$prefix/bin/activate.fish"
+    "$prefix/bin/activate.fish" \
+    "$prefix/bin/𝜋thon"
 
   HOME="$stage_root/home" UV_CACHE_DIR="$stage_root/uv-cache" \
     "$runtime_root/tools/uv" pip install \
