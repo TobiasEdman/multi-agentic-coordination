@@ -731,7 +731,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "version": "0.7.0",
-          "tree_sha256": "2cc88f78ca670080d106166f5c8f141ee84ab2b2e6c7a2a935df01445a5c212e"
+          "tree_sha256": "d1896ee4b78947301b85fbeefdbcf71a9eb17d34e282dbced73ef88af355f494"
         },
         "pygments": {
           "artifact": {
