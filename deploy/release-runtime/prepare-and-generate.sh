@@ -9,7 +9,7 @@ fi
 source_root=$1
 stage_root=$2
 wheel="$stage_root/multi_agentic-0.7.0-py3-none-any.whl"
-template="$stage_root/templates/04-mac-worker.json"
+template="$stage_root/templates/04-darwin-worker.json"
 
 for required in \
   "$source_root/src/agentic_task/verified_toolchain.py" \
