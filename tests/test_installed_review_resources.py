@@ -2084,6 +2084,51 @@ def test_operator_bin_rejects_activation_and_console_script_drift(
     with pytest.raises(toolchain.VerificationError, match="console script differs"):
         toolchain._verify_operator_bin(prefix, site_root, expected_python, digest)
 
+    (bin_root / "agentic-task").write_bytes(
+        toolchain._console_script_bytes(
+            prefix, toolchain._EXPECTED_CONSOLE_SCRIPTS["agentic-task"]
+        )
+    )
+    published_prefix = tmp_path / "published/operator"
+    toolchain._retarget_operator_bin(
+        prefix,
+        published_prefix,
+        site_root,
+        expected_python,
+        digest,
+    )
+    toolchain._verify_operator_bin(
+        prefix,
+        site_root,
+        expected_python,
+        digest,
+        script_prefix=published_prefix,
+    )
+    for name, target in toolchain._EXPECTED_CONSOLE_SCRIPTS.items():
+        path = bin_root / name
+        assert stat.S_IMODE(path.stat().st_mode) == 0o700
+        assert path.read_bytes() == toolchain._console_script_bytes(published_prefix, target)
+    with pytest.raises(toolchain.VerificationError, match="console script differs"):
+        toolchain._verify_operator_bin(prefix, site_root, expected_python, digest)
+
+    published_prefix.parent.mkdir()
+    prefix.rename(published_prefix)
+    published_site_root = published_prefix / "lib/python3.14/site-packages"
+    toolchain._verify_operator_bin(
+        published_prefix,
+        published_site_root,
+        expected_python,
+        digest,
+    )
+
+
+def test_console_script_rejects_line_break_in_published_prefix() -> None:
+    with pytest.raises(toolchain.VerificationError, match="line break"):
+        toolchain._console_script_bytes(
+            Path("/tmp/published\nattack"),
+            toolchain._EXPECTED_CONSOLE_SCRIPTS["agentic-task"],
+        )
+
 
 def test_generated_venv_python_inventory_is_exact(tmp_path: Path) -> None:
     prefix = tmp_path / "operator"

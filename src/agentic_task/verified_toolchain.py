@@ -2363,8 +2363,11 @@ def _console_script_bytes(prefix: Path, target: str) -> bytes:
     # ``bin/python`` entry.  They are authenticated but never executed by the
     # verified workflow.
     interpreter = prefix / "bin" / "python"
+    interpreter_text = os.fspath(interpreter)
+    if "\n" in interpreter_text or "\r" in interpreter_text:
+        raise VerificationError("operator console script path contains a line break")
     return (
-        f"#!{interpreter}\n"
+        f"#!{interpreter_text}\n"
         "# -*- coding: utf-8 -*-\n"
         "import sys\n"
         f"from {module_name} import {function_name}\n"
@@ -2418,12 +2421,17 @@ def _verify_operator_bin(
     site_root: Path,
     expected_python: dict[str, Any],
     base_digest: str,
+    *,
+    script_prefix: Path | None = None,
 ) -> None:
     bin_root = prefix / "bin"
     bin_fd = _open_directory_chain(bin_root, "operator venv bin")
     interpreters = set(expected_python["venv_python_names"])
     scripts = _console_scripts(site_root)
     expected = interpreters | set(scripts)
+    expected_script_prefix = prefix if script_prefix is None else _absolute_normalized(
+        script_prefix, "published operator prefix"
+    )
     try:
         observed = set(os.listdir(bin_fd))
         if observed != expected:
@@ -2445,10 +2453,136 @@ def _verify_operator_bin(
                         "operator venv interpreter copy differs from base Python"
                     )
                 continue
-            if content != _console_script_bytes(prefix, scripts[name]):
+            if content != _console_script_bytes(expected_script_prefix, scripts[name]):
                 raise VerificationError(f"operator console script differs: {name}")
     finally:
         os.close(bin_fd)
+
+
+def _replace_private_console_script(
+    directory_fd: int,
+    name: str,
+    display: Path,
+    expected: bytes,
+    replacement: bytes,
+) -> None:
+    """Atomically retarget one already-verified private console script."""
+
+    before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    if _read_regular_at(
+        directory_fd,
+        name,
+        display,
+        executable=True,
+        max_bytes=_MAX_RUNTIME_FILE_BYTES,
+    ) != expected:
+        raise VerificationError(f"operator console script changed before retarget: {name}")
+    if _config_marker(before) != _config_marker(
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    ):
+        raise VerificationError(f"operator console script raced before retarget: {name}")
+
+    temporary = f".{name}.{os.getpid()}.{hashlib.sha256(replacement).hexdigest()[:16]}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(temporary, flags, 0o700, dir_fd=directory_fd)
+        try:
+            os.fchmod(descriptor, 0o700)
+            view = memoryview(replacement)
+            while view:
+                written = os.write(descriptor, view)
+                if written <= 0:
+                    raise VerificationError("could not retarget operator console script")
+                view = view[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if _config_marker(before) != _config_marker(
+            os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        ):
+            raise VerificationError(f"operator console script raced during retarget: {name}")
+        os.rename(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.fsync(directory_fd)
+        if _read_regular_at(
+            directory_fd,
+            name,
+            display,
+            executable=True,
+            max_bytes=_MAX_RUNTIME_FILE_BYTES,
+        ) != replacement:
+            raise VerificationError(f"operator console script retarget failed: {name}")
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _retarget_operator_bin(
+    prefix: Path,
+    published_prefix: Path,
+    site_root: Path,
+    expected_python: dict[str, Any],
+    base_digest: str,
+) -> None:
+    """Bind private console scripts to the post-rename profile path."""
+
+    prefix = _absolute_normalized(prefix, "staged operator prefix")
+    published_prefix = _absolute_normalized(published_prefix, "published operator prefix")
+    _verify_operator_bin(prefix, site_root, expected_python, base_digest)
+    scripts = _console_scripts(site_root)
+    bin_root = prefix / "bin"
+    bin_fd = _open_directory_chain(bin_root, "operator venv bin")
+    try:
+        for name, target in sorted(scripts.items()):
+            _replace_private_console_script(
+                bin_fd,
+                name,
+                bin_root / name,
+                _console_script_bytes(prefix, target),
+                _console_script_bytes(published_prefix, target),
+            )
+    finally:
+        os.close(bin_fd)
+    _verify_operator_bin(
+        prefix,
+        site_root,
+        expected_python,
+        base_digest,
+        script_prefix=published_prefix,
+    )
+
+
+def _retarget_profile_output(staging_root: Path, output_root: Path) -> None:
+    """Retarget all profile scripts immediately before atomic publication."""
+
+    staging_root = _absolute_normalized(staging_root, "profile publication staging root")
+    output_root = _absolute_normalized(output_root, "profile publication output root")
+    if staging_root.parent != output_root.parent or staging_root == output_root:
+        raise VerificationError("profile publication paths must be distinct siblings")
+    base_executable = _absolute_normalized(Path(sys.executable), "generation base Python")
+    base_digest = _regular_file_sha256(
+        base_executable, "generation base Python", executable=True
+    )
+    for profile in sorted(_INSTALL_PROFILE_EXTRAS):
+        prefix = staging_root / profile
+        site_root = (
+            prefix
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+        )
+        expected_python = {
+            "venv_python_names": _generation_venv_python_names(prefix, base_digest)
+        }
+        _retarget_operator_bin(
+            prefix,
+            output_root / profile,
+            site_root,
+            expected_python,
+            base_digest,
+        )
 
 
 def _generation_venv_python_names(prefix: Path, base_digest: str) -> list[str]:
@@ -4352,6 +4486,7 @@ def _publish_profile_output(arguments: list[str]) -> int:
             raise VerificationError(
                 "profile publication requires the reviewed base Python with -I -S -B"
             )
+        _retarget_profile_output(args.staging_root, args.output_root)
         _publish_directory_noreplace(args.staging_root, args.output_root)
     except (OSError, UnicodeError, VerificationError) as exc:
         print(f"profile publication refused: {exc}", file=sys.stderr)
