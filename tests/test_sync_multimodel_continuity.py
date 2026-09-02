@@ -224,6 +224,31 @@ def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) ->
         commands = [command for commands in locations.values() for command in commands]
         assert not any(name in command for name in sync.HOOK_COMMANDS for command in commands)
 
+    claude = json.loads((home / ".claude" / "settings.json").read_text())
+    wake_group = next(
+        group
+        for group in claude["hooks"]["Notification"]
+        if group.get("matcher") == "idle_prompt"
+    )
+    wake = next(
+        hook
+        for hook in wake_group["hooks"]
+        if "inbox-wake" in hook.get("command", "")
+    )
+    assert wake == {
+        "type": "command",
+        "command": sync._hook_command(home, "claude", "session-inbox-wake.sh"),
+        "asyncRewake": True,
+        "timeout": sync.CLAUDE_WAKE_TIMEOUT_SECONDS,
+    }
+    codex = json.loads((home / ".codex" / "hooks.json").read_text())
+    assert not any(
+        "inbox-wake" in hook.get("command", "")
+        for groups in codex["hooks"].values()
+        for group in groups
+        for hook in group.get("hooks", [])
+    )
+
 
 def test_hook_commands_quote_spaces_and_apostrophes(tmp_path: Path) -> None:
     home = tmp_path / "home with ' quote"
@@ -233,7 +258,51 @@ def test_hook_commands_quote_spaces_and_apostrophes(tmp_path: Path) -> None:
     command = _hook_locations(settings)[("PreToolUse", "Bash")][0]
 
     assert shlex.split(command)[0] == str(home / ".agents" / "bin" / "agentic-continuity")
-    assert os.system(f"printf '{{}}' | {command} >/dev/null 2>&1") == 0
+    result = subprocess.run(
+        ["/bin/sh", "-c", command],
+        input="{}",
+        env={"HOME": str(home), "PATH": ""},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_installed_runtime_is_bound_and_smokes_without_path(tmp_path: Path) -> None:
+    home = tmp_path / "home with ' quote"
+
+    applied = sync.apply(home)
+
+    wrapper = home / ".agents" / "bin" / "agentic-continuity"
+    payload = home / ".agents" / "lib" / "agentic-continuity.py"
+    wrapper_text = wrapper.read_text()
+    assert wrapper_text.startswith("#!/bin/sh\n")
+    assert shlex.quote(str(sync._bound_python())) in wrapper_text
+    assert shlex.quote(str(payload)) in wrapper_text
+    assert payload.read_bytes() == sync.CONTINUITY_SOURCE.read_bytes()
+    assert stat.S_IMODE(payload.stat().st_mode) == 0o600
+    result = subprocess.run(
+        [str(wrapper), "--help"],
+        env={"HOME": str(home), "PATH": ""},
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0, result.stderr
+    assert applied["verification"]["runtime_adapter_smoke"]["ok"] is True
+    assert applied["verification"]["runtime_adapter_smoke"]["returncode"] == 0
+
+
+def test_verify_rejects_runtime_payload_that_cannot_execute(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    sync.apply(home)
+    payload = home / ".agents" / "lib" / "agentic-continuity.py"
+    payload.write_text("this is not valid Python\n")
+
+    result = sync.verify(home)
+
+    assert result["ok"] is False
+    assert str(payload) in result["desired_file_mismatches"]
+    assert result["runtime_adapter_smoke"]["ok"] is False
 
 
 def test_legacy_lock_job_adapter_accepts_add_without_note(tmp_path: Path) -> None:

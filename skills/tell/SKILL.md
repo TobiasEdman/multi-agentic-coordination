@@ -16,11 +16,17 @@ Use the canonical command, regardless of runtime:
 ```
 
 It appends one timestamped JSONL record to the shared inbox keyed by canonical
-Git repository identity. Claude and Codex hook adapters read this same inbox;
-the sender does not echo its own message. Messages expire after one hour by
-default; use `--ttl-seconds` only when a shorter or longer live-session window
-is operationally necessary (maximum 24 hours).
+Git repository identity before attempting any wake. Claude's idle hook uses
+its supported `asyncRewake` path; Codex sessions registered at SessionStart are
+notified through the supported `codex queue` command. Both wake paths carry
+only a fixed record pointer, never the message body. A failed wake is reported
+but never loses the JSONL record. The sender does not echo its own message.
+Messages expire after one hour by default; use `--ttl-seconds` only when a
+shorter or longer live-session window is operationally necessary (maximum 24
+hours).
 
 Keep messages short and operational, such as files being edited or a branch
 collision. Do not send secrets, durable design decisions, or broad standing
 rules through the inbox. Durable state belongs in `.agents/handoffs/<task-id>/`.
+GitHub refs, SHA-bound reviews, checks, and merge state remain authoritative;
+neither the JSONL record nor a successful wake proves approval or completion.

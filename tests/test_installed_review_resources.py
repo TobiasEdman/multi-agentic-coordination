@@ -1495,6 +1495,63 @@ def test_coordination_lock_rejects_symlink(tmp_path: Path) -> None:
     assert target.read_text() == "do not touch\n"
 
 
+def test_coordination_lock_repairs_exact_legacy_mode(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    lock = repo / ".git/agentic-task.lock"
+    lock.touch(mode=0o644)
+    lock.chmod(0o644)
+
+    with cli._coordination_lock(repo):
+        assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o600
+    assert lock.read_bytes() == b""
+
+
+@pytest.mark.parametrize("mode", [0o400, 0o604, 0o640, 0o660, 0o666])
+def test_coordination_lock_rejects_other_legacy_modes(tmp_path: Path, mode: int) -> None:
+    repo = _repository(tmp_path / "repo")
+    lock = repo / ".git/agentic-task.lock"
+    lock.touch(mode=mode)
+    lock.chmod(mode)
+
+    with pytest.raises((OSError, cli.TaskPathError)):
+        with cli._coordination_lock(repo):
+            pass
+
+    assert stat.S_IMODE(lock.stat().st_mode) == mode
+
+
+def test_coordination_lock_rejects_nonempty_legacy_file(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    lock = repo / ".git/agentic-task.lock"
+    lock.write_text("not a lock sentinel\n")
+    lock.chmod(0o644)
+
+    with pytest.raises(cli.TaskPathError, match="unsafe coordination lock"):
+        with cli._coordination_lock(repo):
+            pass
+
+    assert lock.read_text() == "not a lock sentinel\n"
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o644
+
+
+def test_coordination_lock_rejects_hardlinked_legacy_file(tmp_path: Path) -> None:
+    repo = _repository(tmp_path / "repo")
+    lock = repo / ".git/agentic-task.lock"
+    lock.touch(mode=0o644)
+    lock.chmod(0o644)
+    alias = tmp_path / "lock-alias"
+    os.link(lock, alias)
+
+    with pytest.raises(cli.TaskPathError, match="unsafe coordination lock"):
+        with cli._coordination_lock(repo):
+            pass
+
+    assert stat.S_IMODE(lock.stat().st_mode) == 0o644
+    assert lock.stat().st_nlink == 2
+
+
 def test_task_directory_recheck_rejects_ancestor_replacement(tmp_path: Path) -> None:
     repo = _repository(tmp_path / "repo")
     (repo / ".agents/tasks").mkdir(parents=True)

@@ -17,6 +17,36 @@ For an operator-reviewed installation, build one wheel, verify its SHA-256,
 and install that exact wheel into the intended environment. Do not use an
 editable checkout as the trusted online governance adapter.
 
+## Install shared local wake adapters
+
+The personal multimodel continuity layer is planned, applied, and verified
+separately from repository scaffolding:
+
+```bash
+PYTHONPATH=src uv run python scripts/sync_multimodel_continuity.py --plan
+PYTHONPATH=src uv run python scripts/sync_multimodel_continuity.py --apply
+PYTHONPATH=src uv run python scripts/sync_multimodel_continuity.py --verify
+```
+
+The sync adds a Claude `Notification:idle_prompt` command hook with
+`asyncRewake: true`. Codex registers its exact local task address through the
+existing SessionStart inbox hook, and `tell` queues a body-free pointer with
+the supported `codex queue` command. Restart both runtimes after applying:
+hook configuration is loaded at session start.
+
+Apply from the stable, reviewed Python environment that will remain available
+to the local hooks. The installer writes a small launcher bound to that
+environment's absolute interpreter and keeps the runtime-neutral payload in a
+separate owner-only file. Both `--apply` and `--verify` execute the installed
+launcher with an empty `PATH`; a missing interpreter or dependency therefore
+fails installation instead of becoming a silent wake failure after restart.
+
+The JSONL append happens before either wake attempt. `tell` reports attempted,
+delivered, and failed Codex wakes in its JSON output, while Claude wake failure
+leaves the record available to the ordinary hook-time inbox surface. The wake
+contains no message body and proves no sender identity. GitHub remains the
+durable authority for claims, reviews, checks, approvals, and merges.
+
 ## Preview coordination protection
 
 The default is always a dry-run:
