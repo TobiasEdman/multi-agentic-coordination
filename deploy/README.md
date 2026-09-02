@@ -501,8 +501,12 @@ The watcher environment file
 and optionally `AGENTIC_WATCHER_POLL_SECONDS` (5–300, default 60) and
 `AGENTIC_WATCHER_WAKE_TIMEOUT_SECONDS`. The watcher receives no Git
 credential, no database access, and no App key. The legacy `tell` inbox is
-not connected to this machinery in any way and can never satisfy the lease
-or carry an approval.
+not connected to this authenticated machinery and can never satisfy the lease
+or carry an approval. Its separate same-machine convenience path may wake an
+idle Claude session through `asyncRewake` or queue a body-free pointer to a
+registered Codex task. Those notifications remain self-declared, UNTRUSTED
+coordination data; they neither refresh watcher liveness nor replace signed
+delivery, external observation, GitHub checks, or SHA-bound review.
 
 `deploy/provisioning.example.json` is the exact constitutional input shape for
 the pilot and already names Tobias and Colleague B's GitHub subjects. Replace every
