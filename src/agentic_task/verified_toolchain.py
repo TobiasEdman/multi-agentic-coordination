@@ -1541,7 +1541,8 @@ def _materialize_private_source_tree(
             destination = parent / relative.name
             flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
             flags |= getattr(os, "O_CLOEXEC", 0)
-            descriptor = os.open(destination, flags, 0o700 if files[relative_path][1] else 0o600)
+            mode = 0o755 if files[relative_path][1] else 0o644
+            descriptor = os.open(destination, flags, mode)
             try:
                 view = memoryview(files[relative_path][0])
                 while view:

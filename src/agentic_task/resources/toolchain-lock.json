@@ -4,7 +4,7 @@
     "name": "multi-agentic",
     "preflight": {
       "filename": "verified_toolchain.py",
-      "sha256": "b8b056de0e230220ad9fe9ba2ecb934e8564387840cad5558bd2797feab5d3b9"
+      "sha256": "264fd7d67c468db73fe74c093b9360c89939a051dda99a3276ffb4c9a9abe1ca"
     },
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",

@@ -1009,8 +1009,9 @@ def test_release_build_source_is_materialized_from_exact_commit(tmp_path: Path) 
     snapshot.joinpath("pyproject.toml").write_text("stateful backend mutation\n")
 
     assert independent.joinpath("pyproject.toml").read_text() == files["pyproject.toml"]
-    assert stat.S_IMODE(independent.joinpath("pyproject.toml").stat().st_mode) == 0o600
-    assert stat.S_IMODE(independent.joinpath("scripts/build-helper.sh").stat().st_mode) == 0o700
+    assert stat.S_IMODE(private.stat().st_mode) == 0o700
+    assert stat.S_IMODE(independent.joinpath("pyproject.toml").stat().st_mode) == 0o644
+    assert stat.S_IMODE(independent.joinpath("scripts/build-helper.sh").stat().st_mode) == 0o755
 
 
 def test_linux_release_image_uses_one_fixed_debian_snapshot() -> None:
