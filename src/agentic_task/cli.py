@@ -1203,12 +1203,33 @@ def _coordination_lock(repo: Path) -> Iterator[None]:
             not stat.S_ISREG(marker.st_mode)
             or marker.st_uid != os.geteuid()
             or marker.st_nlink != 1
-            or stat.S_IMODE(marker.st_mode) != 0o600
+            or marker.st_size != 0
+            or stat.S_IMODE(marker.st_mode) not in {0o600, 0o644}
         ):
             raise TaskPathError(f"unsafe coordination lock: {lock_path}")
         _reject_writable_acl(lock_fd, lock_path)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         try:
+            held_lock = os.fstat(lock_fd)
+            if (
+                not stat.S_ISREG(held_lock.st_mode)
+                or held_lock.st_uid != os.geteuid()
+                or held_lock.st_nlink != 1
+                or held_lock.st_size != 0
+                or stat.S_IMODE(held_lock.st_mode) not in {0o600, 0o644}
+            ):
+                raise TaskPathError(f"unsafe coordination lock: {lock_path}")
+            if stat.S_IMODE(held_lock.st_mode) == 0o644:
+                os.fchmod(lock_fd, 0o600)
+                os.fsync(lock_fd)
+            repaired_lock = os.fstat(lock_fd)
+            if (
+                repaired_lock.st_dev != held_lock.st_dev
+                or repaired_lock.st_ino != held_lock.st_ino
+                or stat.S_IMODE(repaired_lock.st_mode) != 0o600
+            ):
+                raise TaskPathError(f"unsafe coordination lock: {lock_path}")
+            _reject_writable_acl(lock_fd, lock_path)
             require_verified_repo(repo)
             current = os.stat(common_dir, follow_symlinks=False)
             held = os.fstat(directory_fd)
