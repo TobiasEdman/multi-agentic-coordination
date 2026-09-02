@@ -4495,6 +4495,12 @@ def _publish_profile_output(arguments: list[str]) -> int:
     return 0
 
 
+def _require_release_bundle_inventory(staging_root: Path, wheel_name: str) -> None:
+    expected = ("toolchain-lock.json", "verified_toolchain.py", wheel_name)
+    if sorted(os.listdir(staging_root)) != sorted(expected):
+        raise VerificationError("release bundle contains an unexpected artifact")
+
+
 def _release_bundle(arguments: list[str]) -> int:
     args = _release_parser().parse_args(arguments)
     staging_root: Path | None = None
@@ -4783,12 +4789,7 @@ def _release_bundle(arguments: list[str]) -> int:
         if preflight.returncode != 0:
             raise VerificationError("published release bundle failed its standalone preflight")
         shutil.rmtree(temporary_root)
-        if sorted(os.listdir(staging_root)) != [
-            "toolchain-lock.json",
-            "verified_toolchain.py",
-            wheel_name,
-        ]:
-            raise VerificationError("release bundle contains an unexpected artifact")
+        _require_release_bundle_inventory(staging_root, wheel_name)
 
         current = os.stat(staging_name, dir_fd=parent_fd, follow_symlinks=False)
         if _mutable_directory_marker(current) != stage_identity:

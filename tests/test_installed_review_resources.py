@@ -908,6 +908,20 @@ def test_profile_publication_is_atomic_and_never_replaces(tmp_path: Path) -> Non
     assert output.joinpath("template.json").read_text() == "reviewed\n"
 
 
+def test_release_bundle_inventory_accepts_canonical_artifacts(tmp_path: Path) -> None:
+    root = tmp_path / "release"
+    root.mkdir()
+    wheel_name = "multi_agentic-0.7.0-py3-none-any.whl"
+    for name in (wheel_name, "toolchain-lock.json", "verified_toolchain.py"):
+        root.joinpath(name).write_bytes(b"reviewed\n")
+
+    toolchain._require_release_bundle_inventory(root, wheel_name)
+
+    root.joinpath("unexpected").write_bytes(b"untrusted\n")
+    with pytest.raises(toolchain.VerificationError, match="unexpected artifact"):
+        toolchain._require_release_bundle_inventory(root, wheel_name)
+
+
 def test_concurrent_profile_publication_has_exactly_one_winner(tmp_path: Path) -> None:
     parent = tmp_path / "private"
     parent.mkdir(mode=0o700)
