@@ -25,7 +25,7 @@
     }
   },
   "package_file_count": 84,
-  "package_tree_sha256": "94f274c38c4f62f68c92177949c49b5076f322d3420f2b4b32906b6111bed5e0",
+  "package_tree_sha256": "4cc54cd2af6241e8ba36a69b9e746b2cb9c2cbf2ea77ae0e250f7586158e1be7",
   "runtime_profiles": {
     "Darwin-arm64-cpython-314": {
       "authentication": {
@@ -353,7 +353,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "version": "0.7.0",
-          "tree_sha256": "d1896ee4b78947301b85fbeefdbcf71a9eb17d34e282dbced73ef88af355f494"
+          "tree_sha256": "435b8fd31a5db7490192f7b054b80630dbd727b8a00baa8a80ede7ea11951590"
         },
         "pygments": {
           "artifact": {
