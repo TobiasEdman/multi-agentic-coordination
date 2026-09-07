@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -45,6 +46,7 @@ HOOK_COMMANDS = {
     "concurrent-session-warn.sh": "concurrent",
     "post-compact-anchor.sh": "post-compact",
     "pre-compact-warn.sh": "pre-compact",
+    "session-inbox-ack.sh": "inbox-ack",
     "session-inbox-surface.sh": "inbox",
     "session-inbox-wake.sh": "inbox-wake",
     "session-snapshot.sh": "snapshot",
@@ -58,7 +60,9 @@ HOOK_REGISTRATIONS = (
     ("SessionStart", None, "concurrent-session-warn.sh"),
     ("SessionStart", None, "session-inbox-surface.sh"),
     ("SessionStart", "compact", "post-compact-anchor.sh"),
+    ("Stop", None, "session-inbox-ack.sh"),
     ("Stop", None, "session-snapshot.sh"),
+    ("SessionEnd", None, "session-inbox-ack.sh"),
     ("SessionEnd", None, "session-snapshot.sh"),
 )
 CLAUDE_WAKE_REGISTRATION = ("Notification", "idle_prompt", "session-inbox-wake.sh")
@@ -906,10 +910,113 @@ def _runtime_adapter_smoke(home: Path) -> dict[str, Any]:
     }
 
 
+def _codex_hook_execution(home: Path) -> dict[str, Any]:
+    """Observe that the current payload/config pair emitted session state.
+
+    The record lives in the same-UID continuity root and is therefore execution
+    evidence only. It is deliberately not treated as proof that the user trusted
+    the hook in Codex; that requires a separate, explicit attestation.
+    """
+
+    payload = _continuity_payload(home)
+    hooks = home / ".codex" / "hooks.json"
+    try:
+        expected_sha256 = _sha256(payload.read_bytes())
+        expected_hooks_sha256 = _sha256(hooks.read_bytes())
+        installed_after_ns = max(payload.stat().st_mtime_ns, hooks.stat().st_mtime_ns)
+    except OSError as exc:
+        return {"status": "unavailable", "error": str(exc), "observed": False}
+    candidates = []
+    active_root = home / ".agents" / "continuity" / "active-sessions"
+    for path in active_root.glob("codex-*.json"):
+        try:
+            marker = path.lstat()
+            if (
+                not stat.S_ISREG(marker.st_mode)
+                or marker.st_uid != os.getuid()
+                or marker.st_nlink != 1
+                or marker.st_mtime_ns < installed_after_ns
+            ):
+                continue
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        implementation = value.get("continuity_implementation") if isinstance(value, dict) else None
+        hook_configuration = value.get("hook_configuration") if isinstance(value, dict) else None
+        if (
+            isinstance(implementation, dict)
+            and implementation.get("path") == str(payload)
+            and implementation.get("sha256") == expected_sha256
+            and isinstance(hook_configuration, dict)
+            and hook_configuration.get("path") == str(hooks)
+            and hook_configuration.get("sha256") == expected_hooks_sha256
+        ):
+            candidates.append(str(path))
+    if candidates:
+        return {
+            "status": "payload_execution_observed",
+            "observed": True,
+            "implementation_sha256": expected_sha256,
+            "hooks_sha256": expected_hooks_sha256,
+            "evidence": sorted(candidates),
+            "trust_proven": False,
+        }
+    return {
+        "status": "awaiting_fresh_session_execution",
+        "observed": False,
+        "implementation_sha256": expected_sha256,
+        "hooks_sha256": expected_hooks_sha256,
+        "required_action": (
+            "After trusting the exact hooks, start a fresh Codex session in a Git "
+            "repository and rerun --verify with the explicit trust attestation."
+        ),
+    }
+
+
+def _codex_hook_trust_attestation(home: Path, trusted_hooks_sha256: str | None) -> dict[str, Any]:
+    """Validate an operator-supplied digest; never infer trust from agent state."""
+
+    hooks = home / ".codex" / "hooks.json"
+    try:
+        expected = _sha256(hooks.read_bytes())
+    except OSError as exc:
+        return {"status": "unavailable", "error": str(exc), "verified": False}
+    if trusted_hooks_sha256 is None:
+        return {
+            "status": "missing",
+            "verified": False,
+            "hooks_sha256": expected,
+            "required_action": (
+                "Review and trust this exact configuration with /hooks, then rerun "
+                f"--verify --trusted-codex-hooks-sha256 {expected}."
+            ),
+        }
+    supplied = trusted_hooks_sha256.strip().lower()
+    if re.fullmatch(r"[0-9a-f]{64}", supplied) is None:
+        return {
+            "status": "invalid",
+            "verified": False,
+            "hooks_sha256": expected,
+        }
+    if not hmac.compare_digest(supplied, expected):
+        return {
+            "status": "mismatch",
+            "verified": False,
+            "hooks_sha256": expected,
+            "supplied_sha256": supplied,
+        }
+    return {
+        "status": "explicit_digest_match",
+        "verified": True,
+        "hooks_sha256": expected,
+    }
+
+
 def verify(
     home: Path,
     *,
     provisional_evidence: object | None = None,
+    trusted_codex_hooks_sha256: str | None = None,
 ) -> dict[str, Any]:
     home = home.expanduser().resolve()
     result = verify_install(home, provisional_evidence=provisional_evidence)
@@ -939,16 +1046,23 @@ def verify(
     expected = str(home / ".agents" / "continuity")
     writable = expected in roots
     runtime_adapter_smoke = _runtime_adapter_smoke(home)
+    codex_hook_execution = _codex_hook_execution(home)
+    codex_hook_trust = _codex_hook_trust_attestation(home, trusted_codex_hooks_sha256)
     result["codex_continuity_writable"] = writable
     result["desired_file_mismatches"] = desired_mismatches
     result["adapter_mismatches"] = adapter_mismatches
     result["runtime_adapter_smoke"] = runtime_adapter_smoke
+    result["codex_hook_execution"] = codex_hook_execution
+    result["codex_hook_trust_attestation"] = codex_hook_trust
     result["ok"] = bool(
         result["ok"]
         and writable
         and not desired_mismatches
         and not adapter_mismatches
         and runtime_adapter_smoke["ok"]
+    )
+    result["operational_ready"] = bool(
+        result["ok"] and codex_hook_execution["observed"] and codex_hook_trust["verified"]
     )
     return result
 
@@ -960,6 +1074,13 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--verify", action="store_true")
     parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument(
+        "--trusted-codex-hooks-sha256",
+        help=(
+            "exact hooks.json digest explicitly attested after reviewing and trusting "
+            "the configuration with /hooks"
+        ),
+    )
     return parser
 
 
@@ -971,7 +1092,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.apply:
             result = apply(args.home)
         else:
-            result = verify(args.home)
+            result = verify(
+                args.home,
+                trusted_codex_hooks_sha256=args.trusted_codex_hooks_sha256,
+            )
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0 if result.get("ok", True) else 1
     except (OSError, SyncError) as exc:

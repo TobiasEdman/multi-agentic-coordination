@@ -113,6 +113,11 @@ def test_plan_does_not_mutate_and_apply_is_idempotent(tmp_path: Path) -> None:
     second = sync.apply(home)
 
     assert first["verification"]["ok"] is True
+    assert first["verification"]["operational_ready"] is False
+    assert first["verification"]["codex_hook_execution"]["status"] == (
+        "awaiting_fresh_session_execution"
+    )
+    assert first["verification"]["codex_hook_trust_attestation"]["status"] == "missing"
     assert second["status"] == "unchanged"
     for skill in ("checkpoint", "recall", "tell", "handoff"):
         adapter = home / ".claude" / "skills" / skill
@@ -182,6 +187,61 @@ def test_plan_does_not_mutate_and_apply_is_idempotent(tmp_path: Path) -> None:
     assert len(transactions) == 1
 
 
+def test_forged_execution_record_cannot_prove_hook_trust(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed(home)
+    sync.apply(home)
+    payload = sync._continuity_payload(home)
+    active = home / ".agents" / "continuity" / "active-sessions" / "codex-proof.json"
+    active.parent.mkdir(parents=True, exist_ok=True)
+    active.write_text(
+        json.dumps(
+            {
+                "runtime": "codex",
+                "continuity_implementation": {
+                    "path": str(payload),
+                    "sha256": hashlib.sha256(payload.read_bytes()).hexdigest(),
+                },
+                "hook_configuration": {
+                    "path": str(home / ".codex" / "hooks.json"),
+                    "sha256": hashlib.sha256(
+                        (home / ".codex" / "hooks.json").read_bytes()
+                    ).hexdigest(),
+                },
+            }
+        )
+        + "\n"
+    )
+
+    untrusted = sync.verify(home)
+
+    assert untrusted["ok"] is True
+    assert untrusted["operational_ready"] is False
+    assert untrusted["codex_hook_execution"]["status"] == "payload_execution_observed"
+    assert untrusted["codex_hook_execution"]["trust_proven"] is False
+    assert untrusted["codex_hook_trust_attestation"]["status"] == "missing"
+
+    hooks_sha256 = hashlib.sha256((home / ".codex" / "hooks.json").read_bytes()).hexdigest()
+    verified = sync.verify(home, trusted_codex_hooks_sha256=hooks_sha256)
+
+    assert verified["ok"] is True
+    assert verified["operational_ready"] is True
+    assert verified["codex_hook_execution"]["status"] == "payload_execution_observed"
+    assert verified["codex_hook_execution"]["evidence"] == [str(active)]
+    assert verified["codex_hook_trust_attestation"]["status"] == "explicit_digest_match"
+
+
+def test_hook_trust_attestation_is_exact_digest_bound(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed(home)
+    sync.apply(home)
+
+    verified = sync.verify(home, trusted_codex_hooks_sha256="0" * 64)
+
+    assert verified["operational_ready"] is False
+    assert verified["codex_hook_trust_attestation"]["status"] == "mismatch"
+
+
 def test_malformed_global_markers_fail_before_mutation(tmp_path: Path) -> None:
     home = tmp_path / "home"
     _seed(home)
@@ -226,15 +286,9 @@ def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) ->
 
     claude = json.loads((home / ".claude" / "settings.json").read_text())
     wake_group = next(
-        group
-        for group in claude["hooks"]["Notification"]
-        if group.get("matcher") == "idle_prompt"
+        group for group in claude["hooks"]["Notification"] if group.get("matcher") == "idle_prompt"
     )
-    wake = next(
-        hook
-        for hook in wake_group["hooks"]
-        if "inbox-wake" in hook.get("command", "")
-    )
+    wake = next(hook for hook in wake_group["hooks"] if "inbox-wake" in hook.get("command", ""))
     assert wake == {
         "type": "command",
         "command": sync._hook_command(home, "claude", "session-inbox-wake.sh"),

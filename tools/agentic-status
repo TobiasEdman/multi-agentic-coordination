@@ -1,0 +1,508 @@
+#!/usr/bin/env python3
+"""Derived, stamped coordination status — the surface behind "status?".
+
+Fifty of the 131 human turns in the measured PR36 session were transport or
+status polling: "har Codex läst X?", "status?", "eta". Every answer came from
+an agent's own account of itself — the least reliable source about exactly
+that question, wrong four times in three days. This tool answers from primary
+sources instead, and refuses to answer at all where it has no primary source.
+
+## The two rules that make it trustworthy rather than a faster way to be wrong
+
+1. **Derived, never narrated.** Every row is read from a primary store —
+   GitHub via `gh --json`, the inbox JSONL, active-jobs, active-sessions,
+   runtime session-file mtimes. No row ever comes from what an agent *wrote*
+   about the situation. The four false shared-state claims this replaces were
+   all prose.
+
+2. **Every claim carries its watermark.** "No reply exists" is exactly the
+   unstamped negative claim that produced the 04:46 incident (a report written
+   nine seconds before the reply landed). So every section prints the source
+   and the as-of position it was derived from. A consumer that repeats a row
+   without its stamp is misquoting this tool.
+
+What it deliberately does NOT do: interpret message text, guess intent,
+summarise, or claim "waiting on <party>" beyond what a structured field
+(GitHub reviewDecision, lock expiry) actually encodes. The richer
+waiting-on semantics belong to the work-object model (fix-plan v2 §6),
+not to text parsing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import stat
+import subprocess
+import sys
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+CONTINUITY = Path.home() / ".agents" / "continuity"
+CODEX_SESSIONS = Path.home() / ".codex" / "sessions"
+
+
+@dataclass(frozen=True)
+class CIResult:
+    state: str
+    text: str
+
+
+@dataclass(frozen=True)
+class GithubReport:
+    rows: list[str]
+    source: str
+    watermark: str
+    available: bool
+    unreviewed: int
+    ci_pending: int
+    ci_blocked: int
+    ci_missing: int
+    review_blocked: int
+    merge_pending: int
+    merge_blocked: int
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _age(ts: datetime | None) -> str:
+    if ts is None:
+        return "aldrig"
+    seconds = (_now() - ts).total_seconds()
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f}m"
+    if seconds < 172800:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 86400:.1f}d"
+
+
+def _until(ts: datetime | None) -> str:
+    if ts is None:
+        return "okand tid"
+    seconds = max(0.0, (ts - _now()).total_seconds())
+    if seconds < 90:
+        return f"{seconds:.0f}s"
+    if seconds < 5400:
+        return f"{seconds / 60:.0f}m"
+    if seconds < 172800:
+        return f"{seconds / 3600:.1f}h"
+    return f"{seconds / 86400:.1f}d"
+
+
+def _parse_ts(value: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+
+
+def _repo_key(repo: Path) -> str:
+    """agentic-continuity's repository key, replicated EXACTLY.
+
+    Its `repository_identity` (rad 182) hashes str(common_dir) — the
+    `.git` directory's absolute path — not the repo root. The first
+    version of this tool guessed the recipe, hashed the root, produced
+    `--898be60c` against the real `--f4ea50ce`, and reported an empty
+    inbox. The honesty rules caught it (the watermark said which file
+    was read), but the lesson stands: replicate a peer's key derivation
+    from its source, never from its observable outputs.
+    """
+    try:
+        top = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+        common = subprocess.run(
+            ["git", "-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        ).stdout.strip()
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        raise SystemExit(f"not a git repository: {repo}")
+    common_path = Path(common).resolve()
+    name = common_path.parent.name if common_path.name == ".git" else Path(top).resolve().name
+    import hashlib
+    import re as _re
+
+    safe = _re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-.")[:96]
+    digest = hashlib.sha256(str(common_path).encode()).hexdigest()[:12]
+    return f"{safe or 'repository'}--{digest}"
+
+
+# ---------------------------------------------------------------------------
+# Sources — each returns (rows, source_label, watermark)
+# ---------------------------------------------------------------------------
+
+
+def _active_session_files(runtime: str, key: str) -> list[Path]:
+    matches = []
+    for path in (CONTINUITY / "active-sessions").glob(f"{runtime}-*.json"):
+        try:
+            marker = path.lstat()
+            if (
+                not stat.S_ISREG(marker.st_mode)
+                or marker.st_uid != os.getuid()
+                or marker.st_nlink != 1
+            ):
+                continue
+            record = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("repository_key") == key:
+            matches.append(path)
+    return sorted(matches, key=lambda path: path.stat().st_mtime, reverse=True)
+
+
+def _codex_session_cwd(path: Path) -> Path | None:
+    """Read only the metadata prefix; never infer repository from prose."""
+    try:
+        with path.open(errors="ignore") as handle:
+            for _ in range(32):
+                line = handle.readline()
+                if not line:
+                    break
+                record = json.loads(line)
+                payload = record.get("payload") if isinstance(record, dict) else None
+                cwd = payload.get("cwd") if isinstance(payload, dict) else None
+                if isinstance(cwd, str) and cwd:
+                    return Path(cwd)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _codex_session_files(key: str) -> list[Path]:
+    candidates = sorted(
+        CODEX_SESSIONS.glob("*/*/*/*.jsonl"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    matches = []
+    for path in candidates[:128]:
+        cwd = _codex_session_cwd(path)
+        if cwd is None:
+            continue
+        try:
+            if _repo_key(cwd) == key:
+                matches.append(path)
+        except SystemExit:
+            continue
+    return matches
+
+
+def src_liveness(repo: Path, key: str) -> tuple[list[str], str, str]:
+    """Last observed activity per runtime, from files each runtime's own
+    machinery writes as a side effect of running — not from claims."""
+    rows = []
+    newest: datetime | None = None
+    claude_files = _active_session_files("claude", key)
+    if claude_files:
+        ts = datetime.fromtimestamp(claude_files[0].stat().st_mtime, tz=timezone.utc)
+        rows.append(f"  claude  senast aktiv {_age(ts)} sedan")
+        newest = ts
+    else:
+        rows.append("  claude  ingen aktivitetsfil")
+    codex_files = _active_session_files("codex", key)
+    if codex_files:
+        ts = datetime.fromtimestamp(codex_files[0].stat().st_mtime, tz=timezone.utc)
+        rows.append(f"  codex   senast aktiv {_age(ts)} sedan")
+        newest = ts if newest is None or ts > newest else newest
+    elif transcript_files := _codex_session_files(key):
+        ts = datetime.fromtimestamp(transcript_files[0].stat().st_mtime, tz=timezone.utc)
+        rows.append(f"  codex   hookstatus OBEVISAD; repo-bundet transkript {_age(ts)} sedan")
+        newest = ts if newest is None or ts > newest else newest
+    else:
+        rows.append("  codex   ingen repo-bunden aktivitetsfil eller sessionsfil")
+    newest_stamp = newest.strftime("%H:%M:%SZ") if newest is not None else "-"
+    return rows, "repo-bunden active-session state + Codex session-meta", newest_stamp
+
+
+def _ci_summary(checks: object) -> CIResult:
+    if not isinstance(checks, list):
+        return CIResult("blocked", "CI: ogiltig checks-payload")
+    if not checks:
+        return CIResult("missing", "CI saknas")
+    pending = 0
+    failed = 0
+    for check in checks:
+        if not isinstance(check, dict):
+            failed += 1
+            continue
+        typename = check.get("__typename")
+        status = str(check.get("status") or "").upper()
+        conclusion = str(check.get("conclusion") or "").upper()
+        state = str(check.get("state") or "").upper()
+        if typename == "CheckRun":
+            if status in {"QUEUED", "IN_PROGRESS", "PENDING", "REQUESTED", "WAITING"}:
+                pending += 1
+            elif status != "COMPLETED":
+                failed += 1
+            elif conclusion not in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
+                failed += 1
+        elif typename == "StatusContext":
+            if state in {"PENDING", "EXPECTED"}:
+                pending += 1
+            elif state != "SUCCESS":
+                failed += 1
+        else:
+            failed += 1
+    if failed:
+        return CIResult("blocked", f"CI: {failed} röda/okända")
+    if pending:
+        return CIResult("pending", f"CI väntar: {pending}")
+    return CIResult("green", "CI grön")
+
+
+def src_inbox(key: str) -> tuple[list[str], str, str]:
+    """Traffic shape per direction. States counts and positions only — never
+    'unanswered', which would be an interpretation of prose."""
+    path = CONTINUITY / "session-inbox" / f"{key}.jsonl"
+    if not path.exists():
+        return ["  (ingen inbox for detta repo)"], str(path), "-"
+    last: dict[str, dict] = {}
+    count24: dict[str, int] = {}
+    last_id = "-"
+    cutoff = _now().timestamp() - 86400
+    for line in path.open(errors="ignore"):
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        runtime = record.get("from_runtime", "?")
+        last[runtime] = record
+        last_id = record.get("id", last_id)
+        ts = _parse_ts(record.get("ts", ""))
+        if ts and ts.timestamp() > cutoff:
+            count24[runtime] = count24.get(runtime, 0) + 1
+    rows = []
+    for runtime in sorted(last):
+        record = last[runtime]
+        ts = _parse_ts(record.get("ts", ""))
+        expiry = _parse_ts(record.get("expires_at", ""))
+        expired = " [UTGANGET]" if expiry and expiry < _now() else ""
+        rows.append(
+            f"  {runtime:7s} senaste post {_age(ts)} sedan{expired}, "
+            f"{count24.get(runtime, 0)} st senaste dygnet"
+        )
+    return rows, str(path), f"sista-id {last_id}"
+
+
+def src_github(repo: Path) -> GithubReport:
+    """Open PRs with their structured review state. This is GitHub's own
+    state machine — requested reviewer, decision, CI — not anyone's prose."""
+    try:
+        out = subprocess.run(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--json",
+                "number,title,mergeable,reviewDecision,statusCheckRollup,updatedAt",
+                "--limit",
+                "15",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            cwd=repo,
+        ).stdout
+        prs = json.loads(out)
+        if not isinstance(prs, list):
+            raise ValueError("GitHub PR payload is not a list")
+    except (
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+        json.JSONDecodeError,
+        FileNotFoundError,
+        ValueError,
+    ) as exc:
+        return GithubReport(
+            rows=[f"  (gh otillgangligt: {type(exc).__name__})"],
+            source="gh pr list",
+            watermark=_now().strftime("%H:%M:%SZ"),
+            available=False,
+            unreviewed=0,
+            ci_pending=0,
+            ci_blocked=0,
+            ci_missing=0,
+            review_blocked=0,
+            merge_pending=0,
+            merge_blocked=0,
+        )
+    rows = []
+    unreviewed = 0
+    ci_pending = 0
+    ci_blocked = 0
+    ci_missing = 0
+    review_blocked = 0
+    merge_pending = 0
+    merge_blocked = 0
+    for pr in prs:
+        if not isinstance(pr, dict):
+            rows.append("  (ogiltig PR-post fran gh)")
+            ci_blocked += 1
+            continue
+        number = pr.get("number")
+        title = pr.get("title")
+        updated_at = pr.get("updatedAt")
+        if (
+            not isinstance(number, int)
+            or isinstance(number, bool)
+            or not isinstance(title, str)
+            or not isinstance(updated_at, str)
+        ):
+            rows.append("  (ogiltig PR-identitet fran gh)")
+            ci_blocked += 1
+            continue
+        checks = pr.get("statusCheckRollup")
+        ci = _ci_summary(checks)
+        raw_decision = pr.get("reviewDecision")
+        if raw_decision is None or raw_decision == "":
+            decision = "INGEN REVIEW"
+        elif isinstance(raw_decision, str):
+            decision = raw_decision
+        else:
+            decision = "OGILTIG REVIEW"
+        if decision in {"INGEN REVIEW", "REVIEW_REQUIRED"}:
+            unreviewed += 1
+        elif decision == "CHANGES_REQUESTED":
+            review_blocked += 1
+        elif decision != "APPROVED":
+            review_blocked += 1
+        raw_mergeable = pr.get("mergeable")
+        mergeable = raw_mergeable if isinstance(raw_mergeable, str) else "OGILTIG"
+        if mergeable == "UNKNOWN":
+            merge_pending += 1
+        elif mergeable != "MERGEABLE":
+            merge_blocked += 1
+        ci_pending += ci.state == "pending"
+        ci_blocked += ci.state == "blocked"
+        ci_missing += ci.state == "missing"
+        rows.append(
+            f"  #{number:<4d} {title[:44]:44s} "
+            f"{decision:17s} merge={mergeable or 'OGILTIG':11s} {ci.text}  "
+            f"(uppdaterad {_age(_parse_ts(updated_at))} sedan)"
+        )
+    if not rows:
+        rows = ["  inga öppna PR:er"]
+    return GithubReport(
+        rows=rows,
+        source="gh pr list --json (GitHubs egen state)",
+        watermark=_now().strftime("%H:%M:%SZ"),
+        available=True,
+        unreviewed=unreviewed,
+        ci_pending=ci_pending,
+        ci_blocked=ci_blocked,
+        ci_missing=ci_missing,
+        review_blocked=review_blocked,
+        merge_pending=merge_pending,
+        merge_blocked=merge_blocked,
+    )
+
+
+def src_locks() -> tuple[list[str], str, str]:
+    """Active-job locks, with expiry stated rather than silently trusted —
+    an 11-day-expired lock sat unswept in the measured session."""
+    rows = []
+    directory = CONTINUITY / "active-jobs"
+    for path in sorted(directory.glob("*.json")):
+        if path.name.startswith("."):
+            continue
+        try:
+            record = json.loads(path.read_text())
+        except ValueError:
+            rows.append(f"  {path.stem}: OLASBAR")
+            continue
+        expiry = _parse_ts(str(record.get("expires_at", "")))
+        if expiry and expiry < _now():
+            rows.append(f"  {path.stem}: UTGANGET {_age(expiry)} sedan — städa")
+        else:
+            rows.append(
+                f"  {path.stem}: aktivt" + (f", löper ut om {_until(expiry)}" if expiry else "")
+            )
+    if not rows:
+        rows = ["  inga lås"]
+    return rows, str(directory), _now().strftime("%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------
+# Rendering
+# ---------------------------------------------------------------------------
+
+
+def render_full(repo: Path) -> str:
+    key = _repo_key(repo)
+    github = src_github(repo)
+    sections = [
+        ("LIVENESS", src_liveness(repo, key)),
+        ("INBOX", src_inbox(key)),
+        ("GITHUB", (github.rows, github.source, github.watermark)),
+        ("LÅS", src_locks()),
+    ]
+    lines = [f"{repo.name.upper()}  {key}", f"genererad {_now().isoformat(timespec='seconds')}", ""]
+    for title, (rows, source, watermark) in sections:
+        lines.append(f"{title}   [källa: {source} | per: {watermark}]")
+        lines.extend(rows)
+        lines.append("")
+    lines.append("Denna yta härleder ur primärkällor och tolkar ingen prosa.")
+    lines.append("Ett påstående utan sin källa+per-stämpel är ett felcitat av verktyget.")
+    return "\n".join(lines)
+
+
+def render_prompt(repo: Path) -> str:
+    """One prompt-string: expired locks + open PRs without review + freshness."""
+    lock_rows, _, _ = src_locks()
+    expired = sum(1 for r in lock_rows if "UTGANGET" in r)
+    github = src_github(repo)
+    unreviewed = github.unreviewed
+    pending = github.ci_pending + github.merge_pending
+    blocked = (
+        github.ci_blocked
+        + github.ci_missing
+        + github.review_blocked
+        + github.merge_blocked
+        + (not github.available)
+    )
+    parts = [repo.name.lower()]
+    if unreviewed:
+        parts.append(f"⏳{unreviewed}")
+    if pending:
+        parts.append(f"⌛{pending}")
+    if blocked:
+        parts.append(f"⛔{blocked}")
+    if expired:
+        parts.append(f"⚠{expired}")
+    if not unreviewed and not pending and not blocked and not expired:
+        parts.append("✓")
+    parts.append("· nu")
+    return " ".join(parts)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("--repo", default=os.getcwd())
+    parser.add_argument(
+        "--prompt", action="store_true", help="one-line prompt/tmux string instead of the full view"
+    )
+    args = parser.parse_args(argv)
+    repo = Path(args.repo).resolve()
+    print(render_prompt(repo) if args.prompt else render_full(repo))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
