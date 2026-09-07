@@ -221,7 +221,8 @@ def test_inbox_receipt_rebinds_after_transcript_replacement(repo: Path, tmp_path
     second_receipt = next(iter(json.loads(cursor.read_text())["pending"].values()))
 
     assert second_receipt["token"] != first_receipt["token"]
-    assert second_receipt["transcript_ino"] != first_receipt["transcript_ino"]
+    assert first_receipt["transcript_offset"] > 0
+    assert second_receipt["transcript_offset"] == 0
     transcript.write_text(second["hookSpecificOutput"]["additionalContext"])
     assert hook_inbox(payload, "codex", root=root) is None
 
