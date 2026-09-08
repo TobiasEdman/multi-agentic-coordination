@@ -34,6 +34,24 @@ existing SessionStart inbox hook, and `tell` queues a body-free pointer with
 the supported `codex queue` command. Restart both runtimes after applying:
 hook configuration is loaded at session start.
 
+Codex treats user hooks as untrusted until their exact definitions have been
+reviewed. After `--apply`, open `/hooks`, review the listed commands, and trust
+that exact hash. Then start a fresh Codex session inside a Git repository and
+rerun verification with the exact digest printed by the first verification:
+
+```bash
+PYTHONPATH=src uv run python scripts/sync_multimodel_continuity.py --verify \
+  --trusted-codex-hooks-sha256 <codex_hook_trust_attestation.hooks_sha256>
+```
+
+File installation can report `ok: true` while `operational_ready` remains
+false. A same-UID active-session record proves only that the installed payload
+and configuration executed; it does **not** prove the user trusted the hook.
+Readiness therefore requires both fresh execution evidence and the separate,
+operator-supplied exact digest above. Changing `hooks.json` invalidates both by
+design; a stale or locally synthesized session record cannot make a newer
+installation ready by itself.
+
 Apply from the stable, reviewed Python environment that will remain available
 to the local hooks. The installer writes a small launcher bound to that
 environment's absolute interpreter and keeps the runtime-neutral payload in a
@@ -46,6 +64,18 @@ delivered, and failed Codex wakes in its JSON output, while Claude wake failure
 leaves the record available to the ordinary hook-time inbox surface. The wake
 contains no message body and proves no sender identity. GitHub remains the
 durable authority for claims, reviews, checks, approvals, and merges.
+
+Inbox-body cursors use transcript-backed receipts. A message stays `pending`
+until the runtime transcript records the random delivery marker emitted with
+that body. A crash can therefore cause a safe duplicate, but a cursor write on
+its own can no longer falsely claim that the runtime received the message.
+Receipts bind to the transcript path and file identity, reissue their token
+after resume/replacement/truncation, persist the source message expiry, and
+scan large append gaps incrementally within one total per-hook byte budget.
+Expired receipts are pruned before scanning, and oldest-scan-first rotation
+prevents one pending record from starving the rest. The surfaced records are
+one JSON object per physical line, so untrusted newlines or delimiter-looking
+text remain escaped data inside the envelope.
 
 ## Preview coordination protection
 
