@@ -94,6 +94,11 @@ MERGE_GATE_CHECKS = (
 # re-reads the primary source instead of trusting a stale reading.
 MAX_JIT_AGE_SECONDS = 300
 
+# Round 8: the canonical continuity root is resolved INSIDE the boundary —
+# never a parameter, so a caller cannot point the gate at an empty root to
+# hide the canonical ledger.
+CONTINUITY_ROOT = Path.home() / ".agents" / "continuity"
+
 
 class ProtocolError(ValueError):
     """A record or transition that violates the protocol. Always raised —
@@ -316,10 +321,29 @@ def open_gates(records: list[dict], work_object: str) -> list[str]:
     ``cleared`` record with the same gate_id lands."""
     validate_work_object(work_object)
     state: dict[str, bool] = {}
-    for record in records:
+    declarer: dict[str, str] = {}
+    for index, record in enumerate(records, start=1):
         if record.get("kind") != "gate" or record.get("work_object") != work_object:
             continue
-        state[record["gate_id"]] = record["event"] == "declared"
+        gate_id = record["gate_id"]
+        if record["event"] == "declared":
+            state[gate_id] = True
+            declarer[gate_id] = record["from_runtime"]
+        else:
+            # Round-8 finding 2: only the declaring runtime clears its own
+            # gate — a counterparty cannot wave away someone else's hold.
+            _require(
+                gate_id in declarer,
+                f"record {index}: clearing undeclared gate {gate_id!r}",
+            )
+            _require(
+                record["from_runtime"] == declarer[gate_id]
+                or record["from_runtime"] in SYNTHETIC_RUNTIMES,
+                f"record {index}: gate {gate_id!r} cleared by "
+                f"{record['from_runtime']!r}, but only its declarer "
+                f"{declarer[gate_id]!r} may clear it",
+            )
+            state[gate_id] = False
     return [gate_id for gate_id, is_open in state.items() if is_open]
 
 
@@ -934,7 +958,7 @@ def _verify_principal_grant(record: dict) -> None:
         str(comment.get("issue_url")),
     )
     _require(issue_match is not None, "evidence comment carries no parsable issue_url")
-    thread = _gh_json(["api", f"{issue_match.group(1)}/comments"])
+    thread = _gh_json_all(f"{issue_match.group(1)}/comments")
     for later in thread:
         if later.get("user", {}).get("login") not in TRUSTED_PRINCIPALS:
             continue
@@ -1148,6 +1172,21 @@ def _gh_json(args: list[str]):
     return json.loads(_run(["gh", *args]))
 
 
+def _gh_json_all(path: str) -> list:
+    """Round-8 findings 3-4: list endpoints are read with --paginate so a
+    revocation or a later BLOCK on page two is not invisible. --slurp
+    wraps pages in an outer array; flatten one level."""
+    joiner = "&" if "?" in path else "?"
+    pages = _gh_json(["api", "--paginate", "--slurp", f"{path}{joiner}per_page=100"])
+    flat: list = []
+    for page in pages if isinstance(pages, list) else []:
+        if isinstance(page, list):
+            flat.extend(page)
+        else:
+            flat.append(page)
+    return flat
+
+
 def _split_work_object(work_object: str) -> tuple[str, int]:
     repo, _, number = validate_work_object(work_object).partition("#")
     return repo, int(number)
@@ -1299,7 +1338,7 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     )
     checks = _gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,bucket"])
     since = str(verdict["durable_ts"]).replace("+00:00", "Z")
-    later = _gh_json(["api", f"repos/{repo}/issues/{number}/comments?since={since}"])
+    later = _gh_json_all(f"repos/{repo}/issues/{number}/comments?since={since}")
     later_blocks = sum(
         1
         for comment in later
@@ -1370,23 +1409,29 @@ def authenticate_runtime(runtime: str, app_id: str, private_key_file: Path) -> N
     )
 
 
-def canonical_ledger_records(work_object: str, continuity_root: Path | None = None) -> list[dict]:
-    """Round-7 finding 1: the ledger is located and loaded inside the
-    boundary from the canonical continuity root — a caller can no longer
-    hand in ``[]`` to suppress every declared gate. Exactly one ledger may
-    match the work object's repository; ambiguity fails closed."""
-    root = continuity_root or Path.home() / ".agents" / "continuity"
+def canonical_ledger_records(work_object: str) -> list[dict]:
+    """Rounds 7-8, finding 1: the ledger is located and loaded inside the
+    boundary from the module's own canonical continuity root — neither the
+    records nor the root are parameters, so a caller can neither hand in
+    ``[]`` nor point the gate at an empty root to suppress declared gates.
+    Exactly one ledger may match the work object's repository; ambiguity
+    fails closed."""
+    root = CONTINUITY_ROOT
     repo, _ = _split_work_object(work_object)
     name = repo.split("/", 1)[1]
     matches = sorted((root / "comms-protocol").glob(f"{name}--*.jsonl"))
-    _require(len(matches) <= 1, f"ambiguous canonical ledger for {repo!r}: {len(matches)} files")
-    return load_ledger(matches[0]) if matches else []
+    # Round-8 durable criterion: a missing ledger is fail-closed, not
+    # empty — an absent file must never read as "no gates declared".
+    _require(
+        len(matches) == 1,
+        f"canonical ledger for {repo!r}: expected exactly one, found {len(matches)}",
+    )
+    return load_ledger(matches[0])
 
 
 def run_merge_gate(
     verdict: dict,
     runtime_credential: dict,
-    continuity_root: Path | None = None,
     now: datetime | None = None,
 ) -> tuple[bool, list[str]]:
     """THE merge-path entrypoint (round 4 criterion 7). Authenticates the
@@ -1412,7 +1457,7 @@ def run_merge_gate(
     if runtime_credential["runtime"] != verdict["reviewer_runtime"]:
         return False, ["runtime-identity: the executing runtime is not the carrier-bound reviewer"]
     merger_runtime = verdict["reviewer_runtime"]
-    records = canonical_ledger_records(verdict["work_object"], continuity_root)
+    records = canonical_ledger_records(verdict["work_object"])
     declared = open_gates(records, verdict["work_object"])
     jit = gh_jit_snapshot(verdict, merger_runtime, declared)
     return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))

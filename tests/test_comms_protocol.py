@@ -1007,7 +1007,7 @@ GOOD_ISSUE = "https://api.github.com/repos/TobiasEdman/multi-agentic/issues/47"
 
 def _with_comment(monkeypatch, comment, thread=()):
     def fake(args):
-        if args[-1].endswith("/comments"):
+        if "/comments/" not in args[-1]:
             return list(thread)
         return comment
 
@@ -1348,8 +1348,9 @@ def test_r7_unknown_runtime_has_no_app_identity():
         cp.authenticate_runtime("mistral", "1", "/dev/null")
 
 
-def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path):
+def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path, monkeypatch):
     """The []-suppression repro: gates come from the canonical ledger."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
     ledger_dir = tmp_path / "comms-protocol"
     ledger_dir.mkdir()
     path = ledger_dir / "multi-agentic--abc123.jsonl"
@@ -1364,12 +1365,19 @@ def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path):
         "from_runtime": "claude",
     }
     cp.append_record(path, gate)
-    records = cp.canonical_ledger_records(WO, continuity_root=tmp_path)
+    records = cp.canonical_ledger_records(WO)
     assert cp.open_gates(records, WO) == ["g1"]
     # ambiguity fails closed
     (ledger_dir / "multi-agentic--def456.jsonl").write_text("")
-    with pytest.raises(cp.ProtocolError, match="ambiguous"):
-        cp.canonical_ledger_records(WO, continuity_root=tmp_path)
+    with pytest.raises(cp.ProtocolError, match="expected exactly one"):
+        cp.canonical_ledger_records(WO)
+
+
+def test_r8_missing_ledger_fails_closed(tmp_path, monkeypatch):
+    """An absent ledger must never read as 'no gates declared'."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    with pytest.raises(cp.ProtocolError, match="expected exactly one"):
+        cp.canonical_ledger_records(WO)
 
 
 def test_r7_revoked_prefix_is_not_a_live_grant(tmp_path, monkeypatch):
@@ -1478,3 +1486,95 @@ def test_r7_principal_authored_by_codex_ack_is_dead(monkeypatch, bless_grants):
     grant = _authority("repo-policy", subject="merge", work_object=WO)
     allowed, _ = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
     assert not allowed
+
+
+# ---------------- round 8: root, clearing, pagination — dead
+
+
+def test_r8_continuity_root_is_not_a_parameter():
+    import inspect
+
+    assert "continuity_root" not in inspect.signature(cp.canonical_ledger_records).parameters
+    assert "continuity_root" not in inspect.signature(cp.run_merge_gate).parameters
+
+
+def _gate(event, gate_id, minutes, runtime="claude", **extra):
+    record = {
+        "schema_version": "1",
+        "kind": "gate",
+        "event": event,
+        "gate_id": gate_id,
+        "work_object": WO,
+        "ts": _iso(NOW + timedelta(minutes=minutes)),
+        "from_runtime": runtime,
+    }
+    if event == "declared":
+        record["description"] = "hold"
+    record.update(extra)
+    return record
+
+
+def test_r8_foreign_gate_clear_fails_closed():
+    """A counterparty cannot wave away someone else's declared hold."""
+    records = [
+        _gate("declared", "g1", 0, runtime="claude"),
+        _gate("cleared", "g1", 1, runtime="codex"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="only its declarer"):
+        cp.open_gates(records, WO)
+
+
+def test_r8_clearing_undeclared_gate_fails_closed():
+    with pytest.raises(cp.ProtocolError, match="undeclared gate"):
+        cp.open_gates([_gate("cleared", "ghost", 0)], WO)
+
+
+def test_r8_declarer_clears_own_gate():
+    records = [_gate("declared", "g1", 0), _gate("cleared", "g1", 1)]
+    assert cp.open_gates(records, WO) == []
+
+
+def test_r8_revocation_found_on_later_page(monkeypatch):
+    """The pagination repro: a REVOKE on page two still kills the grant."""
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    comment = _comment(
+        "GRANT allow merge to claude",
+        evidence,
+        GOOD_ISSUE,
+        login="TobiasEdman",
+        created=grant["granted_at"],
+    )
+    revoke = _comment(
+        "REVOKE merge to claude",
+        evidence,
+        GOOD_ISSUE,
+        login="TobiasEdman",
+        created=_iso(NOW - timedelta(hours=1)),
+    )
+    seen_paths = []
+
+    def fake(args):
+        seen_paths.append(args[-1])
+        if "/comments/" not in args[-1]:
+            filler = [dict(comment, body="page one noise", user={"login": "someone"})] * 100
+            return [filler, [revoke]]  # --slurp page shape: list of pages
+        return comment
+
+    monkeypatch.setattr(cp, "_gh_json", fake)
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+    assert any("per_page=100" in path for path in seen_paths)
+
+
+def test_r8_gh_json_all_paginates(monkeypatch):
+    calls = []
+
+    def fake(args):
+        calls.append(args)
+        return [[{"a": 1}], [{"a": 2}]]
+
+    monkeypatch.setattr(cp, "_gh_json", fake)
+    assert cp._gh_json_all("repos/x/y/issues/1/comments") == [{"a": 1}, {"a": 2}]
+    assert "--paginate" in calls[0] and "--slurp" in calls[0]
