@@ -107,10 +107,21 @@ bo på sitt objekts egen issue) och för ack på irreversibla handlingar
 motpart, objekt, immutabel intent-digest, servertid och bärande issue
 bundna; aktörsfri replay är död). Repo-policy-grants kräver dessutom
 (sjätte varvet) att GRANT-raden står SEMANTISKT i policybytes vid
-`commit_sha` OCH kvarstår vid skyddade branch-tippen — borttagen rad är
-återkallelse, läst ur git. Mergerns identitet och öppna deklarerade
-grindar härleds ur den autentiserade bäraren respektive ledgerns
-gate-poster (`open_gates`) — aldrig ur anropar-argument.
+`commit_sha` OCH kvarstår ANKRAD (sjunde varvet: `REVOKED: GRANT …` är
+ingen grant-rad) vid skyddade branch-tippen — som härleds och färskas ur
+remotens symref HEAD inuti gränsen, aldrig väljs av anroparen. Borttagen
+rad är återkallelse, läst ur git. Livscykeln är källbunden: expiry står
+I raden (`expires=<RFC3339>`; frånvaro = stående) och senare
+autentiserade `REVOKE <klass> to <runtime>`-rader på samma issue
+efterfrågas aktivt. Mergerns identitet AUTENTISERAS (sjunde varvet):
+exekverande runtime bevisar sig med sin egen reviewer-App-nyckel
+(task 0007; RS256-JWT → GET /app → slugmatchning i
+`RUNTIME_APP_SLUGS`) och måste VARA bärarens granskare; en ack "by
+<runtime>" räknas bara författad av den runtimens egen App-bot
+(`RUNTIME_ACK_AUTHORS`) — en principal-författad "by codex" är död.
+Kanoniska ledgern laddas inuti gränsen (`canonical_ledger_records`) och
+öppna grindar härleds ur den (`open_gates`) — aldrig ur
+anropar-argument.
 
 **Acceptanstest:** för varje `PASS|BLOCK` i inboxen efter regeldatum
 finns en PR-kommentar med kanonisk VERDICT-rad och samma tupel, vars

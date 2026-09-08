@@ -569,7 +569,6 @@ def may_act(
     records: list[dict],
     now: datetime,
     repo_root: Path | None = None,
-    protected_ref: str = "origin/main",
 ) -> tuple[bool, str]:
     """US-COMMS-08 criterion 3, fail-closed.
 
@@ -622,7 +621,6 @@ def may_act(
             work_object=intent["work_object"],
             require_object_scope=True,
             repo_root=repo_root,
-            protected_ref=protected_ref,
         )
         if not allowed:
             return False, f"irreversible action lacks live authority: {reason}"
@@ -682,6 +680,18 @@ def claim_status(records: list[dict], work_object: str) -> dict:
 # single canonical machine-readable line — never by substring prose.
 TRUSTED_COMMENT_AUTHORS = ("multi-agentic-coordinator[bot]",)
 TRUSTED_PRINCIPALS = ("TobiasEdman",)
+# Round 7: each runtime has its own authenticated GitHub identity — the
+# task-0007 reviewer Apps. Possession of the App's private key IS the
+# runtime identity; the bot login IS the only author whose "by <runtime>"
+# means anything.
+RUNTIME_APP_SLUGS = {
+    "claude": "multi-agentic-reviewer-claude",
+    "codex": "multi-agentic-reviewer-codex",
+}
+RUNTIME_ACK_AUTHORS = {
+    "claude": "multi-agentic-reviewer-claude[bot]",
+    "codex": "multi-agentic-reviewer-codex[bot]",
+}
 # Round 6: the carrier binds the roles too — a role-swapped verdict is a
 # different line and fails exact-match.
 VERDICT_LINE_RE = re.compile(
@@ -694,7 +704,10 @@ VERDICT_LINE_RE = re.compile(
 ACK_LINE_RE = re.compile(r"^ACK (\S+) (\S+) by (\S+) intent_sha256=([0-9a-f]{64})$", re.MULTILINE)
 # Round 6: a grant line may pin its work object; the same line format is
 # required INSIDE the committed policy bytes (semantic binding).
-GRANT_LINE_RE = re.compile(r"^GRANT (allow|deny) (\S+) to (\S+?)(?: object=(\S+))?$", re.MULTILINE)
+GRANT_LINE_RE = re.compile(
+    r"^GRANT (allow|deny) (\S+) to (\S+?)(?: object=(\S+?))?(?: expires=(\S+))?$", re.MULTILINE
+)
+REVOKE_LINE_RE = re.compile(r"^REVOKE (\S+) to (\S+?)(?: object=(\S+))?$", re.MULTILINE)
 
 
 def intent_digest(intent: dict) -> str:
@@ -738,16 +751,33 @@ def _run(command: list[str]) -> str:
     return result.stdout.decode()
 
 
-def verify_policy_binding(
-    record: dict, repo_root: Path, protected_ref: str = "origin/main"
-) -> None:
+def _protected_tip(repo_root: Path) -> str:
+    """Round-7 finding 2: the protected tip is derived and refreshed from
+    the remote itself — never chosen by the caller. The remote's symref
+    HEAD names the protected branch; its SHA is fetched so ancestry and
+    content checks run against today's truth, not a convenient commit."""
+    out = _run(["git", "-C", str(repo_root), "ls-remote", "--symref", "origin", "HEAD"])
+    branch = None
+    tip = None
+    for line in out.splitlines():
+        if line.startswith("ref:"):
+            branch = line.split()[1].removeprefix("refs/heads/")
+        elif line.strip().endswith("HEAD"):
+            tip = line.split()[0]
+    _require(bool(branch) and bool(tip), "remote did not reveal its protected branch tip")
+    _run(["git", "-C", str(repo_root), "fetch", "--quiet", "origin", branch])
+    return tip
+
+
+def verify_policy_binding(record: dict, repo_root: Path) -> None:
     """Round 4 repro 2: the binding is verified against git itself, not
     against caller-supplied bytes. Fail-closed checks: the repository named
     in the grant is the one at ``repo_root``; the policy bytes at
     ``commit_sha:path`` hash to ``content_sha256``; ``commit_sha`` is an
     ancestor of ``merged_proof``; and ``merged_proof`` is an ancestor of
-    the protected branch. A grant naming a repository, commit, path, or
-    merge that git cannot confirm is dead."""
+    the protected branch, whose tip is derived from the remote inside this
+    boundary (round-7 finding 2). A grant naming a repository, commit,
+    path, or merge that git cannot confirm is dead."""
     import subprocess
 
     validate_record(record)
@@ -790,15 +820,24 @@ def verify_policy_binding(
         f"policy must carry exactly one GRANT line for subject={record['subject']!r} "
         f"granted_to={record['granted_to']!r}, found {len(grant_lines)}",
     )
-    stance, _, _, line_object = grant_lines[0]
+    stance, _, _, line_object, line_expires = grant_lines[0]
     _require(stance == record["stance"], "policy GRANT stance does not match the record")
     _require(
         (line_object or None) == record.get("work_object"),
         "policy GRANT object scope does not match the record",
     )
+    # Round-7 finding 3: lifecycle is source-bound. The line's expiry (or
+    # its absence) is authoritative; the record must mirror it exactly.
+    _require(
+        (line_expires or None) == record.get("expires_at"),
+        "record expires_at does not mirror the GRANT line's expiry — "
+        "lifecycle is read from the source, not from the record",
+    )
     # ... and the identical line must still be present at the protected
-    # branch tip: removal there is revocation, checked from git, not from
-    # the record's own revoked_at claim.
+    # branch tip — derived and refreshed from the remote inside this
+    # boundary (round-7 finding 2): removal there is revocation, checked
+    # from git, not from the record's own revoked_at claim.
+    protected_ref = _protected_tip(repo_root)
     tip = subprocess.run(
         ["git", "-C", str(repo_root), "show", f"{protected_ref}:{ref['path']}"],
         capture_output=True,
@@ -807,15 +846,14 @@ def verify_policy_binding(
     _require(
         tip.returncode == 0, f"policy {ref['path']} no longer exists at {protected_ref} — revoked"
     )
-    full_line = (
-        "GRANT "
-        + " ".join([stance, record["subject"], "to", record["granted_to"]])
-        + (f" object={line_object}" if line_object else "")
-    )
-    _require(
-        full_line in tip.stdout.decode("utf-8", errors="strict"),
-        f"GRANT line removed at {protected_ref} — revoked",
-    )
+    # Round-7 finding 2: anchored parse at the tip — "REVOKED: GRANT ..."
+    # is not a grant line, and substring membership is banned.
+    tip_lines = [
+        line
+        for line in GRANT_LINE_RE.findall(tip.stdout.decode("utf-8", errors="strict"))
+        if line == grant_lines[0]
+    ]
+    _require(len(tip_lines) == 1, f"GRANT line not live at {protected_ref[:12]} — revoked")
     for ancestor, descendant, label in (
         (ref["commit_sha"], ref["merged_proof"], "commit_sha within merged_proof"),
         (ref["merged_proof"], protected_ref, "merged_proof on the protected branch"),
@@ -864,12 +902,17 @@ def _verify_principal_grant(record: dict) -> None:
     _require(
         len(lines) == 1, f"principal evidence must carry exactly one GRANT line, found {len(lines)}"
     )
-    stance, subject, granted_to, line_object = lines[0]
+    stance, subject, granted_to, line_object, line_expires = lines[0]
     _require(
         stance == record["stance"]
         and subject == record["subject"]
         and granted_to == record["granted_to"],
         "GRANT line does not exact-match the recorded stance/subject/granted_to",
+    )
+    _require(
+        (line_expires or None) == record.get("expires_at"),
+        "record expires_at does not mirror the GRANT line's expiry — "
+        "lifecycle is read from the source, not from the record",
     )
     _require(
         (line_object or None) == record.get("work_object"),
@@ -883,9 +926,34 @@ def _verify_principal_grant(record: dict) -> None:
             == f"https://api.github.com/repos/{obj_repo}/issues/{obj_number}",
             "object-scoped principal evidence must live on the work object it scopes",
         )
+    # Round-7 finding 3: later authenticated revocations are queried, not
+    # assumed absent. Any trusted-principal REVOKE line on the same issue
+    # after the grant kills it.
+    issue_match = re.match(
+        r"https://api\.github\.com/(repos/[\w.-]+/[\w.-]+/issues/\d+)$",
+        str(comment.get("issue_url")),
+    )
+    _require(issue_match is not None, "evidence comment carries no parsable issue_url")
+    thread = _gh_json(["api", f"{issue_match.group(1)}/comments"])
+    for later in thread:
+        if later.get("user", {}).get("login") not in TRUSTED_PRINCIPALS:
+            continue
+        if parse_ts(later.get("created_at")) <= parse_ts(comment["created_at"]):
+            continue
+        for rev_subject, rev_granted_to, rev_object in REVOKE_LINE_RE.findall(
+            later.get("body", "")
+        ):
+            _require(
+                not (
+                    rev_subject == record["subject"]
+                    and rev_granted_to == record["granted_to"]
+                    and (rev_object or None) in (None, record.get("work_object"))
+                ),
+                "grant revoked by a later authenticated REVOKE on the same issue",
+            )
 
 
-def _grant_verified(record: dict, repo_root: Path | None, protected_ref: str) -> bool:
+def _grant_verified(record: dict, repo_root: Path | None) -> bool:
     """The enforcement-boundary verifier (round-5 finding 3): constructed
     here, never supplied by the caller. repo-policy is proven against git
     at ``repo_root``; principal-direct against the authenticated GitHub
@@ -893,7 +961,7 @@ def _grant_verified(record: dict, repo_root: Path | None, protected_ref: str) ->
     try:
         if record["origin"] == "repo-policy":
             _require(repo_root is not None, "no repository to prove the policy grant in")
-            verify_policy_binding(record, repo_root, protected_ref)
+            verify_policy_binding(record, repo_root)
         elif record["origin"] == "principal-direct":
             _verify_principal_grant(record)
         else:
@@ -911,7 +979,6 @@ def evaluate_authority(
     work_object: str | None = None,
     require_object_scope: bool = False,
     repo_root: Path | None = None,
-    protected_ref: str = "origin/main",
 ) -> tuple[bool, str]:
     """Rule 3c, decided form. Authority derives only from merged repository
     policy or the principal's word in the acting agent's own channel, and a
@@ -940,7 +1007,7 @@ def evaluate_authority(
         if record["origin"] == "relay":
             saw_relay = True
             continue  # rule 3c: at most a pointer, never a grant
-        if not _grant_verified(record, repo_root, protected_ref):
+        if not _grant_verified(record, repo_root):
             saw_unverified = True
             continue  # a claim git/GitHub cannot confirm is dead
         if record["granted_to"] != actor:
@@ -1165,10 +1232,6 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
     comment = _gh_json(["api", f"repos/{match.group(1)}/issues/comments/{match.group(2)}"])
     _require(comment.get("html_url") == ref, "ack evidence html_url does not exact-match the ref")
     author = comment.get("user", {}).get("login")
-    _require(
-        author in TRUSTED_COMMENT_AUTHORS + TRUSTED_PRINCIPALS,
-        f"ack evidence authored by {author!r}, not a trusted carrier",
-    )
     obj_repo, obj_number = _split_work_object(intent["work_object"])
     _require(
         comment.get("issue_url") == f"https://api.github.com/repos/{obj_repo}/issues/{obj_number}",
@@ -1197,6 +1260,21 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
         line_runtime == ack["from_runtime"] == intent["addressee_runtime"],
         "ACK line names a different counterparty than the intent's addressee",
     )
+    # Round-7 finding 4: "by <runtime>" means nothing unless the comment
+    # is authored by that runtime's own authenticated GitHub identity —
+    # the task-0007 reviewer App bot (or the principal, for human acks).
+    if line_runtime == "human":
+        _require(
+            author in TRUSTED_PRINCIPALS,
+            f"human ack authored by {author!r}, not a trusted principal",
+        )
+    else:
+        expected = RUNTIME_ACK_AUTHORS.get(line_runtime)
+        _require(
+            expected is not None and author == expected,
+            f"ack claims 'by {line_runtime}' but is authored by {author!r}, "
+            f"not that runtime's own identity {expected!r}",
+        )
     _require(
         line_digest == intent_digest(intent),
         "ACK line digest does not match this exact intent — consent was to something else",
@@ -1243,26 +1321,98 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     }
 
 
+def authenticate_runtime(runtime: str, app_id: str, private_key_file: Path) -> None:
+    """Round-7 finding 1: the executing runtime authenticates as ITSELF by
+    possession of its own reviewer-App private key. An RS256 app JWT is
+    minted and presented to GET /app; the authenticated slug must be the
+    one registered for the claimed runtime. A label without the key is not
+    an identity."""
+    import time
+    import urllib.request
+
+    expected = RUNTIME_APP_SLUGS.get(runtime)
+    _require(expected is not None, f"no registered App identity for runtime {runtime!r}")
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding
+    except ImportError as error:  # pragma: no cover - environment guard
+        raise ProtocolError("runtime authentication requires the cryptography package") from error
+
+    try:
+        key = serialization.load_pem_private_key(Path(private_key_file).read_bytes(), password=None)
+    except (ValueError, OSError) as error:
+        raise ProtocolError(f"runtime key unusable: {error}") from error
+    now_s = int(time.time())
+
+    def b64(data: bytes) -> bytes:
+        import base64
+
+        return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+    header = b64(json.dumps({"alg": "RS256", "typ": "JWT"}).encode())
+    payload = b64(json.dumps({"iat": now_s - 60, "exp": now_s + 300, "iss": str(app_id)}).encode())
+    signing_input = header + b"." + payload
+    signature = b64(key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256()))
+    token = (signing_input + b"." + signature).decode()
+    request = urllib.request.Request(
+        "https://api.github.com/app",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            app = json.loads(response.read())
+    except Exception as error:
+        raise ProtocolError(f"runtime authentication failed against GitHub: {error}") from error
+    _require(
+        app.get("slug") == expected,
+        f"key authenticates as {app.get('slug')!r}, not the claimed runtime's "
+        f"identity {expected!r}",
+    )
+
+
+def canonical_ledger_records(work_object: str, continuity_root: Path | None = None) -> list[dict]:
+    """Round-7 finding 1: the ledger is located and loaded inside the
+    boundary from the canonical continuity root — a caller can no longer
+    hand in ``[]`` to suppress every declared gate. Exactly one ledger may
+    match the work object's repository; ambiguity fails closed."""
+    root = continuity_root or Path.home() / ".agents" / "continuity"
+    repo, _ = _split_work_object(work_object)
+    name = repo.split("/", 1)[1]
+    matches = sorted((root / "comms-protocol").glob(f"{name}--*.jsonl"))
+    _require(len(matches) <= 1, f"ambiguous canonical ledger for {repo!r}: {len(matches)} files")
+    return load_ledger(matches[0]) if matches else []
+
+
 def run_merge_gate(
     verdict: dict,
-    records: list[dict],
+    runtime_credential: dict,
+    continuity_root: Path | None = None,
     now: datetime | None = None,
 ) -> tuple[bool, list[str]]:
-    """THE merge-path entrypoint (round 4 criterion 7). Verifies the
-    durable carrier against GitHub, constructs the JIT snapshot itself
-    from authenticated responses, and evaluates the full gate.
-    ``evaluate_merge_gate`` below it is the pure core — useful for tests
-    and for a counterparty re-checking someone else's published snapshot —
-    and a PASS from the pure core alone authorizes nothing (see the trust
-    model in the module docstring). Merge only on (True, [])."""
+    """THE merge-path entrypoint (round 4 criterion 7). Authenticates the
+    EXECUTING runtime by its own App key and requires it to be the
+    carrier-bound reviewer (round-7 finding 1), verifies the durable
+    carrier against GitHub, loads the canonical ledger itself, constructs
+    the JIT snapshot from authenticated responses, and evaluates the full
+    gate. ``evaluate_gate_readings`` is the pure core — a PASS from it
+    alone authorizes nothing (see the trust model in the module
+    docstring). Merge only on (True, [])."""
+    try:
+        authenticate_runtime(
+            runtime_credential["runtime"],
+            runtime_credential["app_id"],
+            runtime_credential["private_key_file"],
+        )
+    except (ProtocolError, KeyError) as error:
+        return False, [f"runtime-identity: {error}"]
     try:
         verify_durable_verdict(verdict)
     except ProtocolError as error:
         return False, [f"durable-verdict: {error}"]
-    # Round-6 finding 1: the merger is not an assertion — the only legal
-    # merger IS the reviewer the authenticated carrier binds, and the open
-    # gates are derived from the ledger, never handed in.
+    if runtime_credential["runtime"] != verdict["reviewer_runtime"]:
+        return False, ["runtime-identity: the executing runtime is not the carrier-bound reviewer"]
     merger_runtime = verdict["reviewer_runtime"]
+    records = canonical_ledger_records(verdict["work_object"], continuity_root)
     declared = open_gates(records, verdict["work_object"])
     jit = gh_jit_snapshot(verdict, merger_runtime, declared)
     return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))

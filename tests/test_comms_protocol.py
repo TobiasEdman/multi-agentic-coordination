@@ -451,7 +451,7 @@ def bless_grants(monkeypatch):
     """Lifecycle-semantics tests: bypass source verification at the
     boundary seam. Source verification has its own round-4/5 tests
     against real git and a simulated GitHub reader."""
-    monkeypatch.setattr(cp, "_grant_verified", lambda record, root, ref: True)
+    monkeypatch.setattr(cp, "_grant_verified", lambda record, root: True)
 
 
 @pytest.fixture
@@ -812,11 +812,15 @@ def test_irreversible_rejects_blanket_grant(bless_grants, bless_acks):
 # ------------------------- round 4: the nine reproductions, dead
 
 
-def test_repro1_fabricated_durable_ref_rejected_by_merge_path():
-    """The merge path (run_merge_gate) verifies the durable carrier before
-    anything else; a fabricated ref never reaches gate evaluation."""
+CRED = {"runtime": "codex", "app_id": "1", "private_key_file": "/dev/null"}
+
+
+def test_repro1_fabricated_durable_ref_rejected_by_merge_path(monkeypatch):
+    """The merge path authenticates the runtime, then verifies the durable
+    carrier; a fabricated ref never reaches gate evaluation."""
+    monkeypatch.setattr(cp, "authenticate_runtime", lambda *a: None)
     verdict = _verdict(durable_ref="not-a-github-comment")
-    ok, failures = cp.run_merge_gate(verdict, [], NOW)
+    ok, failures = cp.run_merge_gate(verdict, CRED, now=NOW)
     assert not ok and failures[0].startswith("durable-verdict:")
 
 
@@ -877,15 +881,14 @@ def test_repro2_fabricated_policy_dies_at_git(tmp_path):
         "merged_proof": "2" * 40,
     }
     with pytest.raises(cp.ProtocolError):
-        cp.verify_policy_binding(fabricated, root, protected_ref="main")
-    allowed, reason = cp.evaluate_authority(
-        [fabricated], "merge", "claude", NOW, repo_root=root, protected_ref="main"
-    )
+        cp.verify_policy_binding(fabricated, root)
+    allowed, reason = cp.evaluate_authority([fabricated], "merge", "claude", NOW, repo_root=root)
     assert not allowed and reason == "unverified-grant"
 
 
-def test_repro2_genuine_policy_verifies(tmp_path):
+def test_repro2_genuine_policy_verifies(tmp_path, monkeypatch):
     root, sha = _policy_repo(tmp_path)
+    monkeypatch.setattr(cp, "_protected_tip", lambda r: sha)
     genuine = _authority("repo-policy")
     genuine["policy_ref"] = {
         "repository": "TobiasEdman/multi-agentic",
@@ -894,10 +897,8 @@ def test_repro2_genuine_policy_verifies(tmp_path):
         "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
         "merged_proof": sha,
     }
-    cp.verify_policy_binding(genuine, root, protected_ref="main")
-    assert cp.evaluate_authority(
-        [genuine], "merge", "claude", NOW, repo_root=root, protected_ref="main"
-    )[0]
+    cp.verify_policy_binding(genuine, root)
+    assert cp.evaluate_authority([genuine], "merge", "claude", NOW, repo_root=root)[0]
 
 
 def test_repro2_no_verifier_means_no_grant():
@@ -986,7 +987,7 @@ def test_r5_evil_suffix_repo_is_rejected(tmp_path):
         "merged_proof": sha,
     }
     with pytest.raises(cp.ProtocolError, match="exact-equal"):
-        cp.verify_policy_binding(grant, root, protected_ref="main")
+        cp.verify_policy_binding(grant, root)
 
 
 def _comment(body, html_url, issue_url, login="multi-agentic-coordinator[bot]", created=None):
@@ -1004,8 +1005,13 @@ GOOD_HTML = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-1
 GOOD_ISSUE = "https://api.github.com/repos/TobiasEdman/multi-agentic/issues/47"
 
 
-def _with_comment(monkeypatch, comment):
-    monkeypatch.setattr(cp, "_gh_json", lambda args: comment)
+def _with_comment(monkeypatch, comment, thread=()):
+    def fake(args):
+        if args[-1].endswith("/comments"):
+            return list(thread)
+        return comment
+
+    monkeypatch.setattr(cp, "_gh_json", fake)
 
 
 def test_r5_verdict_happy_path_exact_bound(monkeypatch):
@@ -1100,13 +1106,27 @@ def test_r5_ack_evidence_verified(monkeypatch, bless_grants):
     ack = _ack()
     ack["evidence_ref"] = evidence
     line = f"ACK i1 {WO} by codex intent_sha256={cp.intent_digest(intent)}"
-    _with_comment(monkeypatch, _comment(line, evidence, GOOD_ISSUE, created=ack["ts"]))
+    _with_comment(
+        monkeypatch,
+        _comment(
+            line, evidence, GOOD_ISSUE, login="multi-agentic-reviewer-codex[bot]", created=ack["ts"]
+        ),
+    )
     grant = _authority("repo-policy", subject="merge", work_object=WO)
     allowed, reason = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
     assert allowed and reason == "addressee ack + live authority"
     # digest of a different intent -> consent was to something else
     other = f"ACK i1 {WO} by codex intent_sha256={'0' * 64}"
-    _with_comment(monkeypatch, _comment(other, evidence, GOOD_ISSUE, created=ack["ts"]))
+    _with_comment(
+        monkeypatch,
+        _comment(
+            other,
+            evidence,
+            GOOD_ISSUE,
+            login="multi-agentic-reviewer-codex[bot]",
+            created=ack["ts"],
+        ),
+    )
     allowed, _ = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
     assert not allowed
 
@@ -1164,10 +1184,10 @@ def test_r6_unrelated_bytes_are_not_a_grant(tmp_path):
         "merged_proof": sha2,
     }
     with pytest.raises(cp.ProtocolError, match="exactly one GRANT line"):
-        cp.verify_policy_binding(grant, root, protected_ref="main")
+        cp.verify_policy_binding(grant, root)
 
 
-def test_r6_removed_grant_line_is_revocation(tmp_path):
+def test_r6_removed_grant_line_is_revocation(tmp_path, monkeypatch):
     import subprocess
 
     root, sha = _policy_repo(tmp_path)
@@ -1197,8 +1217,16 @@ def test_r6_removed_grant_line_is_revocation(tmp_path):
         "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
         "merged_proof": sha,
     }
+    tip = (
+        subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, check=True
+        )
+        .stdout.decode()
+        .strip()
+    )
+    monkeypatch.setattr(cp, "_protected_tip", lambda r: tip)
     with pytest.raises(cp.ProtocolError, match="revoked"):
-        cp.verify_policy_binding(grant, root, protected_ref="main")
+        cp.verify_policy_binding(grant, root)
 
 
 def test_r6_principal_grant_cannot_redate_old_comment(monkeypatch):
@@ -1296,3 +1324,157 @@ def test_r6_open_gates_derived_from_ledger():
     for record in records:
         cp.validate_record(record)
     assert cp.open_gates(records, WO) == ["g2"]
+
+
+# ---------------- round 7: identity and lifecycle bypasses, dead
+
+
+def test_r7_unauthenticated_runtime_fails_closed():
+    """No key, no identity: with a dead credential the gate never opens."""
+    ok, failures = cp.run_merge_gate(_verdict(), CRED, now=NOW)
+    assert not ok and failures[0].startswith("runtime-identity:")
+
+
+def test_r7_executing_runtime_must_be_carrier_reviewer(monkeypatch):
+    monkeypatch.setattr(cp, "authenticate_runtime", lambda *a: None)
+    monkeypatch.setattr(cp, "verify_durable_verdict", lambda v: None)
+    cred = {"runtime": "claude", "app_id": "1", "private_key_file": "/dev/null"}
+    ok, failures = cp.run_merge_gate(_verdict(), cred, now=NOW)  # reviewer is codex
+    assert not ok and "not the carrier-bound reviewer" in failures[0]
+
+
+def test_r7_unknown_runtime_has_no_app_identity():
+    with pytest.raises(cp.ProtocolError, match="no registered App identity"):
+        cp.authenticate_runtime("mistral", "1", "/dev/null")
+
+
+def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path):
+    """The []-suppression repro: gates come from the canonical ledger."""
+    ledger_dir = tmp_path / "comms-protocol"
+    ledger_dir.mkdir()
+    path = ledger_dir / "multi-agentic--abc123.jsonl"
+    gate = {
+        "schema_version": "1",
+        "kind": "gate",
+        "event": "declared",
+        "gate_id": "g1",
+        "work_object": WO,
+        "description": "base-bound sibling",
+        "ts": _iso(NOW),
+        "from_runtime": "claude",
+    }
+    cp.append_record(path, gate)
+    records = cp.canonical_ledger_records(WO, continuity_root=tmp_path)
+    assert cp.open_gates(records, WO) == ["g1"]
+    # ambiguity fails closed
+    (ledger_dir / "multi-agentic--def456.jsonl").write_text("")
+    with pytest.raises(cp.ProtocolError, match="ambiguous"):
+        cp.canonical_ledger_records(WO, continuity_root=tmp_path)
+
+
+def test_r7_revoked_prefix_is_not_a_live_grant(tmp_path, monkeypatch):
+    """'REVOKED: GRANT ...' at the tip is not an anchored GRANT line."""
+    import subprocess
+
+    root, sha = _policy_repo(tmp_path)
+    (root / "policy.md").write_bytes(b"REVOKED: GRANT allow merge to claude\n")
+    subprocess.run(["git", "-C", str(root), "add", "policy.md"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "revoke-by-prefix",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    tip = (
+        subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, check=True
+        )
+        .stdout.decode()
+        .strip()
+    )
+    monkeypatch.setattr(cp, "_protected_tip", lambda r: tip)
+    grant = _authority("repo-policy")
+    grant["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "policy.md",
+        "commit_sha": sha,
+        "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+        "merged_proof": sha,
+    }
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp.verify_policy_binding(grant, root)
+
+
+def test_r7_expiry_lives_in_the_line_not_the_record(monkeypatch):
+    """Omitting expires_at cannot make time-limited evidence permanent."""
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")  # record carries no expires_at
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    line = "GRANT allow merge to claude expires=2026-09-01T00:00:00Z"
+    _with_comment(
+        monkeypatch,
+        _comment(line, evidence, GOOD_ISSUE, login="TobiasEdman", created=grant["granted_at"]),
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+    # mirroring the line's expiry makes the grant well-bound — and expired
+    grant2 = _authority("principal-direct", expires_at="2026-09-01T00:00:00Z")
+    grant2["channel_evidence"] = dict(grant["channel_evidence"])
+    _with_comment(
+        monkeypatch,
+        _comment(line, evidence, GOOD_ISSUE, login="TobiasEdman", created=grant2["granted_at"]),
+    )
+    allowed, reason = cp.evaluate_authority([grant2], "merge", "claude", NOW)
+    assert not allowed and reason == "no-live-authority"
+
+
+def test_r7_later_revoke_kills_the_grant(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    revoke = _comment(
+        "REVOKE merge to claude",
+        evidence,
+        GOOD_ISSUE,
+        login="TobiasEdman",
+        created=_iso(NOW - timedelta(hours=1)),
+    )
+    _with_comment(
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude",
+            evidence,
+            GOOD_ISSUE,
+            login="TobiasEdman",
+            created=grant["granted_at"],
+        ),
+        thread=[revoke],
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_r7_principal_authored_by_codex_ack_is_dead(monkeypatch, bless_grants):
+    """The round-7 repro: a Tobias comment saying 'by codex' is not Codex."""
+    evidence = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-7"
+    intent = _intent(reversible=False)
+    ack = _ack()
+    ack["evidence_ref"] = evidence
+    line = f"ACK i1 {WO} by codex intent_sha256={cp.intent_digest(intent)}"
+    _with_comment(
+        monkeypatch,
+        _comment(line, evidence, GOOD_ISSUE, login="TobiasEdman", created=ack["ts"]),
+    )
+    grant = _authority("repo-policy", subject="merge", work_object=WO)
+    allowed, _ = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
+    assert not allowed
