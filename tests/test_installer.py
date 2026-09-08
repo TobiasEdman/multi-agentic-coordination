@@ -339,6 +339,111 @@ def test_v3_install_upgrades_to_hardened_v4_and_keeps_rollback(repo: Path) -> No
     assert _snapshot(repo) == before
 
 
+def test_v4_install_refreshes_changed_packaged_resources(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    before = _snapshot(repo)
+    original_resource_bytes = installer._resource_bytes
+    current_lock = original_resource_bytes("toolchain-lock.json")
+    stale_lock = json.loads(current_lock)
+    stale_lock["package_tree_sha256"] = "a" * 64
+    stale_lock_bytes = (json.dumps(stale_lock, indent=2) + "\n").encode()
+
+    def stale_resource_bytes(name: str) -> bytes:
+        if name == "toolchain-lock.json":
+            return stale_lock_bytes
+        return original_resource_bytes(name)
+
+    monkeypatch.setattr(installer, "_resource_bytes", stale_resource_bytes)
+    apply_plan(plan_init(repo))
+    receipt = installer._git_common_dir(repo) / installer._receipt_path(repo)
+    stale_receipt = receipt.read_bytes()
+
+    monkeypatch.setattr(installer, "_resource_bytes", original_resource_bytes)
+    preview = plan_init(repo)
+
+    assert preview.status == "planned"
+    assert any(
+        change.path == Path(".agents/toolchain-lock.json") and change.action == "refresh"
+        for change in preview.changes
+    )
+    assert any(change.action == "refresh manifest" for change in preview.changes)
+    assert any(change.action == "refresh trusted receipt" for change in preview.changes)
+
+    apply_plan(preview)
+    assert (repo / ".agents/toolchain-lock.json").read_bytes() == current_lock
+    assert receipt.read_bytes() != stale_receipt
+    assert plan_init(repo).status == "unchanged"
+
+    apply_plan(installer.plan_uninit(repo))
+    assert _snapshot(repo) == before
+
+
+@pytest.mark.parametrize(
+    ("relative", "current_resource", "snapshot_resource"),
+    [
+        (
+            Path(".agents/README.md"),
+            "agents-readme.md",
+            "agents-readme-installer-v4.md",
+        ),
+        (
+            Path(".agents/toolchain-lock.json"),
+            "toolchain-lock.json",
+            "toolchain-lock-installer-v4.json",
+        ),
+    ],
+)
+def test_v4_refresh_preserves_adopted_resource_rollback_boundary(
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: Path,
+    current_resource: str,
+    snapshot_resource: str,
+) -> None:
+    """An adopted v4 file must refresh without becoming installer-owned."""
+
+    original_resource_bytes = installer._resource_bytes
+    snapshot_bytes = original_resource_bytes(snapshot_resource)
+    relative_path = repo / relative
+    relative_path.parent.mkdir(parents=True, exist_ok=True)
+    relative_path.write_bytes(snapshot_bytes)
+    _commit_all(repo, f"seed adopted {relative.name}")
+    before = _snapshot(repo)
+
+    def stale_resource_bytes(name: str) -> bytes:
+        if name == current_resource:
+            return snapshot_bytes
+        return original_resource_bytes(name)
+
+    monkeypatch.setattr(installer, "_resource_bytes", stale_resource_bytes)
+    apply_plan(plan_init(repo))
+    installed = json.loads((repo / ".agents/install-manifest.json").read_text())
+    installed_artifact = next(
+        artifact for artifact in installed["artifacts"] if artifact["path"] == relative.as_posix()
+    )
+    assert installed_artifact["owned"] is False
+    assert installed_artifact["kind"] == "file"
+
+    monkeypatch.setattr(installer, "_resource_bytes", original_resource_bytes)
+    preview = plan_init(repo)
+    assert preview.status == "planned"
+    apply_plan(preview)
+
+    refreshed = json.loads((repo / ".agents/install-manifest.json").read_text())
+    refreshed_artifact = next(
+        artifact for artifact in refreshed["artifacts"] if artifact["path"] == relative.as_posix()
+    )
+    assert relative_path.read_bytes() == original_resource_bytes(current_resource)
+    assert refreshed_artifact["owned"] is False
+    assert refreshed_artifact["kind"] == "replace"
+    assert refreshed_artifact["before_resource"] == snapshot_resource
+    assert plan_init(repo).status == "unchanged"
+
+    apply_plan(installer.plan_uninit(repo))
+    assert _snapshot(repo) == before
+
+
 @pytest.mark.parametrize("version", ["1", "2", "3"])
 @pytest.mark.parametrize("status", ["blocked", "abandoned"])
 def test_legacy_terminal_tasks_survive_v4_upgrade(
@@ -1039,6 +1144,7 @@ def test_review_resources_are_available_via_package_api() -> None:
         "agents-readme-installer-v1.md",
         "agents-readme-installer-v2.md",
         "agents-readme-installer-v3.md",
+        "agents-readme-installer-v4.md",
         "agents-readme-legacy-v1.md",
         "agents-readme-legacy-v2.md",
         "agents-readme-legacy-v3.md",
@@ -1059,6 +1165,7 @@ def test_review_resources_are_available_via_package_api() -> None:
         "review-resource-check.py",
         "review-resources.json",
         "toolchain-lock.json",
+        "toolchain-lock-installer-v4.json",
         "agent-review.yml",
         "agent-review-installer-v3.yml",
     ):
@@ -1098,6 +1205,20 @@ def test_installer_v3_snapshots_match_published_rollout_bytes() -> None:
         "pragmatic-reviewer-installer-v3.md": "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968",
         "security-reviewer-installer-v3.md": "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20",
         "docs-reviewer-installer-v3.md": "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e",
+    }
+    for name, expected in published.items():
+        assert hashlib.sha256(root.joinpath(name).read_bytes()).hexdigest() == expected
+
+
+def test_installer_v4_snapshots_match_integrated_rollout_bytes() -> None:
+    root = files("agentic_task.resources")
+    published = {
+        "agents-readme-installer-v4.md": (
+            "a42e68e9329efb1edaae33db6ac4e86080fbc167206e316ee2f343139302a671"
+        ),
+        "toolchain-lock-installer-v4.json": (
+            "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3"
+        ),
     }
     for name, expected in published.items():
         assert hashlib.sha256(root.joinpath(name).read_bytes()).hexdigest() == expected
