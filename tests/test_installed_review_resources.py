@@ -7,6 +7,7 @@ import os
 import platform
 import pwd
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -2324,6 +2325,54 @@ def test_console_script_rejects_line_break_in_published_prefix() -> None:
             Path("/tmp/published\nattack"),
             toolchain._EXPECTED_CONSOLE_SCRIPTS["agentic-task"],
         )
+
+
+def test_pyvenv_config_is_retargeted_before_atomic_publication(tmp_path: Path) -> None:
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    parent.chmod(0o700)
+    prefix = parent / "staging" / "coordination"
+    prefix.mkdir(parents=True, mode=0o700)
+    prefix.chmod(0o700)
+    published = parent / "published" / "coordination"
+    base = parent / "base/bin/python"
+    base.parent.mkdir(parents=True, mode=0o700)
+    base.write_bytes(b"reviewed base Python")
+    base.chmod(0o700)
+    prefix.joinpath("pyvenv.cfg").write_text(
+        "\n".join(
+            (
+                f"home = {base.parent}",
+                "include-system-site-packages = false",
+                f"version = {platform.python_version()}",
+                f"executable = {base}",
+                "command = "
+                + shlex.join(
+                    (
+                        str(base),
+                        "-m",
+                        "venv",
+                        "--copies",
+                        "--without-pip",
+                        str(prefix),
+                    )
+                ),
+                "",
+            )
+        )
+    )
+    prefix.joinpath("pyvenv.cfg").chmod(0o600)
+
+    toolchain._retarget_pyvenv_config(prefix, published, base)
+
+    toolchain._verified_pyvenv_snapshot(
+        prefix,
+        base,
+        command_prefix=published,
+    )
+    assert stat.S_IMODE(prefix.joinpath("pyvenv.cfg").stat().st_mode) == 0o600
+    prefix.parent.rename(published.parent)
+    toolchain._verified_pyvenv_snapshot(published, base)
 
 
 def test_generated_venv_python_inventory_is_exact(tmp_path: Path) -> None:

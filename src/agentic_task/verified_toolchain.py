@@ -2584,6 +2584,7 @@ def _retarget_profile_output(staging_root: Path, output_root: Path) -> None:
         expected_python = {
             "venv_python_names": _generation_venv_python_names(prefix, base_digest)
         }
+        _retarget_pyvenv_config(prefix, output_root / profile, base_executable)
         _retarget_operator_bin(
             prefix,
             output_root / profile,
@@ -2622,6 +2623,8 @@ def _generation_venv_python_names(prefix: Path, base_digest: str) -> list[str]:
 def _verified_pyvenv_snapshot(
     prefix: Path,
     base_executable: Path,
+    *,
+    command_prefix: Path | None = None,
 ) -> tuple[bytes, str]:
     snapshot = _config_snapshot(prefix, "pyvenv.cfg", optional=False)
     assert snapshot is not None
@@ -2674,13 +2677,18 @@ def _verified_pyvenv_snapshot(
         command = shlex.split(entries["command"])
     except ValueError as exc:
         raise VerificationError("operator pyvenv.cfg command is malformed") from exc
+    expected_prefix = (
+        prefix
+        if command_prefix is None
+        else _absolute_normalized(command_prefix, "published operator prefix")
+    )
     if (
         len(command) < 6
         or "-m" not in command
         or command[command.index("-m") + 1 : command.index("-m") + 2] != ["venv"]
         or "--copies" not in command
         or "--without-pip" not in command
-        or Path(command[-1]) != prefix
+        or Path(command[-1]) != expected_prefix
         or not Path(command[0]).exists()
         or Path(command[0]).resolve(strict=True) != base_executable
     ):
@@ -2688,6 +2696,110 @@ def _verified_pyvenv_snapshot(
             "operator pyvenv.cfg does not record the reviewed --copies --without-pip build"
         )
     return snapshot
+
+
+def _retarget_pyvenv_config(
+    prefix: Path,
+    published_prefix: Path,
+    base_executable: Path,
+) -> None:
+    """Bind the reviewed venv creation record to its post-rename path."""
+
+    prefix = _absolute_normalized(prefix, "staged operator prefix")
+    published_prefix = _absolute_normalized(published_prefix, "published operator prefix")
+    if any(character in os.fspath(published_prefix) for character in "\r\n"):
+        raise VerificationError("published operator prefix contains a line break")
+    snapshot = _verified_pyvenv_snapshot(prefix, base_executable)
+    try:
+        text = snapshot[0].decode("utf-8", "strict")
+    except UnicodeError as exc:  # pragma: no cover - already checked above
+        raise VerificationError("operator pyvenv.cfg is not UTF-8") from exc
+
+    lines = text.splitlines()
+    command_indexes = [
+        index
+        for index, line in enumerate(lines)
+        if line.partition("=")[0].strip().lower() == "command"
+    ]
+    if len(command_indexes) != 1:
+        raise VerificationError("operator pyvenv.cfg has an ambiguous command")
+    index = command_indexes[0]
+    try:
+        command = shlex.split(lines[index].partition("=")[2].strip())
+    except ValueError as exc:  # pragma: no cover - already checked above
+        raise VerificationError("operator pyvenv.cfg command is malformed") from exc
+    command[-1] = os.fspath(published_prefix)
+    lines[index] = f"command = {shlex.join(command)}"
+    replacement = "\n".join(lines).encode()
+    if snapshot[0].endswith(b"\n"):
+        replacement += b"\n"
+
+    directory_fd = _open_directory_chain(prefix, "staged operator prefix")
+    temporary = f".pyvenv.cfg.{os.getpid()}.{hashlib.sha256(replacement).hexdigest()[:16]}.tmp"
+    try:
+        before = os.stat("pyvenv.cfg", dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            _read_regular_at(
+                directory_fd,
+                "pyvenv.cfg",
+                prefix / "pyvenv.cfg",
+                max_bytes=_MAX_CONFIG_BYTES,
+            )
+            != snapshot[0]
+        ):
+            raise VerificationError("operator pyvenv.cfg changed before retarget")
+        if _config_marker(before) != _config_marker(
+            os.stat("pyvenv.cfg", dir_fd=directory_fd, follow_symlinks=False)
+        ):
+            raise VerificationError("operator pyvenv.cfg raced before retarget")
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        descriptor = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
+        try:
+            os.fchmod(descriptor, 0o600)
+            view = memoryview(replacement)
+            while view:
+                written = os.write(descriptor, view)
+                if written <= 0:
+                    raise VerificationError("could not retarget operator pyvenv.cfg")
+                view = view[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if _config_marker(before) != _config_marker(
+            os.stat("pyvenv.cfg", dir_fd=directory_fd, follow_symlinks=False)
+        ):
+            raise VerificationError("operator pyvenv.cfg raced during retarget")
+        os.rename(
+            temporary,
+            "pyvenv.cfg",
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+        )
+        os.fsync(directory_fd)
+        if (
+            _read_regular_at(
+                directory_fd,
+                "pyvenv.cfg",
+                prefix / "pyvenv.cfg",
+                max_bytes=_MAX_CONFIG_BYTES,
+            )
+            != replacement
+        ):
+            raise VerificationError("operator pyvenv.cfg retarget failed")
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        os.close(directory_fd)
+
+    _verified_pyvenv_snapshot(
+        prefix,
+        base_executable,
+        command_prefix=published_prefix,
+    )
 
 
 def _verify_runtime(
