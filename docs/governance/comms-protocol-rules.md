@@ -1,0 +1,231 @@
+# Kommunikationsprotokoll — regler att lyfta in i AGENTS.md
+
+**Status:** ANDRA VARVET efter Codex konsoliderade BLOCK på
+`TobiasEdman/multi-agentic#46` (huvud `7415bcb`, kommentar 5581865447).
+Alla sex fynden är adresserade i denna version; regel 3c är inte längre
+öppen. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
+utan test driftar (consumer-g-lärdomen, governance-doc-drift). De
+exekverbara delarna bor i `src/agentic_task/comms_protocol.py` med
+tester i `tests/test_comms_protocol.py`; detta dokument är den normativa
+källan de implementerar. **Inte i detta varv:** CLI-/hook-wiring av
+protokollmodulen — kontraktet korsgranskas först, operationaliseringen
+är nästa PR.
+
+---
+
+## Regel 0 — Arbetsobjekt är repo-kvalificerade
+
+**Varje referens till ett arbetsobjekt i ett protokollärende — INTENT,
+CLAIM, förväntan, verdikt, eskalering — skrivs `owner/repo#number`.**
+Blanka `PR #N`-former är ogiltiga i protokollposter. Läsaren av en post
+ska aldrig behöva rekonstruera vilken repo som avses ur samtalskontext.
+
+**Incidentgrund:** 2026-09-08 — levande kollision mellan
+`TobiasEdman/multi-agentic#45` och `TobiasEdman/consumer-g#45`; samma
+nummer, två repon, en delad inbox.
+
+**Acceptanstest (exekverbart):** `comms_protocol.validate_work_object`
+avvisar okvalificerade former; `tools/comms-baseline` räknar
+okvalificerade PR-referenser i korpusen som metrik
+(`unqualified_refs`). Tester:
+`test_comms_protocol.py::test_unqualified_work_object_rejected`,
+`test_comms_baseline.py::test_unqualified_ref_is_counted`.
+
+## Regel 1 — Stämplade påståenden
+
+**Ett negativt påstående om delat tillstånd måste bära källa och
+vattenmärke.** *"Ingen PASS finns"* är förbjudet; *"ingen PASS finns per
+inbox-id 1788756402030 / GH-kommentar N, 04:46:33Z"* är giltigt.
+
+Positiva påståenden om delat tillstånd bör stämplas; negativa MÅSTE.
+Asymmetrin är avsiktlig: ett ostämplat negativt påstående är det enda som
+mekaniskt kan vara sant-vid-skrivning och falskt-vid-läsning utan att
+någon part felat.
+
+En giltig stämpel är **källmarkör + konkret vattenmärke i samma sats**:
+källmarkören (`per`, `källa`, `source`, `sista-id`, `last-id`, `as of`)
+måste följas av ett vattenmärke (tidsstämpel eller id) inom
+stämpelfönstret (80 tecken). Ett blankt `per`, eller källtext någon
+annanstans i meddelandet utan koppling till negationen, är INTE en
+stämpel — det var precis så lintens första version kunde luras
+(Codex-fynd 6).
+
+**Incidentgrund:** fyra av fem dokumenterade incidenter 2026-09-04..07
+(04:46-rapporten skriven nio sekunder före svaret; "har inte pollat på sex
+timmar"; två relayade "väntar på Claude" medan svaret låg i kön).
+
+**Acceptanstest:** lint över inbox-JSONL: varje meddelande som matchar
+negationsmönster utan giltig stämpel (enligt definitionen ovan) flaggas.
+Adversariella fall — blankt `per`, orelaterad senare källtext, korrupt
+rad — får inte förbättra metriken; se
+`test_comms_baseline.py::test_bare_per_is_not_a_stamp` m.fl.
+
+## Regel 2 — Verdikt är durabla på PR:en; inboxen är notifiering
+
+**Varje PASS/BLOCK skrivs som GitHub-kommentar på det repo-kvalificerade
+arbetsobjektet med kanonisk tupel (regel 3a), FÖRE eller SAMTIDIGT med
+varje inbox-post som nämner verdiktet.** GitHub är den adresserade,
+kvitterade, frågbara bäraren med inbyggd tillståndsmaskin; inboxen har
+ingen av egenskaperna och används enbart för att signalera *att* något
+hänt. En inbox-post om ett verdikt som ännu inte är durabelt är själv en
+protokollavvikelse — det tidigare utkastets 5-minuterstolerans är
+borttagen (Codex-fynd 3): toleransen skapade exakt det fönster där en
+mottagare kan agera på ett verdikt som inte går att slå upp.
+
+**Incidentgrund:** PR36-kampanjens (`TobiasEdman/consumer-g#36`) ~30
+granskningsrundor relayades i inboxen; tre gånger drog en part fel
+slutsats om verdikt som inte kunde slås upp. Sedan durabla kommentarer
+infördes (5568617493 och framåt) har ingen verdikt-förväxling skett.
+
+**Acceptanstest:** för varje `PASS|BLOCK` i inboxen efter regeldatum
+finns en PR-kommentar med samma kanoniska tupel, vars `created_at` ≤
+inbox-postens `ts`.
+
+## Regel 3 — Auktoriseringssemantik för merge
+
+### (a) Kanonisk bindning och fail-closed slutkontroll
+
+Granskningens och mergens subjekt är **den kanoniska tupeln
+`(head-SHA, baseRefName, base-SHA)`** — alla tre, alltid, mekaniskt
+komponerade (rev-parse-injektion, aldrig avskrivna prefix). Ett verdikt
+utan fullständig tupel binder ingenting.
+
+Rutinfallet: cross-review-PASS på kanonisk tupel + grön CI ⇒
+**granskaren mergar** [user-stated 2026-09-02, återbekräftad 2026-09-07].
+Author mergar aldrig själv. Tillägg [user-stated 2026-09-07]:
+**Claude-författade PR:ar kräver Codex-godkännande OCH Codex-merge** —
+cross-runtime, inte cross-session. Två Claude-sessioner är inte oberoende
+parter.
+
+**Omedelbart före merge revalideras fail-closed, i den mergande agentens
+egen läsning av primärkällan (GitHub), ALLA av:**
+
+1. tupeln oförändrad — head, baseRefName och bas-SHA identiska med
+   verdiktets;
+2. mergebarhet `MERGEABLE`;
+3. `reviewDecision` förenlig med verdiktet (ingen senare BLOCK/REQUEST);
+4. samtliga deklarerade grindar uppfyllda (sekvensvillkor, bas-bundna
+   systergrindar — jfr `TobiasEdman/multi-agentic#38`:s bas-bindning som
+   höll `#46`:s merge);
+5. CI grön och TERMINAL — pending är aldrig grönt;
+6. author/granskare-oberoende (cross-runtime) intakt.
+
+Faller någon punkt: ingen merge, ny granskningsrunda på ny tupel.
+
+**Acceptanstest:** given PASS+CI-grön på rutinfall sker merge utan
+principal-tur i loggen; varje slutkontrollpunkt har ett eget
+fail-closed-testfall i implementationens svit.
+
+### (b) Icke-rutinfall — principalbeslut krävs alltid
+
+En merge som (i) startar kostnadsbärande arbete (t.ex. beräkningstid eller molnkostnader)
+eller (ii) faller under ett uttalat sekvensvillkor, är ALDRIG rutin
+oavsett verdikt. Kostnadsbeslut eskaleras till Tobias **av Codex** — inte
+via agentöverenskommelse, inte av Claude [user-stated 2026-09-07: "är det
+en kostnad […] så är det Codex som skall fråga mig"].
+
+**Acceptanstest:** ingen merge med kostnadsavtryckare utan en
+Codex→Tobias-fråga i Codex kanal.
+
+### (c) Relayd auktorisering — AVGJORT: repository-auktoritativ, aldrig chat
+
+Beslutet (ett beslut, inte per-spärr-ackumulerad försiktighet, i linje
+med US-COMMS-06 kriterium 7 och Codex-fynd 4):
+
+> **Auktoritet att agera på delat tillstånd härleds ENBART ur (i)
+> auktoritativ repository-policy — mergad governance-text i det berörda
+> repot — eller (ii) principalens egna ord i den agerande agentens egen
+> kanal. Chat/inbox-relay av en annan parts återgivning utgör ALDRIG
+> auktorisering, oavsett ordagrannhet eller stämpelform, och
+> auktorisering får aldrig rekonstrueras ur samtalshistorik.**
+
+En relayad uppgift om auktoritet är på sin höjd en pekare: den talar om
+VAR den auktoritativa källan bör finnas, och mottagaren validerar mot
+den källan — aldrig mot relayn. Det tidigare utkastets undantag för
+"återbekräftad stående regel, ordagrann + källstämplad" är STRUKET:
+dagens facit (relay accepterad för `TobiasEdman/consumer-g#41`, nekad
+för `TobiasEdman/multi-agentic#38`, in-channel för
+`TobiasEdman/consumer-g#42`) visade att varje relayform kräver
+skiljedom i efterhand — vilket är definitionen av en regel som inte är
+en regel.
+
+Auktoritetens livscykel, exekverbart modellerad i
+`comms_protocol.evaluate_authority`:
+
+- **initial** — auktoritet finns från att policyn är mergad respektive
+  ordet är givet i egen kanal; före det: ingen.
+- **stående** — mergad policy gäller tills den ändras genom merge eller
+  återkallas av principalens direkta ord; den behöver inte
+  återbekräftas per tillfälle.
+- **utgången** — auktoritet med uttalad giltighetstid är ogiltig efter
+  förfall; fail-closed, ingen tyst förlängning.
+- **återkallad** — återkallelse vinner omedelbart över tidigare grund,
+  oavsett form (merge eller principalens direkta ord).
+- **motstridig** — två giltiga källor som pekar åt olika håll ⇒
+  fail-closed: ingen handling, eskalering enligt regel 4 med det säkra
+  förvalet.
+
+**Acceptanstest (exekverbart):** ett testfall per livscykelklass plus
+relay-avvisning — `test_comms_protocol.py::test_authority_*` (initial,
+standing, expired, revoked, conflicting, relay-never).
+
+## Regel 4 — Eskaleringens form (schema för kommande kö)
+
+Varje ärende som når principalen bär:
+
+```json
+{"work_object": "owner/repo#number", "fråga": "...",
+ "alternativ": ["..."], "förval": "...", "förfaller_om": "4h",
+ "förvalets_konsekvens": "fail-closed, ingen mutation"}
+```
+
+Förvalet är alltid det säkra. Principalen är frånvarande 85 % av
+väggklockan (uppmätt); **en eskalering utan förval är ett stopp.**
+Objektet är repo-kvalificerat (regel 0).
+
+**Acceptanstest:** en obesvarad eskalering förfaller till förvalet och
+loggar det; ingen rollout står still > `förfaller_om` på ett obesvarat
+ärende. Schemavalidering:
+`test_comms_protocol.py::test_escalation_requires_default_and_object`.
+
+## Regel 5 — Förväntningar och intentioner är exekverbart tillstånd
+
+US-COMMS-07 (registrerade, adresserade förväntningar med återtändning
+vid åtgärdbarhets-flip) och US-COMMS-08 (INTENT/CLAIM före handling på
+delat tillstånd) är inte berättelser utan tillståndsmaskiner. Den
+normativa specifikationen står i
+[comms-fix-plan-v2](../specs/comms-fix-plan-v2.md); det körbara
+kontraktet är:
+
+- **Lagring:** append-only JSONL-ledger per repo-nyckel under
+  `~/.agents/continuity/comms-protocol/<repo-key>.jsonl` — samma
+  kanoniska rot som inboxen, aldrig muterad, tillstånd härleds genom
+  replay.
+- **Scheman:** EXPECTATION, INTENT, CLAIM och VIOLATION enligt
+  `comms_protocol`-modulens definitioner; alla poster bär
+  repo-kvalificerat `work_object`, avsändare, adressat och stämpel;
+  ogiltiga poster avvisas vid skrivning och räknas fail-closed vid
+  läsning.
+- **Övergångar (07):** `registered → addressed → resolved`, med
+  `rearmed` vid varje åtgärdbarhets-flip. **N = 10 minuter**
+  (`REARM_DEADLINE_SECONDS = 600`): en flip utan återutfärdad, adresserad
+  signal inom N bokförs som VIOLATION i ledgern.
+- **Invändningsfönster (08):** en INTENT bär
+  `objection_window_seconds` (förval 900) och `reversible`. Tystnad ger
+  samtycke ENDAST om `reversible: true` och fönstret löpt ut;
+  irreversibla handlingar kräver explicit ack eller eskalering enligt
+  regel 4. Scope-ändring kräver ny INTENT. Negativa CLAIMs ("jag tar den
+  INTE") är bindande poster med samma schema.
+- **Avvikelsebokföring:** oregistrerad väntan som upptäcks i efterhand,
+  dubbelarbete utan föregående CLAIM, handling utanför deklarerat scope
+  och missad återtändning skrivs som VIOLATION-poster — ledgern är
+  frågbar, inte anekdotisk.
+
+**Incidentgrund:** se US-COMMS-07/08 i spec-dokumentet (PR46-flippen
+utan granskarsignal; 2026-09-04-dubbelarbetet; ladder-queue-suspenderingen
+rapporterad i efterhand).
+
+**Acceptanstest (exekverbart):** hela livscykeln + fail-closed-fallen i
+`tests/test_comms_protocol.py` — bl.a. `test_rearm_within_deadline`,
+`test_missed_rearm_is_violation`, `test_silence_consents_only_reversible`,
+`test_scope_change_needs_new_intent`, `test_negative_claim_is_binding`.
