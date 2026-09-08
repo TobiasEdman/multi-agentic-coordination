@@ -88,7 +88,7 @@ infördes (5568617493 och framåt) har ingen verdikt-förväxling skett.
 maskinläsbar rad
 
 ```
-VERDICT <PASS|BLOCK> <owner/repo#N> head=<40hex> baseRefName=<ref> base=<40hex>
+VERDICT <PASS|BLOCK> <owner/repo#N> head=<40hex> baseRefName=<ref> base=<40hex> reviewer=<runtime> author=<runtime>
 ```
 
 och `verify_durable_verdict` exakt-binder den hämtade kommentaren till
@@ -96,12 +96,21 @@ sin källa: `html_url` == `durable_ref` (en omskriven ref kan inte låna en
 annan PR:s bärare — API:t säger var kommentaren verkligen bor),
 `issue_url` == verdiktets egen PR, författaren i den betrodda
 bärarmängden (`TRUSTED_COMMENT_AUTHORS`), `created_at` == `durable_ts`,
-och radens samtliga fält exakt-lika verdiktets. Prosa, delsträngar och
-negerad text ("no PASS") binder ingenting. Samma mönster för
-principal-grants (`GRANT <allow|deny> <klass> to <runtime>`, författad av
-betrodd principal) och för ack på irreversibla handlingar
-(`ACK <intent_id>`, med `evidence_ref` som modulen själv hämtar och
-autentiserar).
+och radens samtliga fält exakt-lika verdiktets — inklusive rollerna
+(sjätte varvet): en roll-svappad presentation är en annan rad. Prosa,
+delsträngar och negerad text ("no PASS") binder ingenting. Samma mönster
+för principal-grants (`GRANT <allow|deny> <klass> to <runtime>
+[object=<owner/repo#N>]`, författad av betrodd principal, servertid
+`created_at` == `granted_at`, oediterad, och objekt-scopade grants måste
+bo på sitt objekts egen issue) och för ack på irreversibla handlingar
+(`ACK <intent_id> <owner/repo#N> by <runtime> intent_sha256=<digest>` —
+motpart, objekt, immutabel intent-digest, servertid och bärande issue
+bundna; aktörsfri replay är död). Repo-policy-grants kräver dessutom
+(sjätte varvet) att GRANT-raden står SEMANTISKT i policybytes vid
+`commit_sha` OCH kvarstår vid skyddade branch-tippen — borttagen rad är
+återkallelse, läst ur git. Mergerns identitet och öppna deklarerade
+grindar härleds ur den autentiserade bäraren respektive ledgerns
+gate-poster (`open_gates`) — aldrig ur anropar-argument.
 
 **Acceptanstest:** för varje `PASS|BLOCK` i inboxen efter regeldatum
 finns en PR-kommentar med kanonisk VERDICT-rad och samma tupel, vars

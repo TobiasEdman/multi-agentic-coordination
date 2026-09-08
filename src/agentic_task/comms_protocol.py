@@ -296,7 +296,31 @@ _VALIDATORS = {
     "actionability_flip": _validate_flip,
     "authority": _validate_authority,
     "violation": _validate_violation,
+    "gate": lambda record: (
+        _require(
+            record.get("event") in ("declared", "cleared"), "gate event must be declared|cleared"
+        ),
+        _require(bool(record.get("gate_id")), "gate_id is required"),
+        validate_work_object(record.get("work_object")),
+        _require(
+            record.get("event") != "declared" or bool(record.get("description")),
+            "a declared gate needs a description",
+        ),
+    ),
 }
+
+
+def open_gates(records: list[dict], work_object: str) -> list[str]:
+    """Round-6 finding 1: declared gates are derived from the ledger, not
+    supplied by the caller. A gate is open once declared and until a
+    ``cleared`` record with the same gate_id lands."""
+    validate_work_object(work_object)
+    state: dict[str, bool] = {}
+    for record in records:
+        if record.get("kind") != "gate" or record.get("work_object") != work_object:
+            continue
+        state[record["gate_id"]] = record["event"] == "declared"
+    return [gate_id for gate_id, is_open in state.items() if is_open]
 
 
 def validate_record(record: dict) -> dict:
@@ -584,7 +608,7 @@ def may_act(
         proven = []
         for ack in acks:
             try:
-                _verify_durable_ack(ack)
+                _verify_durable_ack(ack, intent)
             except ProtocolError:
                 continue
             proven.append(ack)
@@ -658,12 +682,30 @@ def claim_status(records: list[dict], work_object: str) -> dict:
 # single canonical machine-readable line — never by substring prose.
 TRUSTED_COMMENT_AUTHORS = ("multi-agentic-coordinator[bot]",)
 TRUSTED_PRINCIPALS = ("TobiasEdman",)
+# Round 6: the carrier binds the roles too — a role-swapped verdict is a
+# different line and fails exact-match.
 VERDICT_LINE_RE = re.compile(
-    r"^VERDICT (PASS|BLOCK) (\S+) head=([0-9a-f]{40}) baseRefName=(\S+) base=([0-9a-f]{40})$",
+    r"^VERDICT (PASS|BLOCK) (\S+) head=([0-9a-f]{40}) baseRefName=(\S+) base=([0-9a-f]{40})"
+    r" reviewer=(\S+) author=(\S+)$",
     re.MULTILINE,
 )
-ACK_LINE_RE = re.compile(r"^ACK (\S+)$", re.MULTILINE)
-GRANT_LINE_RE = re.compile(r"^GRANT (allow|deny) (\S+) to (\S+)$", re.MULTILINE)
+# Round 6: the ACK line binds counterparty, work object, and an immutable
+# digest of the exact intent it consents to — actor-free replay is dead.
+ACK_LINE_RE = re.compile(r"^ACK (\S+) (\S+) by (\S+) intent_sha256=([0-9a-f]{64})$", re.MULTILINE)
+# Round 6: a grant line may pin its work object; the same line format is
+# required INSIDE the committed policy bytes (semantic binding).
+GRANT_LINE_RE = re.compile(r"^GRANT (allow|deny) (\S+) to (\S+?)(?: object=(\S+))?$", re.MULTILINE)
+
+
+def intent_digest(intent: dict) -> str:
+    """Immutable identity of an intent: sha256 over its canonical JSON.
+    An ack citing this digest consents to exactly this intent — any
+    mutation of scope, object, class, or window changes the digest."""
+    return hashlib.sha256(
+        json.dumps(intent, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+
+
 _REMOTE_RES = (
     re.compile(
         r"^(?:https?://|ssh://)?(?:git@)?github\.com[:/](?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?/?$"
@@ -733,6 +775,47 @@ def verify_policy_binding(
         f"policy content at {ref['commit_sha'][:12]}:{ref['path']} hashes to {digest}, "
         f"grant claims {ref['content_sha256']}",
     )
+    # Round-6 finding 2: bytes existing on an ancestor proves nothing about
+    # the asserted grant. The policy text itself must carry exactly one
+    # canonical GRANT line matching stance/subject/actor (and object when
+    # the record is object-scoped) ...
+    policy_text = show.stdout.decode("utf-8", errors="strict")
+    grant_lines = [
+        line
+        for line in GRANT_LINE_RE.findall(policy_text)
+        if line[1] == record["subject"] and line[2] == record["granted_to"]
+    ]
+    _require(
+        len(grant_lines) == 1,
+        f"policy must carry exactly one GRANT line for subject={record['subject']!r} "
+        f"granted_to={record['granted_to']!r}, found {len(grant_lines)}",
+    )
+    stance, _, _, line_object = grant_lines[0]
+    _require(stance == record["stance"], "policy GRANT stance does not match the record")
+    _require(
+        (line_object or None) == record.get("work_object"),
+        "policy GRANT object scope does not match the record",
+    )
+    # ... and the identical line must still be present at the protected
+    # branch tip: removal there is revocation, checked from git, not from
+    # the record's own revoked_at claim.
+    tip = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{protected_ref}:{ref['path']}"],
+        capture_output=True,
+        timeout=60,
+    )
+    _require(
+        tip.returncode == 0, f"policy {ref['path']} no longer exists at {protected_ref} — revoked"
+    )
+    full_line = (
+        "GRANT "
+        + " ".join([stance, record["subject"], "to", record["granted_to"]])
+        + (f" object={line_object}" if line_object else "")
+    )
+    _require(
+        full_line in tip.stdout.decode("utf-8", errors="strict"),
+        f"GRANT line removed at {protected_ref} — revoked",
+    )
     for ancestor, descendant, label in (
         (ref["commit_sha"], ref["merged_proof"], "commit_sha within merged_proof"),
         (ref["merged_proof"], protected_ref, "merged_proof on the protected branch"),
@@ -766,17 +849,40 @@ def _verify_principal_grant(record: dict) -> None:
         f"principal evidence authored by {comment.get('user', {}).get('login')!r}, "
         f"not a trusted principal",
     )
+    # Round-6 finding 3: server time binds the grant to its moment — a
+    # record cannot re-date an old comment, and an edited comment is dead.
+    _require(
+        parse_ts(comment.get("created_at")) == parse_ts(record["granted_at"]),
+        "granted_at does not match the evidence comment's server-side created_at",
+    )
+    if comment.get("updated_at") is not None:
+        _require(
+            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
+            "principal evidence has been edited — dead",
+        )
     lines = GRANT_LINE_RE.findall(comment.get("body", ""))
     _require(
         len(lines) == 1, f"principal evidence must carry exactly one GRANT line, found {len(lines)}"
     )
-    stance, subject, granted_to = lines[0]
+    stance, subject, granted_to, line_object = lines[0]
     _require(
         stance == record["stance"]
         and subject == record["subject"]
         and granted_to == record["granted_to"],
         "GRANT line does not exact-match the recorded stance/subject/granted_to",
     )
+    _require(
+        (line_object or None) == record.get("work_object"),
+        "GRANT line object scope does not match the record — one comment cannot "
+        "authorize every work object",
+    )
+    if record.get("work_object") is not None:
+        obj_repo, obj_number = _split_work_object(record["work_object"])
+        _require(
+            comment.get("issue_url")
+            == f"https://api.github.com/repos/{obj_repo}/issues/{obj_number}",
+            "object-scoped principal evidence must live on the work object it scopes",
+        )
 
 
 def _grant_verified(record: dict, repo_root: Path | None, protected_ref: str) -> bool:
@@ -1019,7 +1125,7 @@ def verify_durable_verdict(verdict: dict) -> None:
         len(lines) == 1,
         f"durable comment must carry exactly one canonical VERDICT line, found {len(lines)}",
     )
-    decision, work_object, head, base_ref, base = lines[0]
+    decision, work_object, head, base_ref, base, reviewer, author = lines[0]
     _require(
         decision == verdict["decision"]
         and work_object == verdict["work_object"]
@@ -1028,17 +1134,29 @@ def verify_durable_verdict(verdict: dict) -> None:
         and base == verdict["base_sha"],
         "canonical VERDICT line does not exact-match the claimed verdict",
     )
+    # Round-6 finding 1: the authenticated carrier binds the roles — a
+    # verdict presented with swapped reviewer/author is a different line.
+    _require(
+        reviewer == verdict["reviewer_runtime"] and author == verdict["author_runtime"],
+        "canonical VERDICT line binds different reviewer/author roles than claimed",
+    )
     _require(
         parse_ts(comment.get("created_at")) == parse_ts(verdict["durable_ts"]),
         "durable_ts does not match the comment's server-side created_at",
     )
 
 
-def _verify_durable_ack(ack: dict) -> None:
-    """Round-5 finding 3: an ack on irreversible work carries an
-    ``evidence_ref`` GitHub comment; the fetched comment must exact-match
-    the ref, be authored by a trusted carrier or principal, and carry
-    exactly one canonical ``ACK <intent_id>`` line naming this intent."""
+def _verify_durable_ack(ack: dict, intent: dict) -> None:
+    """Rounds 5-6: an ack on irreversible work carries an ``evidence_ref``
+    GitHub comment the module fetches itself. The comment must live on the
+    intent's own work object, be authored by a trusted carrier, be unedited,
+    match the ack's own timestamp server-side, and carry exactly one
+    canonical line
+
+        ACK <intent_id> <work_object> by <runtime> intent_sha256=<digest>
+
+    binding the counterparty, the object, and the immutable digest of the
+    exact intent consented to. Actor-free replay is dead."""
     ref = str(ack.get("evidence_ref") or "")
     match = re.match(
         r"https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/\d+#issuecomment-(\d+)$", ref
@@ -1051,9 +1169,38 @@ def _verify_durable_ack(ack: dict) -> None:
         author in TRUSTED_COMMENT_AUTHORS + TRUSTED_PRINCIPALS,
         f"ack evidence authored by {author!r}, not a trusted carrier",
     )
+    obj_repo, obj_number = _split_work_object(intent["work_object"])
+    _require(
+        comment.get("issue_url") == f"https://api.github.com/repos/{obj_repo}/issues/{obj_number}",
+        "ack evidence must live on the intent's own work object",
+    )
+    _require(
+        parse_ts(comment.get("created_at")) == parse_ts(ack["ts"]),
+        "ack ts does not match the evidence comment's server-side created_at",
+    )
+    if comment.get("updated_at") is not None:
+        _require(
+            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
+            "ack evidence has been edited — dead",
+        )
     lines = ACK_LINE_RE.findall(comment.get("body", ""))
     _require(len(lines) == 1, f"ack evidence must carry exactly one ACK line, found {len(lines)}")
-    _require(lines[0] == ack["intent_id"], "ACK line names a different intent")
+    line_intent, line_object, line_runtime, line_digest = lines[0]
+    _require(
+        line_intent == ack["intent_id"] == intent["intent_id"], "ACK line names a different intent"
+    )
+    _require(
+        line_object == intent["work_object"] == ack["work_object"],
+        "ACK line names a different work object",
+    )
+    _require(
+        line_runtime == ack["from_runtime"] == intent["addressee_runtime"],
+        "ACK line names a different counterparty than the intent's addressee",
+    )
+    _require(
+        line_digest == intent_digest(intent),
+        "ACK line digest does not match this exact intent — consent was to something else",
+    )
 
 
 def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str]) -> dict:
@@ -1098,8 +1245,7 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
 
 def run_merge_gate(
     verdict: dict,
-    merger_runtime: str,
-    open_declared_gates: list[str],
+    records: list[dict],
     now: datetime | None = None,
 ) -> tuple[bool, list[str]]:
     """THE merge-path entrypoint (round 4 criterion 7). Verifies the
@@ -1113,5 +1259,10 @@ def run_merge_gate(
         verify_durable_verdict(verdict)
     except ProtocolError as error:
         return False, [f"durable-verdict: {error}"]
-    jit = gh_jit_snapshot(verdict, merger_runtime, open_declared_gates)
+    # Round-6 finding 1: the merger is not an assertion — the only legal
+    # merger IS the reviewer the authenticated carrier binds, and the open
+    # gates are derived from the ledger, never handed in.
+    merger_runtime = verdict["reviewer_runtime"]
+    declared = open_gates(records, verdict["work_object"])
+    jit = gh_jit_snapshot(verdict, merger_runtime, declared)
     return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))

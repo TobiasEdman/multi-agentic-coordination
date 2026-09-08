@@ -19,7 +19,7 @@ NOW = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
 WO = "TobiasEdman/multi-agentic#47"
 HEAD = "e3f30c8faaa52e5dd2707ad011502060b3aef7ab"
 BASE = "1ce961d57776533cb329459380847b49b9374a58"
-POLICY_CONTENT = b"# governance policy\n"
+POLICY_CONTENT = b"# governance policy\nGRANT allow merge to claude\n"
 POLICY_REF = {
     "repository": "TobiasEdman/multi-agentic",
     "path": "docs/governance/comms-protocol-rules.md",
@@ -456,7 +456,7 @@ def bless_grants(monkeypatch):
 
 @pytest.fixture
 def bless_acks(monkeypatch):
-    monkeypatch.setattr(cp, "_verify_durable_ack", lambda ack: None)
+    monkeypatch.setattr(cp, "_verify_durable_ack", lambda ack, intent: None)
 
 
 # ------------------------------------------- rule 3c + finding 2
@@ -816,7 +816,7 @@ def test_repro1_fabricated_durable_ref_rejected_by_merge_path():
     """The merge path (run_merge_gate) verifies the durable carrier before
     anything else; a fabricated ref never reaches gate evaluation."""
     verdict = _verdict(durable_ref="not-a-github-comment")
-    ok, failures = cp.run_merge_gate(verdict, "codex", [], NOW)
+    ok, failures = cp.run_merge_gate(verdict, [], NOW)
     assert not ok and failures[0].startswith("durable-verdict:")
 
 
@@ -999,7 +999,7 @@ def _comment(body, html_url, issue_url, login="multi-agentic-coordinator[bot]", 
     }
 
 
-CANON = f"VERDICT PASS {WO} head={HEAD} baseRefName=main base={BASE}"
+CANON = f"VERDICT PASS {WO} head={HEAD} baseRefName=main base={BASE} reviewer=codex author=claude"
 GOOD_HTML = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-1"
 GOOD_ISSUE = "https://api.github.com/repos/TobiasEdman/multi-agentic/issues/47"
 
@@ -1050,7 +1050,7 @@ def test_r5_ambiguous_double_verdict_rejected(monkeypatch):
 
 
 def test_r5_wrong_base_ref_in_canonical_line_rejected(monkeypatch):
-    line = f"VERDICT PASS {WO} head={HEAD} baseRefName=release base={BASE}"
+    line = f"VERDICT PASS {WO} head={HEAD} baseRefName=release base={BASE} reviewer=codex author=claude"
     _with_comment(monkeypatch, _comment(line, GOOD_HTML, GOOD_ISSUE))
     with pytest.raises(cp.ProtocolError, match="exact-match"):
         cp.verify_durable_verdict(_verdict())
@@ -1060,14 +1060,28 @@ def test_r5_principal_grant_authenticated(monkeypatch):
     evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
     grant = _authority("principal-direct")
     grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    granted_at = grant["granted_at"]
     _with_comment(
         monkeypatch,
-        _comment("GRANT allow merge to claude", evidence, GOOD_ISSUE, login="TobiasEdman"),
+        _comment(
+            "GRANT allow merge to claude",
+            evidence,
+            GOOD_ISSUE,
+            login="TobiasEdman",
+            created=granted_at,
+        ),
     )
     assert cp.evaluate_authority([grant], "merge", "claude", NOW)[0]
     # untrusted author on the same evidence -> dead
     _with_comment(
-        monkeypatch, _comment("GRANT allow merge to claude", evidence, GOOD_ISSUE, login="attacker")
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude",
+            evidence,
+            GOOD_ISSUE,
+            login="attacker",
+            created=granted_at,
+        ),
     )
     allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
     assert not allowed and reason == "unverified-grant"
@@ -1082,15 +1096,203 @@ def test_r5_irreversible_ack_needs_authenticated_evidence(bless_grants):
 
 def test_r5_ack_evidence_verified(monkeypatch, bless_grants):
     evidence = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-7"
+    intent = _intent(reversible=False)
     ack = _ack()
     ack["evidence_ref"] = evidence
-    _with_comment(monkeypatch, _comment("ACK i1", evidence, GOOD_ISSUE))
+    line = f"ACK i1 {WO} by codex intent_sha256={cp.intent_digest(intent)}"
+    _with_comment(monkeypatch, _comment(line, evidence, GOOD_ISSUE, created=ack["ts"]))
     grant = _authority("repo-policy", subject="merge", work_object=WO)
-    allowed, reason = cp.may_act(
-        _intent(reversible=False), [ack, grant], NOW + timedelta(minutes=2)
-    )
+    allowed, reason = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
     assert allowed and reason == "addressee ack + live authority"
-    # wrong intent named in the evidence -> not proven
-    _with_comment(monkeypatch, _comment("ACK i999", evidence, GOOD_ISSUE))
-    allowed, _ = cp.may_act(_intent(reversible=False), [ack, grant], NOW + timedelta(minutes=2))
+    # digest of a different intent -> consent was to something else
+    other = f"ACK i1 {WO} by codex intent_sha256={'0' * 64}"
+    _with_comment(monkeypatch, _comment(other, evidence, GOOD_ISSUE, created=ack["ts"]))
+    allowed, _ = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
     assert not allowed
+
+
+# ---------------------- round 6: trust-boundary bypasses, dead
+
+
+def test_r6_role_swapped_verdict_rejected(monkeypatch):
+    swapped = (
+        f"VERDICT PASS {WO} head={HEAD} baseRefName=main base={BASE} reviewer=claude author=codex"
+    )
+    _with_comment(monkeypatch, _comment(swapped, GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="reviewer/author roles"):
+        cp.verify_durable_verdict(_verdict())
+
+
+def test_r6_unrelated_bytes_are_not_a_grant(tmp_path):
+    """Finding 2: existing bytes without the semantic GRANT line prove
+    nothing."""
+    import subprocess
+
+    root, sha = _policy_repo(tmp_path)
+    notes = root / "notes.md"
+    notes.write_bytes(b"just notes, no grants\n")
+    subprocess.run(["git", "-C", str(root), "add", "notes.md"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "notes",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    sha2 = (
+        subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, check=True
+        )
+        .stdout.decode()
+        .strip()
+    )
+    grant = _authority("repo-policy")
+    grant["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "notes.md",
+        "commit_sha": sha2,
+        "content_sha256": hashlib.sha256(b"just notes, no grants\n").hexdigest(),
+        "merged_proof": sha2,
+    }
+    with pytest.raises(cp.ProtocolError, match="exactly one GRANT line"):
+        cp.verify_policy_binding(grant, root, protected_ref="main")
+
+
+def test_r6_removed_grant_line_is_revocation(tmp_path):
+    import subprocess
+
+    root, sha = _policy_repo(tmp_path)
+    (root / "policy.md").write_bytes(b"# governance policy\n")  # line removed
+    subprocess.run(["git", "-C", str(root), "add", "policy.md"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "revoke",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    grant = _authority("repo-policy")
+    grant["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "policy.md",
+        "commit_sha": sha,
+        "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+        "merged_proof": sha,
+    }
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp.verify_policy_binding(grant, root, protected_ref="main")
+
+
+def test_r6_principal_grant_cannot_redate_old_comment(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    stale = _iso(NOW - timedelta(days=30))  # comment predates the claimed grant
+    _with_comment(
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude", evidence, GOOD_ISSUE, login="TobiasEdman", created=stale
+        ),
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_r6_one_comment_cannot_authorize_every_object(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-9"
+    grant = _authority("principal-direct", work_object=WO)
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    # objectless GRANT line cannot satisfy an object-scoped record
+    _with_comment(
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude",
+            evidence,
+            GOOD_ISSUE,
+            login="TobiasEdman",
+            created=grant["granted_at"],
+        ),
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=WO)
+    assert not allowed and reason == "unverified-grant"
+    # correctly scoped line on the object's own issue verifies
+    line = f"GRANT allow merge to claude object={WO}"
+    _with_comment(
+        monkeypatch,
+        _comment(line, evidence, GOOD_ISSUE, login="TobiasEdman", created=grant["granted_at"]),
+    )
+    assert cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=WO)[0]
+
+
+def test_r6_edited_evidence_is_dead(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    comment = _comment(
+        "GRANT allow merge to claude",
+        evidence,
+        GOOD_ISSUE,
+        login="TobiasEdman",
+        created=grant["granted_at"],
+    )
+    comment["updated_at"] = _iso(NOW)  # edited after creation
+    _with_comment(monkeypatch, comment)
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_r6_ack_wrong_actor_or_time_not_proven(monkeypatch, bless_grants):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-7"
+    intent = _intent(reversible=False)
+    ack = _ack()
+    ack["evidence_ref"] = evidence
+    grant = _authority("repo-policy", subject="merge", work_object=WO)
+    # line claims a different counterparty
+    line = f"ACK i1 {WO} by mistral intent_sha256={cp.intent_digest(intent)}"
+    _with_comment(monkeypatch, _comment(line, evidence, GOOD_ISSUE, created=ack["ts"]))
+    assert not cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))[0]
+    # right line but wrong server time
+    line = f"ACK i1 {WO} by codex intent_sha256={cp.intent_digest(intent)}"
+    _with_comment(
+        monkeypatch, _comment(line, evidence, GOOD_ISSUE, created=_iso(NOW - timedelta(days=1)))
+    )
+    assert not cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))[0]
+
+
+def test_r6_open_gates_derived_from_ledger():
+    def gate(event, gate_id, minutes):
+        record = {
+            "schema_version": "1",
+            "kind": "gate",
+            "event": event,
+            "gate_id": gate_id,
+            "work_object": WO,
+            "ts": _iso(NOW + timedelta(minutes=minutes)),
+            "from_runtime": "claude",
+        }
+        if event == "declared":
+            record["description"] = "base-bound sibling gate"
+        return record
+
+    records = [gate("declared", "g1", 0), gate("declared", "g2", 1), gate("cleared", "g1", 2)]
+    for record in records:
+        cp.validate_record(record)
+    assert cp.open_gates(records, WO) == ["g2"]
