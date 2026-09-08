@@ -68,7 +68,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/tasks.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "agentic_task/resources/toolchain-lock.json": "452470325ce2b7c7c435d04073778f304b741c26780ecdc84a6a2fab3be5d589",
     "agentic_task/resources/toolchain-lock-installer-v4.json": "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3",
-    "agentic_task/verified_context.py": "31c26235a8585ad9a5fb76a4ca1e96ba8c3434d71908e196fc03f51e76f7767a",
+    "agentic_task/verified_context.py": "1db203e91f37064a7234f63c853ccef796507c47f1f5c245798de79a6ca16d1a",
 }
 
 # The historical v1/v2 operators stay byte-pinned. This operator reuses only
