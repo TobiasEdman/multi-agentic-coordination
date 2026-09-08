@@ -76,7 +76,7 @@ protokollavvikelse — det tidigare utkastets 5-minuterstolerans är
 borttagen (Codex-fynd 3): toleransen skapade exakt det fönster där en
 mottagare kan agera på ett verdikt som inte går att slå upp.
 
-**Incidentgrund:** PR36-kampanjens (`TobiasEdman/consumer-g#36`) ~30
+**Incidentgrund:** `TobiasEdman/consumer-g#36`-kampanjens ~30
 granskningsrundor relayades i inboxen; tre gånger drog en part fel
 slutsats om verdikt som inte kunde slås upp. Sedan durabla kommentarer
 infördes (5568617493 och framåt) har ingen verdikt-förväxling skett.
@@ -116,12 +116,18 @@ egen läsning av primärkällan (GitHub), ALLA av:**
 
 Faller någon punkt: ingen merge, ny granskningsrunda på ny tupel.
 
-**Exekverbar form (tredje varvet):** `comms_protocol.validate_verdict`
-(full trippel + cross-runtime-oberoende obligatoriskt),
-`comms_protocol.evaluate_merge_gate` (alla sex punkterna som namngivna
-fail-closed-kontroller — ett frånvarande fält i JIT-läsningen är ett
-namngivet fel, aldrig ett default), och
-`comms_protocol.verdict_durability_ok` (regel 2: durabelt ≤ inbox).
+**Exekverbar form (tredje + fjärde varvet):** merge-vägens ingång är
+`comms_protocol.run_merge_gate` — den verifierar den durabla bäraren mot
+GitHub (`verify_durable_verdict`: kommentaren hämtas, måste bära exakt
+tupel + beslut, och `created_at` måste vara verdiktets `durable_ts`),
+konstruerar JIT-läsningen SJÄLV ur autentiserade `gh`-svar
+(`gh_jit_snapshot` — merge-vägen tar aldrig emot en anroparförfattad
+snapshot; rond-4 repro 1), och utvärderar
+`comms_protocol.evaluate_merge_gate` (åtta namngivna
+fail-closed-kontroller — ett frånvarande fält är ett namngivet fel,
+aldrig ett default). `evaluate_merge_gate` ensam är den rena kärnan för
+tester och för motpartens omräkning; ett PASS ur den auktoriserar
+ingenting (se trust-modellen i modulens docstring).
 
 **Acceptanstest:** given PASS+CI-grön på rutinfall sker merge utan
 principal-tur i loggen; varje slutkontrollpunkt har ett eget
@@ -162,12 +168,20 @@ skiljedom i efterhand — vilket är definitionen av en regel som inte är
 en regel.
 
 En auktoritetspost är dessutom **käll- och aktörsbunden** (tredje
-varvet): en `repo-policy`-grant bär `policy_ref` (repo, path, fullt
-commit-SHA, content-sha256 — verifierbar mot faktiska bytes via
-`verify_policy_binding`); en `principal-direct`-grant bär
-`channel_evidence` (kanal + referens); varje grant bär `granted_to` och
-gäller ENBART den aktören. En post som bara *påstår* "repo-policy" utan
-bindning är ogiltig vid validering — självdeklaration är inte källa.
+varvet) och **verifierad mot källan, inte mot sig själv** (fjärde
+varvet, repro 2): en `repo-policy`-grant bär `policy_ref` (repo, path,
+fullt commit-SHA, content-sha256, `merged_proof`) och räknas ENDAST när
+`git_policy_verifier` bekräftat den mot git självt —
+repo-URL-matchning, bytes vid `commit_sha:path` hashar rätt, och
+ancestry-kedjan commit → merged_proof → skyddad branch håller. En
+`principal-direct`-grant bär `channel_evidence` (kanal + referens +
+principal) och räknas endast med en verifierare mot den agerande
+agentens egna kanalposter. **Ingen verifierare för en origin ⇒ varje
+grant av den originen är död** (`unverified-grant`) — overifierbart är
+oauktoriserat. Varje grant bär `granted_to` och gäller ENBART den
+aktören; för irreversibla handlingsklasser räknas enbart grants pinnade
+till exakt arbetsobjekt (repro 3: en blankogrant kan inte vandra mellan
+PR:ar).
 
 Auktoritetens livscykel, exekverbart modellerad i
 `comms_protocol.evaluate_authority`:
@@ -253,7 +267,7 @@ kontraktet är:
   och missad återtändning skrivs som VIOLATION-poster — ledgern är
   frågbar, inte anekdotisk.
 
-**Incidentgrund:** se US-COMMS-07/08 i spec-dokumentet (PR46-flippen
+**Incidentgrund:** se US-COMMS-07/08 i spec-dokumentet (`TobiasEdman/multi-agentic#46`-flippen
 utan granskarsignal; 2026-09-04-dubbelarbetet; ladder-queue-suspenderingen
 rapporterad i efterhand).
 

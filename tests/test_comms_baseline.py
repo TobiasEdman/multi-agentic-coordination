@@ -244,3 +244,50 @@ def test_stamp_in_next_sentence_does_not_stamp_this_negation():
 def test_stamp_in_same_sentence_counts():
     records = [_msg("t1", "codex", "review unanswered per 04:46:33Z, fortsatter")]
     assert cb.unstamped_negatives(records) == []
+
+
+# ------------------------- round 4: the baseline reproductions, dead
+
+
+def test_repro6_offset_timestamps_order_by_instant(tmp_path):
+    corpus = tmp_path / "inbox.jsonl"
+    _write_corpus(
+        corpus,
+        [
+            _msg(
+                "2026-09-08T10:00:00+14:00", "claude", mid="1"
+            ),  # 20:00Z prev day... = 08-07T20:00Z
+            _msg("2026-09-08T01:00:00Z", "codex", mid="2"),
+        ],
+    )
+    records, corrupt, _ = cb.load(corpus)
+    assert corrupt == []
+    values = cb.latencies(records)
+    assert values and values[0] == 18000.0  # positive: instant order, not lexical
+
+
+def test_repro7_non_string_message_is_corrupt_not_a_crash(tmp_path, capsys):
+    corpus = tmp_path / "inbox.jsonl"
+    record = _msg("2026-09-08T12:00:00Z", "codex")
+    record["message"] = ["No PASS"]
+    _write_corpus(corpus, [record])
+    assert cb.main([str(corpus), "--json"]) == 2
+    report = json.loads(capsys.readouterr().out)
+    assert report["corrupt_records"] == 1
+    assert "non-string" in report["corrupt_detail"][0]["reason"]
+
+
+def test_repro8_cost_number_is_not_a_watermark():
+    records = [_msg("t1", "codex", "No PASS per estimated cost 123456 kronor")]
+    assert len(cb.unstamped_negatives(records)) == 1
+
+
+def test_repro8_numeric_id_after_id_marker_still_counts():
+    records = [_msg("t1", "codex", "no PASS finns, sista-id 1788872028178 checked")]
+    assert cb.unstamped_negatives(records) == []
+
+
+def test_repro9_compact_pr_ref_is_flagged():
+    records = [_msg("t1", "codex", "PR36 is still blocked")]
+    hits = cb.unqualified_refs(records)
+    assert len(hits) == 1 and hits[0]["refs"] == ["PR36"]

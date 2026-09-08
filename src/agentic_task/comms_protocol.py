@@ -22,6 +22,17 @@ the same party's earlier decline.
 Storage is an append-only JSONL ledger per repository key under the shared
 continuity root, next to the session inbox. State is derived by replay;
 nothing is ever rewritten in place.
+
+Trust model (round 4, explicit): every record and every gate input is a
+CLAIM by the party that wrote it. A local library cannot stop a party from
+lying to itself — validation here guarantees well-formedness, reference
+integrity, and transition legality, not truth. Enforcement of truth is
+structural: the counterparty independently re-runs the same gate against
+its own primary-source readings before acting (two independent computations
+must agree), and the append-only ledger makes any fabricated claim
+permanently auditable after the fact. A PASS from your own gate run
+authorizes nothing by itself; it qualifies you to ask the counterparty to
+confirm theirs.
 """
 
 from __future__ import annotations
@@ -303,12 +314,21 @@ def check_references(records: list[dict]) -> None:
     is a corrupt ledger, not a no-op."""
     intent_objects: dict[str, str] = {}
     flips_by_object: dict[str, set[str]] = {}
+    seen_flip_ids: set[str] = set()
     registered_object: dict[str, str] = {}
     for index, record in enumerate(records, start=1):
         kind = record.get("kind")
         if kind == "intent":
             intent_objects[record["intent_id"]] = record["work_object"]
         elif kind == "actionability_flip":
+            # Round 4: flip generations are single-use. A reused flip_id
+            # would let one old rearm answer every later flip.
+            _require(
+                record["flip_id"] not in seen_flip_ids,
+                f"record {index}: flip_id {record['flip_id']!r} reused — "
+                "each actionability flip is its own generation",
+            )
+            seen_flip_ids.add(record["flip_id"])
             flips_by_object.setdefault(record["work_object"], set()).add(record["flip_id"])
         elif kind in ("objection", "ack"):
             _require(
@@ -488,7 +508,9 @@ def detect_missed_rearms(records: list[dict], now: datetime) -> list[dict]:
         answered = {
             r["expectation_id"]
             for r in rearms.get(record["flip_id"], [])
-            if parse_ts(r["ts"]) <= flip_ts + deadline
+            # round-4 repro 5: a rearm answers exactly one flip generation,
+            # inside [flip_ts, flip_ts + deadline] — never before the flip
+            if flip_ts <= parse_ts(r["ts"]) <= flip_ts + deadline
         }
         for eid, registration in registrations.items():
             if registration["work_object"] != record["work_object"]:
@@ -518,18 +540,29 @@ def detect_missed_rearms(records: list[dict], now: datetime) -> list[dict]:
     return violations
 
 
-def may_act(intent: dict, records: list[dict], now: datetime) -> tuple[bool, str]:
+def may_act(
+    intent: dict,
+    records: list[dict],
+    now: datetime,
+    policy_verifier=None,
+    principal_verifier=None,
+) -> tuple[bool, str]:
     """US-COMMS-08 criterion 3, fail-closed.
 
-    Objections block unconditionally — even future-dated ones, because a
-    corrupt clock must never unblock an action. Acks count only when they
-    come from the intent's addressee (never the declarer), and only if
-    timestamped inside [intent.ts, now] — a future or pre-dated ack does
-    not exist yet. Silence consents only to a reversible action whose
-    window has elapsed. An irreversible action needs the counterparty ack
-    AND a live authority grant for its action class (finding 5: an ack
-    alone is not an authority)."""
+    Every considered record is schema-validated (round-4 repro 4: an
+    unvalidated record set let a cross-object ack through). Objections
+    block unconditionally — even future-dated or object-mismatched ones,
+    because a corrupt clock or a corrupt reference must never unblock an
+    action. Acks count only when they come from the intent's addressee
+    (never the declarer), bind the intent's own work_object, and are
+    timestamped inside [intent.ts, now]. Silence consents only to a
+    reversible action whose window has elapsed. An irreversible action
+    needs the counterparty ack AND a live, verifier-confirmed,
+    object-scoped authority grant for its action class — see
+    ``evaluate_authority`` for the verifier contract."""
     validate_record(intent)
+    for record in records:
+        validate_record(record)
     intent_id = intent["intent_id"]
     intent_ts = parse_ts(intent["ts"])
     if any(r.get("kind") == "objection" and r.get("intent_id") == intent_id for r in records):
@@ -539,6 +572,7 @@ def may_act(intent: dict, records: list[dict], now: datetime) -> tuple[bool, str
         for r in records
         if r.get("kind") == "ack"
         and r.get("intent_id") == intent_id
+        and r.get("work_object") == intent["work_object"]
         and r.get("from_runtime") == intent["addressee_runtime"]
         and intent_ts <= parse_ts(r["ts"]) <= now
     ]
@@ -551,6 +585,9 @@ def may_act(intent: dict, records: list[dict], now: datetime) -> tuple[bool, str
             intent["from_runtime"],
             now,
             work_object=intent["work_object"],
+            require_object_scope=True,
+            policy_verifier=policy_verifier,
+            principal_verifier=principal_verifier,
         )
         if not allowed:
             return False, f"irreversible action lacks live authority: {reason}"
@@ -605,19 +642,79 @@ def claim_status(records: list[dict], work_object: str) -> dict:
     }
 
 
-def verify_policy_binding(record: dict, content: bytes) -> None:
-    """Finding 2, content binding: given the bytes of the policy file the
-    grant claims to rest on, the recorded digest must match. The caller
-    reads the bytes at policy_ref.commit_sha:path from git — this function
-    is the fail-closed comparison."""
+def _run(command: list[str]) -> str:
+    """Run a subprocess against a primary source, fail-closed."""
+    import subprocess
+
+    result = subprocess.run(command, capture_output=True, timeout=60)
+    _require(
+        result.returncode == 0,
+        f"primary-source command failed ({' '.join(command[:3])}…): "
+        f"{result.stderr.decode(errors='replace')[:200]}",
+    )
+    return result.stdout.decode()
+
+
+def verify_policy_binding(
+    record: dict, repo_root: Path, protected_ref: str = "origin/main"
+) -> None:
+    """Round 4 repro 2: the binding is verified against git itself, not
+    against caller-supplied bytes. Fail-closed checks: the repository named
+    in the grant is the one at ``repo_root``; the policy bytes at
+    ``commit_sha:path`` hash to ``content_sha256``; ``commit_sha`` is an
+    ancestor of ``merged_proof``; and ``merged_proof`` is an ancestor of
+    the protected branch. A grant naming a repository, commit, path, or
+    merge that git cannot confirm is dead."""
+    import subprocess
+
     validate_record(record)
     _require(record.get("origin") == "repo-policy", "only repo-policy grants carry a policy_ref")
-    digest = hashlib.sha256(content).hexdigest()
+    ref = record["policy_ref"]
+    origin_url = _run(["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"])
     _require(
-        digest == record["policy_ref"]["content_sha256"],
-        "policy content does not match the recorded content_sha256 — "
-        f"got {digest}, grant claims {record['policy_ref']['content_sha256']}",
+        ref["repository"] in origin_url,
+        f"grant names repository {ref['repository']!r} but {repo_root} tracks "
+        f"{origin_url.strip()!r}",
     )
+    show = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{ref['commit_sha']}:{ref['path']}"],
+        capture_output=True,
+        timeout=60,
+    )
+    _require(
+        show.returncode == 0,
+        f"policy {ref['commit_sha'][:12]}:{ref['path']} does not exist in git",
+    )
+    digest = hashlib.sha256(show.stdout).hexdigest()
+    _require(
+        digest == ref["content_sha256"],
+        f"policy content at {ref['commit_sha'][:12]}:{ref['path']} hashes to {digest}, "
+        f"grant claims {ref['content_sha256']}",
+    )
+    for ancestor, descendant, label in (
+        (ref["commit_sha"], ref["merged_proof"], "commit_sha within merged_proof"),
+        (ref["merged_proof"], protected_ref, "merged_proof on the protected branch"),
+    ):
+        check = subprocess.run(
+            ["git", "-C", str(repo_root), "merge-base", "--is-ancestor", ancestor, descendant],
+            capture_output=True,
+            timeout=60,
+        )
+        _require(check.returncode == 0, f"ancestry not confirmed: {label}")
+
+
+def git_policy_verifier(repo_root: Path, protected_ref: str = "origin/main"):
+    """The default verifier for ``evaluate_authority``: closes over the
+    repository the grants must be provable in."""
+
+    def verify(record: dict) -> bool:
+        try:
+            verify_policy_binding(record, repo_root, protected_ref)
+        except ProtocolError:
+            return False
+        return True
+
+    return verify
 
 
 def evaluate_authority(
@@ -626,6 +723,9 @@ def evaluate_authority(
     actor: str,
     now: datetime,
     work_object: str | None = None,
+    require_object_scope: bool = False,
+    policy_verifier=None,
+    principal_verifier=None,
 ) -> tuple[bool, str]:
     """Rule 3c, decided form. Authority derives only from merged repository
     policy or the principal's word in the acting agent's own channel, and a
@@ -634,23 +734,42 @@ def evaluate_authority(
     grant covers; a grant carrying its own work_object counts only for that
     object (tuple binding). Relay never authorizes. Expired and revoked
     grants are dead. Two live sources pointing in different directions fail
-    closed."""
+    closed.
+
+    Round 4 (repro 2): a well-formed grant is still only a claim. A
+    repo-policy grant counts only when ``policy_verifier`` (normally
+    ``git_policy_verifier(repo_root)``) confirms it against git; a
+    principal-direct grant only when ``principal_verifier`` confirms it
+    against the acting agent's own channel records. No verifier for an
+    origin means every grant of that origin is dead — unverifiable is
+    unauthorized."""
     _validate_runtime(actor, "actor")
     relevant = [r for r in records if r.get("kind") == "authority" and r.get("subject") == subject]
     if not relevant:
         return False, "no-authority"
 
+    verifiers = {"repo-policy": policy_verifier, "principal-direct": principal_verifier}
     live: list[dict] = []
     saw_relay = False
+    saw_unverified = False
     for record in relevant:
         validate_record(record)  # finding 2: unbound grants die here
         if record["origin"] == "relay":
             saw_relay = True
             continue  # rule 3c: at most a pointer, never a grant
+        verifier = verifiers[record["origin"]]
+        if verifier is None or not verifier(record):
+            saw_unverified = True
+            continue  # a claim git/the channel cannot confirm is dead
         if record["granted_to"] != actor:
             continue  # someone else's grant
         if record.get("work_object") is not None and record["work_object"] != work_object:
             continue  # object-scoped grant for a different work object
+        if require_object_scope and record.get("work_object") is None:
+            # Round 4 (cross-PR authorization): irreversible action classes
+            # accept only grants pinned to this exact work object — a
+            # blanket grant cannot be walked from one PR to another.
+            continue
         if parse_ts(record["granted_at"]) > now:
             continue
         revoked_at = record.get("revoked_at")
@@ -662,6 +781,8 @@ def evaluate_authority(
         live.append(record)
 
     if not live:
+        if saw_unverified:
+            return False, "unverified-grant"
         if saw_relay:
             return False, "relay-never-authorizes"
         return False, "no-live-authority"
@@ -770,3 +891,103 @@ def evaluate_merge_gate(verdict: dict, jit: dict, now: datetime) -> tuple[bool, 
     ):
         failures.append("independence")
     return (not failures, failures)
+
+
+def _gh_json(args: list[str]):
+    return json.loads(_run(["gh", *args]))
+
+
+def _split_work_object(work_object: str) -> tuple[str, int]:
+    repo, _, number = validate_work_object(work_object).partition("#")
+    return repo, int(number)
+
+
+def verify_durable_verdict(verdict: dict) -> None:
+    """Round 4 criterion 2: the durable carrier is fetched from GitHub and
+    must be a comment on the verdict's own PR whose body carries the exact
+    tuple and decision, and whose server-side created_at equals the
+    verdict's durable_ts. A durable_ref that is not such a comment binds
+    nothing."""
+    validate_verdict(verdict)
+    repo, number = _split_work_object(verdict["work_object"])
+    match = re.match(
+        rf"https://github\.com/{re.escape(repo)}/pull/{number}#issuecomment-(\d+)$",
+        str(verdict["durable_ref"]),
+    )
+    _require(
+        match is not None,
+        f"durable_ref {verdict['durable_ref']!r} is not a comment URL on {verdict['work_object']}",
+    )
+    comment = _gh_json(["api", f"repos/{repo}/issues/comments/{match.group(1)}"])
+    body = comment.get("body", "")
+    for needle, label in (
+        (verdict["head_sha"], "head SHA"),
+        (verdict["base_sha"], "base SHA"),
+        (verdict["decision"], "decision"),
+    ):
+        _require(needle in body, f"durable comment does not carry the verdict's {label}")
+    _require(
+        parse_ts(comment.get("created_at")) == parse_ts(verdict["durable_ts"]),
+        "durable_ts does not match the comment's server-side created_at",
+    )
+
+
+def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str]) -> dict:
+    """Round 4 criterion 1: the JIT snapshot is constructed here, from
+    authenticated ``gh`` responses, and stamped with this function's own
+    read time. The merge path never accepts a caller-authored snapshot."""
+    repo, number = _split_work_object(verdict["work_object"])
+    view = _gh_json(
+        [
+            "pr",
+            "view",
+            str(number),
+            "--repo",
+            repo,
+            "--json",
+            "state,mergeable,headRefOid,baseRefName,baseRefOid,reviewDecision",
+        ]
+    )
+    checks = _gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,bucket"])
+    since = str(verdict["durable_ts"]).replace("+00:00", "Z")
+    later = _gh_json(["api", f"repos/{repo}/issues/{number}/comments?since={since}"])
+    later_blocks = sum(
+        1
+        for comment in later
+        if "BLOCK" in comment.get("body", "")
+        and verdict["head_sha"] in comment.get("body", "")
+        and parse_ts(comment["created_at"]) > parse_ts(verdict["durable_ts"])
+    )
+    return {
+        "head_sha": view.get("headRefOid"),
+        "base_ref_name": view.get("baseRefName"),
+        "base_sha": view.get("baseRefOid"),
+        "mergeable": view.get("mergeable") if view.get("state") == "OPEN" else "CLOSED",
+        "review_decision": view.get("reviewDecision"),
+        "later_blocks": later_blocks,
+        "open_declared_gates": list(open_declared_gates),
+        "checks": checks,
+        "merger_runtime": merger_runtime,
+        "read_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def run_merge_gate(
+    verdict: dict,
+    merger_runtime: str,
+    open_declared_gates: list[str],
+    now: datetime | None = None,
+) -> tuple[bool, list[str]]:
+    """THE merge-path entrypoint (round 4 criterion 7). Verifies the
+    durable carrier against GitHub, constructs the JIT snapshot itself
+    from authenticated responses, and evaluates the full gate.
+    ``evaluate_merge_gate`` below it is the pure core — useful for tests
+    and for a counterparty re-checking someone else's published snapshot —
+    and a PASS from the pure core alone authorizes nothing (see the trust
+    model in the module docstring). Merge only on (True, [])."""
+    try:
+        verify_durable_verdict(verdict)
+    except ProtocolError as error:
+        return False, [f"durable-verdict: {error}"]
+    jit = gh_jit_snapshot(verdict, merger_runtime, open_declared_gates)
+    return evaluate_merge_gate(verdict, jit, now or datetime.now(timezone.utc))

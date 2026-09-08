@@ -82,19 +82,24 @@ SOURCE_MARKER = re.compile(
     r"\b(per|as of|källa|kalla|source|watermark|sista-id|last-id|inbox-id|gh-komm?entar)\b",
     re.IGNORECASE,
 )
-WATERMARK = re.compile(
+# Round-4 repro 8: a bare number is a watermark only after an ID-CLASS
+# marker ("per estimated cost 123456 kronor" is a cost, "inbox-id 123456"
+# is a watermark). Generic markers need a structurally id-like watermark.
+ID_MARKER = re.compile(r"\b(sista-id|last-id|inbox-id|gh-komm?entar)\b", re.IGNORECASE)
+WATERMARK_STRONG = re.compile(
     r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}"  # ISO timestamp
     r"|\b\d{1,2}:\d{2}(:\d{2})?Z\b"  # clock watermark, 04:46:33Z
-    r"|\b\d{6,}\b"  # numeric id
-    r"|\b[0-9a-f]{7,40}\b"  # SHA / hex id
+    r"|\b(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"  # SHA / hex id (has a letter)
     r"|\b\d+-[0-9a-f]{4,}\b",  # composite inbox id
     re.IGNORECASE,
 )
+WATERMARK_NUMERIC = re.compile(r"\b\d{6,}\b")
 NEGATION_WINDOW = 160
 MARKER_TO_WATERMARK = 80
 
-# Rule-0 lint: a #N reference is qualified only when owner/repo precedes it.
-REF = re.compile(r"(?:\b[\w.-]+/[\w.-]+)?(?:\bPR\s*)?#\d+")
+# Rule-0 lint: a reference is qualified only when owner/repo#N. Compact
+# forms without the # ("PR36") count as references too (round-4 repro 9).
+REF = re.compile(r"(?:\b[\w.-]+/[\w.-]+)?(?:\bPR\s*)?#\d+|\bPR ?\d+\b")
 QUALIFIED_REF = re.compile(r"\b[\w.-]+/[\w.-]+#\d+")
 
 
@@ -149,6 +154,13 @@ def load(corpus: Path) -> tuple[list[dict], list[dict], str]:
         if unknown:
             bad(line_number, f"unknown field(s): {', '.join(unknown)}")
             continue
+        # Round-4 repro 7: every field is a string or the record is corrupt
+        # — a list-typed message passed the truthiness check and crashed
+        # the lint downstream.
+        wrongly_typed = sorted(field for field in record if not isinstance(record[field], str))
+        if wrongly_typed:
+            bad(line_number, f"non-string field(s): {', '.join(wrongly_typed)}")
+            continue
         if _ts(record["ts"]) is None:
             bad(line_number, f"invalid ts (RFC 3339 required): {record['ts']!r}")
             continue
@@ -159,7 +171,9 @@ def load(corpus: Path) -> tuple[list[dict], list[dict], str]:
             bad(line_number, f"unknown schema_version: {record['schema_version']!r}")
             continue
         records.append(record)
-    records.sort(key=lambda r: r["ts"])
+    # Round-4 repro 6: order by parsed UTC instant, never lexically — an
+    # offset timestamp sorted as text produces negative latencies.
+    records.sort(key=lambda r: _ts(r["ts"]))
     return records, corrupt, digest
 
 
@@ -180,7 +194,9 @@ def is_stamped(text: str, negation_start: int, negation_end: int) -> bool:
         if SENTENCE_BOUNDARY.search(between):
             continue
         tail = text[marker.end() : marker.end() + MARKER_TO_WATERMARK]
-        if WATERMARK.search(tail):
+        if WATERMARK_STRONG.search(tail):
+            return True
+        if ID_MARKER.match(marker.group(0)) and WATERMARK_NUMERIC.search(tail):
             return True
     return False
 

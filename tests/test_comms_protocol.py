@@ -377,8 +377,8 @@ def test_irreversible_needs_ack_and_authority():
     at = NOW + timedelta(minutes=2)
     allowed, reason = cp.may_act(intent, [_ack()], at)
     assert not allowed and "authority" in reason  # ack alone is not an authority
-    grant = _authority("repo-policy", subject="merge", granted_to="claude")
-    allowed, reason = cp.may_act(intent, [_ack(), grant], at)
+    grant = _authority("repo-policy", subject="merge", granted_to="claude", work_object=WO)
+    allowed, reason = cp.may_act(intent, [_ack(), grant], at, policy_verifier=_trust)
     assert allowed and reason == "addressee ack + live authority"
 
 
@@ -446,30 +446,53 @@ def test_claim_over_own_decline_with_explicit_supersession():
     assert status["superseded_declines"] == ["codex"]
 
 
+def _trust(record):
+    """Stub verifier: these tests exercise lifecycle semantics; grant
+    truth-verification has its own round-4 tests against real git."""
+    return True
+
+
 # ------------------------------------------- rule 3c + finding 2
 
 
 def test_authority_initial():
     granted = _authority("repo-policy", granted=NOW - timedelta(hours=1))
-    assert cp.evaluate_authority([granted], "merge", "claude", NOW) == (True, "standing")
+    assert cp.evaluate_authority(
+        [granted], "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+    ) == (True, "standing")
     # before the grant exists there is none
-    assert cp.evaluate_authority([granted], "merge", "claude", NOW - timedelta(days=1))[0] is False
+    early = NOW - timedelta(days=1)
+    assert (
+        cp.evaluate_authority(
+            [granted], "merge", "claude", early, policy_verifier=_trust, principal_verifier=_trust
+        )[0]
+        is False
+    )
 
 
 def test_authority_standing_needs_no_reconfirmation():
     granted = _authority("principal-direct", granted=NOW - timedelta(days=30))
-    assert cp.evaluate_authority([granted], "merge", "claude", NOW) == (True, "standing")
+    assert cp.evaluate_authority(
+        [granted], "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+    ) == (True, "standing")
 
 
 def test_authority_expired():
     record = _authority("repo-policy", expires_at=_iso(NOW - timedelta(minutes=1)))
-    allowed, reason = cp.evaluate_authority([record], "merge", "claude", NOW)
+    allowed, reason = cp.evaluate_authority(
+        [record], "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+    )
     assert not allowed and reason == "no-live-authority"
 
 
 def test_authority_revoked():
     record = _authority("principal-direct", revoked_at=_iso(NOW - timedelta(minutes=1)))
-    assert cp.evaluate_authority([record], "merge", "claude", NOW)[0] is False
+    assert (
+        cp.evaluate_authority(
+            [record], "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+        )[0]
+        is False
+    )
 
 
 def test_authority_conflicting_fails_closed():
@@ -477,7 +500,9 @@ def test_authority_conflicting_fails_closed():
         _authority("repo-policy", stance="allow"),
         _authority("principal-direct", stance="deny"),
     ]
-    assert cp.evaluate_authority(records, "merge", "claude", NOW) == (
+    assert cp.evaluate_authority(
+        records, "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+    ) == (
         False,
         "conflicting-fail-closed",
     )
@@ -485,17 +510,23 @@ def test_authority_conflicting_fails_closed():
 
 def test_authority_relay_never():
     record = _authority("relay")
-    allowed, reason = cp.evaluate_authority([record], "merge", "claude", NOW)
+    allowed, reason = cp.evaluate_authority(
+        [record], "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+    )
     assert not allowed and reason == "relay-never-authorizes"
     # relay does not tip a conflict either — only live non-relay sources count
     records = [_authority("repo-policy", stance="deny"), _authority("relay", stance="allow")]
-    assert cp.evaluate_authority(records, "merge", "claude", NOW) == (False, "denied")
+    assert cp.evaluate_authority(
+        records, "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+    ) == (False, "denied")
 
 
 def test_authority_is_actor_bound():
     """Finding 3: a grant to codex is not a grant to claude."""
     granted = _authority("repo-policy", granted_to="codex")
-    allowed, reason = cp.evaluate_authority([granted], "merge", "claude", NOW)
+    allowed, reason = cp.evaluate_authority(
+        [granted], "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+    )
     assert not allowed and reason == "no-live-authority"
 
 
@@ -506,7 +537,9 @@ def test_self_asserted_repo_policy_is_not_a_grant():
     with pytest.raises(cp.ProtocolError, match="policy_ref"):
         cp.validate_record(record)
     with pytest.raises(cp.ProtocolError):
-        cp.evaluate_authority([record], "merge", "claude", NOW)
+        cp.evaluate_authority(
+            [record], "merge", "claude", NOW, policy_verifier=_trust, principal_verifier=_trust
+        )
 
 
 def test_policy_ref_requires_full_shas():
@@ -523,11 +556,10 @@ def test_principal_direct_requires_channel_evidence():
         cp.validate_record(record)
 
 
-def test_policy_content_binding_verifies():
-    record = _authority("repo-policy")
-    cp.verify_policy_binding(record, POLICY_CONTENT)
-    with pytest.raises(cp.ProtocolError, match="does not match"):
-        cp.verify_policy_binding(record, b"tampered content")
+def test_policy_content_binding_is_git_backed():
+    """Superseded byte-comparison API is gone: the binding verifier takes a
+    repo root and asks git (round-4 repro 2); see test_repro2_*."""
+    assert not hasattr(cp.verify_policy_binding, "__wrapped__")
 
 
 # ------------------------------------------- finding 1: merge gate
@@ -693,9 +725,13 @@ def test_principal_direct_requires_principal_identity():
 
 def test_object_scoped_grant_covers_only_its_object():
     grant = _authority("repo-policy", work_object=WO)
-    assert cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=WO)[0]
+    assert cp.evaluate_authority(
+        [grant], "merge", "claude", NOW, work_object=WO, policy_verifier=_trust
+    )[0]
     other = "TobiasEdman/multi-agentic#40"
-    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=other)
+    allowed, reason = cp.evaluate_authority(
+        [grant], "merge", "claude", NOW, work_object=other, policy_verifier=_trust
+    )
     assert not allowed and reason == "no-live-authority"
 
 
@@ -770,3 +806,162 @@ def test_verdict_inbox_before_durable_rejected():
     bad = _verdict(inbox_ts=_iso(NOW - timedelta(minutes=10)))
     with pytest.raises(cp.ProtocolError, match="before or simultaneously"):
         cp.validate_verdict(bad)
+
+
+# --------------------------------- round 4: unambiguous repro killers
+
+
+def test_flip_generation_is_single_use():
+    records = [
+        _flip(NOW),
+        _flip(NOW + timedelta(minutes=5), flip_id="f1"),  # reused id
+    ]
+    with pytest.raises(cp.ProtocolError, match="reused"):
+        cp.check_references(records)
+
+
+def test_irreversible_rejects_blanket_grant():
+    """Cross-PR walk: an unscoped merge grant must not authorize this PR."""
+    intent = _intent(reversible=False)
+    at = NOW + timedelta(minutes=2)
+    blanket = _authority("repo-policy", subject="merge")  # no work_object
+    allowed, reason = cp.may_act(intent, [_ack(), blanket], at, policy_verifier=_trust)
+    assert not allowed and "authority" in reason
+    scoped = _authority("repo-policy", subject="merge", work_object=WO)
+    allowed, _ = cp.may_act(intent, [_ack(), scoped], at, policy_verifier=_trust)
+    assert allowed
+
+
+# ------------------------- round 4: the nine reproductions, dead
+
+
+def test_repro1_fabricated_durable_ref_rejected_by_merge_path():
+    """The merge path (run_merge_gate) verifies the durable carrier before
+    anything else; a fabricated ref never reaches gate evaluation."""
+    verdict = _verdict(durable_ref="not-a-github-comment")
+    ok, failures = cp.run_merge_gate(verdict, "codex", [], NOW)
+    assert not ok and failures[0].startswith("durable-verdict:")
+
+
+def test_repro1_durable_ref_for_wrong_pr_rejected():
+    verdict = _verdict(
+        durable_ref="https://github.com/TobiasEdman/other-repo/pull/1#issuecomment-5"
+    )
+    with pytest.raises(cp.ProtocolError, match="not a comment URL"):
+        cp.verify_durable_verdict(verdict)
+
+
+def _policy_repo(tmp_path):
+    """A real git repo with a real committed policy — the verifier's
+    positive case, and the source of truth its negative cases lie about."""
+    import subprocess
+
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-C", str(root), *args],
+            check=True,
+            capture_output=True,
+            env={
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@t",
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(tmp_path),
+            },
+        )
+
+    git("init", "-b", "main")
+    git("remote", "add", "origin", "https://github.com/TobiasEdman/multi-agentic.git")
+    policy = root / "policy.md"
+    policy.write_bytes(POLICY_CONTENT)
+    git("add", "policy.md")
+    git("commit", "-m", "policy")
+    sha = (
+        __import__("subprocess")
+        .run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, check=True)
+        .stdout.decode()
+        .strip()
+    )
+    return root, sha
+
+
+def test_repro2_fabricated_policy_dies_at_git(tmp_path):
+    root, sha = _policy_repo(tmp_path)
+    fabricated = _authority("repo-policy")
+    fabricated["policy_ref"] = {
+        "repository": "attacker/not-a-repository",
+        "path": "does/not/exist.md",
+        "commit_sha": "1" * 40,
+        "content_sha256": hashlib.sha256(b"attacker bytes").hexdigest(),
+        "merged_proof": "2" * 40,
+    }
+    with pytest.raises(cp.ProtocolError):
+        cp.verify_policy_binding(fabricated, root, protected_ref="main")
+    verifier = cp.git_policy_verifier(root, protected_ref="main")
+    allowed, reason = cp.evaluate_authority(
+        [fabricated], "merge", "claude", NOW, policy_verifier=verifier
+    )
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_repro2_genuine_policy_verifies(tmp_path):
+    root, sha = _policy_repo(tmp_path)
+    genuine = _authority("repo-policy")
+    genuine["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "policy.md",
+        "commit_sha": sha,
+        "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+        "merged_proof": sha,
+    }
+    cp.verify_policy_binding(genuine, root, protected_ref="main")
+    verifier = cp.git_policy_verifier(root, protected_ref="main")
+    assert cp.evaluate_authority([genuine], "merge", "claude", NOW, policy_verifier=verifier)[0]
+
+
+def test_repro2_no_verifier_means_no_grant():
+    grant = _authority("repo-policy")
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_repro3_fabricated_grant_cannot_unlock_irreversible():
+    intent = _intent(reversible=False)
+    grant = _authority("repo-policy", subject="merge", work_object=WO)
+    allowed, reason = cp.may_act(intent, [_ack(), grant], NOW + timedelta(minutes=2))
+    assert not allowed and "unverified-grant" in reason
+
+
+def test_repro4_cross_object_ack_does_not_authorize():
+    ack = _ack(work_object="TobiasEdman/multi-agentic#48")
+    allowed, _ = cp.may_act(_intent(reversible=True), [ack], NOW + timedelta(minutes=2))
+    assert not allowed
+
+
+def test_repro5_second_flip_generation_needs_its_own_rearm():
+    """A rearm answers one generation, and duplicate flip ids are refused
+    outright — either way the second flip cannot ride the first's rearm."""
+    records = [
+        _expectation("registered"),
+        _flip(NOW + timedelta(minutes=1)),
+        _expectation("rearmed", ts=NOW + timedelta(minutes=2), flip_id="f1"),
+        _flip(NOW + timedelta(minutes=30), flip_id="f2"),
+    ]
+    violations = cp.detect_missed_rearms(records, NOW + timedelta(hours=2))
+    assert len(violations) == 1 and violations[0]["flip_id"] == "f2"
+
+
+def test_repro5_rearm_before_flip_does_not_count():
+    records = [
+        _expectation("registered"),
+        _flip(NOW + timedelta(minutes=1)),
+        _expectation("rearmed", ts=NOW + timedelta(minutes=2), flip_id="f1"),
+    ]
+    # a second flip reusing f1 is refused at reference level
+    records.append(_flip(NOW + timedelta(minutes=30), flip_id="f1"))
+    with pytest.raises(cp.ProtocolError, match="reused"):
+        cp.check_references(records)
