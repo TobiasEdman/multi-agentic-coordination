@@ -454,6 +454,7 @@ def _require_repository_lock_binding(repo: Path) -> None:
     if expected_path != repo / ".agents/toolchain-lock.json" or state not in {
         "present",
         "bootstrap-absent",
+        "migration-existing",
     }:
         raise VerifiedContextError("verified repository lock binding is invalid")
     agents_state = _required_environment("AGENTIC_VERIFIED_REPO_AGENTS_STATE")
@@ -518,12 +519,25 @@ def _require_repository_lock_binding(repo: Path) -> None:
                 after = os.fstat(descriptor)
                 if _file_marker(opened) != _file_marker(after):
                     raise VerifiedContextError("verified repository lock changed")
-                if hashlib.sha256(content).hexdigest() != expected_sha256:
-                    raise VerifiedContextError("verified repository lock changed")
-                if state == "present" and _file_marker(opened) != _required_environment(
-                    "AGENTIC_VERIFIED_REPO_LOCK_MARKER"
-                ):
-                    raise VerifiedContextError("verified repository lock changed")
+                observed_sha256 = hashlib.sha256(content).hexdigest()
+                if state == "migration-existing":
+                    target_sha256 = _required_environment(
+                        "AGENTIC_VERIFIED_REPO_LOCK_TARGET_SHA256"
+                    )
+                    if observed_sha256 == expected_sha256:
+                        if _file_marker(opened) != _required_environment(
+                            "AGENTIC_VERIFIED_REPO_LOCK_MARKER"
+                        ):
+                            raise VerifiedContextError("verified repository lock changed")
+                    elif observed_sha256 != target_sha256:
+                        raise VerifiedContextError("verified repository lock changed")
+                else:
+                    if observed_sha256 != expected_sha256:
+                        raise VerifiedContextError("verified repository lock changed")
+                    if state == "present" and _file_marker(opened) != _required_environment(
+                        "AGENTIC_VERIFIED_REPO_LOCK_MARKER"
+                    ):
+                        raise VerifiedContextError("verified repository lock changed")
             finally:
                 os.close(descriptor)
         finally:

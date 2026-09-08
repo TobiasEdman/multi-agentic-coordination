@@ -223,10 +223,13 @@ def test_iterative_placeholder_scan_handles_deep_values() -> None:
     assert _contains_placeholder_digest(value)
 
 
-def test_manifest_without_lock_warns_variance(tmp_path: Path) -> None:
+def test_manifest_without_lock_points_to_verified_repair(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _manifest(repo)
-    assert _codes(check_toolchain_provenance(repo)) == [("warning", "toolchain-lock-missing")]
+    findings = check_toolchain_provenance(repo)
+    assert _codes(findings) == [("warning", "toolchain-lock-missing")]
+    assert "exact verified init --apply" in findings[0].message
+    assert "task 0011" not in findings[0].message
 
 
 def test_toolchain_lock_symlink_is_unreadable(tmp_path: Path) -> None:

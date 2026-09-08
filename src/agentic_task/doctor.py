@@ -180,8 +180,9 @@ def check_toolchain_provenance(repo: Path) -> list[Finding]:
             Finding(
                 "warning",
                 "toolchain-lock-missing",
-                "install-manifest present but toolchain-lock.json is absent "
-                "(variance under investigation in task 0011)",
+                "install-manifest present but toolchain-lock.json is absent; "
+                "repair this install with exact verified init --apply from the "
+                "published operator release",
             )
         )
         return findings
@@ -228,8 +229,8 @@ def check_toolchain_provenance(repo: Path) -> list[Finding]:
             Finding(
                 "warning",
                 "toolchain-lock-placeholder",
-                "toolchain-lock.json carries placeholder digests; the operator release "
-                "bundle is unpublished (task 0011; interim rule of 2026-08-31 applies)",
+                "toolchain-lock.json carries placeholder digests; refresh this install "
+                "with exact verified init --apply from the published operator release",
             )
         )
     return findings

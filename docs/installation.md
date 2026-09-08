@@ -72,6 +72,7 @@ The default `coordination` profile manages:
 - `.agents/README.md` and `.agents/schema.json`;
 - `.agents/tasks/.gitkeep`;
 - `.agents/handoff-schema.json` and `.agents/handoffs/.gitkeep`;
+- `.agents/toolchain-lock.json`;
 - `.agents/install-manifest.json`.
 
 Existing instruction files are preserved outside the managed block. Existing
@@ -80,11 +81,13 @@ them. Byte-exact known legacy `.agents/README.md` variants are migrated to the
 current safe protocol and restored by rollback. Any other differing unmanaged
 artifact is a conflict and aborts the whole apply.
 
-A repeated `init` also performs a drift-checked v1 or v2→v3 upgrade when it
-finds a trusted manifest and matching machine-local receipt. Published v1 and
-v2 resources are retained as byte-exact package snapshots. The upgrade replaces
-only managed content, atomically advances the manifest and receipt, and
-preserves the original pre-v1 rollback boundary. A second `init` is unchanged.
+A repeated `init` performs a drift-checked v1, v2, or v3→v4 upgrade when it
+finds a trusted manifest and matching machine-local receipt. It also re-renders
+an authenticated v4 installation when the current package changes without an
+installer-version bump. Published v1–v4 resources needed for rollback are
+retained as byte-exact package snapshots. Upgrade and refresh replace only
+managed content, atomically advance the manifest and receipt, and preserve the
+original pre-install rollback boundary. A second invocation is unchanged.
 
 The optional review profile is explicit because CI configuration can affect
 repository policy:
@@ -93,9 +96,11 @@ repository policy:
 agentic-task init /absolute/path/to/repo --profile review --apply
 ```
 
-It adds the three reviewer prompts and a review-resource validation workflow.
+It adds the three reviewer prompts, the shared reviewer contract, a pinned
+resource checker and manifest, and a review-resource validation workflow.
 Connecting an approved review runner remains a separate repository-specific
-action; the workflow must not be made required before that runner exists.
+action; the resource-only workflow is not evidence that a reviewer ran and
+must not be made a required review gate before that runner exists.
 
 ## Roll back
 

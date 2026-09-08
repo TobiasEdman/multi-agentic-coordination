@@ -317,8 +317,8 @@ def doctor(
     Checks workflow action pinning, declared reviewer profile versus granted
     workflow permissions, toolchain-lock provenance, agent branch naming, and
     Verified-by / Co-Authored-By trailers on agent-branch commits. Errors exit
-    1; warnings report without failing so known fleet-wide gaps (task 0011)
-    do not turn every repo red on day one.
+    1; warnings report without failing so remediable fleet drift remains
+    visible without turning every repository red during a staged rollout.
     """
     findings = run_doctor(repo)
     if json_output:

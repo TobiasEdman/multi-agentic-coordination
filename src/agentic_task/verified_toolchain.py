@@ -1851,7 +1851,14 @@ def _detached_release_lock(
                 "repository lock may be absent only for an exact verified bootstrap"
             )
     elif repository_snapshot[0] != release_bytes:
-        raise VerificationError("repository lock differs from the detached operator release lock")
+        if not bootstrap:
+            raise VerificationError(
+                "repository lock differs from the detached operator release lock"
+            )
+        existing = _load_lock(repository_snapshot[0])
+        if repository_snapshot[0] != _canonical_lock_bytes(existing):
+            raise VerificationError("repository placeholder lock is not canonical")
+        _require_release_template(existing)
     return (
         release_bytes,
         lock,
@@ -3652,7 +3659,9 @@ def verify(
     environment["AGENTIC_VERIFIED_PYTHON"] = os.fspath(trusted_python)
     environment["AGENTIC_VERIFIED_PYTHON_IDENTITY"] = _regular_identity(trusted_python)
     environment["AGENTIC_VERIFIED_REPO_LOCK_PATH"] = os.fspath(repo / ".agents/toolchain-lock.json")
-    environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(release_bytes).hexdigest()
+    migration = repository_snapshot is not None and repository_snapshot[0] != release_bytes
+    context_lock = repository_snapshot[0] if migration else release_bytes
+    environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(context_lock).hexdigest()
     agents_path = repo / ".agents"
     if agents_path.exists():
         environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
@@ -3661,6 +3670,12 @@ def verify(
         environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "absent"
     if repository_snapshot is None:
         environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "bootstrap-absent"
+    elif migration:
+        environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
+        environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = repository_snapshot[1]
+        environment["AGENTIC_VERIFIED_REPO_LOCK_TARGET_SHA256"] = hashlib.sha256(
+            release_bytes
+        ).hexdigest()
     else:
         environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "present"
         environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = repository_snapshot[1]

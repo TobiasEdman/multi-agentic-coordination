@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 import typer
 
-from agentic_task import cli
+from agentic_task import cli, installer
 from agentic_task import verified_context
 from agentic_task import verified_toolchain as toolchain
 from agentic_task.verified_context import (
@@ -1171,10 +1171,134 @@ def test_repository_lock_must_equal_external_release_receipt(tmp_path: Path) -> 
     with pytest.raises(toolchain.VerificationError, match="differs from the detached"):
         toolchain._detached_release_lock(repo, trust_root, release, bootstrap=False)
 
+    with pytest.raises(toolchain.VerificationError, match="release template"):
+        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=True)
+
     (agents / "toolchain-lock.json").unlink()
     toolchain._detached_release_lock(repo, trust_root, release, bootstrap=True)
     with pytest.raises(toolchain.VerificationError, match="only for an exact verified bootstrap"):
         toolchain._detached_release_lock(repo, trust_root, release, bootstrap=False)
+
+
+def test_exact_bootstrap_accepts_only_a_canonical_placeholder_migration(
+    tmp_path: Path,
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    agents = repo / ".agents"
+    agents.mkdir()
+    trust_root = tmp_path / "operator-trust"
+    trust_root.mkdir()
+    release = trust_root / "toolchain-lock.json"
+    published = _synthetic_published_lock()
+    release_bytes = toolchain._canonical_lock_bytes(published)
+    release.write_bytes(release_bytes)
+    placeholder = RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes()
+    repository_lock = agents / "toolchain-lock.json"
+    repository_lock.write_bytes(placeholder)
+
+    observed, _lock, snapshot = toolchain._detached_release_lock(
+        repo, trust_root, release, bootstrap=True
+    )[:3]
+
+    assert observed == release_bytes
+    assert snapshot is not None and snapshot[0] == placeholder
+    with pytest.raises(toolchain.VerificationError, match="differs from the detached"):
+        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=False)
+
+    repository_lock.write_bytes(placeholder + b" ")
+    with pytest.raises(toolchain.VerificationError, match="canonical"):
+        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=True)
+
+
+def test_verified_context_binds_existing_placeholder_during_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    agents = repo / ".agents"
+    agents.mkdir()
+    repository_lock = agents / "toolchain-lock.json"
+    placeholder = RESOURCE_ROOT.joinpath("toolchain-lock-installer-v4.json").read_bytes()
+    target = toolchain._canonical_lock_bytes(_synthetic_published_lock())
+    assert placeholder != target
+    repository_lock.write_bytes(placeholder)
+    environment = _verified_environment(repo)
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._directory_marker(agents)
+    environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
+    environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(placeholder).hexdigest()
+    environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = toolchain._config_marker(
+        repository_lock.stat()
+    )
+    environment["AGENTIC_VERIFIED_REPO_LOCK_TARGET_SHA256"] = hashlib.sha256(
+        target
+    ).hexdigest()
+    _activate_verified_environment(monkeypatch, environment)
+
+    assert require_verified_repo(repo) == repo
+
+    repository_lock.write_bytes(target)
+    assert require_verified_repo(repo) == repo
+
+    repository_lock.write_bytes(b"changed\n")
+    with pytest.raises(VerifiedContextError, match="repository lock changed"):
+        require_verified_repo(repo)
+
+
+def test_verified_placeholder_migration_survives_installer_postchecks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The verified context must admit both sides of the one atomic lock change.
+
+    A subsystem-only test missed that ``apply_plan`` rechecks the repository
+    binding after every replacement. Exercise the real v4 refresh so changing
+    the placeholder to the published target cannot trigger rollback.
+    """
+
+    repo = _repository(tmp_path / "repo")
+    original_resource_bytes = installer._resource_bytes
+    stale_resources = {
+        "agents-readme.md": original_resource_bytes("agents-readme-installer-v4.md"),
+        "toolchain-lock.json": original_resource_bytes("toolchain-lock-installer-v4.json"),
+    }
+
+    def stale_resource_bytes(name: str) -> bytes:
+        return stale_resources.get(name, original_resource_bytes(name))
+
+    monkeypatch.setattr(installer, "_resource_bytes", stale_resource_bytes)
+    installer.apply_plan(installer.plan_init(repo))
+    old_lock = (repo / ".agents/toolchain-lock.json").read_bytes()
+
+    target_lock = toolchain._canonical_lock_bytes(_synthetic_published_lock())
+
+    def released_resource_bytes(name: str) -> bytes:
+        if name == "toolchain-lock.json":
+            return target_lock
+        return original_resource_bytes(name)
+
+    monkeypatch.setattr(installer, "_resource_bytes", released_resource_bytes)
+    assert old_lock != target_lock
+
+    agents = repo / ".agents"
+    repository_lock = agents / "toolchain-lock.json"
+    environment = _verified_environment(repo)
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._directory_marker(agents)
+    environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
+    environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(old_lock).hexdigest()
+    environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = toolchain._config_marker(
+        repository_lock.stat()
+    )
+    environment["AGENTIC_VERIFIED_REPO_LOCK_TARGET_SHA256"] = hashlib.sha256(
+        target_lock
+    ).hexdigest()
+    _activate_verified_environment(monkeypatch, environment)
+
+    preview = installer.plan_init(repo)
+    assert preview.status == "planned"
+    installer.apply_plan(preview)
+
+    assert repository_lock.read_bytes() == target_lock
+    assert installer.plan_init(repo).status == "unchanged"
 
 
 def test_release_receipt_refuses_repository_tautology_and_links(tmp_path: Path) -> None:
