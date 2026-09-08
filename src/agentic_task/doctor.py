@@ -18,7 +18,9 @@ failing.  Known fleet-wide gaps stay warnings until their ledger task closes
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -46,7 +48,9 @@ _VENDOR_DOMAINS: tuple[tuple[str, str], ...] = (
     ("mistral", "mistral.ai"),
 )
 _AGENT_RUNTIMES = {"claude", "codex", "mistral"}
-_ZERO_DIGEST = re.compile(r"^0+$")
+_ZERO_DIGEST = re.compile(r"^(?:0{40}|0{64})$")
+_MAX_TOOLCHAIN_LOCK_BYTES = 1024 * 1024
+_MAX_TOOLCHAIN_LOCK_DEPTH = 128
 
 
 @dataclass(frozen=True)
@@ -158,7 +162,6 @@ def check_review_profile(repo: Path) -> list[Finding]:
 def check_toolchain_provenance(repo: Path) -> list[Finding]:
     findings: list[Finding] = []
     manifest = repo / ".agents" / "install-manifest.json"
-    lock = repo / ".agents" / "toolchain-lock.json"
     if not manifest.is_file():
         if (repo / ".agents").is_dir():
             findings.append(
@@ -170,33 +173,148 @@ def check_toolchain_provenance(repo: Path) -> list[Finding]:
                 )
             )
         return findings
-    if not lock.is_file():
+    try:
+        lock_text = _read_bounded_toolchain_lock(repo)
+    except FileNotFoundError:
         findings.append(
             Finding(
                 "warning",
                 "toolchain-lock-missing",
-                "install-manifest present but toolchain-lock.json is absent "
-                "(variance under investigation in task 0011)",
+                "install-manifest present but toolchain-lock.json is absent; "
+                "repair this install with exact verified init --apply from the "
+                "published operator release",
+            )
+        )
+        return findings
+    except (OSError, UnicodeError):
+        findings.append(
+            Finding(
+                "error",
+                "toolchain-lock-unreadable",
+                "toolchain-lock.json is not readable bounded JSON",
             )
         )
         return findings
     try:
-        package = json.loads(lock.read_text(encoding="utf-8")).get("package", {})
-    except json.JSONDecodeError:
-        findings.append(Finding("error", "toolchain-lock-unreadable", "toolchain-lock.json is not valid JSON"))
+        value = json.loads(lock_text)
+    except (ValueError, RecursionError):
+        findings.append(
+            Finding(
+                "error",
+                "toolchain-lock-unreadable",
+                "toolchain-lock.json is not readable bounded JSON",
+            )
+        )
         return findings
-    commit = str(package.get("reviewed_source", {}).get("commit", ""))
-    wheel_sha = str(package.get("wheel", {}).get("sha256", ""))
-    if _ZERO_DIGEST.fullmatch(commit) or _ZERO_DIGEST.fullmatch(wheel_sha):
+    if not isinstance(value, dict):
+        findings.append(
+            Finding(
+                "error",
+                "toolchain-lock-unreadable",
+                "toolchain-lock.json must contain a JSON object",
+            )
+        )
+        return findings
+    if _json_depth_exceeds(value, _MAX_TOOLCHAIN_LOCK_DEPTH):
+        findings.append(
+            Finding(
+                "error",
+                "toolchain-lock-unreadable",
+                "toolchain-lock.json exceeds the bounded JSON nesting depth",
+            )
+        )
+        return findings
+    if _contains_placeholder_digest(value):
         findings.append(
             Finding(
                 "warning",
                 "toolchain-lock-placeholder",
-                "toolchain-lock.json carries placeholder digests; the operator release "
-                "bundle is unpublished (task 0011; interim rule of 2026-08-31 applies)",
+                "toolchain-lock.json carries placeholder digests; refresh this install "
+                "with exact verified init --apply from the published operator release",
             )
         )
     return findings
+
+
+def _read_bounded_toolchain_lock(repo: Path) -> str:
+    """Read one lock through no-follow descriptors with a hard byte cap."""
+
+    if not hasattr(os, "O_NOFOLLOW") or os.open not in os.supports_dir_fd:
+        raise OSError("descriptor-bound lock inspection is unavailable")
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_flags |= getattr(os, "O_CLOEXEC", 0)
+    file_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+    file_flags |= getattr(os, "O_CLOEXEC", 0)
+    repo_fd = os.open(repo, directory_flags)
+    agents_fd = -1
+    lock_fd = -1
+    try:
+        agents_fd = os.open(".agents", directory_flags, dir_fd=repo_fd)
+        before = os.stat("toolchain-lock.json", dir_fd=agents_fd, follow_symlinks=False)
+        lock_fd = os.open("toolchain-lock.json", file_flags, dir_fd=agents_fd)
+        opened = os.fstat(lock_fd)
+        if (
+            not stat.S_ISREG(opened.st_mode)
+            or opened.st_nlink != 1
+            or opened.st_size > _MAX_TOOLCHAIN_LOCK_BYTES
+            or (before.st_dev, before.st_ino, before.st_size)
+            != (opened.st_dev, opened.st_ino, opened.st_size)
+        ):
+            raise OSError("unsafe or oversized toolchain lock")
+        chunks: list[bytes] = []
+        remaining = _MAX_TOOLCHAIN_LOCK_BYTES + 1
+        while remaining:
+            chunk = os.read(lock_fd, min(64 * 1024, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        content = b"".join(chunks)
+        after = os.fstat(lock_fd)
+        if (
+            len(content) > _MAX_TOOLCHAIN_LOCK_BYTES
+            or len(content) != opened.st_size
+            or (after.st_dev, after.st_ino, after.st_size)
+            != (opened.st_dev, opened.st_ino, opened.st_size)
+        ):
+            raise OSError("toolchain lock changed during bounded read")
+        return content.decode("utf-8", "strict")
+    finally:
+        if lock_fd >= 0:
+            os.close(lock_fd)
+        if agents_fd >= 0:
+            os.close(agents_fd)
+        os.close(repo_fd)
+
+
+def _json_depth_exceeds(value: object, limit: int) -> bool:
+    """Bound diagnostic traversal independently of parser recursion limits."""
+    pending = [(value, 1)]
+    while pending:
+        current, depth = pending.pop()
+        if depth > limit:
+            return True
+        child_depth = depth + 1
+        if isinstance(current, dict):
+            pending.extend((child, child_depth) for child in current.values())
+        elif isinstance(current, list):
+            pending.extend((child, child_depth) for child in current)
+    return False
+
+
+def _contains_placeholder_digest(value: object) -> bool:
+    """Find zero SHA-1/SHA-256 sentinels anywhere in release provenance."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, str):
+            if _ZERO_DIGEST.fullmatch(current) is not None:
+                return True
+        elif isinstance(current, dict):
+            pending.extend(current.values())
+        elif isinstance(current, list):
+            pending.extend(current)
+    return False
 
 
 def check_branch_and_trailers(repo: Path) -> list[Finding]:

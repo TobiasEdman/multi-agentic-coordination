@@ -8,6 +8,7 @@ codes so severities and semantics cannot drift silently.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from typer.testing import CliRunner
 
 from agentic_task.cli import app
 from agentic_task.doctor import (
+    _contains_placeholder_digest,
     check_branch_and_trailers,
     check_review_profile,
     check_toolchain_provenance,
@@ -176,10 +178,84 @@ def test_real_lock_digests_are_clean(tmp_path: Path) -> None:
     assert check_toolchain_provenance(repo) == []
 
 
-def test_manifest_without_lock_warns_variance(tmp_path: Path) -> None:
+def test_nested_profile_placeholder_warns(tmp_path: Path) -> None:
     repo = _repo(tmp_path)
     _manifest(repo)
-    assert _codes(check_toolchain_provenance(repo)) == [("warning", "toolchain-lock-missing")]
+    (repo / ".agents" / "toolchain-lock.json").write_text(
+        json.dumps(
+            {
+                "package": {
+                    "reviewed_source": {"commit": "58fae794" + "a" * 32},
+                    "wheel": {"sha256": "c917b40e" + "b" * 56},
+                },
+                "runtime_profiles": {
+                    "Darwin-arm64-cpython-314": {"tools": {"docker": {"sha256": "0" * 64}}}
+                },
+            }
+        )
+    )
+    assert _codes(check_toolchain_provenance(repo)) == [("warning", "toolchain-lock-placeholder")]
+
+
+def test_non_object_lock_is_unreadable(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _manifest(repo)
+    (repo / ".agents" / "toolchain-lock.json").write_text("[]")
+    assert _codes(check_toolchain_provenance(repo)) == [("error", "toolchain-lock-unreadable")]
+
+
+def test_deep_lock_is_reported_as_unreadable(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _manifest(repo)
+    nested = "{}"
+    for _ in range(1100):
+        nested = '{"child":' + nested + "}"
+    (repo / ".agents" / "toolchain-lock.json").write_text(nested)
+
+    assert _codes(check_toolchain_provenance(repo)) == [("error", "toolchain-lock-unreadable")]
+
+
+def test_iterative_placeholder_scan_handles_deep_values() -> None:
+    value: object = "0" * 64
+    for _ in range(2000):
+        value = {"child": value}
+
+    assert _contains_placeholder_digest(value)
+
+
+def test_manifest_without_lock_points_to_verified_repair(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _manifest(repo)
+    findings = check_toolchain_provenance(repo)
+    assert _codes(findings) == [("warning", "toolchain-lock-missing")]
+    assert "exact verified init --apply" in findings[0].message
+    assert "task 0011" not in findings[0].message
+
+
+def test_toolchain_lock_symlink_is_unreadable(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _manifest(repo)
+    target = tmp_path / "outside.json"
+    target.write_text("{}\n")
+    (repo / ".agents" / "toolchain-lock.json").symlink_to(target)
+
+    assert _codes(check_toolchain_provenance(repo)) == [("error", "toolchain-lock-unreadable")]
+
+
+def test_toolchain_lock_fifo_is_rejected_without_blocking(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _manifest(repo)
+    os.mkfifo(repo / ".agents" / "toolchain-lock.json")
+
+    assert _codes(check_toolchain_provenance(repo)) == [("error", "toolchain-lock-unreadable")]
+
+
+def test_oversized_toolchain_lock_is_unreadable(tmp_path: Path) -> None:
+    repo = _repo(tmp_path)
+    _manifest(repo)
+    (repo / ".agents" / "toolchain-lock.json").write_bytes(b" " * (1024 * 1024 + 1))
+
+    assert _codes(check_toolchain_provenance(repo)) == [("error", "toolchain-lock-unreadable")]
 
 
 # --- branch naming + trailers ----------------------------------------------
@@ -193,8 +269,7 @@ def _agent_commit(repo: Path, message: str) -> None:
 
 
 GOOD_TRAILERS = (
-    "\n\nVerified-by: pytest — passed\n"
-    "Co-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
+    "\n\nVerified-by: pytest — passed\nCo-Authored-By: Claude Fable 5 <noreply@anthropic.com>"
 )
 
 

@@ -185,6 +185,7 @@ _LEGACY_RESOURCE_MIGRATIONS = {
         "agents-readme-installer-v1.md",
         "agents-readme-installer-v2.md",
         "agents-readme-installer-v3.md",
+        "agents-readme-installer-v4.md",
     ),
     Path(".agents/schema.json"): ("schema-installer-v1.json", "schema-installer-v3.json"),
     Path(".agents/handoff-schema.json"): ("handoff-schema-installer-v3.json",),
@@ -192,6 +193,7 @@ _LEGACY_RESOURCE_MIGRATIONS = {
     Path(".agents/prompts/security-reviewer.md"): ("security-reviewer-installer-v3.md",),
     Path(".agents/prompts/docs-reviewer.md"): ("docs-reviewer-installer-v3.md",),
     Path(".github/workflows/agent-review.yml"): ("agent-review-installer-v3.yml",),
+    Path(".agents/toolchain-lock.json"): ("toolchain-lock-installer-v4.json",),
 }
 _COORDINATION_PATHS = {path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES}
 _REVIEW_PATHS = {path.as_posix() for path in _REVIEW_RESOURCES}
@@ -341,7 +343,11 @@ def plan_init(repo: Path, profile: str = "coordination") -> InstallPlan:
     receipt_relative = _receipt_path(repo)
     if _path_exists(manifest_file):
         manifest_bytes, _ = _read_file(repo, MANIFEST_PATH)
-        manifest = _load_manifest(manifest_bytes, manifest_file)
+        manifest = _load_manifest(
+            manifest_bytes,
+            manifest_file,
+            permit_current_resource_drift=True,
+        )
         allowed = _manifest_paths(manifest) | {MANIFEST_PATH.as_posix()}
         _require_clean_except(repo, allowed)
         repository_precondition = _repository_precondition(repo)
@@ -356,27 +362,16 @@ def plan_init(repo: Path, profile: str = "coordination") -> InstallPlan:
             repo, trusted_root, receipt_relative, manifest, manifest_bytes
         )
         _verify_manifest(repo, manifest)
-        if manifest["installer_version"] != INSTALLER_VERSION:
-            return _plan_upgrade(
-                repo,
-                trusted_root,
-                receipt_relative,
-                manifest,
-                manifest_bytes,
-                receipt_bytes,
-                receipt_metadata,
-                trusted_created_directories,
-                repository_precondition,
-            )
-        return InstallPlan(
-            "init",
+        return _plan_upgrade(
             repo,
             trusted_root,
-            profile,
-            "unchanged",
-            (),
-            (),
-            repository_preconditions=(repository_precondition,),
+            receipt_relative,
+            manifest,
+            manifest_bytes,
+            receipt_bytes,
+            receipt_metadata,
+            trusted_created_directories,
+            repository_precondition,
         )
 
     if _path_exists(trusted_root / receipt_relative):
@@ -496,10 +491,11 @@ def _plan_upgrade(
     trusted_created_directories: tuple[Path, ...],
     repository_precondition: RepositoryPrecondition,
 ) -> InstallPlan:
-    """Upgrade a verified earlier install without moving its rollback boundary."""
+    """Upgrade or refresh a verified install without moving its rollback boundary."""
     old_version = str(old_manifest["installer_version"])
-    if old_version not in {"1", "2", "3"}:
+    if old_version not in {"1", "2", "3", INSTALLER_VERSION}:
         raise InstallerError("unsupported installer upgrade path")
+    operation = "refresh" if old_version == INSTALLER_VERSION else "upgrade"
 
     profile = str(old_manifest["profile"])
     blocks = _instruction_blocks()
@@ -551,7 +547,7 @@ def _plan_upgrade(
                     relative,
                     before,
                     after,
-                    "upgrade",
+                    operation,
                     before_metadata=metadata,
                     after_metadata=metadata,
                 )
@@ -589,7 +585,7 @@ def _plan_upgrade(
                     relative,
                     before,
                     after,
-                    "upgrade",
+                    operation,
                     before_metadata=metadata,
                     after_metadata=metadata,
                 )
@@ -617,12 +613,23 @@ def _plan_upgrade(
     }
     _validate_manifest(manifest, Path("<planned upgrade manifest>"))
     manifest_bytes = _canonical_json(manifest)
+    if not changes and manifest_bytes == old_manifest_bytes:
+        return InstallPlan(
+            "init",
+            repo,
+            trusted_root,
+            profile,
+            "unchanged",
+            (),
+            (),
+            repository_preconditions=(repository_precondition,),
+        )
     manifest_metadata = _read_file(repo, MANIFEST_PATH)[1]
     manifest_change = Change(
         MANIFEST_PATH,
         old_manifest_bytes,
         manifest_bytes,
-        "upgrade manifest",
+        f"{operation} manifest",
         before_metadata=manifest_metadata,
         after_metadata=manifest_metadata,
     )
@@ -647,7 +654,7 @@ def _plan_upgrade(
         receipt_relative,
         old_receipt_bytes,
         receipt_bytes,
-        "upgrade trusted receipt",
+        f"{operation} trusted receipt",
         scope="trusted",
         before_metadata=old_receipt_metadata,
         after_metadata=old_receipt_metadata,
@@ -656,7 +663,7 @@ def _plan_upgrade(
     actions.append(
         _operation_action(
             receipt_relative,
-            "upgrade trusted receipt",
+            f"{operation} trusted receipt",
             "trusted",
             trusted_root,
             before=old_receipt_bytes,
@@ -697,7 +704,11 @@ def plan_materialize_receipt(repo: Path, source_receipt: Path) -> InstallPlan:
 
     _require_clean_except(repo, set())
     manifest_bytes, manifest_metadata = _read_file(repo, MANIFEST_PATH)
-    manifest = _load_manifest(manifest_bytes, manifest_file)
+    manifest = _load_manifest(
+        manifest_bytes,
+        manifest_file,
+        permit_current_resource_drift=True,
+    )
     _verify_manifest(repo, manifest)
     _require_installation_tracked_at_head(repo, manifest, manifest_bytes)
     repository_precondition = _repository_precondition(repo)
@@ -811,7 +822,11 @@ def plan_uninit(repo: Path) -> InstallPlan:
         return InstallPlan("uninit", repo, trusted_root, None, "unchanged", (), ())
 
     manifest_bytes, manifest_metadata = _read_file(repo, MANIFEST_PATH)
-    manifest = _load_manifest(manifest_bytes, manifest_file)
+    manifest = _load_manifest(
+        manifest_bytes,
+        manifest_file,
+        permit_current_resource_drift=True,
+    )
     allowed = _manifest_paths(manifest) | {MANIFEST_PATH.as_posix()}
     _require_clean_except(repo, allowed)
     receipt_relative = _receipt_path(repo)
@@ -1233,16 +1248,30 @@ def _resource_bytes(name: str) -> bytes:
         raise InstallerError(f"could not read packaged installer resource: {name}") from exc
 
 
-def _load_manifest(content: bytes, path: Path) -> dict[str, Any]:
+def _load_manifest(
+    content: bytes,
+    path: Path,
+    *,
+    permit_current_resource_drift: bool = False,
+) -> dict[str, Any]:
     try:
         manifest = json.loads(content.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise InstallerError(f"invalid install manifest: {path}") from exc
-    _validate_manifest(manifest, path)
+    _validate_manifest(
+        manifest,
+        path,
+        permit_current_resource_drift=permit_current_resource_drift,
+    )
     return manifest
 
 
-def _validate_manifest(manifest: object, path: Path) -> None:
+def _validate_manifest(
+    manifest: object,
+    path: Path,
+    *,
+    permit_current_resource_drift: bool = False,
+) -> None:
     if not isinstance(manifest, dict):
         raise InstallerError(f"invalid install manifest: {path}")
     if set(manifest) != {
@@ -1286,7 +1315,9 @@ def _validate_manifest(manifest: object, path: Path) -> None:
             raise InstallerError(f"invalid prior digest for {relative}")
         if not _is_digest(after_digest):
             raise InstallerError(f"invalid artifact digest for {relative}")
-        if relative in blocks:
+        if permit_current_resource_drift and installer_version == INSTALLER_VERSION:
+            _validate_stale_current_artifact(artifact, relative, blocks, resources)
+        elif relative in blocks:
             _validate_instruction_artifact(artifact, relative, blocks[relative])
         elif relative in resources:
             _validate_resource_artifact(artifact, relative, resources[relative])
@@ -1309,6 +1340,60 @@ def _validate_manifest(manifest: object, path: Path) -> None:
         relative = _artifact_path(value)
         if relative.as_posix() not in allowed_directories:
             raise InstallerError(f"created directory is outside profile allowlist: {relative}")
+
+
+def _validate_stale_current_artifact(
+    artifact: Mapping[str, Any],
+    relative: Path,
+    blocks: Mapping[Path, str],
+    resources: Mapping[Path, bytes],
+) -> None:
+    """Validate rollback semantics for an authenticated older v4 manifest.
+
+    Exact current resource bytes are intentionally not required here. The
+    owner-only trusted receipt authenticates the complete manifest before any
+    plan can mutate the repository, while this check preserves every rollback
+    invariant needed to refresh the managed bytes safely.
+    """
+
+    owned = artifact["owned"]
+    kind = artifact["kind"]
+    before_digest = artifact["before_sha256"]
+    if relative in blocks:
+        if owned:
+            if kind != "file" or before_digest is not None:
+                raise InstallerError(f"invalid owned instruction artifact: {relative}")
+            return
+        fragment = artifact.get("fragment")
+        if (
+            kind != "block"
+            or not _is_digest(before_digest)
+            or not isinstance(fragment, str)
+            or fragment.count(BLOCK_START) != 1
+            or fragment.count(BLOCK_END) != 1
+            or not fragment.endswith(f"{BLOCK_END}\n")
+        ):
+            raise InstallerError(f"invalid managed instruction block: {relative}")
+        return
+    if relative not in resources:
+        raise InstallerError(f"artifact path is outside profile allowlist: {relative}")
+    if kind == "replace":
+        resource_name = artifact.get("before_resource")
+        if (
+            owned
+            or not isinstance(resource_name, str)
+            or resource_name not in _LEGACY_RESOURCE_MIGRATIONS.get(relative, ())
+            or before_digest != _sha256(_resource_bytes(resource_name))
+        ):
+            raise InstallerError(f"invalid legacy resource migration: {relative}")
+        return
+    if kind != "file":
+        raise InstallerError(f"invalid packaged resource artifact: {relative}")
+    if owned:
+        if before_digest is not None:
+            raise InstallerError(f"invalid owned resource artifact: {relative}")
+    elif before_digest != artifact["after_sha256"]:
+        raise InstallerError(f"invalid adopted resource artifact: {relative}")
 
 
 def _validate_instruction_artifact(artifact: Mapping[str, Any], relative: Path, block: str) -> None:

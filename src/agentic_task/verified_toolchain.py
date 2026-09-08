@@ -41,12 +41,20 @@ from typing import Any
 
 
 EMBEDDED_LOCK = "agentic_task/resources/toolchain-lock.json"
+BUILD_CONSTRAINTS = "build-constraints.txt"
+_RELEASE_REQUIREMENT_INPUTS = (
+    "deploy/release-runtime/requirements/coordination.txt",
+    "deploy/release-runtime/requirements/operator.txt",
+    "deploy/release-runtime/requirements/service.txt",
+)
 SHA256 = re.compile(r"[0-9a-f]{64}")
 _DISABLED_PYCACHE_PREFIX = "/dev/null/agentic-toolchain-pycache-disabled"
 _MAX_LOCK_BYTES = 64 * 1024
 _MAX_WHEEL_BYTES = 128 * 1024 * 1024
 _MAX_CONFIG_BYTES = 1024 * 1024
 _MAX_RUNTIME_FILE_BYTES = 64 * 1024 * 1024
+_MAX_RELEASE_SOURCE_BYTES = 256 * 1024 * 1024
+_MAX_RELEASE_SOURCE_FILES = 10_000
 _MAX_COMMAND_OUTPUT_BYTES = 8 * 1024 * 1024
 _MAX_SERVICE_PUBLICATION_BYTES = 16 * 1024 * 1024
 _SERVICE_RUNTIME_UID = 10001
@@ -796,8 +804,10 @@ def _load_lock(content: bytes) -> dict[str, Any]:
         )
         if (
             not isinstance(runtime_platform, dict)
-            or set(runtime_platform) != {"machine", "python_cache_tag", "system"}
+            or set(runtime_platform)
+            != {"compatibility_tag", "machine", "python_cache_tag", "system"}
             or any(not isinstance(item, str) or not item for item in runtime_platform.values())
+            or not _valid_runtime_compatibility_tag(runtime_platform)
             or profile_key
             != "-".join(
                 runtime_platform[name] for name in ("system", "machine", "python_cache_tag")
@@ -960,24 +970,73 @@ def _require_published_lock(lock: dict[str, Any]) -> None:
                 raise VerificationError("operator lock contains an unpublished install profile")
 
 
+def _valid_runtime_compatibility_tag(runtime_platform: dict[str, str]) -> bool:
+    machine = re.escape(runtime_platform["machine"].lower().replace("-", "_"))
+    compatibility_tag = runtime_platform["compatibility_tag"]
+    if runtime_platform["system"] == "Darwin":
+        return re.fullmatch(rf"macosx_[0-9]+_[0-9]+_{machine}", compatibility_tag) is not None
+    if runtime_platform["system"] == "Linux":
+        return re.fullmatch(rf"manylinux_[0-9]+_[0-9]+_{machine}", compatibility_tag) is not None
+    return False
+
+
+def _platform_tag_matches_profile(platform_tag: str, runtime_platform: dict[str, str]) -> bool:
+    machine = runtime_platform["machine"].lower().replace("-", "_")
+    compatibility = runtime_platform["compatibility_tag"]
+    if runtime_platform["system"] == "Darwin":
+        candidate = re.fullmatch(r"macosx_([0-9]+)_([0-9]+)_([a-z0-9_]+)", platform_tag)
+        maximum = re.fullmatch(r"macosx_([0-9]+)_([0-9]+)_([a-z0-9_]+)", compatibility)
+        return (
+            candidate is not None
+            and maximum is not None
+            and candidate.group(3) == maximum.group(3) == machine
+            and tuple(map(int, candidate.groups()[:2])) <= tuple(map(int, maximum.groups()[:2]))
+        )
+    if runtime_platform["system"] != "Linux":
+        return False
+    maximum = re.fullmatch(r"manylinux_([0-9]+)_([0-9]+)_([a-z0-9_]+)", compatibility)
+    candidate = re.fullmatch(r"manylinux_([0-9]+)_([0-9]+)_([a-z0-9_]+)", platform_tag)
+    if candidate is None:
+        legacy = re.fullmatch(r"manylinux(1|2010|2014)_([a-z0-9_]+)", platform_tag)
+        if legacy is None:
+            return False
+        legacy_versions = {"1": (2, 5), "2010": (2, 12), "2014": (2, 17)}
+        candidate_version = legacy_versions[legacy.group(1)]
+        candidate_machine = legacy.group(2)
+    else:
+        candidate_version = tuple(map(int, candidate.groups()[:2]))
+        candidate_machine = candidate.group(3)
+    return (
+        maximum is not None
+        and candidate_machine == maximum.group(3) == machine
+        and candidate_version <= tuple(map(int, maximum.groups()[:2]))
+    )
+
+
 def _artifact_matches_profile(filename: str, runtime_platform: dict[str, str]) -> bool:
     """Require each advertised wheel tag to be usable by its named profile."""
     implementation_tag = runtime_platform["python_cache_tag"].removeprefix("cpython-")
     expected_python = f"cp{implementation_tag}"
-    machine = runtime_platform["machine"].lower().replace("-", "_")
+    expected_cpython = re.fullmatch(r"cp([0-9])([0-9]+)", expected_python)
     system = runtime_platform["system"]
     for tag in _wheel_filename_tags(filename):
         python_tag, abi_tag, platform_tag = tag.split("-", 2)
-        if python_tag in {"py3", "py2"} and abi_tag == "none" and platform_tag == "any":
+        if python_tag == "py3" and abi_tag == "none" and platform_tag == "any":
             return True
-        if python_tag != expected_python or abi_tag not in {expected_python, "abi3"}:
+        if abi_tag == "abi3":
+            artifact_cpython = re.fullmatch(r"cp([0-9])([0-9]+)", python_tag)
+            if (
+                artifact_cpython is None
+                or expected_cpython is None
+                or artifact_cpython.group(1) != expected_cpython.group(1)
+                or tuple(map(int, artifact_cpython.groups()))
+                > tuple(map(int, expected_cpython.groups()))
+            ):
+                continue
+        elif python_tag != expected_python or abi_tag != expected_python:
             continue
-        if system == "Darwin" and "macosx" in platform_tag and machine in platform_tag:
-            return True
-        if (
-            system == "Linux"
-            and ("manylinux" in platform_tag or "linux" in platform_tag)
-            and machine in platform_tag
+        if system in {"Darwin", "Linux"} and _platform_tag_matches_profile(
+            platform_tag, runtime_platform
         ):
             return True
     return False
@@ -1170,14 +1229,7 @@ def _wheel_package_files(path: Path) -> dict[str, bytes]:
     return _wheel_release_inventory(path)[0]
 
 
-def _reviewed_source_package(
-    source_root: Path,
-    git: Path,
-) -> tuple[str, dict[str, bytes], bytes]:
-    """Derive exact source provenance; never accept an asserted commit ID."""
-    source_root = _absolute_normalized(source_root, "reviewed source root")
-    _open_and_close(source_root, "reviewed source root")
-    git = _verify_git(git)
+def _reviewed_git_environment() -> dict[str, str]:
     environment = {
         "GIT_ATTR_NOSYSTEM": "1",
         "GIT_CONFIG_GLOBAL": "/dev/null",
@@ -1203,6 +1255,18 @@ def _reviewed_source_package(
     for index, (key, value) in enumerate(generation_config):
         environment[f"GIT_CONFIG_KEY_{index}"] = key
         environment[f"GIT_CONFIG_VALUE_{index}"] = value
+    return environment
+
+
+def _reviewed_source_package(
+    source_root: Path,
+    git: Path,
+) -> tuple[str, dict[str, bytes], bytes]:
+    """Derive exact source provenance; never accept an asserted commit ID."""
+    source_root = _absolute_normalized(source_root, "reviewed source root")
+    _open_and_close(source_root, "reviewed source root")
+    git = _verify_git(git)
+    environment = _reviewed_git_environment()
     top = _run_bounded(
         [os.fspath(git), "-C", os.fspath(source_root), "rev-parse", "--show-toplevel"],
         environment=environment,
@@ -1322,6 +1386,181 @@ def _reviewed_source_package(
     return commit, source_files, uv_result.stdout
 
 
+def _reviewed_source_file(
+    source_root: Path,
+    git: Path,
+    commit: str,
+    relative_path: str,
+    *,
+    label: str,
+    max_bytes: int,
+) -> bytes:
+    """Read one regular committed input and require the worktree copy to match."""
+    relative = PurePosixPath(relative_path)
+    if (
+        relative.is_absolute()
+        or relative.as_posix() != relative_path
+        or ".." in relative.parts
+        or "\\" in relative_path
+    ):
+        raise VerificationError(f"{label} path is not canonical")
+    result = _run_bounded(
+        [os.fspath(git), "-C", os.fspath(source_root), "show", f"{commit}:{relative_path}"],
+        environment=_reviewed_git_environment(),
+        max_bytes=max_bytes,
+        timeout=30,
+    )
+    if result.returncode != 0:
+        raise VerificationError(f"reviewed source commit has no {label}")
+    working = _read_external_file(source_root / relative, label, max_bytes)
+    if working != result.stdout:
+        raise VerificationError(f"{label} differs from the exact reviewed source commit")
+    return result.stdout
+
+
+def _reviewed_source_tree(
+    source_root: Path,
+    git: Path,
+    commit: str,
+) -> dict[str, tuple[bytes, bool]]:
+    """Read one complete committed build tree without consulting worktree files."""
+
+    if re.fullmatch(r"[0-9a-f]{40}", commit) is None:
+        raise VerificationError("reviewed release source commit is invalid")
+    environment = _reviewed_git_environment()
+    tree = _run_bounded(
+        [
+            os.fspath(git),
+            "-C",
+            os.fspath(source_root),
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            commit,
+        ],
+        environment=environment,
+        max_bytes=16 * 1024 * 1024,
+        timeout=30,
+    )
+    if tree.returncode != 0:
+        raise VerificationError("reviewed release source tree could not be read")
+
+    files: dict[str, tuple[bytes, bool]] = {}
+    total = 0
+    for raw_entry in (entry for entry in tree.stdout.split(b"\0") if entry):
+        metadata_bytes, separator, path_bytes = raw_entry.partition(b"\t")
+        fields = metadata_bytes.split(b" ")
+        if not separator or len(fields) != 3:
+            raise VerificationError("reviewed release source tree has an ambiguous entry")
+        mode, object_type, object_id = fields
+        try:
+            source_path = path_bytes.decode("utf-8", "strict")
+            object_text = object_id.decode("ascii", "strict")
+        except UnicodeError as exc:
+            raise VerificationError(
+                "reviewed release source path is not canonical UTF-8"
+            ) from exc
+        relative = PurePosixPath(source_path)
+        if (
+            mode not in {b"100644", b"100755"}
+            or object_type != b"blob"
+            or re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", object_text) is None
+            or relative.is_absolute()
+            or relative.as_posix() != source_path
+            or ".." in relative.parts
+            or "\\" in source_path
+            or any(ord(character) < 32 for character in source_path)
+            or relative.parts[:1] == (".git",)
+            or source_path in files
+        ):
+            raise VerificationError(
+                "reviewed release source tree contains an unsafe mode, type, or path"
+            )
+        if len(files) >= _MAX_RELEASE_SOURCE_FILES:
+            raise VerificationError("reviewed release source tree has too many files")
+        blob = _run_bounded(
+            [
+                os.fspath(git),
+                "-C",
+                os.fspath(source_root),
+                "cat-file",
+                "blob",
+                object_text,
+            ],
+            environment=environment,
+            max_bytes=_MAX_RUNTIME_FILE_BYTES,
+            timeout=30,
+        )
+        if blob.returncode != 0:
+            raise VerificationError("reviewed release source blob could not be read")
+        total += len(blob.stdout)
+        if total > _MAX_RELEASE_SOURCE_BYTES:
+            raise VerificationError("reviewed release source tree is too large")
+        files[source_path] = (blob.stdout, mode == b"100755")
+
+    required = {
+        BUILD_CONSTRAINTS,
+        "pyproject.toml",
+        "uv.lock",
+        "src/agentic_task/verified_toolchain.py",
+        f"src/{EMBEDDED_LOCK}",
+    }
+    if not required.issubset(files):
+        raise VerificationError("reviewed release source tree is incomplete")
+    return files
+
+
+def _materialize_private_source_tree(
+    path: Path,
+    files: dict[str, tuple[bytes, bool]],
+) -> None:
+    """Materialize reviewed Git blobs under a new owner-only build root."""
+
+    path = _absolute_normalized(path, "reviewed release source snapshot")
+    parent_fd = _open_directory_chain(path.parent, "release source snapshot parent")
+    created = False
+    try:
+        parent = os.fstat(parent_fd)
+        if parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+            raise VerificationError(
+                "release source snapshot parent must be current-owner mode 0700"
+            )
+        try:
+            os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise VerificationError("release source snapshot must not already exist")
+        os.mkdir(path.name, 0o700, dir_fd=parent_fd)
+        created = True
+        for relative_path in sorted(files):
+            relative = PurePosixPath(relative_path)
+            parent = path.joinpath(*relative.parts[:-1])
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            destination = parent / relative.name
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            flags |= getattr(os, "O_CLOEXEC", 0)
+            mode = 0o755 if files[relative_path][1] else 0o644
+            descriptor = os.open(destination, flags, mode)
+            try:
+                view = memoryview(files[relative_path][0])
+                while view:
+                    written = os.write(descriptor, view)
+                    if written <= 0:
+                        raise VerificationError("could not write release source snapshot")
+                    view = view[written:]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+    except Exception:
+        if created:
+            shutil.rmtree(path, ignore_errors=True)
+        raise
+    finally:
+        os.close(parent_fd)
+
+
 def _write_generated_lock(path: Path, content: bytes) -> None:
     path = _absolute_normalized(path, "generated lock output")
     directory_fd = _open_directory_chain(path.parent, "generated lock output parent")
@@ -1358,6 +1597,159 @@ def _write_generated_lock(path: Path, content: bytes) -> None:
         except FileNotFoundError:
             pass
         os.close(directory_fd)
+
+
+def _write_private_release_snapshot(path: Path, inputs: dict[str, bytes]) -> None:
+    """Publish the exact validated install inputs below an owner-only directory.
+
+    Release preparation validates mutable repository and staging inputs once,
+    then invokes ``uv`` repeatedly.  Installing from this private byte snapshot
+    closes the pathname race between validation and each installer open.
+    """
+
+    path = _absolute_normalized(path, "release input snapshot")
+    if not inputs:
+        raise VerificationError("release input snapshot is empty")
+    for name, content in inputs.items():
+        if Path(name).name != name or name in {"", ".", ".."} or not isinstance(content, bytes):
+            raise VerificationError("release input snapshot has an unsafe entry")
+
+    parent_fd = _open_directory_chain(path.parent, "release input snapshot parent")
+    snapshot_fd = -1
+    directory_created = False
+    created: list[str] = []
+    try:
+        parent = os.fstat(parent_fd)
+        if parent.st_uid != os.getuid() or stat.S_IMODE(parent.st_mode) != 0o700:
+            raise VerificationError(
+                "release input snapshot parent must be current-owner mode 0700"
+            )
+        try:
+            os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise VerificationError("release input snapshot must not already exist")
+
+        os.mkdir(path.name, 0o700, dir_fd=parent_fd)
+        directory_created = True
+        snapshot_fd = os.open(
+            path.name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent_fd,
+        )
+        marker = os.fstat(snapshot_fd)
+        if marker.st_uid != os.getuid() or stat.S_IMODE(marker.st_mode) != 0o700:
+            raise VerificationError("release input snapshot is not owner-only")
+        _reject_fd_access_controls(snapshot_fd, path)
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        for name in sorted(inputs):
+            descriptor = os.open(name, flags, 0o600, dir_fd=snapshot_fd)
+            created.append(name)
+            try:
+                view = memoryview(inputs[name])
+                while view:
+                    written = os.write(descriptor, view)
+                    if written <= 0:
+                        raise VerificationError("could not write release input snapshot")
+                    view = view[written:]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        os.fsync(snapshot_fd)
+    except Exception:
+        if snapshot_fd >= 0:
+            for name in created:
+                try:
+                    os.unlink(name, dir_fd=snapshot_fd)
+                except FileNotFoundError:
+                    pass
+            os.close(snapshot_fd)
+            snapshot_fd = -1
+        if directory_created:
+            try:
+                os.rmdir(path.name, dir_fd=parent_fd)
+            except FileNotFoundError:
+                pass
+        raise
+    finally:
+        if snapshot_fd >= 0:
+            os.close(snapshot_fd)
+        os.close(parent_fd)
+
+
+def _publish_directory_noreplace(source: Path, destination: Path) -> None:
+    """Atomically rename one owner-only directory without replacing a peer."""
+
+    import ctypes
+
+    source = _absolute_normalized(source, "profile publication staging root")
+    destination = _absolute_normalized(destination, "profile publication output root")
+    if source.parent != destination.parent or source == destination:
+        raise VerificationError("profile publication paths must be distinct siblings")
+    parent_fd = _open_directory_chain(source.parent, "profile publication parent")
+    try:
+        source_marker = os.stat(source.name, dir_fd=parent_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISDIR(source_marker.st_mode)
+            or source_marker.st_uid != os.getuid()
+            or stat.S_IMODE(source_marker.st_mode) != 0o700
+        ):
+            raise VerificationError("profile publication staging root is unsafe")
+        source_fd = os.open(
+            source.name,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
+            dir_fd=parent_fd,
+        )
+        try:
+            opened = os.fstat(source_fd)
+            if _mutable_directory_marker(opened) != _mutable_directory_marker(source_marker):
+                raise VerificationError("profile publication staging root changed while opening")
+            _reject_fd_access_controls(source_fd, source)
+        finally:
+            os.close(source_fd)
+        try:
+            os.stat(destination.name, dir_fd=parent_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            raise VerificationError("profile publication output already exists")
+
+        old_name = os.fsencode(source.name)
+        new_name = os.fsencode(destination.name)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if sys.platform == "linux":
+            rename = getattr(libc, "renameat2", None)
+            flag = 1  # RENAME_NOREPLACE
+        elif sys.platform == "darwin":
+            rename = getattr(libc, "renameatx_np", None)
+            flag = 0x00000004  # RENAME_EXCL
+        else:
+            rename = None
+            flag = 0
+        if rename is None:
+            raise VerificationError("atomic no-replace directory publication is unavailable")
+        rename.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        rename.restype = ctypes.c_int
+        if rename(parent_fd, old_name, parent_fd, new_name, flag) != 0:
+            error = ctypes.get_errno()
+            if error in {errno.EEXIST, errno.ENOTEMPTY}:
+                raise VerificationError("profile publication output appeared concurrently")
+            raise OSError(error, os.strerror(error), os.fspath(destination))
+        os.fsync(parent_fd)
+        published = os.stat(destination.name, dir_fd=parent_fd, follow_symlinks=False)
+        if _mutable_directory_marker(published) != _mutable_directory_marker(source_marker):
+            raise VerificationError("profile publication identity changed during rename")
+    finally:
+        os.close(parent_fd)
 
 
 def _repository_lock_snapshot(repo: Path, *, missing_ok: bool) -> tuple[bytes, str] | None:
@@ -1459,7 +1851,14 @@ def _detached_release_lock(
                 "repository lock may be absent only for an exact verified bootstrap"
             )
     elif repository_snapshot[0] != release_bytes:
-        raise VerificationError("repository lock differs from the detached operator release lock")
+        if not bootstrap:
+            raise VerificationError(
+                "repository lock differs from the detached operator release lock"
+            )
+        existing = _load_lock(repository_snapshot[0])
+        if repository_snapshot[0] != _canonical_lock_bytes(existing):
+            raise VerificationError("repository placeholder lock is not canonical")
+        _require_release_template(existing)
     return (
         release_bytes,
         lock,
@@ -1501,6 +1900,22 @@ def _canonical_distribution_name(value: str) -> str:
 
 def _runtime_profile_key() -> str:
     return f"{platform.system()}-{platform.machine()}-{sys.implementation.cache_tag}"
+
+
+def _runtime_compatibility_tag() -> str:
+    machine = platform.machine().lower().replace("-", "_")
+    if platform.system() == "Darwin":
+        match = re.fullmatch(r"macosx-([0-9]+)\.([0-9]+)-([a-z0-9_]+)", sysconfig.get_platform())
+        if match is None or match.group(3) != machine:
+            raise VerificationError("Darwin deployment target is not canonical")
+        return f"macosx_{match.group(1)}_{match.group(2)}_{machine}"
+    if platform.system() == "Linux":
+        libc_name, libc_version = platform.libc_ver()
+        match = re.fullmatch(r"([0-9]+)\.([0-9]+)", libc_version)
+        if libc_name != "glibc" or match is None:
+            raise VerificationError("Linux release runtime is not versioned glibc")
+        return f"manylinux_{match.group(1)}_{match.group(2)}_{machine}"
+    raise VerificationError("release platform has no compatibility tag")
 
 
 def _runtime_profile(lock: dict[str, Any]) -> dict[str, Any]:
@@ -1956,8 +2371,11 @@ def _console_script_bytes(prefix: Path, target: str) -> bytes:
     # ``bin/python`` entry.  They are authenticated but never executed by the
     # verified workflow.
     interpreter = prefix / "bin" / "python"
+    interpreter_text = os.fspath(interpreter)
+    if "\n" in interpreter_text or "\r" in interpreter_text:
+        raise VerificationError("operator console script path contains a line break")
     return (
-        f"#!{interpreter}\n"
+        f"#!{interpreter_text}\n"
         "# -*- coding: utf-8 -*-\n"
         "import sys\n"
         f"from {module_name} import {function_name}\n"
@@ -2011,12 +2429,17 @@ def _verify_operator_bin(
     site_root: Path,
     expected_python: dict[str, Any],
     base_digest: str,
+    *,
+    script_prefix: Path | None = None,
 ) -> None:
     bin_root = prefix / "bin"
     bin_fd = _open_directory_chain(bin_root, "operator venv bin")
     interpreters = set(expected_python["venv_python_names"])
     scripts = _console_scripts(site_root)
     expected = interpreters | set(scripts)
+    expected_script_prefix = prefix if script_prefix is None else _absolute_normalized(
+        script_prefix, "published operator prefix"
+    )
     try:
         observed = set(os.listdir(bin_fd))
         if observed != expected:
@@ -2038,10 +2461,137 @@ def _verify_operator_bin(
                         "operator venv interpreter copy differs from base Python"
                     )
                 continue
-            if content != _console_script_bytes(prefix, scripts[name]):
+            if content != _console_script_bytes(expected_script_prefix, scripts[name]):
                 raise VerificationError(f"operator console script differs: {name}")
     finally:
         os.close(bin_fd)
+
+
+def _replace_private_console_script(
+    directory_fd: int,
+    name: str,
+    display: Path,
+    expected: bytes,
+    replacement: bytes,
+) -> None:
+    """Atomically retarget one already-verified private console script."""
+
+    before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    if _read_regular_at(
+        directory_fd,
+        name,
+        display,
+        executable=True,
+        max_bytes=_MAX_RUNTIME_FILE_BYTES,
+    ) != expected:
+        raise VerificationError(f"operator console script changed before retarget: {name}")
+    if _config_marker(before) != _config_marker(
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    ):
+        raise VerificationError(f"operator console script raced before retarget: {name}")
+
+    temporary = f".{name}.{os.getpid()}.{hashlib.sha256(replacement).hexdigest()[:16]}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    try:
+        descriptor = os.open(temporary, flags, 0o700, dir_fd=directory_fd)
+        try:
+            os.fchmod(descriptor, 0o700)
+            view = memoryview(replacement)
+            while view:
+                written = os.write(descriptor, view)
+                if written <= 0:
+                    raise VerificationError("could not retarget operator console script")
+                view = view[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if _config_marker(before) != _config_marker(
+            os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+        ):
+            raise VerificationError(f"operator console script raced during retarget: {name}")
+        os.rename(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.fsync(directory_fd)
+        if _read_regular_at(
+            directory_fd,
+            name,
+            display,
+            executable=True,
+            max_bytes=_MAX_RUNTIME_FILE_BYTES,
+        ) != replacement:
+            raise VerificationError(f"operator console script retarget failed: {name}")
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
+
+def _retarget_operator_bin(
+    prefix: Path,
+    published_prefix: Path,
+    site_root: Path,
+    expected_python: dict[str, Any],
+    base_digest: str,
+) -> None:
+    """Bind private console scripts to the post-rename profile path."""
+
+    prefix = _absolute_normalized(prefix, "staged operator prefix")
+    published_prefix = _absolute_normalized(published_prefix, "published operator prefix")
+    _verify_operator_bin(prefix, site_root, expected_python, base_digest)
+    scripts = _console_scripts(site_root)
+    bin_root = prefix / "bin"
+    bin_fd = _open_directory_chain(bin_root, "operator venv bin")
+    try:
+        for name, target in sorted(scripts.items()):
+            _replace_private_console_script(
+                bin_fd,
+                name,
+                bin_root / name,
+                _console_script_bytes(prefix, target),
+                _console_script_bytes(published_prefix, target),
+            )
+    finally:
+        os.close(bin_fd)
+    _verify_operator_bin(
+        prefix,
+        site_root,
+        expected_python,
+        base_digest,
+        script_prefix=published_prefix,
+    )
+
+
+def _retarget_profile_output(staging_root: Path, output_root: Path) -> None:
+    """Retarget all profile scripts immediately before atomic publication."""
+
+    staging_root = _absolute_normalized(staging_root, "profile publication staging root")
+    output_root = _absolute_normalized(output_root, "profile publication output root")
+    if staging_root.parent != output_root.parent or staging_root == output_root:
+        raise VerificationError("profile publication paths must be distinct siblings")
+    base_executable = _absolute_normalized(Path(sys.executable), "generation base Python")
+    base_digest = _regular_file_sha256(
+        base_executable, "generation base Python", executable=True
+    )
+    for profile in sorted(_INSTALL_PROFILE_EXTRAS):
+        prefix = staging_root / profile
+        site_root = (
+            prefix
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+        )
+        expected_python = {
+            "venv_python_names": _generation_venv_python_names(prefix, base_digest)
+        }
+        _retarget_pyvenv_config(prefix, output_root / profile, base_executable)
+        _retarget_operator_bin(
+            prefix,
+            output_root / profile,
+            site_root,
+            expected_python,
+            base_digest,
+        )
 
 
 def _generation_venv_python_names(prefix: Path, base_digest: str) -> list[str]:
@@ -2073,6 +2623,8 @@ def _generation_venv_python_names(prefix: Path, base_digest: str) -> list[str]:
 def _verified_pyvenv_snapshot(
     prefix: Path,
     base_executable: Path,
+    *,
+    command_prefix: Path | None = None,
 ) -> tuple[bytes, str]:
     snapshot = _config_snapshot(prefix, "pyvenv.cfg", optional=False)
     assert snapshot is not None
@@ -2125,13 +2677,18 @@ def _verified_pyvenv_snapshot(
         command = shlex.split(entries["command"])
     except ValueError as exc:
         raise VerificationError("operator pyvenv.cfg command is malformed") from exc
+    expected_prefix = (
+        prefix
+        if command_prefix is None
+        else _absolute_normalized(command_prefix, "published operator prefix")
+    )
     if (
         len(command) < 6
         or "-m" not in command
         or command[command.index("-m") + 1 : command.index("-m") + 2] != ["venv"]
         or "--copies" not in command
         or "--without-pip" not in command
-        or Path(command[-1]) != prefix
+        or Path(command[-1]) != expected_prefix
         or not Path(command[0]).exists()
         or Path(command[0]).resolve(strict=True) != base_executable
     ):
@@ -2139,6 +2696,110 @@ def _verified_pyvenv_snapshot(
             "operator pyvenv.cfg does not record the reviewed --copies --without-pip build"
         )
     return snapshot
+
+
+def _retarget_pyvenv_config(
+    prefix: Path,
+    published_prefix: Path,
+    base_executable: Path,
+) -> None:
+    """Bind the reviewed venv creation record to its post-rename path."""
+
+    prefix = _absolute_normalized(prefix, "staged operator prefix")
+    published_prefix = _absolute_normalized(published_prefix, "published operator prefix")
+    if any(character in os.fspath(published_prefix) for character in "\r\n"):
+        raise VerificationError("published operator prefix contains a line break")
+    snapshot = _verified_pyvenv_snapshot(prefix, base_executable)
+    try:
+        text = snapshot[0].decode("utf-8", "strict")
+    except UnicodeError as exc:  # pragma: no cover - already checked above
+        raise VerificationError("operator pyvenv.cfg is not UTF-8") from exc
+
+    lines = text.splitlines()
+    command_indexes = [
+        index
+        for index, line in enumerate(lines)
+        if line.partition("=")[0].strip().lower() == "command"
+    ]
+    if len(command_indexes) != 1:
+        raise VerificationError("operator pyvenv.cfg has an ambiguous command")
+    index = command_indexes[0]
+    try:
+        command = shlex.split(lines[index].partition("=")[2].strip())
+    except ValueError as exc:  # pragma: no cover - already checked above
+        raise VerificationError("operator pyvenv.cfg command is malformed") from exc
+    command[-1] = os.fspath(published_prefix)
+    lines[index] = f"command = {shlex.join(command)}"
+    replacement = "\n".join(lines).encode()
+    if snapshot[0].endswith(b"\n"):
+        replacement += b"\n"
+
+    directory_fd = _open_directory_chain(prefix, "staged operator prefix")
+    temporary = f".pyvenv.cfg.{os.getpid()}.{hashlib.sha256(replacement).hexdigest()[:16]}.tmp"
+    try:
+        before = os.stat("pyvenv.cfg", dir_fd=directory_fd, follow_symlinks=False)
+        if (
+            _read_regular_at(
+                directory_fd,
+                "pyvenv.cfg",
+                prefix / "pyvenv.cfg",
+                max_bytes=_MAX_CONFIG_BYTES,
+            )
+            != snapshot[0]
+        ):
+            raise VerificationError("operator pyvenv.cfg changed before retarget")
+        if _config_marker(before) != _config_marker(
+            os.stat("pyvenv.cfg", dir_fd=directory_fd, follow_symlinks=False)
+        ):
+            raise VerificationError("operator pyvenv.cfg raced before retarget")
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        flags |= getattr(os, "O_CLOEXEC", 0)
+        descriptor = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
+        try:
+            os.fchmod(descriptor, 0o600)
+            view = memoryview(replacement)
+            while view:
+                written = os.write(descriptor, view)
+                if written <= 0:
+                    raise VerificationError("could not retarget operator pyvenv.cfg")
+                view = view[written:]
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        if _config_marker(before) != _config_marker(
+            os.stat("pyvenv.cfg", dir_fd=directory_fd, follow_symlinks=False)
+        ):
+            raise VerificationError("operator pyvenv.cfg raced during retarget")
+        os.rename(
+            temporary,
+            "pyvenv.cfg",
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+        )
+        os.fsync(directory_fd)
+        if (
+            _read_regular_at(
+                directory_fd,
+                "pyvenv.cfg",
+                prefix / "pyvenv.cfg",
+                max_bytes=_MAX_CONFIG_BYTES,
+            )
+            != replacement
+        ):
+            raise VerificationError("operator pyvenv.cfg retarget failed")
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+        os.close(directory_fd)
+
+    _verified_pyvenv_snapshot(
+        prefix,
+        base_executable,
+        command_prefix=published_prefix,
+    )
 
 
 def _verify_runtime(
@@ -3110,7 +3771,9 @@ def verify(
     environment["AGENTIC_VERIFIED_PYTHON"] = os.fspath(trusted_python)
     environment["AGENTIC_VERIFIED_PYTHON_IDENTITY"] = _regular_identity(trusted_python)
     environment["AGENTIC_VERIFIED_REPO_LOCK_PATH"] = os.fspath(repo / ".agents/toolchain-lock.json")
-    environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(release_bytes).hexdigest()
+    migration = repository_snapshot is not None and repository_snapshot[0] != release_bytes
+    context_lock = repository_snapshot[0] if migration else release_bytes
+    environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(context_lock).hexdigest()
     agents_path = repo / ".agents"
     if agents_path.exists():
         environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
@@ -3119,6 +3782,12 @@ def verify(
         environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "absent"
     if repository_snapshot is None:
         environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "bootstrap-absent"
+    elif migration:
+        environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
+        environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = repository_snapshot[1]
+        environment["AGENTIC_VERIFIED_REPO_LOCK_TARGET_SHA256"] = hashlib.sha256(
+            release_bytes
+        ).hexdigest()
     else:
         environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "present"
         environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = repository_snapshot[1]
@@ -3171,8 +3840,7 @@ def _publication_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="verified_toolchain.py publish-service-input",
         description=(
-            "Publish one immutable operator artifact to the fixed UID/GID 10001 "
-            "service boundary."
+            "Publish one immutable operator artifact to the fixed UID/GID 10001 service boundary."
         ),
     )
     parser.add_argument("--trust-root", type=Path, required=True)
@@ -3184,9 +3852,7 @@ def _publication_parser() -> argparse.ArgumentParser:
     parser.add_argument("--source-sha256", required=True)
     parser.add_argument("--destination-root", type=Path, required=True)
     parser.add_argument("--destination-name", required=True)
-    parser.add_argument(
-        "--kind", choices=tuple(sorted(_SERVICE_PUBLICATION_KINDS)), required=True
-    )
+    parser.add_argument("--kind", choices=tuple(sorted(_SERVICE_PUBLICATION_KINDS)), required=True)
     parser.add_argument(
         "--consumer",
         choices=("service", "postgres"),
@@ -3218,10 +3884,7 @@ def _read_publication_regular_at(
     before = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
     descriptor = os.open(
         name,
-        os.O_RDONLY
-        | os.O_NOFOLLOW
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NONBLOCK", 0),
+        os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0),
         dir_fd=directory_fd,
     )
     try:
@@ -3277,10 +3940,9 @@ def _publish_service_bytes(
 ) -> str:
     """Atomically publish from absence, or accept an exact immutable rerun."""
 
-    if (
-        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", destination_name) is None
-        or destination_name in {".", ".."}
-    ):
+    if re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", destination_name
+    ) is None or destination_name in {".", ".."}:
         raise VerificationError("service publication name is invalid")
     display = destination_root / destination_name
     try:
@@ -3303,11 +3965,7 @@ def _publish_service_bytes(
     try:
         descriptor = os.open(
             temporary_name,
-            os.O_WRONLY
-            | os.O_CREAT
-            | os.O_EXCL
-            | os.O_NOFOLLOW
-            | getattr(os, "O_CLOEXEC", 0),
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
             0o600,
             dir_fd=destination_fd,
         )
@@ -3369,9 +4027,7 @@ def _verify_publication_runtime(
     runtime_root: Path,
     selected_python: Path,
 ) -> dict[str, Any]:
-    release_bytes, lock, _snapshot, _identity = _operator_release_receipt(
-        trust_root, release_lock
-    )
+    release_bytes, lock, _snapshot, _identity = _operator_release_receipt(trust_root, release_lock)
     del release_bytes
     _require_published_lock(lock)
     preflight_path = _absolute_normalized(Path(__file__), "service publisher")
@@ -3380,8 +4036,7 @@ def _verify_publication_runtime(
     expected_preflight = lock["package"]["preflight"]
     if (
         preflight_path.name != expected_preflight["filename"]
-        or _regular_file_sha256(preflight_path, "service publisher")
-        != expected_preflight["sha256"]
+        or _regular_file_sha256(preflight_path, "service publisher") != expected_preflight["sha256"]
     ):
         raise VerificationError("service publisher differs from release provenance")
 
@@ -3453,15 +4108,12 @@ def _publish_service_input(arguments: list[str]) -> int:
         target_uid, target_gid = _publication_target(args.kind, args.consumer)
         source_root = _absolute_normalized(args.source_root, "publication source root")
         source = _absolute_normalized(args.source, "publication source")
-        destination_root = _absolute_normalized(
-            args.destination_root, "service publication root"
-        )
+        destination_root = _absolute_normalized(args.destination_root, "service publication root")
         if source.parent != source_root or source.name in {"", ".", ".."}:
             raise VerificationError("publication source must be a direct source-root child")
         if (
             SHA256.fullmatch(args.source_sha256) is None
-            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", args.destination_name)
-            is None
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}", args.destination_name) is None
         ):
             raise VerificationError("publication digest or destination name is malformed")
         for first, second in (
@@ -3651,6 +4303,52 @@ def _release_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _release_input_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="verified_toolchain.py validate-release-inputs",
+        description="Validate reviewed release inputs before creating profile environments.",
+    )
+    parser.add_argument("--template", type=Path, required=True)
+    parser.add_argument("--wheel", type=Path, required=True)
+    parser.add_argument("--uv-lock", type=Path, required=True)
+    parser.add_argument("--source-root", type=Path, required=True)
+    parser.add_argument("--runtime-root", type=Path, required=True)
+    parser.add_argument("--stage-root", type=Path, required=True)
+    parser.add_argument("--snapshot-root", type=Path, required=True)
+    parser.add_argument("--python", type=Path, required=True)
+    parser.add_argument("--git", type=Path, required=True)
+    parser.add_argument("--docker", type=Path, required=True)
+    parser.add_argument("--hash-tool", type=Path, required=True)
+    parser.add_argument("--provisioner", type=Path, required=True)
+    parser.add_argument("--reviewed-input", action="append", default=[])
+    return parser
+
+
+def _profile_publication_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="verified_toolchain.py publish-profile-output",
+        description="Atomically publish one completed platform profile matrix.",
+    )
+    parser.add_argument("--staging-root", type=Path, required=True)
+    parser.add_argument("--output-root", type=Path, required=True)
+    return parser
+
+
+def _require_release_template_binding(
+    template_path: Path,
+    committed_template: Path,
+    chained_template: Path,
+    template_bytes: bytes,
+    committed_bytes: bytes,
+) -> None:
+    """Accept the committed template or its byte-identical platform handoff."""
+
+    if template_path not in {committed_template, chained_template}:
+        raise VerificationError("release template path is outside the reviewed chain")
+    if template_bytes != committed_bytes:
+        raise VerificationError("release template differs from the exact clean source commit")
+
+
 def _require_release_template(template: dict[str, Any]) -> None:
     """Require a complete multi-platform template with only detached fields blank."""
     if template != _lock_contract(template):
@@ -3708,6 +4406,227 @@ def _release_environment(
         "UV_PYTHON": os.fspath(python),
         "UV_PYTHON_DOWNLOADS": "never",
     }
+
+
+def _release_build_arguments(
+    provisioner: Path,
+    build_constraints: Path,
+    destination: Path,
+    source_root: Path,
+) -> list[str]:
+    """Return the fail-closed, hash-constrained offline wheel build command."""
+    return [
+        os.fspath(provisioner),
+        "build",
+        "--offline",
+        "--no-config",
+        "--require-hashes",
+        "--build-constraints",
+        os.fspath(build_constraints),
+        "--no-create-gitignore",
+        "--wheel",
+        "--out-dir",
+        os.fspath(destination),
+        os.fspath(source_root),
+    ]
+
+
+def _validate_release_inputs(arguments: list[str]) -> int:
+    args = _release_input_parser().parse_args(arguments)
+    try:
+        _require_platform()
+        if (
+            not sys.flags.isolated
+            or not sys.flags.no_site
+            or not sys.dont_write_bytecode
+            or sys.prefix != sys.base_prefix
+        ):
+            raise VerificationError(
+                "release input validation requires the reviewed base Python with -I -S -B"
+            )
+        source_root = _absolute_normalized(args.source_root, "reviewed source root")
+        runtime_root = _absolute_normalized(args.runtime_root, "release runtime root")
+        stage_root = _absolute_normalized(args.stage_root, "release stage root")
+        snapshot_root = _absolute_normalized(args.snapshot_root, "release input snapshot")
+        template_path = _absolute_normalized(args.template, "embedded release template")
+        uv_lock_path = _absolute_normalized(args.uv_lock, "reviewed uv lock")
+        expected_template = source_root / "src" / EMBEDDED_LOCK
+        expected_platform_template = (
+            stage_root / "Darwin-arm64-cpython-314/templates/04-darwin-worker.json"
+        )
+        expected_uv_lock = source_root / "uv.lock"
+        expected_verifier = source_root / "src/agentic_task/verified_toolchain.py"
+        if (
+            template_path not in {expected_template, expected_platform_template}
+            or uv_lock_path != expected_uv_lock
+            or _absolute_normalized(Path(__file__), "release verifier") != expected_verifier
+            or tuple(args.reviewed_input) != _RELEASE_REQUIREMENT_INPUTS
+        ):
+            raise VerificationError(
+                "release validation requires the exact verifier, locks, and requirement inputs"
+            )
+        _open_and_close(source_root, "reviewed source root")
+        _open_and_close(runtime_root, "release runtime root")
+        stage_fd = _open_directory_chain(stage_root, "release stage root")
+        try:
+            stage_marker = os.fstat(stage_fd)
+            if stage_marker.st_uid != os.getuid() or stat.S_IMODE(stage_marker.st_mode) != 0o700:
+                raise VerificationError("release stage root must be current-owner mode 0700")
+        finally:
+            os.close(stage_fd)
+        _require_disjoint_trust_root(stage_root, source_root, runtime_root)
+        try:
+            snapshot_relative = snapshot_root.relative_to(stage_root)
+        except ValueError as exc:
+            raise VerificationError("release input snapshot must be below the stage root") from exc
+        if not snapshot_relative.parts:
+            raise VerificationError("release input snapshot must be below the stage root")
+
+        selected_python = _absolute_normalized(args.python, "release base Python")
+        selected_git = _verify_git(args.git)
+        selected_tools = {
+            "docker": _verify_git(args.docker),
+            "git": selected_git,
+            "hash": _verify_git(args.hash_tool),
+            "provisioner": _verify_git(args.provisioner),
+        }
+        if (
+            Path(sys.executable) != selected_python
+            or _validate_executable_chain(selected_python, "release base Python") != selected_python
+        ):
+            raise VerificationError("release input validation uses a different base Python")
+
+        template_bytes = _read_external_lock(template_path)
+        template = _load_lock(template_bytes)
+        _require_release_template(template)
+        profile = _runtime_profile(template)
+        expected_platform = profile["platform"]
+        expected_runtime_python = profile["python"]
+        expected_python = _runtime_root_path(
+            runtime_root,
+            expected_runtime_python["base_executable_relative_path"],
+            "release profile base Python",
+        )
+        if (
+            selected_python != expected_python
+            or _regular_file_sha256(selected_python, "release base Python", executable=True)
+            != expected_runtime_python["base_executable_sha256"]
+            or platform.system() != expected_platform["system"]
+            or platform.machine() != expected_platform["machine"]
+            or sys.implementation.cache_tag != expected_platform["python_cache_tag"]
+            or expected_platform["compatibility_tag"] != _runtime_compatibility_tag()
+            or platform.python_implementation().lower()
+            != expected_runtime_python["implementation"]
+            or platform.python_version() != expected_runtime_python["version"]
+        ):
+            raise VerificationError("release base Python differs from the reviewed profile")
+        base_prefix = _absolute_normalized(Path(sys.base_prefix), "release base Python prefix")
+        if selected_python.parent != base_prefix / "bin":
+            raise VerificationError("release base Python is outside its canonical prefix")
+        stdlib_root = _absolute_normalized(
+            Path(sysconfig.get_path("stdlib")), "release base Python stdlib"
+        )
+        try:
+            stdlib_root.relative_to(base_prefix)
+        except ValueError as exc:
+            raise VerificationError(
+                "release base Python stdlib is outside its canonical prefix"
+            ) from exc
+        stdlib_zip = base_prefix / f"lib/python{sys.version_info.major}{sys.version_info.minor}.zip"
+        if _config_snapshot(stdlib_zip.parent, stdlib_zip.name, optional=True) is not None:
+            raise VerificationError("release base Python stdlib zip must remain absent")
+        stdlib_files = _runtime_stdlib_files(stdlib_root)
+        if (
+            len(stdlib_files) != expected_runtime_python["stdlib_file_count"]
+            or _tree_digest(stdlib_files) != expected_runtime_python["stdlib_tree_sha256"]
+        ):
+            raise VerificationError("release base Python stdlib differs from the reviewed profile")
+        _profile_runtime_library(base_prefix, expected_runtime_python)
+        for name, selected in selected_tools.items():
+            if _profile_tool(runtime_root, profile["tools"][name], f"release {name}") != selected:
+                raise VerificationError(f"release {name} differs from the reviewed profile")
+
+        source_commit, source_files, committed_uv_lock = _reviewed_source_package(
+            source_root, selected_git
+        )
+        _require_release_template_binding(
+            template_path,
+            expected_template,
+            expected_platform_template,
+            template_bytes,
+            source_files[EMBEDDED_LOCK],
+        )
+        if (
+            _read_external_file(uv_lock_path, "reviewed uv lock", 16 * 1024 * 1024)
+            != committed_uv_lock
+            or _read_external_file(expected_verifier, "release verifier", _MAX_RUNTIME_FILE_BYTES)
+            != source_files["agentic_task/verified_toolchain.py"]
+            or hashlib.sha256(source_files["agentic_task/verified_toolchain.py"]).hexdigest()
+            != template["package"]["preflight"]["sha256"]
+        ):
+            raise VerificationError("release inputs differ from the exact clean source commit")
+        reviewed_inputs: dict[str, bytes] = {}
+        for relative_path in args.reviewed_input:
+            reviewed_inputs[PurePosixPath(relative_path).name] = _reviewed_source_file(
+                source_root,
+                selected_git,
+                source_commit,
+                relative_path,
+                label=f"reviewed release input {relative_path}",
+                max_bytes=_MAX_CONFIG_BYTES,
+            )
+        wheel_path = _absolute_normalized(args.wheel, "release wheel")
+        wheel_bytes = _read_external_file(wheel_path, "release wheel", _MAX_WHEEL_BYTES)
+        snapshot_inputs = {
+            **reviewed_inputs,
+            "template.json": template_bytes,
+            "uv.lock": committed_uv_lock,
+            "verified_toolchain.py": source_files["agentic_task/verified_toolchain.py"],
+            wheel_path.name: wheel_bytes,
+        }
+        _write_private_release_snapshot(snapshot_root, snapshot_inputs)
+        snapshot_wheel = snapshot_root / wheel_path.name
+        wheel_files, _metadata_digests = _wheel_release_inventory(snapshot_wheel)
+        wheel_payload = {
+            name: content for name, content in wheel_files.items() if name != EMBEDDED_LOCK
+        }
+        source_payload = {
+            name: content for name, content in source_files.items() if name != EMBEDDED_LOCK
+        }
+        if wheel_payload != source_payload:
+            raise VerificationError(
+                "release wheel payload differs from the exact reviewed source commit"
+            )
+        print(
+            json.dumps({"commit": source_commit, "profile": _runtime_profile_key()}, sort_keys=True)
+        )
+    except (OSError, UnicodeError, VerificationError, zipfile.BadZipFile) as exc:
+        print(f"release input validation refused: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _publish_profile_output(arguments: list[str]) -> int:
+    args = _profile_publication_parser().parse_args(arguments)
+    try:
+        _require_platform()
+        if not sys.flags.isolated or not sys.flags.no_site or not sys.dont_write_bytecode:
+            raise VerificationError(
+                "profile publication requires the reviewed base Python with -I -S -B"
+            )
+        _retarget_profile_output(args.staging_root, args.output_root)
+        _publish_directory_noreplace(args.staging_root, args.output_root)
+    except (OSError, UnicodeError, VerificationError) as exc:
+        print(f"profile publication refused: {exc}", file=sys.stderr)
+        return 1
+    print(os.fspath(args.output_root))
+    return 0
+
+
+def _require_release_bundle_inventory(staging_root: Path, wheel_name: str) -> None:
+    expected = ("toolchain-lock.json", "verified_toolchain.py", wheel_name)
+    if sorted(os.listdir(staging_root)) != sorted(expected):
+        raise VerificationError("release bundle contains an unexpected artifact")
 
 
 def _release_bundle(arguments: list[str]) -> int:
@@ -3803,6 +4722,15 @@ def _release_bundle(arguments: list[str]) -> int:
         source_commit, source_files, committed_uv_lock = _reviewed_source_package(
             source_root, selected_git
         )
+        reviewed_source_tree = _reviewed_source_tree(source_root, selected_git, source_commit)
+        committed_build_constraints = _reviewed_source_file(
+            source_root,
+            selected_git,
+            source_commit,
+            BUILD_CONSTRAINTS,
+            label="release build constraints",
+            max_bytes=_MAX_CONFIG_BYTES,
+        )
         if (
             template_bytes != source_files[EMBEDDED_LOCK]
             or _read_external_file(uv_lock_path, "reviewed uv lock", 16 * 1024 * 1024)
@@ -3840,6 +4768,10 @@ def _release_bundle(arguments: list[str]) -> int:
         build_a = staging_root / "build-a"
         build_b = staging_root / "build-b"
         temporary_root = staging_root / "tmp"
+        build_source_a = staging_root / "source-a"
+        build_source_b = staging_root / "source-b"
+        _materialize_private_source_tree(build_source_a, reviewed_source_tree)
+        _materialize_private_source_tree(build_source_b, reviewed_source_tree)
         environment = _release_environment(
             python=selected_python,
             git=selected_git,
@@ -3848,21 +4780,21 @@ def _release_bundle(arguments: list[str]) -> int:
             temporary_root=temporary_root,
             source_date_epoch=args.source_date_epoch,
         )
-        for destination in (build_a, build_b):
+        for destination, build_source in (
+            (build_a, build_source_a),
+            (build_b, build_source_b),
+        ):
             result = _run_bounded(
-                [
-                    os.fspath(selected_provisioner),
-                    "build",
-                    "--offline",
-                    "--wheel",
-                    "--out-dir",
-                    os.fspath(destination),
-                    os.fspath(source_root),
-                ],
+                _release_build_arguments(
+                    selected_provisioner,
+                    build_source / BUILD_CONSTRAINTS,
+                    destination,
+                    build_source,
+                ),
                 environment=environment,
                 max_bytes=_MAX_COMMAND_OUTPUT_BYTES,
                 timeout=300,
-                cwd=source_root,
+                cwd=build_source,
             )
             if result.returncode != 0:
                 raise VerificationError("deterministic release wheel build failed")
@@ -3882,10 +4814,19 @@ def _release_bundle(arguments: list[str]) -> int:
         after_commit, after_files, after_uv_lock = _reviewed_source_package(
             source_root, selected_git
         )
+        after_build_constraints = _reviewed_source_file(
+            source_root,
+            selected_git,
+            after_commit,
+            BUILD_CONSTRAINTS,
+            label="release build constraints",
+            max_bytes=_MAX_CONFIG_BYTES,
+        )
         if (
             after_commit != source_commit
             or after_files != source_files
             or after_uv_lock != committed_uv_lock
+            or after_build_constraints != committed_build_constraints
         ):
             raise VerificationError("reviewed source changed during the release build")
         wheel_files, _metadata = _wheel_release_inventory(wheel_a)
@@ -3927,11 +4868,13 @@ def _release_bundle(arguments: list[str]) -> int:
             raise VerificationError("detached release receipt generation failed")
         receipt = _load_lock(_read_external_lock(receipt_path))
         _require_published_lock(receipt)
+        if receipt["package"]["reviewed_source"]["commit"] != source_commit:
+            raise VerificationError("detached release receipt changed source commit")
         wheel_path = staging_root / wheel_name
         preflight_path = staging_root / "verified_toolchain.py"
         _write_generated_lock(wheel_path, wheel_a_bytes)
         _write_generated_lock(preflight_path, wheel_files["agentic_task/verified_toolchain.py"])
-        for temporary in (build_a, build_b):
+        for temporary in (build_a, build_b, build_source_a, build_source_b):
             shutil.rmtree(temporary)
 
         preflight = _run_bounded(
@@ -3974,12 +4917,7 @@ def _release_bundle(arguments: list[str]) -> int:
         if preflight.returncode != 0:
             raise VerificationError("published release bundle failed its standalone preflight")
         shutil.rmtree(temporary_root)
-        if sorted(os.listdir(staging_root)) != [
-            "toolchain-lock.json",
-            "verified_toolchain.py",
-            wheel_name,
-        ]:
-            raise VerificationError("release bundle contains an unexpected artifact")
+        _require_release_bundle_inventory(staging_root, wheel_name)
 
         current = os.stat(staging_name, dir_fd=parent_fd, follow_symlinks=False)
         if _mutable_directory_marker(current) != stage_identity:
@@ -4211,6 +5149,7 @@ def _generate_lock(arguments: list[str]) -> int:
             )
         runtime_profile = generated["runtime_profiles"][profile_key]
         runtime_profile["platform"] = {
+            "compatibility_tag": _runtime_compatibility_tag(),
             "machine": platform.machine(),
             "python_cache_tag": sys.implementation.cache_tag,
             "system": platform.system(),
@@ -5023,6 +5962,10 @@ def main(argv: list[str] | None = None) -> int:
         return _generate_lock(raw_arguments[1:])
     if raw_arguments[:1] == ["release-bundle"]:
         return _release_bundle(raw_arguments[1:])
+    if raw_arguments[:1] == ["validate-release-inputs"]:
+        return _validate_release_inputs(raw_arguments[1:])
+    if raw_arguments[:1] == ["publish-profile-output"]:
+        return _publish_profile_output(raw_arguments[1:])
     if raw_arguments[:1] == ["publish-service-input"]:
         return _publish_service_input(raw_arguments[1:])
     args = _parser().parse_args(raw_arguments)

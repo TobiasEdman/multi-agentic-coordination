@@ -123,10 +123,19 @@ and human contributors.
      verify
    ~~~
 
-   That block provisions and verifies exactly one selected install profile.
-   Repeat it with a distinct `OPERATOR_PREFIX` and matching `OPERATOR_SITE` for
-   each needed profile. Only the coordination profile performs repository
-   bootstrap; after its `verify` succeeds, run this separate exact command:
+   That block provisions exactly one selected install profile. Its standalone
+   `verify` command succeeds when the repository lock already equals the
+   detached release. Repeat it with a distinct `OPERATOR_PREFIX` and matching
+   `OPERATOR_SITE` for each needed profile.
+
+   Only the coordination profile performs repository bootstrap or refresh.
+
+   A missing lock or canonical v4 placeholder is intentionally accepted only
+   by the exact coordination bootstrap command below, so standalone `verify`
+   refuses those two pre-migration states. Run this command directly instead;
+   the launcher performs the same full verification before execution, binds
+   the old and target lock states during the atomic refresh, and verifies the
+   published repository lock again afterward:
 
    ~~~bash
    "$OPERATOR_PYTHON" -I -S -B \
@@ -146,8 +155,19 @@ and human contributors.
    runs through the profile-bound base Python. The copied environment is an
    import tree inspected by the launcher. Lock-free operation is limited to the
    exact init --apply grammar with the authenticated detached receipt. An
-   existing different lock is never replaced. After bootstrap, the repository
-   copy must remain byte-identical to the detached receipt.
+   existing published or malformed different lock is never replaced. After
+   bootstrap or the placeholder migration below, the repository copy must
+   remain byte-identical to the detached receipt.
+
+   The same exact `init --apply` command is also the v4 re-render path. If the
+   repository already has installer v4, the installer first authenticates its
+   current manifest against the owner-only Git receipt, verifies every managed
+   byte, and then refreshes changed packaged resources and that receipt
+   atomically. The verified launcher permits a differing repository lock only
+   when it is a canonical release template whose detached fields are still
+   zero and the command is exact `init --apply`; malformed locks, published
+   locks from another release, unmanaged files, and drifted manifests fail
+   closed. A repeated invocation must return `unchanged`.
 
    Provision each advertised install profile into a distinct prefix. The
    coordination prefix enables only agentic-task and agentic-continuity; the
