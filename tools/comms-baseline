@@ -46,7 +46,25 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-REQUIRED_FIELDS = ("ts", "from_runtime", "id", "message")
+REQUIRED_FIELDS = ("schema_version", "ts", "from_runtime", "id", "message")
+# The inbox record schema is closed (round 3): an unknown field is corrupt,
+# not decoration — permissive readers are how wrong data survives.
+KNOWN_FIELDS = frozenset(
+    (
+        "schema_version",
+        "ts",
+        "from_runtime",
+        "from",
+        "id",
+        "message",
+        "expires_at",
+        "repository_key",
+    )
+)
+# RFC 3339: full date-time with seconds and an explicit offset. Bare dates,
+# missing seconds, and naive timestamps are not watermarks.
+RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+SENTENCE_BOUNDARY = re.compile(r"[.!?]\s")
 
 # Rule-1 lint. Negation patterns claim absence of shared state.
 NEGATION = re.compile(
@@ -81,9 +99,13 @@ QUALIFIED_REF = re.compile(r"\b[\w.-]+/[\w.-]+#\d+")
 
 
 def _ts(value: str) -> datetime | None:
+    """RFC 3339 or nothing: a timestamp without seconds or offset is not a
+    timestamp (round-3 finding 6)."""
+    if not isinstance(value, str) or not RFC3339.match(value):
+        return None
     try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    except (ValueError, TypeError):
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
         return None
 
 
@@ -123,13 +145,17 @@ def load(corpus: Path) -> tuple[list[dict], list[dict], str]:
         if missing:
             bad(line_number, f"missing required field(s): {', '.join(missing)}")
             continue
+        unknown = sorted(set(record) - KNOWN_FIELDS)
+        if unknown:
+            bad(line_number, f"unknown field(s): {', '.join(unknown)}")
+            continue
         if _ts(record["ts"]) is None:
-            bad(line_number, f"invalid ts: {record['ts']!r}")
+            bad(line_number, f"invalid ts (RFC 3339 required): {record['ts']!r}")
             continue
         if record.get("expires_at") is not None and _ts(record["expires_at"]) is None:
-            bad(line_number, f"invalid expires_at: {record['expires_at']!r}")
+            bad(line_number, f"invalid expires_at (RFC 3339 required): {record['expires_at']!r}")
             continue
-        if "schema_version" in record and record["schema_version"] != "1":
+        if record["schema_version"] != "1":
             bad(line_number, f"unknown schema_version: {record['schema_version']!r}")
             continue
         records.append(record)
@@ -139,11 +165,20 @@ def load(corpus: Path) -> tuple[list[dict], list[dict], str]:
 
 def is_stamped(text: str, negation_start: int, negation_end: int) -> bool:
     """A negation is stamped iff a source marker sits within
-    NEGATION_WINDOW of it and a watermark follows that marker within
+    NEGATION_WINDOW of it, no sentence boundary separates them (a stamp in
+    the next sentence stamps that sentence, not this negation — round-3
+    finding 6), and a watermark follows the marker within
     MARKER_TO_WATERMARK chars."""
     window_start = max(0, negation_start - NEGATION_WINDOW)
     window_end = min(len(text), negation_end + NEGATION_WINDOW)
     for marker in SOURCE_MARKER.finditer(text, window_start, window_end):
+        between = (
+            text[marker.end() : negation_start]
+            if marker.end() <= negation_start
+            else text[negation_end : marker.start()]
+        )
+        if SENTENCE_BOUNDARY.search(between):
+            continue
         tail = text[marker.end() : marker.end() + MARKER_TO_WATERMARK]
         if WATERMARK.search(tail):
             return True

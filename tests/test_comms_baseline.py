@@ -22,7 +22,7 @@ _SPEC.loader.exec_module(cb)
 
 
 def _msg(ts, rt, text="x", expires=None, mid="m1"):
-    record = {"ts": ts, "from_runtime": rt, "message": text, "id": mid}
+    record = {"schema_version": "1", "ts": ts, "from_runtime": rt, "message": text, "id": mid}
     if expires:
         record["expires_at"] = expires
     return record
@@ -137,7 +137,7 @@ def test_invalid_timestamp_is_corrupt_not_dropped(tmp_path):
     )
     records, corrupt, _ = cb.load(corpus)
     assert len(records) == 1
-    assert corrupt == [{"line": 2, "reason": "invalid ts: 'igår nångång'"}]
+    assert corrupt == [{"line": 2, "reason": "invalid ts (RFC 3339 required): 'igår nångång'"}]
 
 
 def test_missing_required_field_is_corrupt(tmp_path):
@@ -206,3 +206,41 @@ def test_unqualified_ref_is_counted():
 def test_qualified_ref_is_not_counted():
     records = [_msg("t1", "claude", "granska TobiasEdman/multi-agentic#46 nu")]
     assert cb.unqualified_refs(records) == []
+
+
+# --------------------------------------- round 3: stricter parsing (fynd 6)
+
+
+def test_missing_schema_version_is_corrupt(tmp_path):
+    corpus = tmp_path / "inbox.jsonl"
+    record = _msg("2026-09-07T10:00:00Z", "codex")
+    del record["schema_version"]
+    _write_corpus(corpus, [record])
+    records, corrupt, _ = cb.load(corpus)
+    assert records == [] and "schema_version" in corrupt[0]["reason"]
+
+
+def test_unknown_field_is_corrupt(tmp_path):
+    corpus = tmp_path / "inbox.jsonl"
+    _write_corpus(corpus, [{**_msg("2026-09-07T10:00:00Z", "codex"), "decoration": 1}])
+    records, corrupt, _ = cb.load(corpus)
+    assert records == [] and corrupt[0]["reason"] == "unknown field(s): decoration"
+
+
+def test_non_rfc3339_timestamp_is_corrupt(tmp_path):
+    corpus = tmp_path / "inbox.jsonl"
+    for bad in ("2026-09-07T10:00Z", "2026-09-07 10:00:00", "2026-09-07T10:00:00"):
+        _write_corpus(corpus, [_msg(bad, "codex")])
+        records, corrupt, _ = cb.load(corpus)
+        assert records == [] and "RFC 3339" in corrupt[0]["reason"], bad
+
+
+def test_stamp_in_next_sentence_does_not_stamp_this_negation():
+    text = "review unanswered. Bygget klart per 04:46:33Z"
+    records = [_msg("t1", "codex", text)]
+    assert len(cb.unstamped_negatives(records)) == 1
+
+
+def test_stamp_in_same_sentence_counts():
+    records = [_msg("t1", "codex", "review unanswered per 04:46:33Z, fortsatter")]
+    assert cb.unstamped_negatives(records) == []

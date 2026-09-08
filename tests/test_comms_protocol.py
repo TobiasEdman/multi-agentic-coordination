@@ -2,8 +2,13 @@
 
 Each test encodes one acceptance criterion from
 docs/governance/comms-protocol-rules.md — the rule names in the doc point
-here by test name, so renaming a test is a doc change."""
+here by test name, so renaming a test is a doc change. The round-3 half
+pins the fail-open classes from the second cross-review BLOCK: executable
+merge gate, source-bound authority, reference binding, transition
+legality, counterparty/time-ordered acks, and decline supersession."""
 
+import hashlib
+import json
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -11,7 +16,17 @@ import pytest
 from agentic_task import comms_protocol as cp
 
 NOW = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
-WO = "TobiasEdman/multi-agentic#46"
+WO = "TobiasEdman/multi-agentic#47"
+HEAD = "e3f30c8faaa52e5dd2707ad011502060b3aef7ab"
+BASE = "1ce961d57776533cb329459380847b49b9374a58"
+POLICY_CONTENT = b"# governance policy\n"
+POLICY_REF = {
+    "repository": "TobiasEdman/multi-agentic",
+    "path": "docs/governance/comms-protocol-rules.md",
+    "commit_sha": BASE,
+    "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+    "merged_proof": "40c3569e322a9d0c22f07068e7253e67df4d2f27",
+}
 
 
 def _iso(moment):
@@ -53,12 +68,26 @@ def _intent(ts=NOW, reversible=True, scope="docs/governance/*", **extra):
         "work_object": WO,
         "scope": scope,
         "expected_effect": "replacement branch published",
+        "addressee_runtime": "codex",
         "reversible": reversible,
         "ts": _iso(ts),
         "from_runtime": "claude",
     }
+    if not reversible:
+        record.setdefault("action_class", "merge")
     record.update(extra)
     return record
+
+
+def _ack(minutes=1, runtime="codex", intent_id="i1", work_object=WO):
+    return {
+        "schema_version": "1",
+        "kind": "ack",
+        "intent_id": intent_id,
+        "work_object": work_object,
+        "ts": _iso(NOW + timedelta(minutes=minutes)),
+        "from_runtime": runtime,
+    }
 
 
 def _authority(origin, stance="allow", granted=NOW - timedelta(days=1), subject="merge", **extra):
@@ -68,12 +97,57 @@ def _authority(origin, stance="allow", granted=NOW - timedelta(days=1), subject=
         "origin": origin,
         "stance": stance,
         "subject": subject,
+        "granted_to": "claude",
         "granted_at": _iso(granted),
         "ts": _iso(NOW),
         "from_runtime": "codex",
     }
+    if origin == "repo-policy":
+        record.setdefault("policy_ref", dict(POLICY_REF))
+    if origin == "principal-direct":
+        record.setdefault(
+            "channel_evidence",
+            {
+                "channel": "claude-session",
+                "ref": "turn 2026-09-07T12:00Z",
+                "principal": "TobiasEdman",
+            },
+        )
     record.update(extra)
     return record
+
+
+def _verdict(**extra):
+    verdict = {
+        "work_object": WO,
+        "head_sha": HEAD,
+        "base_ref_name": "main",
+        "base_sha": BASE,
+        "decision": "PASS",
+        "reviewer_runtime": "codex",
+        "author_runtime": "claude",
+        "durable_ref": "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-1",
+        "durable_ts": _iso(NOW - timedelta(minutes=5)),
+    }
+    verdict.update(extra)
+    return verdict
+
+
+def _jit(**extra):
+    jit = {
+        "head_sha": HEAD,
+        "base_ref_name": "main",
+        "base_sha": BASE,
+        "mergeable": "MERGEABLE",
+        "review_decision": "",
+        "later_blocks": 0,
+        "open_declared_gates": [],
+        "checks": [{"name": "test", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}],
+        "merger_runtime": "codex",
+        "read_at": _iso(NOW - timedelta(seconds=30)),
+    }
+    jit.update(extra)
+    return jit
 
 
 # ---------------------------------------------------------------- rule 0
@@ -87,6 +161,13 @@ def test_unqualified_work_object_rejected():
 
 def test_qualified_work_object_accepted():
     assert cp.validate_work_object(WO) == WO
+
+
+def test_unknown_runtime_rejected():
+    record = _expectation("registered")
+    record["addressee_runtime"] = "someone"
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_record(record)
 
 
 # ------------------------------------------------------- US-COMMS-07 (07)
@@ -103,7 +184,7 @@ def test_narrative_wait_is_unrepresentable():
 def test_expectation_lifecycle_state():
     records = [
         _expectation("registered"),
-        _expectation("addressed", ts=NOW + timedelta(minutes=1)),
+        _expectation("addressed", ts=NOW + timedelta(minutes=1), from_runtime="codex"),
         _expectation("resolved", ts=NOW + timedelta(minutes=2)),
     ]
     assert cp.expectation_state(records, "e1") == "resolved"
@@ -168,6 +249,57 @@ def test_flip_before_registration_is_not_owed():
     assert cp.detect_missed_rearms(records, NOW + timedelta(hours=1)) == []
 
 
+# ---------------------------------------- finding 4: transition legality
+
+
+def test_resolution_of_unregistered_expectation_fails():
+    with pytest.raises(cp.ProtocolError, match="unregistered"):
+        cp.replay_expectations([_expectation("resolved")])
+
+
+def test_reregistration_cannot_overwrite_obligation():
+    records = [_expectation("registered"), _expectation("registered", ts=NOW + timedelta(hours=1))]
+    with pytest.raises(cp.ProtocolError, match="re-registered"):
+        cp.replay_expectations(records)
+
+
+def test_no_event_after_terminal_state():
+    records = [
+        _expectation("registered"),
+        _expectation("resolved", ts=NOW + timedelta(minutes=1)),
+        _expectation("addressed", ts=NOW + timedelta(minutes=2), from_runtime="codex"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="terminal"):
+        cp.replay_expectations(records)
+
+
+def test_detect_missed_rearms_refuses_illegal_ledger():
+    with pytest.raises(cp.ProtocolError):
+        cp.detect_missed_rearms([_expectation("resolved")], NOW)
+
+
+# ---------------------------------------- finding 3: reference binding
+
+
+def test_rearm_must_reference_known_flip():
+    flip_ts = NOW + timedelta(minutes=5)
+    records = [
+        _expectation("registered"),
+        _flip(flip_ts),
+        _expectation("rearmed", ts=flip_ts + timedelta(minutes=6), flip_id="ghost"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="unknown flip"):
+        cp.check_references(records)
+
+
+def test_ack_must_reference_known_intent(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _intent())
+    cp.append_record(path, _ack())
+    with pytest.raises(cp.ProtocolError, match="unknown intent"):
+        cp.append_record(path, _ack(intent_id="ghost"))
+
+
 # ------------------------------------------------------- US-COMMS-08 (08)
 
 
@@ -176,8 +308,8 @@ def test_silence_consents_only_reversible():
     after = cp.parse_ts(intent["ts"]) + timedelta(seconds=cp.DEFAULT_OBJECTION_WINDOW_SECONDS)
     allowed, _ = cp.may_act(intent, [], after)
     assert allowed
-    blocked, reason = cp.may_act(_intent(reversible=False), [], after + timedelta(days=1))
-    assert not blocked and "irreversible" in reason
+    allowed, reason = cp.may_act(_intent(reversible=False), [], after + timedelta(days=1))
+    assert not allowed and "ack" in reason
 
 
 def test_window_still_open_blocks():
@@ -190,6 +322,7 @@ def test_objection_blocks_even_after_window():
         "schema_version": "1",
         "kind": "objection",
         "intent_id": "i1",
+        "work_object": WO,
         "ts": _iso(NOW + timedelta(minutes=1)),
         "from_runtime": "codex",
     }
@@ -197,16 +330,69 @@ def test_objection_blocks_even_after_window():
     assert not allowed
 
 
-def test_ack_allows_irreversible():
-    ack = {
+def test_future_dated_objection_still_blocks():
+    """Fail-closed asymmetry: a clock problem must never unblock."""
+    objection = {
         "schema_version": "1",
-        "kind": "ack",
+        "kind": "objection",
         "intent_id": "i1",
-        "ts": _iso(NOW + timedelta(minutes=1)),
+        "work_object": WO,
+        "ts": _iso(NOW + timedelta(days=30)),
         "from_runtime": "codex",
     }
-    allowed, reason = cp.may_act(_intent(reversible=False), [ack], NOW + timedelta(minutes=2))
+    allowed, _ = cp.may_act(_intent(reversible=True), [objection], NOW + timedelta(days=1))
+    assert not allowed
+
+
+# ------------------------------- finding 5: ack and decline hardening
+
+
+def test_self_ack_never_counts():
+    allowed, _ = cp.may_act(
+        _intent(reversible=True), [_ack(runtime="claude")], NOW + timedelta(minutes=2)
+    )
+    assert not allowed  # window still open and the only ack is the declarer's own
+
+
+def test_future_ack_does_not_exist_yet():
+    allowed, _ = cp.may_act(
+        _intent(reversible=True), [_ack(minutes=60)], NOW + timedelta(minutes=2)
+    )
+    assert not allowed
+
+
+def test_ack_predating_intent_is_invalid():
+    stale_ack = _ack(minutes=-5)
+    allowed, _ = cp.may_act(_intent(reversible=True), [stale_ack], NOW + timedelta(minutes=2))
+    assert not allowed
+
+
+def test_addressee_ack_allows_reversible_inside_window():
+    allowed, reason = cp.may_act(_intent(reversible=True), [_ack()], NOW + timedelta(minutes=2))
     assert allowed and reason == "explicit ack"
+
+
+def test_irreversible_needs_ack_and_authority():
+    intent = _intent(reversible=False)
+    at = NOW + timedelta(minutes=2)
+    allowed, reason = cp.may_act(intent, [_ack()], at)
+    assert not allowed and "authority" in reason  # ack alone is not an authority
+    grant = _authority("repo-policy", subject="merge", granted_to="claude")
+    allowed, reason = cp.may_act(intent, [_ack(), grant], at)
+    assert allowed and reason == "addressee ack + live authority"
+
+
+def test_irreversible_intent_requires_action_class():
+    record = _intent(reversible=False)
+    del record["action_class"]
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_record(record)
+
+
+def test_intent_addressee_must_be_counterparty():
+    record = _intent(addressee_runtime="claude")
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_record(record)
 
 
 def test_scope_change_needs_new_intent():
@@ -223,50 +409,67 @@ def test_intent_must_state_reversibility():
         cp.validate_record(record)
 
 
-def test_claim_and_negative_claim_are_binding():
-    def claim(runtime, negative, minutes):
-        return {
-            "schema_version": "1",
-            "kind": "claim",
-            "work_object": WO,
-            "negative": negative,
-            "ts": _iso(NOW + timedelta(minutes=minutes)),
-            "from_runtime": runtime,
-        }
+def _claim(runtime, negative, minutes, **extra):
+    record = {
+        "schema_version": "1",
+        "kind": "claim",
+        "work_object": WO,
+        "negative": negative,
+        "ts": _iso(NOW + timedelta(minutes=minutes)),
+        "from_runtime": runtime,
+    }
+    record.update(extra)
+    return record
 
-    records = [claim("codex", True, 0), claim("claude", False, 1)]
+
+def test_claim_and_negative_claim_are_binding():
+    records = [_claim("codex", True, 0), _claim("claude", False, 1)]
     status = cp.claim_status(records, WO)
     assert status["claimed_by"] == "claude"
     assert status["declined_by"] == ["codex"]
     # a later negative claim releases the earlier positive one
-    records.append(claim("claude", True, 2))
+    records.append(_claim("claude", True, 2))
     assert cp.claim_status(records, WO)["claimed_by"] is None
 
 
-# ---------------------------------------------------------------- rule 3c
+def test_claim_over_own_decline_fails_without_supersession():
+    records = [_claim("codex", True, 0), _claim("codex", False, 1)]
+    with pytest.raises(cp.ProtocolError, match="standing decline"):
+        cp.claim_status(records, WO)
+
+
+def test_claim_over_own_decline_with_explicit_supersession():
+    records = [_claim("codex", True, 0), _claim("codex", False, 1, supersedes_decline=True)]
+    status = cp.claim_status(records, WO)
+    assert status["claimed_by"] == "codex"
+    assert status["declined_by"] == []
+    assert status["superseded_declines"] == ["codex"]
+
+
+# ------------------------------------------- rule 3c + finding 2
 
 
 def test_authority_initial():
     granted = _authority("repo-policy", granted=NOW - timedelta(hours=1))
-    assert cp.evaluate_authority([granted], "merge", NOW) == (True, "standing")
+    assert cp.evaluate_authority([granted], "merge", "claude", NOW) == (True, "standing")
     # before the grant exists there is none
-    assert cp.evaluate_authority([granted], "merge", NOW - timedelta(days=1))[0] is False
+    assert cp.evaluate_authority([granted], "merge", "claude", NOW - timedelta(days=1))[0] is False
 
 
 def test_authority_standing_needs_no_reconfirmation():
     granted = _authority("principal-direct", granted=NOW - timedelta(days=30))
-    assert cp.evaluate_authority([granted], "merge", NOW) == (True, "standing")
+    assert cp.evaluate_authority([granted], "merge", "claude", NOW) == (True, "standing")
 
 
 def test_authority_expired():
     record = _authority("repo-policy", expires_at=_iso(NOW - timedelta(minutes=1)))
-    allowed, reason = cp.evaluate_authority([record], "merge", NOW)
+    allowed, reason = cp.evaluate_authority([record], "merge", "claude", NOW)
     assert not allowed and reason == "no-live-authority"
 
 
 def test_authority_revoked():
     record = _authority("principal-direct", revoked_at=_iso(NOW - timedelta(minutes=1)))
-    assert cp.evaluate_authority([record], "merge", NOW)[0] is False
+    assert cp.evaluate_authority([record], "merge", "claude", NOW)[0] is False
 
 
 def test_authority_conflicting_fails_closed():
@@ -274,16 +477,124 @@ def test_authority_conflicting_fails_closed():
         _authority("repo-policy", stance="allow"),
         _authority("principal-direct", stance="deny"),
     ]
-    assert cp.evaluate_authority(records, "merge", NOW) == (False, "conflicting-fail-closed")
+    assert cp.evaluate_authority(records, "merge", "claude", NOW) == (
+        False,
+        "conflicting-fail-closed",
+    )
 
 
 def test_authority_relay_never():
     record = _authority("relay")
-    allowed, reason = cp.evaluate_authority([record], "merge", NOW)
+    allowed, reason = cp.evaluate_authority([record], "merge", "claude", NOW)
     assert not allowed and reason == "relay-never-authorizes"
     # relay does not tip a conflict either — only live non-relay sources count
     records = [_authority("repo-policy", stance="deny"), _authority("relay", stance="allow")]
-    assert cp.evaluate_authority(records, "merge", NOW) == (False, "denied")
+    assert cp.evaluate_authority(records, "merge", "claude", NOW) == (False, "denied")
+
+
+def test_authority_is_actor_bound():
+    """Finding 3: a grant to codex is not a grant to claude."""
+    granted = _authority("repo-policy", granted_to="codex")
+    allowed, reason = cp.evaluate_authority([granted], "merge", "claude", NOW)
+    assert not allowed and reason == "no-live-authority"
+
+
+def test_self_asserted_repo_policy_is_not_a_grant():
+    """Finding 2: origin without a policy_ref binding dies at validation."""
+    record = _authority("repo-policy")
+    del record["policy_ref"]
+    with pytest.raises(cp.ProtocolError, match="policy_ref"):
+        cp.validate_record(record)
+    with pytest.raises(cp.ProtocolError):
+        cp.evaluate_authority([record], "merge", "claude", NOW)
+
+
+def test_policy_ref_requires_full_shas():
+    record = _authority("repo-policy")
+    record["policy_ref"] = {**POLICY_REF, "commit_sha": "1ce961d"}
+    with pytest.raises(cp.ProtocolError, match="40-hex"):
+        cp.validate_record(record)
+
+
+def test_principal_direct_requires_channel_evidence():
+    record = _authority("principal-direct")
+    del record["channel_evidence"]
+    with pytest.raises(cp.ProtocolError, match="channel_evidence"):
+        cp.validate_record(record)
+
+
+def test_policy_content_binding_verifies():
+    record = _authority("repo-policy")
+    cp.verify_policy_binding(record, POLICY_CONTENT)
+    with pytest.raises(cp.ProtocolError, match="does not match"):
+        cp.verify_policy_binding(record, b"tampered content")
+
+
+# ------------------------------------------- finding 1: merge gate
+
+
+def test_merge_gate_all_green():
+    assert cp.evaluate_merge_gate(_verdict(), _jit(), NOW) == (True, [])
+
+
+def test_merge_gate_fails_on_tuple_drift():
+    ok, failures = cp.evaluate_merge_gate(_verdict(), _jit(head_sha="0" * 40), NOW)
+    assert not ok and "tuple-unchanged" in failures
+
+
+def test_merge_gate_fails_on_non_mergeable():
+    ok, failures = cp.evaluate_merge_gate(_verdict(), _jit(mergeable="CONFLICTING"), NOW)
+    assert not ok and "mergeable" in failures
+
+
+def test_merge_gate_fails_on_later_block():
+    ok, failures = cp.evaluate_merge_gate(_verdict(), _jit(later_blocks=1), NOW)
+    assert not ok and "review-decision" in failures
+
+
+def test_merge_gate_fails_on_open_declared_gate():
+    jit = _jit(open_declared_gates=["TobiasEdman/multi-agentic#38 base-bound"])
+    ok, failures = cp.evaluate_merge_gate(_verdict(), jit, NOW)
+    assert not ok and "declared-gates" in failures
+
+
+def test_merge_gate_pending_ci_is_not_green():
+    jit = _jit(checks=[{"name": "test", "bucket": "pass"}, {"name": "lint", "bucket": "pending"}])
+    ok, failures = cp.evaluate_merge_gate(_verdict(), jit, NOW)
+    assert not ok and "ci-terminal-green" in failures
+    ok, failures = cp.evaluate_merge_gate(_verdict(), _jit(checks=[]), NOW)
+    assert not ok and "ci-terminal-green" in failures
+
+
+def test_merge_gate_author_cannot_merge():
+    ok, failures = cp.evaluate_merge_gate(_verdict(), _jit(merger_runtime="claude"), NOW)
+    assert not ok and "independence" in failures
+
+
+def test_merge_gate_missing_fields_fail_closed():
+    """An absent field is an unconfirmed check, and unconfirmed fails."""
+    ok, failures = cp.evaluate_merge_gate(_verdict(), {}, NOW)
+    assert not ok
+    assert set(failures) == set(cp.MERGE_GATE_CHECKS)
+
+
+def test_merge_gate_rejects_block_verdict():
+    ok, failures = cp.evaluate_merge_gate(_verdict(decision="BLOCK"), _jit(), NOW)
+    assert not ok and failures == ["verdict-is-not-pass"]
+
+
+def test_verdict_requires_full_tuple_and_independence():
+    with pytest.raises(cp.ProtocolError, match="40-hex"):
+        cp.validate_verdict(_verdict(head_sha="e3f30c8"))
+    with pytest.raises(cp.ProtocolError, match="different runtimes"):
+        cp.validate_verdict(_verdict(reviewer_runtime="claude"))
+
+
+def test_verdict_durability_rule():
+    assert cp.verdict_durability_ok(_iso(NOW), _iso(NOW))
+    assert cp.verdict_durability_ok(_iso(NOW - timedelta(minutes=1)), _iso(NOW))
+    assert not cp.verdict_durability_ok(_iso(NOW + timedelta(seconds=1)), _iso(NOW))
+    assert not cp.verdict_durability_ok(None, _iso(NOW))
 
 
 # ----------------------------------------------------------------- rule 4
@@ -325,6 +636,15 @@ def test_ledger_roundtrip(tmp_path):
     assert [r["kind"] for r in cp.load_ledger(path)] == ["expectation", "actionability_flip"]
 
 
+def test_append_rejects_illegal_transition_against_disk_state(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _expectation("registered"))
+    cp.append_record(path, _expectation("resolved", ts=NOW + timedelta(minutes=1)))
+    with pytest.raises(cp.ProtocolError, match="terminal"):
+        cp.append_record(path, _expectation("addressed", ts=NOW + timedelta(minutes=2)))
+    assert len(cp.load_ledger(path)) == 2  # the illegal record never landed
+
+
 def test_malformed_ledger_line_fails_closed(tmp_path):
     path = tmp_path / "ledger.jsonl"
     cp.append_record(path, _expectation("registered"))
@@ -339,13 +659,114 @@ def test_invalid_timestamp_fails_closed(tmp_path):
     record = _expectation("registered")
     record["ts"] = "yesterday-ish"
     with path.open("w") as handle:
-        import json
-
         handle.write(json.dumps(record) + "\n")
     with pytest.raises(cp.ProtocolError):
         cp.load_ledger(path)
 
 
+def test_naive_timestamp_fails_closed():
+    with pytest.raises(cp.ProtocolError, match="timezone-aware"):
+        cp.parse_ts("2026-09-08T12:00:00")
+
+
 def test_ledger_path_lives_beside_the_inbox(tmp_path):
     path = cp.ledger_path(tmp_path, "multi-agentic--f568c175aabc")
     assert path == tmp_path / "comms-protocol" / "multi-agentic--f568c175aabc.jsonl"
+
+
+# ------------------------------------- round 3: new fail-closed surfaces
+
+
+def test_repo_policy_requires_merged_proof():
+    record = _authority("repo-policy")
+    record["policy_ref"] = {k: v for k, v in POLICY_REF.items() if k != "merged_proof"}
+    with pytest.raises(cp.ProtocolError, match="merged_proof"):
+        cp.validate_record(record)
+
+
+def test_principal_direct_requires_principal_identity():
+    record = _authority("principal-direct")
+    record["channel_evidence"] = {"channel": "claude-session", "ref": "turn X"}
+    with pytest.raises(cp.ProtocolError, match="principal"):
+        cp.validate_record(record)
+
+
+def test_object_scoped_grant_covers_only_its_object():
+    grant = _authority("repo-policy", work_object=WO)
+    assert cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=WO)[0]
+    other = "TobiasEdman/multi-agentic#40"
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=other)
+    assert not allowed and reason == "no-live-authority"
+
+
+def test_ack_must_bind_the_intents_work_object(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _intent())
+    with pytest.raises(cp.ProtocolError, match="does not match intent"):
+        cp.append_record(path, _ack(work_object="TobiasEdman/multi-agentic#40"))
+
+
+def test_wrong_party_cannot_address():
+    records = [
+        _expectation("registered"),
+        _expectation("addressed", ts=NOW + timedelta(minutes=1)),  # claude, not addressee
+    ]
+    with pytest.raises(cp.ProtocolError, match="only the addressee"):
+        cp.replay_expectations(records)
+
+
+def test_wrong_party_cannot_resolve():
+    records = [
+        _expectation("registered"),
+        _expectation("resolved", ts=NOW + timedelta(minutes=1), from_runtime="codex"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="only the registrant"):
+        cp.replay_expectations(records)
+
+
+def test_backdated_expectation_event_fails():
+    records = [
+        _expectation("registered"),
+        _expectation("resolved", ts=NOW - timedelta(minutes=1)),
+    ]
+    with pytest.raises(cp.ProtocolError, match="backdated"):
+        cp.replay_expectations(records)
+
+
+def test_backdated_append_is_refused(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _flip(NOW))
+    with pytest.raises(cp.ProtocolError, match="behind the ledger head"):
+        cp.append_record(path, _flip(NOW - timedelta(minutes=5), flip_id="f2"))
+
+
+def test_merge_gate_stale_jit_fails():
+    jit = _jit(read_at=_iso(NOW - timedelta(seconds=cp.MAX_JIT_AGE_SECONDS + 1)))
+    ok, failures = cp.evaluate_merge_gate(_verdict(), jit, NOW)
+    assert not ok and "jit-freshness" in failures
+
+
+def test_merge_gate_future_jit_fails():
+    jit = _jit(read_at=_iso(NOW + timedelta(minutes=1)))
+    ok, failures = cp.evaluate_merge_gate(_verdict(), jit, NOW)
+    assert not ok and "jit-freshness" in failures
+
+
+def test_merge_gate_verdict_after_jit_reading_fails():
+    verdict = _verdict(durable_ts=_iso(NOW))
+    jit = _jit(read_at=_iso(NOW - timedelta(seconds=30)))
+    ok, failures = cp.evaluate_merge_gate(verdict, jit, NOW)
+    assert not ok and "verdict-provenance" in failures
+
+
+def test_verdict_requires_durable_carrier():
+    with pytest.raises(cp.ProtocolError, match="durable_ref"):
+        cp.validate_verdict(_verdict(durable_ref=None))
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_verdict(_verdict(durable_ts=None))
+
+
+def test_verdict_inbox_before_durable_rejected():
+    bad = _verdict(inbox_ts=_iso(NOW - timedelta(minutes=10)))
+    with pytest.raises(cp.ProtocolError, match="before or simultaneously"):
+        cp.validate_verdict(bad)

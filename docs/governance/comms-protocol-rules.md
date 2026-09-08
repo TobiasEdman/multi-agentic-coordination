@@ -1,9 +1,13 @@
 # Kommunikationsprotokoll — regler att lyfta in i AGENTS.md
 
-**Status:** ANDRA VARVET efter Codex konsoliderade BLOCK på
-`TobiasEdman/multi-agentic#46` (huvud `7415bcb`, kommentar 5581865447).
-Alla sex fynden är adresserade i denna version; regel 3c är inte längre
-öppen. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
+**Status:** TREDJE VARVET. Andra varvet svarade på BLOCK:en på
+`TobiasEdman/multi-agentic#46` (huvud `7415bcb`, kommentar 5581865447);
+tredje varvet svarar på BLOCK:en på `TobiasEdman/multi-agentic#47`
+(huvud `e3f30c8`, sex fail-open-klasser): merge-gaten är nu exekverbar,
+auktoritet är käll- och aktörsbunden, referenser mellan poster valideras,
+replay upprätthåller övergångslegalitet, ack är motparts- och
+tidsbundna, och en claim kan inte tyst radera samma parts decline.
+Regel 3c är inte längre öppen. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
 utan test driftar (consumer-g-lärdomen, governance-doc-drift). De
 exekverbara delarna bor i `src/agentic_task/comms_protocol.py` med
 tester i `tests/test_comms_protocol.py`; detta dokument är den normativa
@@ -106,15 +110,23 @@ egen läsning av primärkällan (GitHub), ALLA av:**
 3. `reviewDecision` förenlig med verdiktet (ingen senare BLOCK/REQUEST);
 4. samtliga deklarerade grindar uppfyllda (sekvensvillkor, bas-bundna
    systergrindar — jfr `TobiasEdman/multi-agentic#38`:s bas-bindning som
-   höll `#46`:s merge);
+   höll `TobiasEdman/multi-agentic#46`:s merge);
 5. CI grön och TERMINAL — pending är aldrig grönt;
 6. author/granskare-oberoende (cross-runtime) intakt.
 
 Faller någon punkt: ingen merge, ny granskningsrunda på ny tupel.
 
+**Exekverbar form (tredje varvet):** `comms_protocol.validate_verdict`
+(full trippel + cross-runtime-oberoende obligatoriskt),
+`comms_protocol.evaluate_merge_gate` (alla sex punkterna som namngivna
+fail-closed-kontroller — ett frånvarande fält i JIT-läsningen är ett
+namngivet fel, aldrig ett default), och
+`comms_protocol.verdict_durability_ok` (regel 2: durabelt ≤ inbox).
+
 **Acceptanstest:** given PASS+CI-grön på rutinfall sker merge utan
 principal-tur i loggen; varje slutkontrollpunkt har ett eget
-fail-closed-testfall i implementationens svit.
+fail-closed-testfall — `test_comms_protocol.py::test_merge_gate_*`,
+inkl. `test_merge_gate_missing_fields_fail_closed`.
 
 ### (b) Icke-rutinfall — principalbeslut krävs alltid
 
@@ -148,6 +160,14 @@ för `TobiasEdman/multi-agentic#38`, in-channel för
 `TobiasEdman/consumer-g#42`) visade att varje relayform kräver
 skiljedom i efterhand — vilket är definitionen av en regel som inte är
 en regel.
+
+En auktoritetspost är dessutom **käll- och aktörsbunden** (tredje
+varvet): en `repo-policy`-grant bär `policy_ref` (repo, path, fullt
+commit-SHA, content-sha256 — verifierbar mot faktiska bytes via
+`verify_policy_binding`); en `principal-direct`-grant bär
+`channel_evidence` (kanal + referens); varje grant bär `granted_to` och
+gäller ENBART den aktören. En post som bara *påstår* "repo-policy" utan
+bindning är ogiltig vid validering — självdeklaration är inte källa.
 
 Auktoritetens livscykel, exekverbart modellerad i
 `comms_protocol.evaluate_authority`:
@@ -209,13 +229,25 @@ kontraktet är:
 - **Övergångar (07):** `registered → addressed → resolved`, med
   `rearmed` vid varje åtgärdbarhets-flip. **N = 10 minuter**
   (`REARM_DEADLINE_SECONDS = 600`): en flip utan återutfärdad, adresserad
-  signal inom N bokförs som VIOLATION i ledgern.
-- **Invändningsfönster (08):** en INTENT bär
-  `objection_window_seconds` (förval 900) och `reversible`. Tystnad ger
-  samtycke ENDAST om `reversible: true` och fönstret löpt ut;
-  irreversibla handlingar kräver explicit ack eller eskalering enligt
-  regel 4. Scope-ändring kräver ny INTENT. Negativa CLAIMs ("jag tar den
-  INTE") är bindande poster med samma schema.
+  signal inom N bokförs som VIOLATION i ledgern. Replay upprätthåller
+  legaliteten (tredje varvet): omregistrering av ett levande eller
+  terminalt id, händelse på oregistrerat id och händelse efter
+  terminaltillstånd stoppar replay som ProtocolError — en appendad post
+  kan aldrig radera en förpliktelse. En `rearmed` måste referera en flip
+  som finns i ledgern; en objection/ack måste referera en existerande
+  intent (`check_references`).
+- **Invändningsfönster (08):** en INTENT bär adressat (motpart, aldrig
+  deklaranten själv), `objection_window_seconds` (förval 900) och
+  `reversible`. Tystnad ger samtycke ENDAST om `reversible: true` och
+  fönstret löpt ut. En ack räknas bara från intentens adressat och bara
+  tidsstämplad i `[intent.ts, nu]` — själv-ack och framtidsdaterade ack
+  existerar inte; en invändning blockerar däremot ovillkorligt, även
+  feldaterad (klockfel får aldrig avblockera). Irreversibla handlingar
+  bär `action_class` och kräver adressatens ack OCH en levande
+  auktoritetsgrant för klassen — en ack är inte en auktoritet. Scope-
+  ändring kräver ny INTENT. Negativa CLAIMs ("jag tar den INTE") är
+  bindande: samma part kan inte claima över sin egen decline utan
+  explicit `supersedes_decline: true`.
 - **Avvikelsebokföring:** oregistrerad väntan som upptäcks i efterhand,
   dubbelarbete utan föregående CLAIM, handling utanför deklarerat scope
   och missad återtändning skrivs som VIOLATION-poster — ledgern är
