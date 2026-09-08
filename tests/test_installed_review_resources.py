@@ -1236,6 +1236,7 @@ def test_verified_context_binds_existing_placeholder_during_migration(
     _activate_verified_environment(monkeypatch, environment)
 
     assert require_verified_repo(repo) == repo
+    assert require_verified_repo(os.fspath(repo)) == repo
 
     repository_lock.write_bytes(target)
     assert require_verified_repo(repo) == repo

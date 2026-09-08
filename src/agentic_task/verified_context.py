@@ -563,11 +563,11 @@ def _git_path(git: str, repo: Path, argument: str, label: str) -> Path:
     return value
 
 
-def require_verified_repo(repo: Path) -> Path:
+def require_verified_repo(repo: Path | str) -> Path:
     """Return the resolved repo, rejecting a mismatch in verified mode."""
     expected_text = os.environ.get("AGENTIC_VERIFIED_REPO")
     expected_identity = os.environ.get("AGENTIC_VERIFIED_REPO_IDENTITY")
-    resolved = repo.expanduser().resolve(strict=True)
+    resolved = Path(repo).expanduser().resolve(strict=True)
     if expected_text is None and expected_identity is None:
         return resolved
     if not expected_text or not expected_identity:
