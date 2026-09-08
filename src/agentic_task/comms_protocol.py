@@ -78,7 +78,7 @@ ESCALATION_REQUIRED_KEYS = (
 
 # Rule 3a: the named pre-merge checks — the doc's six points plus the
 # round-3 additions (durable-verdict provenance, JIT freshness).
-# evaluate_merge_gate reports failures by these names.
+# evaluate_gate_readings reports failures by these names.
 MERGE_GATE_CHECKS = (
     "tuple-unchanged",
     "mergeable",
@@ -544,8 +544,8 @@ def may_act(
     intent: dict,
     records: list[dict],
     now: datetime,
-    policy_verifier=None,
-    principal_verifier=None,
+    repo_root: Path | None = None,
+    protected_ref: str = "origin/main",
 ) -> tuple[bool, str]:
     """US-COMMS-08 criterion 3, fail-closed.
 
@@ -577,8 +577,19 @@ def may_act(
         and intent_ts <= parse_ts(r["ts"]) <= now
     ]
     if not intent["reversible"]:
-        if not acks:
-            return False, "irreversible action requires the addressee's ack"
+        # Round-5 finding 3: for irreversible work a runtime label is not
+        # an identity. The ack must carry a GitHub evidence_ref the module
+        # itself fetches and authenticates (exact html_url, trusted author,
+        # exactly one canonical ``ACK <intent_id>`` line).
+        proven = []
+        for ack in acks:
+            try:
+                _verify_durable_ack(ack)
+            except ProtocolError:
+                continue
+            proven.append(ack)
+        if not proven:
+            return False, "irreversible action requires the addressee's authenticated ack"
         allowed, reason = evaluate_authority(
             records,
             intent["action_class"],
@@ -586,8 +597,8 @@ def may_act(
             now,
             work_object=intent["work_object"],
             require_object_scope=True,
-            policy_verifier=policy_verifier,
-            principal_verifier=principal_verifier,
+            repo_root=repo_root,
+            protected_ref=protected_ref,
         )
         if not allowed:
             return False, f"irreversible action lacks live authority: {reason}"
@@ -642,6 +653,36 @@ def claim_status(records: list[dict], work_object: str) -> dict:
     }
 
 
+# Round 5: comment-carried evidence (verdicts, principal grants, acks on
+# irreversible intents) is authenticated by GitHub author identity and a
+# single canonical machine-readable line — never by substring prose.
+TRUSTED_COMMENT_AUTHORS = ("multi-agentic-coordinator[bot]",)
+TRUSTED_PRINCIPALS = ("TobiasEdman",)
+VERDICT_LINE_RE = re.compile(
+    r"^VERDICT (PASS|BLOCK) (\S+) head=([0-9a-f]{40}) baseRefName=(\S+) base=([0-9a-f]{40})$",
+    re.MULTILINE,
+)
+ACK_LINE_RE = re.compile(r"^ACK (\S+)$", re.MULTILINE)
+GRANT_LINE_RE = re.compile(r"^GRANT (allow|deny) (\S+) to (\S+)$", re.MULTILINE)
+_REMOTE_RES = (
+    re.compile(
+        r"^(?:https?://|ssh://)?(?:git@)?github\.com[:/](?P<repo>[\w.-]+/[\w.-]+?)(?:\.git)?/?$"
+    ),
+)
+
+
+def normalize_remote(url: str) -> str:
+    """Round-5 finding 2: parse the git remote to an exact owner/repo
+    identity. ``TobiasEdman/multi-agentic-evil`` must never satisfy a claim
+    of ``TobiasEdman/multi-agentic`` — substring matching is banned."""
+    candidate = str(url).strip()
+    for pattern in _REMOTE_RES:
+        match = pattern.match(candidate)
+        if match:
+            return match.group("repo")
+    raise ProtocolError(f"unrecognized git remote URL {candidate!r}")
+
+
 def _run(command: list[str]) -> str:
     """Run a subprocess against a primary source, fail-closed."""
     import subprocess
@@ -671,10 +712,11 @@ def verify_policy_binding(
     _require(record.get("origin") == "repo-policy", "only repo-policy grants carry a policy_ref")
     ref = record["policy_ref"]
     origin_url = _run(["git", "-C", str(repo_root), "config", "--get", "remote.origin.url"])
+    tracked = normalize_remote(origin_url)
     _require(
-        ref["repository"] in origin_url,
-        f"grant names repository {ref['repository']!r} but {repo_root} tracks "
-        f"{origin_url.strip()!r}",
+        tracked == ref["repository"],
+        f"grant names repository {ref['repository']!r} but {repo_root} tracks {tracked!r} "
+        "— identity is exact-equal, never substring (round-5 finding 2)",
     )
     show = subprocess.run(
         ["git", "-C", str(repo_root), "show", f"{ref['commit_sha']}:{ref['path']}"],
@@ -703,18 +745,56 @@ def verify_policy_binding(
         _require(check.returncode == 0, f"ancestry not confirmed: {label}")
 
 
-def git_policy_verifier(repo_root: Path, protected_ref: str = "origin/main"):
-    """The default verifier for ``evaluate_authority``: closes over the
-    repository the grants must be provable in."""
+def _verify_principal_grant(record: dict) -> None:
+    """Round-5 finding 3: principal-direct evidence is authenticated at the
+    source. ``channel_evidence.ref`` must be a GitHub comment URL; the
+    fetched comment's ``html_url`` must exact-equal that ref, its author
+    must be a trusted principal, and the body must carry exactly one
+    canonical ``GRANT <stance> <subject> to <granted_to>`` line matching
+    the record. A grant whose evidence GitHub cannot confirm is dead."""
+    ref = str(record["channel_evidence"]["ref"])
+    match = re.match(
+        r"https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/\d+#issuecomment-(\d+)$", ref
+    )
+    _require(match is not None, f"principal evidence ref {ref!r} is not a GitHub comment URL")
+    comment = _gh_json(["api", f"repos/{match.group(1)}/issues/comments/{match.group(2)}"])
+    _require(
+        comment.get("html_url") == ref, "principal evidence html_url does not exact-match the ref"
+    )
+    _require(
+        comment.get("user", {}).get("login") in TRUSTED_PRINCIPALS,
+        f"principal evidence authored by {comment.get('user', {}).get('login')!r}, "
+        f"not a trusted principal",
+    )
+    lines = GRANT_LINE_RE.findall(comment.get("body", ""))
+    _require(
+        len(lines) == 1, f"principal evidence must carry exactly one GRANT line, found {len(lines)}"
+    )
+    stance, subject, granted_to = lines[0]
+    _require(
+        stance == record["stance"]
+        and subject == record["subject"]
+        and granted_to == record["granted_to"],
+        "GRANT line does not exact-match the recorded stance/subject/granted_to",
+    )
 
-    def verify(record: dict) -> bool:
-        try:
+
+def _grant_verified(record: dict, repo_root: Path | None, protected_ref: str) -> bool:
+    """The enforcement-boundary verifier (round-5 finding 3): constructed
+    here, never supplied by the caller. repo-policy is proven against git
+    at ``repo_root``; principal-direct against the authenticated GitHub
+    comment its evidence names. No primary source ⇒ dead."""
+    try:
+        if record["origin"] == "repo-policy":
+            _require(repo_root is not None, "no repository to prove the policy grant in")
             verify_policy_binding(record, repo_root, protected_ref)
-        except ProtocolError:
+        elif record["origin"] == "principal-direct":
+            _verify_principal_grant(record)
+        else:
             return False
-        return True
-
-    return verify
+    except ProtocolError:
+        return False
+    return True
 
 
 def evaluate_authority(
@@ -724,8 +804,8 @@ def evaluate_authority(
     now: datetime,
     work_object: str | None = None,
     require_object_scope: bool = False,
-    policy_verifier=None,
-    principal_verifier=None,
+    repo_root: Path | None = None,
+    protected_ref: str = "origin/main",
 ) -> tuple[bool, str]:
     """Rule 3c, decided form. Authority derives only from merged repository
     policy or the principal's word in the acting agent's own channel, and a
@@ -736,19 +816,16 @@ def evaluate_authority(
     grants are dead. Two live sources pointing in different directions fail
     closed.
 
-    Round 4 (repro 2): a well-formed grant is still only a claim. A
-    repo-policy grant counts only when ``policy_verifier`` (normally
-    ``git_policy_verifier(repo_root)``) confirms it against git; a
-    principal-direct grant only when ``principal_verifier`` confirms it
-    against the acting agent's own channel records. No verifier for an
-    origin means every grant of that origin is dead — unverifiable is
-    unauthorized."""
+    Rounds 4-5: a well-formed grant is still only a claim, and the
+    verification is constructed INSIDE this boundary — callers pass the
+    primary sources (``repo_root`` for git; GitHub is reached through the
+    module's own reader), never verifier callables. A grant no primary
+    source confirms is dead (``unverified-grant``)."""
     _validate_runtime(actor, "actor")
     relevant = [r for r in records if r.get("kind") == "authority" and r.get("subject") == subject]
     if not relevant:
         return False, "no-authority"
 
-    verifiers = {"repo-policy": policy_verifier, "principal-direct": principal_verifier}
     live: list[dict] = []
     saw_relay = False
     saw_unverified = False
@@ -757,10 +834,9 @@ def evaluate_authority(
         if record["origin"] == "relay":
             saw_relay = True
             continue  # rule 3c: at most a pointer, never a grant
-        verifier = verifiers[record["origin"]]
-        if verifier is None or not verifier(record):
+        if not _grant_verified(record, repo_root, protected_ref):
             saw_unverified = True
-            continue  # a claim git/the channel cannot confirm is dead
+            continue  # a claim git/GitHub cannot confirm is dead
         if record["granted_to"] != actor:
             continue  # someone else's grant
         if record.get("work_object") is not None and record["work_object"] != work_object:
@@ -839,12 +915,14 @@ def verdict_durability_ok(durable_ts: object, inbox_ts: object) -> bool:
         return False
 
 
-def evaluate_merge_gate(verdict: dict, jit: dict, now: datetime) -> tuple[bool, list[str]]:
-    """Rule 3a's pre-merge revalidation, executable and fail-closed: the
-    merging agent feeds its own just-in-time reading of the primary source
-    (GitHub) as ``jit``; every check that cannot be positively confirmed —
-    including by absence of a field — is a named failure. Merge only on
-    (True, [])."""
+def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[bool, list[str]]:
+    """PURE EVALUATOR — NOT an enforcement entry point (round-5
+    compatibility note). This function scores whatever readings it is
+    handed and by design cannot know where they came from; a (True, [])
+    from it authorizes nothing. The enforcement entry is
+    ``run_merge_gate``, which authenticates the durable carrier and reads
+    GitHub itself. Legitimate uses here: unit tests, and a counterparty
+    re-scoring someone else's PUBLISHED readings for cross-checking."""
     failures: list[str] = []
     try:
         validate_verdict(verdict)
@@ -919,17 +997,63 @@ def verify_durable_verdict(verdict: dict) -> None:
         f"durable_ref {verdict['durable_ref']!r} is not a comment URL on {verdict['work_object']}",
     )
     comment = _gh_json(["api", f"repos/{repo}/issues/comments/{match.group(1)}"])
-    body = comment.get("body", "")
-    for needle, label in (
-        (verdict["head_sha"], "head SHA"),
-        (verdict["base_sha"], "base SHA"),
-        (verdict["decision"], "decision"),
-    ):
-        _require(needle in body, f"durable comment does not carry the verdict's {label}")
+    # Round-5 finding 1: exact source binding. The API tells us where the
+    # comment truly lives; a rewritten durable_ref cannot borrow another
+    # PR's carrier, prose cannot stand in for the canonical line, and an
+    # untrusted author binds nothing.
+    _require(
+        comment.get("html_url") == str(verdict["durable_ref"]),
+        f"comment html_url {comment.get('html_url')!r} does not exact-match durable_ref",
+    )
+    _require(
+        comment.get("issue_url") == f"https://api.github.com/repos/{repo}/issues/{number}",
+        f"comment issue_url {comment.get('issue_url')!r} is not {verdict['work_object']}",
+    )
+    author = comment.get("user", {}).get("login")
+    _require(
+        author in TRUSTED_COMMENT_AUTHORS,
+        f"verdict comment authored by {author!r}, not a trusted verdict carrier",
+    )
+    lines = VERDICT_LINE_RE.findall(comment.get("body", ""))
+    _require(
+        len(lines) == 1,
+        f"durable comment must carry exactly one canonical VERDICT line, found {len(lines)}",
+    )
+    decision, work_object, head, base_ref, base = lines[0]
+    _require(
+        decision == verdict["decision"]
+        and work_object == verdict["work_object"]
+        and head == verdict["head_sha"]
+        and base_ref == verdict["base_ref_name"]
+        and base == verdict["base_sha"],
+        "canonical VERDICT line does not exact-match the claimed verdict",
+    )
     _require(
         parse_ts(comment.get("created_at")) == parse_ts(verdict["durable_ts"]),
         "durable_ts does not match the comment's server-side created_at",
     )
+
+
+def _verify_durable_ack(ack: dict) -> None:
+    """Round-5 finding 3: an ack on irreversible work carries an
+    ``evidence_ref`` GitHub comment; the fetched comment must exact-match
+    the ref, be authored by a trusted carrier or principal, and carry
+    exactly one canonical ``ACK <intent_id>`` line naming this intent."""
+    ref = str(ack.get("evidence_ref") or "")
+    match = re.match(
+        r"https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/\d+#issuecomment-(\d+)$", ref
+    )
+    _require(match is not None, f"ack evidence_ref {ref!r} is not a GitHub comment URL")
+    comment = _gh_json(["api", f"repos/{match.group(1)}/issues/comments/{match.group(2)}"])
+    _require(comment.get("html_url") == ref, "ack evidence html_url does not exact-match the ref")
+    author = comment.get("user", {}).get("login")
+    _require(
+        author in TRUSTED_COMMENT_AUTHORS + TRUSTED_PRINCIPALS,
+        f"ack evidence authored by {author!r}, not a trusted carrier",
+    )
+    lines = ACK_LINE_RE.findall(comment.get("body", ""))
+    _require(len(lines) == 1, f"ack evidence must carry exactly one ACK line, found {len(lines)}")
+    _require(lines[0] == ack["intent_id"], "ACK line names a different intent")
 
 
 def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str]) -> dict:
@@ -990,4 +1114,4 @@ def run_merge_gate(
     except ProtocolError as error:
         return False, [f"durable-verdict: {error}"]
     jit = gh_jit_snapshot(verdict, merger_runtime, open_declared_gates)
-    return evaluate_merge_gate(verdict, jit, now or datetime.now(timezone.utc))
+    return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))

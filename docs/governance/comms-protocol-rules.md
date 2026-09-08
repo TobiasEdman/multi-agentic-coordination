@@ -1,13 +1,16 @@
 # Kommunikationsprotokoll — regler att lyfta in i AGENTS.md
 
-**Status:** TREDJE VARVET. Andra varvet svarade på BLOCK:en på
-`TobiasEdman/multi-agentic#46` (huvud `7415bcb`, kommentar 5581865447);
-tredje varvet svarar på BLOCK:en på `TobiasEdman/multi-agentic#47`
-(huvud `e3f30c8`, sex fail-open-klasser): merge-gaten är nu exekverbar,
-auktoritet är käll- och aktörsbunden, referenser mellan poster valideras,
-replay upprätthåller övergångslegalitet, ack är motparts- och
-tidsbundna, och en claim kan inte tyst radera samma parts decline.
-Regel 3c är inte längre öppen. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
+**Status:** FEMTE VARVET av den adversariella korsgranskningen (varv 2:
+`TobiasEdman/multi-agentic#46`-BLOCK; varv 3-4:
+`TobiasEdman/multi-agentic#47`-BLOCK:arna; varv 5: källautentisering).
+Merge-gaten är exekverbar med autentiserad källbindning, auktoritet är
+käll-, aktörs- och identitetsbunden med verifiering INUTI
+enforcement-gränsen, referenser och övergångar valideras i replay, och
+kanoniska bärarrader ersätter prosa. Regel 3c är inte längre öppen.
+**Scope-deklaration:** denna PR är en KONTRAKTS-/BIBLIOTEKSÄNDRING —
+`run_merge_gate` är körbar via modulen, men aktivt merge-skydd är
+skeppat först när hook-wiringen (nästa PR) konsumerar den. Ingen text i
+detta dokument ska läsas som att skyddet redan är aktivt. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
 utan test driftar (consumer-g-lärdomen, governance-doc-drift). De
 exekverbara delarna bor i `src/agentic_task/comms_protocol.py` med
 tester i `tests/test_comms_protocol.py`; detta dokument är den normativa
@@ -81,9 +84,29 @@ granskningsrundor relayades i inboxen; tre gånger drog en part fel
 slutsats om verdikt som inte kunde slås upp. Sedan durabla kommentarer
 infördes (5568617493 och framåt) har ingen verdikt-förväxling skett.
 
+**Kanonisk bärarform (femte varvet):** ett durabelt verdikt bär EXAKT EN
+maskinläsbar rad
+
+```
+VERDICT <PASS|BLOCK> <owner/repo#N> head=<40hex> baseRefName=<ref> base=<40hex>
+```
+
+och `verify_durable_verdict` exakt-binder den hämtade kommentaren till
+sin källa: `html_url` == `durable_ref` (en omskriven ref kan inte låna en
+annan PR:s bärare — API:t säger var kommentaren verkligen bor),
+`issue_url` == verdiktets egen PR, författaren i den betrodda
+bärarmängden (`TRUSTED_COMMENT_AUTHORS`), `created_at` == `durable_ts`,
+och radens samtliga fält exakt-lika verdiktets. Prosa, delsträngar och
+negerad text ("no PASS") binder ingenting. Samma mönster för
+principal-grants (`GRANT <allow|deny> <klass> to <runtime>`, författad av
+betrodd principal) och för ack på irreversibla handlingar
+(`ACK <intent_id>`, med `evidence_ref` som modulen själv hämtar och
+autentiserar).
+
 **Acceptanstest:** för varje `PASS|BLOCK` i inboxen efter regeldatum
-finns en PR-kommentar med samma kanoniska tupel, vars `created_at` ≤
-inbox-postens `ts`.
+finns en PR-kommentar med kanonisk VERDICT-rad och samma tupel, vars
+`created_at` ≤ inbox-postens `ts`; källbindningens motexempel är
+testfall (`test_comms_protocol.py::test_r5_*`).
 
 ## Regel 3 — Auktoriseringssemantik för merge
 
@@ -123,9 +146,9 @@ tupel + beslut, och `created_at` måste vara verdiktets `durable_ts`),
 konstruerar JIT-läsningen SJÄLV ur autentiserade `gh`-svar
 (`gh_jit_snapshot` — merge-vägen tar aldrig emot en anroparförfattad
 snapshot; rond-4 repro 1), och utvärderar
-`comms_protocol.evaluate_merge_gate` (åtta namngivna
+`comms_protocol.evaluate_gate_readings` (åtta namngivna
 fail-closed-kontroller — ett frånvarande fält är ett namngivet fel,
-aldrig ett default). `evaluate_merge_gate` ensam är den rena kärnan för
+aldrig ett default). `evaluate_gate_readings` ensam är den rena kärnan för
 tester och för motpartens omräkning; ett PASS ur den auktoriserar
 ingenting (se trust-modellen i modulens docstring).
 
