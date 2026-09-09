@@ -36,6 +36,7 @@ from agentic_task.continuity_migration import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_ROOT = REPO_ROOT / "skills"
 CONTINUITY_SOURCE = REPO_ROOT / "src" / "agentic_task" / "continuity.py"
+COMMS_PROTOCOL_SOURCE = REPO_ROOT / "src" / "agentic_task" / "comms_protocol.py"
 BLOCK_START = "<!-- multi-agentic:multimodel-continuity:start -->"
 BLOCK_END = "<!-- multi-agentic:multimodel-continuity:end -->"
 CODEX_WRITABLE_ROOT_MARKER = "# multi-agentic:multimodel-continuity writable root"
@@ -43,6 +44,7 @@ HOOK_COMMANDS = {
     "active-jobs-guard.sh": "active-jobs",
     "cadence-reminder.sh": "cadence",
     "checkpoint-pattern-scan.sh": "checkpoint-index",
+    "comms-merge-gate.py": "merge-gate",
     "concurrent-session-warn.sh": "concurrent",
     "post-compact-anchor.sh": "post-compact",
     "pre-compact-warn.sh": "pre-compact",
@@ -55,6 +57,7 @@ HOOK_REGISTRATIONS = (
     ("PreToolUse", "Bash", "cadence-reminder.sh"),
     ("PreToolUse", "Bash", "pre-compact-warn.sh"),
     ("PreToolUse", "Bash", "session-inbox-surface.sh"),
+    ("PreToolUse", "Bash", "comms-merge-gate.py"),
     ("PreToolUse", "Edit|Write", "active-jobs-guard.sh"),
     ("PostToolUse", "Write", "checkpoint-pattern-scan.sh"),
     ("SessionStart", None, "concurrent-session-warn.sh"),
@@ -131,6 +134,10 @@ def _load_json(path: Path) -> dict[str, Any]:
 
 
 def _hook_command(home: Path, runtime: str, hook_name: str) -> str:
+    if hook_name == "comms-merge-gate.py":
+        interpreter = shlex.quote(str(_bound_python()))
+        payload = shlex.quote(str(_comms_protocol_payload(home)))
+        return f"{interpreter} -I {payload} --hook-runtime {shlex.quote(runtime)}"
     executable = home / ".agents" / "bin" / "agentic-continuity"
     return (
         f"{shlex.quote(str(executable))} hook --runtime {shlex.quote(runtime)} "
@@ -156,6 +163,10 @@ def _bound_python() -> Path:
 
 def _continuity_payload(home: Path) -> Path:
     return home / ".agents" / "lib" / "agentic-continuity.py"
+
+
+def _comms_protocol_payload(home: Path) -> Path:
+    return home / ".agents" / "lib" / "agentic-comms-protocol.py"
 
 
 def _continuity_wrapper(home: Path) -> bytes:
@@ -191,6 +202,14 @@ def _is_managed_hook_command(command: str, home: Path, runtime: str) -> bool:
         arguments = shlex.split(command)
     except ValueError:
         return False
+    if arguments == [
+        str(_bound_python()),
+        "-I",
+        str(_comms_protocol_payload(home)),
+        "--hook-runtime",
+        runtime,
+    ]:
+        return True
     return (
         len(arguments) == 5
         and arguments[0] == executable
@@ -453,6 +472,7 @@ def _desired_files(home: Path) -> dict[Path, tuple[bytes, int]]:
             0o700,
         ),
         _continuity_payload(home): (CONTINUITY_SOURCE.read_bytes(), 0o600),
+        _comms_protocol_payload(home): (COMMS_PROTOCOL_SOURCE.read_bytes(), 0o600),
         home / ".claude" / "settings.json": (_claude_settings(home), 0o600),
         home / ".codex" / "hooks.json": (_codex_hooks(home), 0o600),
         home / ".codex" / "config.toml": (_codex_config(home), 0o600),

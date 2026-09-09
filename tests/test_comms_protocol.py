@@ -1772,3 +1772,86 @@ def test_r9_carrier_itself_is_not_a_later_block(monkeypatch):
         ),
     )
     assert cp.gh_jit_snapshot(verdict, "codex", [])["later_blocks"] == 0
+
+
+# ------------- hook wiring: first active run_merge_gate consumer
+
+
+def _merge_hook_payload(command):
+    return {
+        "hook_event_name": "PreToolUse",
+        "tool_input": {"command": command},
+    }
+
+
+def test_merge_hook_ignores_non_merge_commands():
+    assert cp.hook_merge_gate(_merge_hook_payload("gh pr view 47 --repo A/B"), "codex") is None
+
+
+def test_merge_hook_fails_closed_on_unqualified_target():
+    result = cp.hook_merge_gate(_merge_hook_payload("gh pr merge 47"), "codex")
+    output = result["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "requires --repo owner/repo" in output["permissionDecisionReason"]
+
+
+def test_merge_hook_consumes_run_merge_gate(monkeypatch):
+    verdict = _verdict()
+    monkeypatch.setattr(cp, "latest_pass_verdict", lambda work_object, runtime: verdict)
+    monkeypatch.setattr(cp, "reviewer_credential", lambda runtime, home=None: CRED)
+    calls = []
+
+    def gate(candidate, credential):
+        calls.append((candidate, credential))
+        return True, []
+
+    monkeypatch.setattr(cp, "run_merge_gate", gate)
+    result = cp.hook_merge_gate(
+        _merge_hook_payload(f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"),
+        "codex",
+    )
+    assert "permissionDecision" not in result["hookSpecificOutput"]
+    assert verdict["head_sha"] in result["hookSpecificOutput"]["additionalContext"]
+    assert calls == [(verdict, CRED)]
+
+
+def test_merge_hook_propagates_gate_block(monkeypatch):
+    monkeypatch.setattr(cp, "latest_pass_verdict", lambda work_object, runtime: _verdict())
+    monkeypatch.setattr(cp, "reviewer_credential", lambda runtime, home=None: CRED)
+    monkeypatch.setattr(cp, "run_merge_gate", lambda verdict, credential: (False, ["tuple-unchanged"]))
+    result = cp.hook_merge_gate(
+        _merge_hook_payload(
+            f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"
+        ),
+        "codex",
+    )
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "tuple-unchanged" in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    "command, reason",
+    [
+        ("gh pr merge 47 --repo TobiasEdman/multi-agentic --auto", "--auto"),
+        ("gh pr merge 47 --repo TobiasEdman/multi-agentic", "--match-head-commit"),
+    ],
+)
+def test_merge_hook_rejects_non_jit_safe_invocations(command, reason):
+    result = cp.hook_merge_gate(_merge_hook_payload(command), "codex")
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert reason in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_merge_hook_rejects_head_not_bound_to_pass(monkeypatch):
+    monkeypatch.setattr(cp, "latest_pass_verdict", lambda work_object, runtime: _verdict())
+    other = "f" * 40
+    result = cp.hook_merge_gate(
+        _merge_hook_payload(
+            f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {other}"
+        ),
+        "codex",
+    )
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "does not match the durable PASS head" in result["hookSpecificOutput"][
+        "permissionDecisionReason"
+    ]

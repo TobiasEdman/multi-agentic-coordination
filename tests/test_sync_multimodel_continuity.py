@@ -302,6 +302,24 @@ def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) ->
         for group in groups
         for hook in group.get("hooks", [])
     )
+    merge_command = sync._hook_command(home, "codex", "comms-merge-gate.py")
+    guarded = subprocess.run(
+        ["/bin/sh", "-c", merge_command],
+        input=json.dumps(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_input": {"command": "gh pr merge 47"},
+            }
+        ),
+        env={"HOME": str(home), "PATH": ""},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert guarded.returncode == 0, guarded.stderr
+    decision = json.loads(guarded.stdout)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "requires --repo owner/repo" in decision["permissionDecisionReason"]
 
 
 def test_hook_commands_quote_spaces_and_apostrophes(tmp_path: Path) -> None:
