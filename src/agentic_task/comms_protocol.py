@@ -403,10 +403,19 @@ def authenticated_gates(work_object: str) -> list[str]:
         if not lines:
             continue
         author = comment.get("user", {}).get("login")
+        # This carrier DOES contain canonical GATE lines, so a malformed
+        # identity or ordering field is corruption of a matching carrier,
+        # not an unrelated comment to skip past.
         try:
             comment_id = int(comment["id"])
-        except (KeyError, TypeError, ValueError):
-            continue
+        except (KeyError, TypeError, ValueError) as error:
+            raise ProtocolError(
+                f"gate carrier has no usable comment id ({error}); refusing to order gates"
+            ) from error
+        _require(
+            isinstance(author, str) and bool(author),
+            "gate carrier has no usable author identity; refusing to authenticate gates",
+        )
         if comment.get("updated_at") is not None and comment.get("created_at") is not None:
             if parse_ts(comment["updated_at"]) != parse_ts(comment["created_at"]):
                 # An edited carrier cannot be trusted to still say what it
@@ -1307,12 +1316,21 @@ def _gh_json_all(path: str) -> list:
     wraps pages in an outer array; flatten one level."""
     joiner = "&" if "?" in path else "?"
     pages = _gh_json(["api", "--paginate", "--slurp", f"{path}{joiner}per_page=100"])
+    # The paginated list endpoints return a list of pages, each a list of
+    # objects. Any other shape means the response is not what we think it
+    # is, and silently coercing it to [] would report "no gates" from an
+    # unreadable primary source.
+    _require(
+        isinstance(pages, list),
+        f"primary source {path!r} returned {type(pages).__name__}, expected a list of pages",
+    )
     flat: list = []
-    for page in pages if isinstance(pages, list) else []:
-        if isinstance(page, list):
-            flat.extend(page)
-        else:
-            flat.append(page)
+    for page in pages:
+        _require(
+            isinstance(page, list),
+            f"primary source {path!r} returned a non-list page; refusing to guess",
+        )
+        flat.extend(page)
     return flat
 
 
@@ -1694,6 +1712,46 @@ def run_merge_gate(
     return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))
 
 
+# A merge-bearing command must be ONE plain simple command. shlex is a
+# tokeniser, not a shell: it has no notion of comment words, newlines as
+# command terminators, or command substitution. Rather than re-implement a
+# shell grammar, refuse any merge-bearing command that carries the
+# constructs whose meaning shlex cannot represent. Each entry below is a
+# construct that changes which command actually runs.
+SHELL_COMPLEXITY = (
+    ("#", "shell comment"),
+    ("\n", "newline command terminator"),
+    ("\r", "newline command terminator"),
+    ("$(", "command substitution"),
+    ("`", "command substitution"),
+    ("${", "parameter expansion"),
+    (";", "command separator"),
+    ("&&", "command separator"),
+    ("||", "command separator"),
+    ("|", "pipeline"),
+    ("&", "background/control operator"),
+    (">", "redirection"),
+    ("<", "redirection"),
+)
+
+
+def _refuse_shell_complexity(command: str) -> None:
+    """Refuse a merge-bearing command that is not a single simple command.
+
+    A shell comment or a bare newline can strand ``--match-head-commit``
+    outside the segment that actually merges, and command substitution
+    executes a merge while looking like an argument. Both were live
+    bypasses. Conservative refusal is correct here: the legitimate call is
+    one plain invocation, so nothing useful is lost.
+    """
+    for token, description in SHELL_COMPLEXITY:
+        if token in command:
+            raise ProtocolError(
+                f"merge command contains a {description} ({token!r}); "
+                "invoke the merge as a single plain command"
+            )
+
+
 def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     """Return one explicit ``gh pr merge --repo owner/repo`` target.
 
@@ -1710,6 +1768,12 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     # Parse FIRST; never pre-filter on the raw string. A quoted invocation
     # such as gh "pr" merge yields exactly the same argv but matches no
     # text pattern, so a raw-string pre-filter skipped it silently.
+    if re.search(r"\bmerge\b", command) and re.search(r"\bgh\b", command):
+        # Cheap pre-check only to decide whether the strict rule applies;
+        # it never decides the outcome, so missing a form here cannot
+        # authorise anything — it only skips a refusal for a command that
+        # the argv check below still inspects.
+        _refuse_shell_complexity(command)
     try:
         words = shlex.split(command)
     except ValueError as error:

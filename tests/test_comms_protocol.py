@@ -2022,8 +2022,12 @@ def test_pr49_absolute_path_executable_is_an_invocation():
 
 
 def test_pr49_flags_cannot_be_smuggled_across_a_separator():
-    """A later segment must not supply the flags an earlier invocation lacks."""
-    with pytest.raises(cp.ProtocolError, match="match-head-commit"):
+    """A later segment must not supply the flags an earlier invocation lacks.
+
+    Round 3 refuses the separator outright, earlier and more strongly than
+    the round-2 segment binding did; both outcomes deny, this one denies
+    without needing to reason about which segment owns which flag."""
+    with pytest.raises(cp.ProtocolError, match="command separator"):
         cp.merge_target_from_hook(
             _c(f"gh pr merge 48 --repo o/r ; echo --match-head-commit {SHA40}")
         )
@@ -2056,3 +2060,83 @@ def test_pr49_shell_indirection_still_refused():
         cp.merge_target_from_hook(
             _c(f'bash -c "gh pr merge 48 --repo o/r --match-head-commit {SHA40}"')
         )
+
+
+# ---- round 3 of PR 49: shell complexity is refused, API shapes are strict
+
+
+def test_pr49r3_shell_comment_cannot_lend_the_head_flag():
+    """The flag sits behind a # so the real merge has no head lock."""
+    with pytest.raises(cp.ProtocolError, match="shell comment"):
+        cp.merge_target_from_hook(_c(f"gh pr merge 49 --repo o/r # --match-head-commit {SHA40}"))
+
+
+def test_pr49r3_newline_cannot_lend_the_head_flag():
+    with pytest.raises(cp.ProtocolError, match="newline"):
+        cp.merge_target_from_hook(
+            _c(f"gh pr merge 49 --repo o/r\necho --match-head-commit {SHA40}")
+        )
+
+
+def test_pr49r3_command_substitution_is_refused():
+    """$(...) and backticks execute; they are not inert arguments."""
+    inner = f"gh pr merge 49 --repo o/r --match-head-commit {SHA40}"
+    with pytest.raises(cp.ProtocolError, match="command substitution"):
+        cp.merge_target_from_hook(_c(f'echo "$({inner})"'))
+    with pytest.raises(cp.ProtocolError, match="command substitution"):
+        cp.merge_target_from_hook(_c(f'echo "`{inner}`"'))
+
+
+def test_pr49r3_separators_and_redirection_are_refused():
+    base = f"gh pr merge 49 --repo o/r --match-head-commit {SHA40}"
+    for suffix, expected in (
+        ("; echo done", "command separator"),
+        ("&& echo done", "command separator"),
+        ("| tee log", "pipeline"),
+        ("> out.txt", "redirection"),
+    ):
+        with pytest.raises(cp.ProtocolError, match=expected):
+            cp.merge_target_from_hook(_c(f"{base} {suffix}"))
+
+
+def test_pr49r3_plain_invocation_still_works():
+    """The legitimate call is one plain command and must still pass."""
+    assert cp.merge_target_from_hook(
+        _c(f"gh pr merge 49 --repo o/r --match-head-commit {SHA40}")
+    ) == ("o/r", 49, SHA40)
+
+
+def test_pr49r3_unrelated_command_with_metacharacters_is_untouched():
+    """Only merge-bearing commands face the strict rule."""
+    assert cp.merge_target_from_hook(_c("ls | wc -l # counting")) is None
+
+
+def test_pr49r3_object_root_from_primary_source_fails_closed(monkeypatch):
+    """A JSON object root used to collapse to [] and read as 'no gates'."""
+    monkeypatch.setattr(cp, "_gh_json", lambda args: {"message": "Not Found"})
+    with pytest.raises(cp.ProtocolError, match="expected a list of pages"):
+        cp._gh_json_all("repos/o/r/issues/1/comments")
+
+
+def test_pr49r3_non_list_page_fails_closed(monkeypatch):
+    monkeypatch.setattr(cp, "_gh_json", lambda args: [{"not": "a page"}])
+    with pytest.raises(cp.ProtocolError, match="non-list page"):
+        cp._gh_json_all("repos/o/r/issues/1/comments")
+
+
+def test_pr49r3_malformed_matching_carrier_fails_closed(monkeypatch):
+    """A carrier that DOES contain GATE lines but has no usable id is
+    corruption of a matching carrier, not an unrelated comment."""
+    broken = _gate_comment_json(10, "declared", "g1", "claude")
+    del broken["id"]
+    _with_comments(monkeypatch, [broken])
+    with pytest.raises(cp.ProtocolError, match="no usable comment id"):
+        cp.authenticated_gates(WO)
+
+
+def test_pr49r3_carrier_without_author_fails_closed(monkeypatch):
+    broken = _gate_comment_json(10, "declared", "g1", "claude")
+    broken["user"] = {}
+    _with_comments(monkeypatch, [broken])
+    with pytest.raises(cp.ProtocolError, match="no usable author identity"):
+        cp.authenticated_gates(WO)
