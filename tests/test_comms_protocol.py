@@ -455,6 +455,13 @@ def bless_grants(monkeypatch):
 
 
 @pytest.fixture
+def bless_gates(monkeypatch):
+    """Gate-derivation tests: bypass source verification at the boundary
+    seam. Gate authentication has its own round-9 tests."""
+    monkeypatch.setattr(cp, "_verify_durable_gate", lambda record: None)
+
+
+@pytest.fixture
 def bless_acks(monkeypatch):
     monkeypatch.setattr(cp, "_verify_durable_ack", lambda ack, intent: None)
 
@@ -1305,7 +1312,7 @@ def test_r6_ack_wrong_actor_or_time_not_proven(monkeypatch, bless_grants):
     assert not cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))[0]
 
 
-def test_r6_open_gates_derived_from_ledger():
+def test_r6_open_gates_derived_from_ledger(bless_gates):
     def gate(event, gate_id, minutes):
         record = {
             "schema_version": "1",
@@ -1315,6 +1322,7 @@ def test_r6_open_gates_derived_from_ledger():
             "work_object": WO,
             "ts": _iso(NOW + timedelta(minutes=minutes)),
             "from_runtime": "claude",
+            "evidence_ref": GOOD_HTML,
         }
         if event == "declared":
             record["description"] = "base-bound sibling gate"
@@ -1348,7 +1356,7 @@ def test_r7_unknown_runtime_has_no_app_identity():
         cp.authenticate_runtime("mistral", "1", "/dev/null")
 
 
-def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path, monkeypatch):
+def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path, monkeypatch, bless_gates):
     """The []-suppression repro: gates come from the canonical ledger."""
     monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
     ledger_dir = tmp_path / "comms-protocol"
@@ -1363,12 +1371,13 @@ def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path, monkeypatch):
         "description": "base-bound sibling",
         "ts": _iso(NOW),
         "from_runtime": "claude",
+        "evidence_ref": GOOD_HTML,
     }
     cp.append_record(path, gate)
     records = cp.canonical_ledger_records(WO)
     assert cp.open_gates(records, WO) == ["g1"]
     # ambiguity fails closed
-    (ledger_dir / "multi-agentic--def456.jsonl").write_text("")
+    cp.append_record(ledger_dir / "multi-agentic--def456.jsonl", dict(gate, gate_id="g2"))
     with pytest.raises(cp.ProtocolError, match="expected exactly one"):
         cp.canonical_ledger_records(WO)
 
@@ -1507,6 +1516,7 @@ def _gate(event, gate_id, minutes, runtime="claude", **extra):
         "work_object": WO,
         "ts": _iso(NOW + timedelta(minutes=minutes)),
         "from_runtime": runtime,
+        "evidence_ref": GOOD_HTML,
     }
     if event == "declared":
         record["description"] = "hold"
@@ -1514,7 +1524,7 @@ def _gate(event, gate_id, minutes, runtime="claude", **extra):
     return record
 
 
-def test_r8_foreign_gate_clear_fails_closed():
+def test_r8_foreign_gate_clear_fails_closed(bless_gates):
     """A counterparty cannot wave away someone else's declared hold."""
     records = [
         _gate("declared", "g1", 0, runtime="claude"),
@@ -1524,12 +1534,12 @@ def test_r8_foreign_gate_clear_fails_closed():
         cp.open_gates(records, WO)
 
 
-def test_r8_clearing_undeclared_gate_fails_closed():
+def test_r8_clearing_undeclared_gate_fails_closed(bless_gates):
     with pytest.raises(cp.ProtocolError, match="undeclared gate"):
         cp.open_gates([_gate("cleared", "ghost", 0)], WO)
 
 
-def test_r8_declarer_clears_own_gate():
+def test_r8_declarer_clears_own_gate(bless_gates):
     records = [_gate("declared", "g1", 0), _gate("cleared", "g1", 1)]
     assert cp.open_gates(records, WO) == []
 
@@ -1578,3 +1588,187 @@ def test_r8_gh_json_all_paginates(monkeypatch):
     monkeypatch.setattr(cp, "_gh_json", fake)
     assert cp._gh_json_all("repos/x/y/issues/1/comments") == [{"a": 1}, {"a": 2}]
     assert "--paginate" in calls[0] and "--slurp" in calls[0]
+
+
+# ------------- round 9: gate identity, owner binding, id ordering
+
+
+def _gate_comment(event, gate_id, runtime, ts, login=None):
+    return _comment(
+        f"GATE {event} {gate_id} {WO} by {runtime}",
+        GOOD_HTML,
+        GOOD_ISSUE,
+        login=login or cp.RUNTIME_ACK_AUTHORS[runtime],
+        created=ts,
+    )
+
+
+def test_r9_spoofed_gate_runtime_is_dead(monkeypatch):
+    """A ledger row claiming from_runtime=codex, published by claude's own
+    identity, is not codex's gate."""
+    record = _gate("declared", "g1", 0, runtime="codex")
+    _with_comment(
+        monkeypatch,
+        _gate_comment(
+            "declared", "g1", "codex", record["ts"], login=cp.RUNTIME_ACK_AUTHORS["claude"]
+        ),
+    )
+    with pytest.raises(cp.ProtocolError, match="not that runtime's own identity"):
+        cp.open_gates([record], WO)
+
+
+def test_r9_authenticated_gate_is_accepted(monkeypatch):
+    record = _gate("declared", "g1", 0, runtime="codex")
+    _with_comment(monkeypatch, _gate_comment("declared", "g1", "codex", record["ts"]))
+    assert cp.open_gates([record], WO) == ["g1"]
+
+
+def test_r9_gate_line_must_match_the_record(monkeypatch):
+    record = _gate("declared", "g1", 0)
+    _with_comment(monkeypatch, _gate_comment("declared", "OTHER", "claude", record["ts"]))
+    with pytest.raises(cp.ProtocolError, match="does not exact-match"):
+        cp.open_gates([record], WO)
+
+
+def test_r9_gate_generation_is_single_use(bless_gates):
+    """The ownership-theft repro: a second declaration cannot re-own a
+    gate_id and then clear it."""
+    records = [
+        _gate("declared", "g1", 0, runtime="claude"),
+        _gate("declared", "g1", 1, runtime="codex"),
+        _gate("cleared", "g1", 2, runtime="codex"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="redeclared"):
+        cp.open_gates(records, WO)
+
+
+def test_r9_cleared_gate_id_cannot_be_reused(bless_gates):
+    records = [
+        _gate("declared", "g1", 0),
+        _gate("cleared", "g1", 1),
+        _gate("declared", "g1", 2),
+    ]
+    with pytest.raises(cp.ProtocolError, match="redeclared"):
+        cp.open_gates(records, WO)
+
+
+def _write_ledger(root, filename, work_object, gate_id="g1"):
+    path = root / "comms-protocol" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema_version": "1",
+        "kind": "gate",
+        "event": "declared",
+        "gate_id": gate_id,
+        "work_object": work_object,
+        "description": "hold",
+        "ts": _iso(NOW),
+        "from_runtime": "claude",
+        "evidence_ref": GOOD_HTML,
+    }
+    cp.append_record(path, record)
+    return path
+
+
+def test_r9_other_owner_ledger_is_not_accepted(tmp_path, monkeypatch, bless_gates):
+    """The owner-binding repro: a sole ledger for OtherOwner/multi-agentic
+    must not satisfy a lookup for TobiasEdman/multi-agentic."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    _write_ledger(tmp_path, "multi-agentic--abc123.jsonl", "OtherOwner/multi-agentic#47")
+    with pytest.raises(cp.ProtocolError, match="expected exactly one provably owned"):
+        cp.canonical_ledger_records(WO)
+
+
+def test_r9_owned_ledger_is_selected_among_namesakes(tmp_path, monkeypatch, bless_gates):
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    _write_ledger(tmp_path, "multi-agentic--aaa111.jsonl", "OtherOwner/multi-agentic#47")
+    _write_ledger(tmp_path, "multi-agentic--bbb222.jsonl", WO, gate_id="mine")
+    records = cp.canonical_ledger_records(WO)
+    assert cp.open_gates(records, WO) == ["mine"]
+
+
+def test_r9_mixed_owner_ledger_fails_closed(tmp_path, monkeypatch, bless_gates):
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    path = _write_ledger(tmp_path, "multi-agentic--abc123.jsonl", WO)
+    cp.append_record(
+        path,
+        {
+            "schema_version": "1",
+            "kind": "gate",
+            "event": "declared",
+            "gate_id": "g2",
+            "work_object": "OtherOwner/multi-agentic#48",
+            "description": "smuggled",
+            "ts": _iso(NOW + timedelta(minutes=1)),
+            "from_runtime": "claude",
+            "evidence_ref": GOOD_HTML,
+        },
+    )
+    with pytest.raises(cp.ProtocolError, match="ambiguous ownership"):
+        cp.canonical_ledger_records(WO)
+
+
+def test_r9_same_second_later_block_is_seen(monkeypatch):
+    """Second-resolution timestamps hid a BLOCK posted in the carrier's own
+    second; immutable comment ids do not."""
+    carrier_ts = _iso(NOW - timedelta(minutes=5))
+    verdict = _verdict(
+        durable_ref="https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-100",
+        durable_ts=carrier_ts,
+    )
+    later_block = {
+        "id": 101,  # same second, later id
+        "body": f"VERDICT BLOCK {WO} head={HEAD} ...",
+        "created_at": carrier_ts,
+    }
+    carrier_echo = {
+        "id": 100,
+        "body": f"VERDICT PASS {WO} head={HEAD} BLOCK-free",
+        "created_at": carrier_ts,
+    }
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [carrier_echo, later_block])
+    monkeypatch.setattr(
+        cp,
+        "_gh_json",
+        lambda args: (
+            {
+                "headRefOid": HEAD,
+                "baseRefName": "main",
+                "baseRefOid": BASE,
+                "state": "OPEN",
+                "mergeable": "MERGEABLE",
+                "reviewDecision": "",
+            }
+            if "view" in args
+            else [{"name": "t", "bucket": "pass"}]
+        ),
+    )
+    jit = cp.gh_jit_snapshot(verdict, "codex", [])
+    assert jit["later_blocks"] == 1  # the same-second BLOCK is counted
+
+
+def test_r9_carrier_itself_is_not_a_later_block(monkeypatch):
+    carrier_ts = _iso(NOW - timedelta(minutes=5))
+    verdict = _verdict(
+        durable_ref="https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-100",
+        durable_ts=carrier_ts,
+    )
+    carrier = {"id": 100, "body": f"VERDICT BLOCK {WO} head={HEAD}", "created_at": carrier_ts}
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [carrier])
+    monkeypatch.setattr(
+        cp,
+        "_gh_json",
+        lambda args: (
+            {
+                "headRefOid": HEAD,
+                "baseRefName": "main",
+                "baseRefOid": BASE,
+                "state": "OPEN",
+                "mergeable": "MERGEABLE",
+                "reviewDecision": "",
+            }
+            if "view" in args
+            else [{"name": "t", "bucket": "pass"}]
+        ),
+    )
+    assert cp.gh_jit_snapshot(verdict, "codex", [])["later_blocks"] == 0

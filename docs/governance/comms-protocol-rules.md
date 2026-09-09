@@ -121,7 +121,15 @@ exekverande runtime bevisar sig med sin egen reviewer-App-nyckel
 (`RUNTIME_ACK_AUTHORS`) — en principal-författad "by codex" är död.
 Kanoniska ledgern laddas inuti gränsen (`canonical_ledger_records`) och
 öppna grindar härleds ur den (`open_gates`) — aldrig ur
-anropar-argument.
+anropar-argument. Nionde varvet: ledgerns ÄGARSKAP bevisas ur innehållet
+(continuity-nyckeln är en LOKAL identitet och kan inte bära ägaren, så
+varje arbetsobjekt i ledgern måste tillhöra exakt detta `owner/repo`;
+blandat ägarskap och obevisbart ägarskap faller stängt). Grindövergångar
+autentiseras som ack: kanonisk rad `GATE <declared|cleared> <gate_id>
+<owner/repo#N> by <runtime>` publicerad av den runtimens EGEN identitet,
+och en gate_id-generation är ENGÅNGS — en andra deklaration kan aldrig
+ta över ägarskapet. Senare BLOCK ordnas på oföränderligt kommentar-ID,
+inte på sekundupplöst tid, med bäraren själv exkluderad.
 
 **Acceptanstest:** för varje `PASS|BLOCK` i inboxen efter regeldatum
 finns en PR-kommentar med kanonisk VERDICT-rad och samma tupel, vars

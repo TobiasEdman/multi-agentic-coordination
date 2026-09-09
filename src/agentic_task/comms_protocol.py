@@ -311,6 +311,9 @@ _VALIDATORS = {
             record.get("event") != "declared" or bool(record.get("description")),
             "a declared gate needs a description",
         ),
+        # Round-9 finding 1: every transition names the GitHub comment that
+        # proves who made it.
+        _require(bool(record.get("evidence_ref")), "gate transition requires an evidence_ref"),
     ),
 }
 
@@ -325,8 +328,19 @@ def open_gates(records: list[dict], work_object: str) -> list[str]:
     for index, record in enumerate(records, start=1):
         if record.get("kind") != "gate" or record.get("work_object") != work_object:
             continue
+        # Round-9 finding 1: authenticate the transition before it can move
+        # any state. An unauthenticated row is a corrupt ledger, not a no-op.
+        _verify_durable_gate(record)
         gate_id = record["gate_id"]
         if record["event"] == "declared":
+            # Gate generations are single-use: a second declaration of a live
+            # or already-cleared id cannot re-own it (the ownership-theft
+            # repro). A new hold needs a new gate_id.
+            _require(
+                gate_id not in declarer,
+                f"record {index}: gate {gate_id!r} redeclared — gate generations "
+                "are single-use and immutably owned by their first declarer",
+            )
             state[gate_id] = True
             declarer[gate_id] = record["from_runtime"]
         else:
@@ -732,6 +746,9 @@ GRANT_LINE_RE = re.compile(
     r"^GRANT (allow|deny) (\S+) to (\S+?)(?: object=(\S+?))?(?: expires=(\S+))?$", re.MULTILINE
 )
 REVOKE_LINE_RE = re.compile(r"^REVOKE (\S+) to (\S+?)(?: object=(\S+))?$", re.MULTILINE)
+# Round 9: gate transitions are authenticated like acks — a ledger row
+# claiming "from_runtime" proves nothing on its own.
+GATE_LINE_RE = re.compile(r"^GATE (declared|cleared) (\S+) (\S+) by (\S+)$", re.MULTILINE)
 
 
 def intent_digest(intent: dict) -> str:
@@ -1252,6 +1269,69 @@ def verify_durable_verdict(verdict: dict) -> None:
     )
 
 
+def _authenticated_comment(ref: str, actor: str, work_object: str, stamp: str) -> dict:
+    """Round 9: fetch a claimed evidence comment and bind it to its source
+    and its actor. The returned comment is exact-matched to ``ref``, lives
+    on ``work_object``'s own issue, was authored by ``actor``'s own
+    authenticated GitHub identity (or the principal for human actors),
+    is unedited, and carries the record's own timestamp server-side."""
+    match = re.match(
+        r"https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/\d+#issuecomment-(\d+)$",
+        str(ref),
+    )
+    _require(match is not None, f"evidence_ref {ref!r} is not a GitHub comment URL")
+    comment = _gh_json(["api", f"repos/{match.group(1)}/issues/comments/{match.group(2)}"])
+    _require(comment.get("html_url") == str(ref), "evidence html_url does not exact-match the ref")
+    obj_repo, obj_number = _split_work_object(work_object)
+    _require(
+        comment.get("issue_url") == f"https://api.github.com/repos/{obj_repo}/issues/{obj_number}",
+        "evidence must live on the work object it concerns",
+    )
+    author = comment.get("user", {}).get("login")
+    if actor == "human":
+        _require(author in TRUSTED_PRINCIPALS, f"evidence authored by {author!r}, not a principal")
+    else:
+        expected = RUNTIME_ACK_AUTHORS.get(actor)
+        _require(
+            expected is not None and author == expected,
+            f"evidence claims actor {actor!r} but is authored by {author!r}, "
+            f"not that runtime's own identity {expected!r}",
+        )
+    _require(
+        parse_ts(comment.get("created_at")) == parse_ts(stamp),
+        "record ts does not match the evidence comment's server-side created_at",
+    )
+    if comment.get("updated_at") is not None:
+        _require(
+            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
+            "evidence has been edited — dead",
+        )
+    return comment
+
+
+def _verify_durable_gate(record: dict) -> None:
+    """Round-9 finding 1: a gate transition counts only when the declaring
+    runtime's own authenticated identity published it, carrying exactly one
+    canonical ``GATE <event> <gate_id> <work_object> by <runtime>`` line
+    that matches the record. A spoofed ``from_runtime`` cannot survive."""
+    comment = _authenticated_comment(
+        record.get("evidence_ref"),
+        record["from_runtime"],
+        record["work_object"],
+        record["ts"],
+    )
+    lines = GATE_LINE_RE.findall(comment.get("body", ""))
+    _require(len(lines) == 1, f"gate evidence must carry exactly one GATE line, found {len(lines)}")
+    event, gate_id, work_object, runtime = lines[0]
+    _require(
+        event == record["event"]
+        and gate_id == record["gate_id"]
+        and work_object == record["work_object"]
+        and runtime == record["from_runtime"],
+        "GATE line does not exact-match the recorded transition",
+    )
+
+
 def _verify_durable_ack(ack: dict, intent: dict) -> None:
     """Rounds 5-6: an ack on irreversible work carries an ``evidence_ref``
     GitHub comment the module fetches itself. The comment must live on the
@@ -1337,6 +1417,11 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         ]
     )
     checks = _gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,bucket"])
+    # Round-9 finding 3: GitHub timestamps have second resolution, so a BLOCK
+    # posted in the same second as the PASS carrier is invisible to a
+    # created_at comparison. Order by the immutable comment id instead, and
+    # exclude the carrier itself rather than everything sharing its second.
+    carrier_id = int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
     since = str(verdict["durable_ts"]).replace("+00:00", "Z")
     later = _gh_json_all(f"repos/{repo}/issues/{number}/comments?since={since}")
     later_blocks = sum(
@@ -1344,7 +1429,7 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         for comment in later
         if "BLOCK" in comment.get("body", "")
         and verdict["head_sha"] in comment.get("body", "")
-        and parse_ts(comment["created_at"]) > parse_ts(verdict["durable_ts"])
+        and int(comment.get("id", 0)) > carrier_id
     )
     return {
         "head_sha": view.get("headRefOid"),
@@ -1419,14 +1504,35 @@ def canonical_ledger_records(work_object: str) -> list[dict]:
     root = CONTINUITY_ROOT
     repo, _ = _split_work_object(work_object)
     name = repo.split("/", 1)[1]
-    matches = sorted((root / "comms-protocol").glob(f"{name}--*.jsonl"))
+    # The continuity key is a LOCAL identity (directory name + path hash), so
+    # the filename cannot prove the owner — round-9 finding 2: an
+    # OtherOwner/multi-agentic ledger matches the same basename glob. The
+    # records themselves carry the full identity, so ownership is proven
+    # from content: every work object in the ledger must belong to this
+    # exact owner/repo.
+    owned: list[list[dict]] = []
+    for path in sorted((root / "comms-protocol").glob(f"{name}--*.jsonl")):
+        records = load_ledger(path)
+        repos = {
+            str(record["work_object"]).rsplit("#", 1)[0]
+            for record in records
+            if record.get("work_object")
+        }
+        if repos == {repo}:
+            owned.append(records)
+        elif repo in repos:
+            raise ProtocolError(
+                f"ledger {path.name} mixes {repo!r} with {sorted(repos - {repo})!r} — "
+                "ambiguous ownership, refusing"
+            )
     # Round-8 durable criterion: a missing ledger is fail-closed, not
-    # empty — an absent file must never read as "no gates declared".
+    # empty — an absent (or unprovable) ledger must never read as "no
+    # gates declared".
     _require(
-        len(matches) == 1,
-        f"canonical ledger for {repo!r}: expected exactly one, found {len(matches)}",
+        len(owned) == 1,
+        f"canonical ledger for {repo!r}: expected exactly one provably owned, found {len(owned)}",
     )
-    return load_ledger(matches[0])
+    return owned[0]
 
 
 def run_merge_gate(
