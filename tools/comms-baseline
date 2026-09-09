@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Replayable acceptance metrics for the comms channel — the step-7 harness.
+
+Every fix in comms-fix-plan-v2 claims to move a number. This tool computes
+those numbers from the inbox corpus so the claim is provable before and
+after, against the same definitions. One-off measurements rot; this is the
+durable form of the 2026-09-04..07 analysis.
+
+Metrics (inbox-corpus side):
+  expired_before_reply  — messages whose expiry passed before the next
+                          cross-runtime message
+  unstamped_negatives   — negative shared-state claims with no valid
+                          source+watermark stamp (rule-1 lint)
+  unqualified_refs      — work-object references that are not
+                          owner/repo#number (rule-0 lint)
+  latency p50/p95       — cross-runtime reply latency
+  corrupt_records       — lines that failed strict validation
+
+Fail-closed by construction (second round, after the cross-review BLOCK on
+the first version): a line that is not valid UTF-8, not JSON, or missing a
+required field is COUNTED as corrupt with its line number and forces exit
+code 2 — corrupt input can only make the report louder, never make the
+metrics look better. A stamp is a source marker FOLLOWED by a concrete
+watermark near the negation it stamps; a bare "per" or unrelated source
+text elsewhere in the message does not count.
+
+The human-side metrics (transport turns, status polling) live in
+agentic-peer-sessions stats — different primary source, same repo of tools.
+Rule-2 compliance (verdicts durable on the PR) needs gh and is deliberately
+out of scope here: one tool, one source.
+
+Output is stamped: corpus path, sha256 of the corpus bytes, message count,
+last-id watermark. A number quoted without its stamp misquotes the tool.
+
+Exit codes: 0 clean, 1 empty/unreadable corpus, 2 corrupt records present.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import re
+import statistics
+import sys
+from datetime import datetime
+from pathlib import Path
+
+REQUIRED_FIELDS = ("schema_version", "ts", "from_runtime", "id", "message")
+# The inbox record schema is closed (round 3): an unknown field is corrupt,
+# not decoration — permissive readers are how wrong data survives.
+KNOWN_FIELDS = frozenset(
+    (
+        "schema_version",
+        "ts",
+        "from_runtime",
+        "from",
+        "id",
+        "message",
+        "expires_at",
+        "repository_key",
+    )
+)
+# RFC 3339: full date-time with seconds and an explicit offset. Bare dates,
+# missing seconds, and naive timestamps are not watermarks.
+RFC3339 = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
+SENTENCE_BOUNDARY = re.compile(r"[.!?]\s")
+
+# Rule-1 lint. Negation patterns claim absence of shared state.
+NEGATION = re.compile(
+    r"\b(ingen|inte|inga|unanswered|not (?:yet )?(?:merged|answered|reviewed)"
+    r"|no (?:pass|verdict|reply|response)|väntar på|vantar pa|has not|saknas)\b",
+    re.IGNORECASE,
+)
+
+# A stamp is a SOURCE MARKER followed within MARKER_TO_WATERMARK chars by a
+# concrete WATERMARK (timestamp or id), and the pair must sit within
+# NEGATION_WINDOW chars of the negation it stamps. This is the concrete
+# parse the first version lacked: "per" alone matched, and any timestamp
+# anywhere in the message satisfied the old alternation.
+SOURCE_MARKER = re.compile(
+    r"\b(per|as of|källa|kalla|source|watermark|sista-id|last-id|inbox-id|gh-komm?entar)\b",
+    re.IGNORECASE,
+)
+# Round-4 repro 8: a bare number is a watermark only after an ID-CLASS
+# marker ("per estimated cost 123456 kronor" is a cost, "inbox-id 123456"
+# is a watermark). Generic markers need a structurally id-like watermark.
+ID_MARKER = re.compile(r"\b(sista-id|last-id|inbox-id|gh-komm?entar)\b", re.IGNORECASE)
+WATERMARK_STRONG = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}"  # ISO timestamp
+    r"|\b\d{1,2}:\d{2}(:\d{2})?Z\b"  # clock watermark, 04:46:33Z
+    r"|\b(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"  # SHA / hex id (has a letter)
+    r"|\b\d+-[0-9a-f]{4,}\b",  # composite inbox id
+    re.IGNORECASE,
+)
+WATERMARK_NUMERIC = re.compile(r"\b\d{6,}\b")
+NEGATION_WINDOW = 160
+MARKER_TO_WATERMARK = 80
+
+# Rule-0 lint: a reference is qualified only when owner/repo#N. Compact
+# forms without the # ("PR36") count as references too (round-4 repro 9).
+REF = re.compile(r"(?:\b[\w.-]+/[\w.-]+)?(?:\bPR\s*)?#\d+|\bPR ?\d+\b")
+QUALIFIED_REF = re.compile(r"\b[\w.-]+/[\w.-]+#\d+")
+
+
+def _ts(value: str) -> datetime | None:
+    """RFC 3339 or nothing: a timestamp without seconds or offset is not a
+    timestamp (round-3 finding 6)."""
+    if not isinstance(value, str) or not RFC3339.match(value):
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def load(corpus: Path) -> tuple[list[dict], list[dict], str]:
+    """Strict load. Returns (valid records, corrupt line reports, sha256).
+
+    Corrupt means: undecodable UTF-8, unparsable JSON, not an object,
+    missing a required field, an unparsable ``ts``/``expires_at``, or a
+    ``schema_version`` other than "1". Every corrupt line is reported with
+    its number — silently dropping it would let corrupt input improve the
+    metrics, which is the fail-open defect this version replaces."""
+    data = corpus.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    records: list[dict] = []
+    corrupt: list[dict] = []
+
+    def bad(line_number: int, reason: str) -> None:
+        corrupt.append({"line": line_number, "reason": reason})
+
+    for line_number, raw in enumerate(data.splitlines(), start=1):
+        if not raw.strip():
+            continue
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            bad(line_number, "not valid UTF-8")
+            continue
+        try:
+            record = json.loads(text)
+        except ValueError:
+            bad(line_number, "not valid JSON")
+            continue
+        if not isinstance(record, dict):
+            bad(line_number, "not a JSON object")
+            continue
+        missing = [field for field in REQUIRED_FIELDS if not record.get(field)]
+        if missing:
+            bad(line_number, f"missing required field(s): {', '.join(missing)}")
+            continue
+        unknown = sorted(set(record) - KNOWN_FIELDS)
+        if unknown:
+            bad(line_number, f"unknown field(s): {', '.join(unknown)}")
+            continue
+        # Round-4 repro 7: every field is a string or the record is corrupt
+        # — a list-typed message passed the truthiness check and crashed
+        # the lint downstream.
+        wrongly_typed = sorted(field for field in record if not isinstance(record[field], str))
+        if wrongly_typed:
+            bad(line_number, f"non-string field(s): {', '.join(wrongly_typed)}")
+            continue
+        if _ts(record["ts"]) is None:
+            bad(line_number, f"invalid ts (RFC 3339 required): {record['ts']!r}")
+            continue
+        if record.get("expires_at") is not None and _ts(record["expires_at"]) is None:
+            bad(line_number, f"invalid expires_at (RFC 3339 required): {record['expires_at']!r}")
+            continue
+        if record["schema_version"] != "1":
+            bad(line_number, f"unknown schema_version: {record['schema_version']!r}")
+            continue
+        records.append(record)
+    # Round-4 repro 6: order by parsed UTC instant, never lexically — an
+    # offset timestamp sorted as text produces negative latencies.
+    records.sort(key=lambda r: _ts(r["ts"]))
+    return records, corrupt, digest
+
+
+def is_stamped(text: str, negation_start: int, negation_end: int) -> bool:
+    """A negation is stamped iff a source marker sits within
+    NEGATION_WINDOW of it, no sentence boundary separates them (a stamp in
+    the next sentence stamps that sentence, not this negation — round-3
+    finding 6), and a watermark follows the marker within
+    MARKER_TO_WATERMARK chars."""
+    window_start = max(0, negation_start - NEGATION_WINDOW)
+    window_end = min(len(text), negation_end + NEGATION_WINDOW)
+    for marker in SOURCE_MARKER.finditer(text, window_start, window_end):
+        between = (
+            text[marker.end() : negation_start]
+            if marker.end() <= negation_start
+            else text[negation_end : marker.start()]
+        )
+        if SENTENCE_BOUNDARY.search(between):
+            continue
+        tail = text[marker.end() : marker.end() + MARKER_TO_WATERMARK]
+        if WATERMARK_STRONG.search(tail):
+            return True
+        if ID_MARKER.match(marker.group(0)) and WATERMARK_NUMERIC.search(tail):
+            return True
+    return False
+
+
+def expired_before_reply(records: list[dict]) -> list[dict]:
+    """Messages whose expiry passed before the other runtime next spoke.
+
+    'Next cross-runtime message' is the proxy for reply — the corpus has no
+    reply-to field, which is itself finding material. Deliberately counts a
+    message even if a *later* reply exists: the expiry made it undeliverable
+    to a session that started in between."""
+    losses = []
+    for index, record in enumerate(records):
+        expiry = _ts(record.get("expires_at", ""))
+        if expiry is None:
+            continue
+        sender = record["from_runtime"]
+        reply = next(
+            (r for r in records[index + 1 :] if r["from_runtime"] != sender),
+            None,
+        )
+        if reply is None or (_ts(reply["ts"]) or expiry) > expiry:
+            losses.append({"id": record.get("id"), "ts": record["ts"], "from": sender})
+    return losses
+
+
+def unstamped_negatives(records: list[dict]) -> list[dict]:
+    hits = []
+    for record in records:
+        text = record.get("message", "")
+        for match in NEGATION.finditer(text):
+            if not is_stamped(text, match.start(), match.end()):
+                hits.append(
+                    {
+                        "id": record.get("id"),
+                        "ts": record["ts"],
+                        "from": record["from_runtime"],
+                        "excerpt": " ".join(text.split())[:120],
+                    }
+                )
+                break  # one report per message
+    return hits
+
+
+def unqualified_refs(records: list[dict]) -> list[dict]:
+    """Rule-0 lint: every #N whose reference is not owner/repo#number."""
+    hits = []
+    for record in records:
+        text = record.get("message", "")
+        bare = [m.group(0) for m in REF.finditer(text) if not QUALIFIED_REF.match(m.group(0))]
+        if bare:
+            hits.append(
+                {
+                    "id": record.get("id"),
+                    "ts": record["ts"],
+                    "from": record["from_runtime"],
+                    "refs": sorted(set(bare)),
+                }
+            )
+    return hits
+
+
+def latencies(records: list[dict]) -> list[float]:
+    values = []
+    for index, record in enumerate(records):
+        sender = record["from_runtime"]
+        for later in records[index + 1 :]:
+            if later["from_runtime"] != sender:
+                a, b = _ts(record["ts"]), _ts(later["ts"])
+                if a and b:
+                    values.append((b - a).total_seconds())
+                break
+    return values
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.add_argument("corpus", type=Path, help="session-inbox JSONL to measure")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+
+    try:
+        records, corrupt, digest = load(args.corpus)
+    except OSError as error:
+        print(f"OLÄSBAR KORPUS: {error}", file=sys.stderr)
+        return 1
+    if not records and not corrupt:
+        print(
+            f"TOM KORPUS: {args.corpus} — inget att mäta är ett fynd, inte ett svar",
+            file=sys.stderr,
+        )
+        return 1
+
+    losses = expired_before_reply(records)
+    negatives = unstamped_negatives(records)
+    bare_refs = unqualified_refs(records)
+    lat = latencies(records)
+    report = {
+        "corpus": str(args.corpus),
+        "corpus_sha256": digest,
+        "messages": len(records),
+        "corrupt_records": len(corrupt),
+        "watermark_last_id": records[-1].get("id") if records else None,
+        "span": [records[0]["ts"], records[-1]["ts"]] if records else None,
+        "expired_before_reply": len(losses),
+        "unstamped_negatives": len(negatives),
+        "unqualified_refs": len(bare_refs),
+        "latency_p50_min": round(statistics.median(lat) / 60, 1) if lat else None,
+        "latency_p95_min": round(sorted(lat)[int(0.95 * (len(lat) - 1))] / 60, 1) if lat else None,
+    }
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    **report,
+                    "corrupt_detail": corrupt,
+                    "expired_detail": losses,
+                    "unstamped_detail": negatives,
+                    "unqualified_detail": bare_refs,
+                },
+                ensure_ascii=False,
+                indent=1,
+            )
+        )
+    else:
+        for key, value in report.items():
+            print(f"  {key:22s} {value}")
+        if corrupt:
+            for item in corrupt:
+                print(f"  KORRUPT rad {item['line']}: {item['reason']}", file=sys.stderr)
+        print("\n  Stämplat: siffror utan corpus+sha+watermark är felcitat.")
+    return 2 if corrupt else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

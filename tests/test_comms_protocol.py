@@ -1,0 +1,1774 @@
+"""Fail-closed tests for the comms-protocol state machine.
+
+Each test encodes one acceptance criterion from
+docs/governance/comms-protocol-rules.md — the rule names in the doc point
+here by test name, so renaming a test is a doc change. The round-3 half
+pins the fail-open classes from the second cross-review BLOCK: executable
+merge gate, source-bound authority, reference binding, transition
+legality, counterparty/time-ordered acks, and decline supersession."""
+
+import hashlib
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from agentic_task import comms_protocol as cp
+
+NOW = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
+WO = "TobiasEdman/multi-agentic#47"
+HEAD = "e3f30c8faaa52e5dd2707ad011502060b3aef7ab"
+BASE = "1ce961d57776533cb329459380847b49b9374a58"
+POLICY_CONTENT = b"# governance policy\nGRANT allow merge to claude\n"
+POLICY_REF = {
+    "repository": "TobiasEdman/multi-agentic",
+    "path": "docs/governance/comms-protocol-rules.md",
+    "commit_sha": BASE,
+    "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+    "merged_proof": "40c3569e322a9d0c22f07068e7253e67df4d2f27",
+}
+
+
+def _iso(moment):
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _expectation(event, eid="e1", ts=NOW, **extra):
+    record = {
+        "schema_version": "1",
+        "kind": "expectation",
+        "event": event,
+        "expectation_id": eid,
+        "ts": _iso(ts),
+        "from_runtime": "claude",
+    }
+    if event == "registered":
+        record.update({"work_object": WO, "addressee_runtime": "codex", "what": "review the PR"})
+    record.update(extra)
+    return record
+
+
+def _flip(ts, flip_id="f1", work_object=WO):
+    return {
+        "schema_version": "1",
+        "kind": "actionability_flip",
+        "flip_id": flip_id,
+        "work_object": work_object,
+        "description": "CI red→green",
+        "ts": _iso(ts),
+        "from_runtime": "claude",
+    }
+
+
+def _intent(ts=NOW, reversible=True, scope="docs/governance/*", **extra):
+    record = {
+        "schema_version": "1",
+        "kind": "intent",
+        "intent_id": "i1",
+        "work_object": WO,
+        "scope": scope,
+        "expected_effect": "replacement branch published",
+        "addressee_runtime": "codex",
+        "reversible": reversible,
+        "ts": _iso(ts),
+        "from_runtime": "claude",
+    }
+    if not reversible:
+        record.setdefault("action_class", "merge")
+    record.update(extra)
+    return record
+
+
+def _ack(minutes=1, runtime="codex", intent_id="i1", work_object=WO):
+    return {
+        "schema_version": "1",
+        "kind": "ack",
+        "intent_id": intent_id,
+        "work_object": work_object,
+        "ts": _iso(NOW + timedelta(minutes=minutes)),
+        "from_runtime": runtime,
+    }
+
+
+def _authority(origin, stance="allow", granted=NOW - timedelta(days=1), subject="merge", **extra):
+    record = {
+        "schema_version": "1",
+        "kind": "authority",
+        "origin": origin,
+        "stance": stance,
+        "subject": subject,
+        "granted_to": "claude",
+        "granted_at": _iso(granted),
+        "ts": _iso(NOW),
+        "from_runtime": "codex",
+    }
+    if origin == "repo-policy":
+        record.setdefault("policy_ref", dict(POLICY_REF))
+    if origin == "principal-direct":
+        record.setdefault(
+            "channel_evidence",
+            {
+                "channel": "claude-session",
+                "ref": "turn 2026-09-07T12:00Z",
+                "principal": "TobiasEdman",
+            },
+        )
+    record.update(extra)
+    return record
+
+
+def _verdict(**extra):
+    verdict = {
+        "work_object": WO,
+        "head_sha": HEAD,
+        "base_ref_name": "main",
+        "base_sha": BASE,
+        "decision": "PASS",
+        "reviewer_runtime": "codex",
+        "author_runtime": "claude",
+        "durable_ref": "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-1",
+        "durable_ts": _iso(NOW - timedelta(minutes=5)),
+    }
+    verdict.update(extra)
+    return verdict
+
+
+def _jit(**extra):
+    jit = {
+        "head_sha": HEAD,
+        "base_ref_name": "main",
+        "base_sha": BASE,
+        "mergeable": "MERGEABLE",
+        "review_decision": "",
+        "later_blocks": 0,
+        "open_declared_gates": [],
+        "checks": [{"name": "test", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}],
+        "merger_runtime": "codex",
+        "read_at": _iso(NOW - timedelta(seconds=30)),
+    }
+    jit.update(extra)
+    return jit
+
+
+# ---------------------------------------------------------------- rule 0
+
+
+def test_unqualified_work_object_rejected():
+    for bad in ("PR #46", "#46", "46", "multi-agentic#46", "", None):
+        with pytest.raises(cp.ProtocolError):
+            cp.validate_work_object(bad)
+
+
+def test_qualified_work_object_accepted():
+    assert cp.validate_work_object(WO) == WO
+
+
+def test_unknown_runtime_rejected():
+    record = _expectation("registered")
+    record["addressee_runtime"] = "someone"
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_record(record)
+
+
+# ------------------------------------------------------- US-COMMS-07 (07)
+
+
+def test_narrative_wait_is_unrepresentable():
+    """Criterion 1: a wait without addressee/object/what cannot be recorded."""
+    record = _expectation("registered")
+    del record["addressee_runtime"]
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_record(record)
+
+
+def test_expectation_lifecycle_state():
+    records = [
+        _expectation("registered"),
+        _expectation("addressed", ts=NOW + timedelta(minutes=1), from_runtime="codex"),
+        _expectation("resolved", ts=NOW + timedelta(minutes=2)),
+    ]
+    assert cp.expectation_state(records, "e1") == "resolved"
+    assert cp.expectation_state(records, "missing") is None
+
+
+def test_rearm_within_deadline():
+    flip_ts = NOW + timedelta(minutes=5)
+    records = [
+        _expectation("registered"),
+        _flip(flip_ts),
+        _expectation("rearmed", ts=flip_ts + timedelta(minutes=5), flip_id="f1"),
+    ]
+    assert cp.detect_missed_rearms(records, NOW + timedelta(hours=1)) == []
+
+
+def test_missed_rearm_is_violation():
+    records = [_expectation("registered"), _flip(NOW + timedelta(minutes=5))]
+    violations = cp.detect_missed_rearms(records, NOW + timedelta(hours=1))
+    assert len(violations) == 1
+    assert violations[0]["rule"] == "US-COMMS-07"
+    cp.validate_record(violations[0])  # violations are themselves valid ledger records
+
+
+def test_late_rearm_is_still_a_violation():
+    flip_ts = NOW + timedelta(minutes=5)
+    records = [
+        _expectation("registered"),
+        _flip(flip_ts),
+        _expectation("rearmed", ts=flip_ts + timedelta(minutes=30), flip_id="f1"),
+    ]
+    assert len(cp.detect_missed_rearms(records, NOW + timedelta(hours=1))) == 1
+
+
+def test_open_deadline_is_not_yet_a_violation():
+    records = [_expectation("registered"), _flip(NOW)]
+    assert cp.detect_missed_rearms(records, NOW + timedelta(minutes=5)) == []
+
+
+def test_resolution_within_window_answers_the_flip():
+    flip_ts = NOW + timedelta(minutes=5)
+    records = [
+        _expectation("registered"),
+        _flip(flip_ts),
+        _expectation("resolved", ts=flip_ts + timedelta(minutes=5)),
+    ]
+    assert cp.detect_missed_rearms(records, NOW + timedelta(hours=1)) == []
+
+
+def test_late_resolution_does_not_excuse_missed_window():
+    flip_ts = NOW + timedelta(minutes=5)
+    records = [
+        _expectation("registered"),
+        _flip(flip_ts),
+        _expectation("resolved", ts=flip_ts + timedelta(hours=2)),
+    ]
+    assert len(cp.detect_missed_rearms(records, NOW + timedelta(hours=3))) == 1
+
+
+def test_flip_before_registration_is_not_owed():
+    records = [_flip(NOW), _expectation("registered", ts=NOW + timedelta(minutes=1))]
+    assert cp.detect_missed_rearms(records, NOW + timedelta(hours=1)) == []
+
+
+# ---------------------------------------- finding 4: transition legality
+
+
+def test_resolution_of_unregistered_expectation_fails():
+    with pytest.raises(cp.ProtocolError, match="unregistered"):
+        cp.replay_expectations([_expectation("resolved")])
+
+
+def test_reregistration_cannot_overwrite_obligation():
+    records = [_expectation("registered"), _expectation("registered", ts=NOW + timedelta(hours=1))]
+    with pytest.raises(cp.ProtocolError, match="re-registered"):
+        cp.replay_expectations(records)
+
+
+def test_no_event_after_terminal_state():
+    records = [
+        _expectation("registered"),
+        _expectation("resolved", ts=NOW + timedelta(minutes=1)),
+        _expectation("addressed", ts=NOW + timedelta(minutes=2), from_runtime="codex"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="terminal"):
+        cp.replay_expectations(records)
+
+
+def test_detect_missed_rearms_refuses_illegal_ledger():
+    with pytest.raises(cp.ProtocolError):
+        cp.detect_missed_rearms([_expectation("resolved")], NOW)
+
+
+# ---------------------------------------- finding 3: reference binding
+
+
+def test_rearm_must_reference_known_flip():
+    flip_ts = NOW + timedelta(minutes=5)
+    records = [
+        _expectation("registered"),
+        _flip(flip_ts),
+        _expectation("rearmed", ts=flip_ts + timedelta(minutes=6), flip_id="ghost"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="unknown flip"):
+        cp.check_references(records)
+
+
+def test_ack_must_reference_known_intent(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _intent())
+    cp.append_record(path, _ack())
+    with pytest.raises(cp.ProtocolError, match="unknown intent"):
+        cp.append_record(path, _ack(intent_id="ghost"))
+
+
+# ------------------------------------------------------- US-COMMS-08 (08)
+
+
+def test_silence_consents_only_reversible():
+    intent = _intent(reversible=True)
+    after = cp.parse_ts(intent["ts"]) + timedelta(seconds=cp.DEFAULT_OBJECTION_WINDOW_SECONDS)
+    allowed, _ = cp.may_act(intent, [], after)
+    assert allowed
+    allowed, reason = cp.may_act(_intent(reversible=False), [], after + timedelta(days=1))
+    assert not allowed and "ack" in reason
+
+
+def test_window_still_open_blocks():
+    allowed, _ = cp.may_act(_intent(reversible=True), [], NOW + timedelta(seconds=10))
+    assert not allowed
+
+
+def test_objection_blocks_even_after_window():
+    objection = {
+        "schema_version": "1",
+        "kind": "objection",
+        "intent_id": "i1",
+        "work_object": WO,
+        "ts": _iso(NOW + timedelta(minutes=1)),
+        "from_runtime": "codex",
+    }
+    allowed, _ = cp.may_act(_intent(reversible=True), [objection], NOW + timedelta(days=1))
+    assert not allowed
+
+
+def test_future_dated_objection_still_blocks():
+    """Fail-closed asymmetry: a clock problem must never unblock."""
+    objection = {
+        "schema_version": "1",
+        "kind": "objection",
+        "intent_id": "i1",
+        "work_object": WO,
+        "ts": _iso(NOW + timedelta(days=30)),
+        "from_runtime": "codex",
+    }
+    allowed, _ = cp.may_act(_intent(reversible=True), [objection], NOW + timedelta(days=1))
+    assert not allowed
+
+
+# ------------------------------- finding 5: ack and decline hardening
+
+
+def test_self_ack_never_counts():
+    allowed, _ = cp.may_act(
+        _intent(reversible=True), [_ack(runtime="claude")], NOW + timedelta(minutes=2)
+    )
+    assert not allowed  # window still open and the only ack is the declarer's own
+
+
+def test_future_ack_does_not_exist_yet():
+    allowed, _ = cp.may_act(
+        _intent(reversible=True), [_ack(minutes=60)], NOW + timedelta(minutes=2)
+    )
+    assert not allowed
+
+
+def test_ack_predating_intent_is_invalid():
+    stale_ack = _ack(minutes=-5)
+    allowed, _ = cp.may_act(_intent(reversible=True), [stale_ack], NOW + timedelta(minutes=2))
+    assert not allowed
+
+
+def test_addressee_ack_allows_reversible_inside_window():
+    allowed, reason = cp.may_act(_intent(reversible=True), [_ack()], NOW + timedelta(minutes=2))
+    assert allowed and reason == "explicit ack"
+
+
+def test_irreversible_needs_ack_and_authority(bless_grants, bless_acks):
+    intent = _intent(reversible=False)
+    at = NOW + timedelta(minutes=2)
+    allowed, reason = cp.may_act(intent, [_ack()], at)
+    assert not allowed and "authority" in reason  # ack alone is not an authority
+    grant = _authority("repo-policy", subject="merge", granted_to="claude", work_object=WO)
+    allowed, reason = cp.may_act(intent, [_ack(), grant], at)
+    assert allowed and reason == "addressee ack + live authority"
+
+
+def test_irreversible_intent_requires_action_class():
+    record = _intent(reversible=False)
+    del record["action_class"]
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_record(record)
+
+
+def test_intent_addressee_must_be_counterparty():
+    record = _intent(addressee_runtime="claude")
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_record(record)
+
+
+def test_scope_change_needs_new_intent():
+    intent = _intent(scope="docs/governance/*")
+    assert cp.action_within_scope(intent, "docs/governance/*")
+    assert not cp.action_within_scope(intent, "src/agentic_task/*")
+    assert not cp.action_within_scope(intent, "")
+
+
+def test_intent_must_state_reversibility():
+    record = _intent()
+    del record["reversible"]
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_record(record)
+
+
+def _claim(runtime, negative, minutes, **extra):
+    record = {
+        "schema_version": "1",
+        "kind": "claim",
+        "work_object": WO,
+        "negative": negative,
+        "ts": _iso(NOW + timedelta(minutes=minutes)),
+        "from_runtime": runtime,
+    }
+    record.update(extra)
+    return record
+
+
+def test_claim_and_negative_claim_are_binding():
+    records = [_claim("codex", True, 0), _claim("claude", False, 1)]
+    status = cp.claim_status(records, WO)
+    assert status["claimed_by"] == "claude"
+    assert status["declined_by"] == ["codex"]
+    # a later negative claim releases the earlier positive one
+    records.append(_claim("claude", True, 2))
+    assert cp.claim_status(records, WO)["claimed_by"] is None
+
+
+def test_claim_over_own_decline_fails_without_supersession():
+    records = [_claim("codex", True, 0), _claim("codex", False, 1)]
+    with pytest.raises(cp.ProtocolError, match="standing decline"):
+        cp.claim_status(records, WO)
+
+
+def test_claim_over_own_decline_with_explicit_supersession():
+    records = [_claim("codex", True, 0), _claim("codex", False, 1, supersedes_decline=True)]
+    status = cp.claim_status(records, WO)
+    assert status["claimed_by"] == "codex"
+    assert status["declined_by"] == []
+    assert status["superseded_declines"] == ["codex"]
+
+
+@pytest.fixture
+def bless_grants(monkeypatch):
+    """Lifecycle-semantics tests: bypass source verification at the
+    boundary seam. Source verification has its own round-4/5 tests
+    against real git and a simulated GitHub reader."""
+    monkeypatch.setattr(cp, "_grant_verified", lambda record, root: True)
+
+
+@pytest.fixture
+def bless_gates(monkeypatch):
+    """Gate-derivation tests: bypass source verification at the boundary
+    seam. Gate authentication has its own round-9 tests."""
+    monkeypatch.setattr(cp, "_verify_durable_gate", lambda record: None)
+
+
+@pytest.fixture
+def bless_acks(monkeypatch):
+    monkeypatch.setattr(cp, "_verify_durable_ack", lambda ack, intent: None)
+
+
+# ------------------------------------------- rule 3c + finding 2
+
+
+def test_authority_initial(bless_grants):
+    granted = _authority("repo-policy", granted=NOW - timedelta(hours=1))
+    assert cp.evaluate_authority([granted], "merge", "claude", NOW) == (True, "standing")
+    # before the grant exists there is none
+    early = NOW - timedelta(days=1)
+    assert cp.evaluate_authority([granted], "merge", "claude", early)[0] is False
+
+
+def test_authority_standing_needs_no_reconfirmation(bless_grants):
+    granted = _authority("principal-direct", granted=NOW - timedelta(days=30))
+    assert cp.evaluate_authority([granted], "merge", "claude", NOW) == (True, "standing")
+
+
+def test_authority_expired(bless_grants):
+    record = _authority("repo-policy", expires_at=_iso(NOW - timedelta(minutes=1)))
+    allowed, reason = cp.evaluate_authority([record], "merge", "claude", NOW)
+    assert not allowed and reason == "no-live-authority"
+
+
+def test_authority_revoked(bless_grants):
+    record = _authority("principal-direct", revoked_at=_iso(NOW - timedelta(minutes=1)))
+    assert cp.evaluate_authority([record], "merge", "claude", NOW)[0] is False
+
+
+def test_authority_conflicting_fails_closed(bless_grants):
+    records = [
+        _authority("repo-policy", stance="allow"),
+        _authority("principal-direct", stance="deny"),
+    ]
+    assert cp.evaluate_authority(records, "merge", "claude", NOW) == (
+        False,
+        "conflicting-fail-closed",
+    )
+
+
+def test_authority_relay_never(bless_grants):
+    record = _authority("relay")
+    allowed, reason = cp.evaluate_authority([record], "merge", "claude", NOW)
+    assert not allowed and reason == "relay-never-authorizes"
+    # relay does not tip a conflict either — only live non-relay sources count
+    records = [_authority("repo-policy", stance="deny"), _authority("relay", stance="allow")]
+    assert cp.evaluate_authority(records, "merge", "claude", NOW) == (False, "denied")
+
+
+def test_authority_is_actor_bound(bless_grants):
+    """Finding 3: a grant to codex is not a grant to claude."""
+    granted = _authority("repo-policy", granted_to="codex")
+    allowed, reason = cp.evaluate_authority([granted], "merge", "claude", NOW)
+    assert not allowed and reason == "no-live-authority"
+
+
+def test_self_asserted_repo_policy_is_not_a_grant():
+    """Finding 2: origin without a policy_ref binding dies at validation."""
+    record = _authority("repo-policy")
+    del record["policy_ref"]
+    with pytest.raises(cp.ProtocolError, match="policy_ref"):
+        cp.validate_record(record)
+    with pytest.raises(cp.ProtocolError):
+        cp.evaluate_authority([record], "merge", "claude", NOW)
+
+
+def test_policy_ref_requires_full_shas():
+    record = _authority("repo-policy")
+    record["policy_ref"] = {**POLICY_REF, "commit_sha": "1ce961d"}
+    with pytest.raises(cp.ProtocolError, match="40-hex"):
+        cp.validate_record(record)
+
+
+def test_principal_direct_requires_channel_evidence():
+    record = _authority("principal-direct")
+    del record["channel_evidence"]
+    with pytest.raises(cp.ProtocolError, match="channel_evidence"):
+        cp.validate_record(record)
+
+
+def test_policy_content_binding_is_git_backed():
+    """Superseded byte-comparison API is gone: the binding verifier takes a
+    repo root and asks git (round-4 repro 2); see test_repro2_*."""
+    assert not hasattr(cp.verify_policy_binding, "__wrapped__")
+
+
+# ------------------------------------------- finding 1: merge gate
+
+
+def test_merge_gate_all_green():
+    assert cp.evaluate_gate_readings(_verdict(), _jit(), NOW) == (True, [])
+
+
+def test_merge_gate_fails_on_tuple_drift():
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _jit(head_sha="0" * 40), NOW)
+    assert not ok and "tuple-unchanged" in failures
+
+
+def test_merge_gate_fails_on_non_mergeable():
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _jit(mergeable="CONFLICTING"), NOW)
+    assert not ok and "mergeable" in failures
+
+
+def test_merge_gate_fails_on_later_block():
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _jit(later_blocks=1), NOW)
+    assert not ok and "review-decision" in failures
+
+
+def test_merge_gate_fails_on_open_declared_gate():
+    jit = _jit(open_declared_gates=["TobiasEdman/multi-agentic#38 base-bound"])
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert not ok and "declared-gates" in failures
+
+
+def test_merge_gate_pending_ci_is_not_green():
+    jit = _jit(checks=[{"name": "test", "bucket": "pass"}, {"name": "lint", "bucket": "pending"}])
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert not ok and "ci-terminal-green" in failures
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _jit(checks=[]), NOW)
+    assert not ok and "ci-terminal-green" in failures
+
+
+def test_merge_gate_author_cannot_merge():
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _jit(merger_runtime="claude"), NOW)
+    assert not ok and "independence" in failures
+
+
+def test_merge_gate_missing_fields_fail_closed():
+    """An absent field is an unconfirmed check, and unconfirmed fails."""
+    ok, failures = cp.evaluate_gate_readings(_verdict(), {}, NOW)
+    assert not ok
+    assert set(failures) == set(cp.MERGE_GATE_CHECKS)
+
+
+def test_merge_gate_rejects_block_verdict():
+    ok, failures = cp.evaluate_gate_readings(_verdict(decision="BLOCK"), _jit(), NOW)
+    assert not ok and failures == ["verdict-is-not-pass"]
+
+
+def test_verdict_requires_full_tuple_and_independence():
+    with pytest.raises(cp.ProtocolError, match="40-hex"):
+        cp.validate_verdict(_verdict(head_sha="e3f30c8"))
+    with pytest.raises(cp.ProtocolError, match="different runtimes"):
+        cp.validate_verdict(_verdict(reviewer_runtime="claude"))
+
+
+def test_verdict_durability_rule():
+    assert cp.verdict_durability_ok(_iso(NOW), _iso(NOW))
+    assert cp.verdict_durability_ok(_iso(NOW - timedelta(minutes=1)), _iso(NOW))
+    assert not cp.verdict_durability_ok(_iso(NOW + timedelta(seconds=1)), _iso(NOW))
+    assert not cp.verdict_durability_ok(None, _iso(NOW))
+
+
+# ----------------------------------------------------------------- rule 4
+
+
+def test_escalation_requires_default_and_object():
+    escalation = {
+        "work_object": WO,
+        "fråga": "merge trots sekvensvillkor?",
+        "alternativ": ["vänta", "merga"],
+        "förval": "vänta",
+        "förfaller_om": "4h",
+        "förvalets_konsekvens": "fail-closed, ingen mutation",
+    }
+    cp.validate_escalation(escalation)
+    for missing in ("förval", "work_object", "förfaller_om"):
+        broken = dict(escalation)
+        del broken[missing]
+        with pytest.raises(cp.ProtocolError):
+            cp.validate_escalation(broken)
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_escalation({**escalation, "work_object": "PR #46"})
+
+
+# ----------------------------------------------------------------- ledger
+
+
+def test_invalid_record_never_reaches_disk(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    with pytest.raises(cp.ProtocolError):
+        cp.append_record(path, {"schema_version": "1", "kind": "expectation"})
+    assert not path.exists()
+
+
+def test_ledger_roundtrip(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _expectation("registered"))
+    cp.append_record(path, _flip(NOW + timedelta(minutes=1)))
+    assert [r["kind"] for r in cp.load_ledger(path)] == ["expectation", "actionability_flip"]
+
+
+def test_append_rejects_illegal_transition_against_disk_state(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _expectation("registered"))
+    cp.append_record(path, _expectation("resolved", ts=NOW + timedelta(minutes=1)))
+    with pytest.raises(cp.ProtocolError, match="terminal"):
+        cp.append_record(path, _expectation("addressed", ts=NOW + timedelta(minutes=2)))
+    assert len(cp.load_ledger(path)) == 2  # the illegal record never landed
+
+
+def test_malformed_ledger_line_fails_closed(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _expectation("registered"))
+    with path.open("a") as handle:
+        handle.write("{not json\n")
+    with pytest.raises(cp.ProtocolError, match="ledger.jsonl:2"):
+        cp.load_ledger(path)
+
+
+def test_invalid_timestamp_fails_closed(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    record = _expectation("registered")
+    record["ts"] = "yesterday-ish"
+    with path.open("w") as handle:
+        handle.write(json.dumps(record) + "\n")
+    with pytest.raises(cp.ProtocolError):
+        cp.load_ledger(path)
+
+
+def test_naive_timestamp_fails_closed():
+    with pytest.raises(cp.ProtocolError, match="timezone-aware"):
+        cp.parse_ts("2026-09-08T12:00:00")
+
+
+def test_ledger_path_lives_beside_the_inbox(tmp_path):
+    path = cp.ledger_path(tmp_path, "multi-agentic--f568c175aabc")
+    assert path == tmp_path / "comms-protocol" / "multi-agentic--f568c175aabc.jsonl"
+
+
+# ------------------------------------- round 3: new fail-closed surfaces
+
+
+def test_repo_policy_requires_merged_proof():
+    record = _authority("repo-policy")
+    record["policy_ref"] = {k: v for k, v in POLICY_REF.items() if k != "merged_proof"}
+    with pytest.raises(cp.ProtocolError, match="merged_proof"):
+        cp.validate_record(record)
+
+
+def test_principal_direct_requires_principal_identity():
+    record = _authority("principal-direct")
+    record["channel_evidence"] = {"channel": "claude-session", "ref": "turn X"}
+    with pytest.raises(cp.ProtocolError, match="principal"):
+        cp.validate_record(record)
+
+
+def test_object_scoped_grant_covers_only_its_object(bless_grants):
+    grant = _authority("repo-policy", work_object=WO)
+    assert cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=WO)[0]
+    other = "TobiasEdman/multi-agentic#40"
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=other)
+    assert not allowed and reason == "no-live-authority"
+
+
+def test_ack_must_bind_the_intents_work_object(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _intent())
+    with pytest.raises(cp.ProtocolError, match="does not match intent"):
+        cp.append_record(path, _ack(work_object="TobiasEdman/multi-agentic#40"))
+
+
+def test_wrong_party_cannot_address():
+    records = [
+        _expectation("registered"),
+        _expectation("addressed", ts=NOW + timedelta(minutes=1)),  # claude, not addressee
+    ]
+    with pytest.raises(cp.ProtocolError, match="only the addressee"):
+        cp.replay_expectations(records)
+
+
+def test_wrong_party_cannot_resolve():
+    records = [
+        _expectation("registered"),
+        _expectation("resolved", ts=NOW + timedelta(minutes=1), from_runtime="codex"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="only the registrant"):
+        cp.replay_expectations(records)
+
+
+def test_backdated_expectation_event_fails():
+    records = [
+        _expectation("registered"),
+        _expectation("resolved", ts=NOW - timedelta(minutes=1)),
+    ]
+    with pytest.raises(cp.ProtocolError, match="backdated"):
+        cp.replay_expectations(records)
+
+
+def test_backdated_append_is_refused(tmp_path):
+    path = tmp_path / "ledger.jsonl"
+    cp.append_record(path, _flip(NOW))
+    with pytest.raises(cp.ProtocolError, match="behind the ledger head"):
+        cp.append_record(path, _flip(NOW - timedelta(minutes=5), flip_id="f2"))
+
+
+def test_merge_gate_stale_jit_fails():
+    jit = _jit(read_at=_iso(NOW - timedelta(seconds=cp.MAX_JIT_AGE_SECONDS + 1)))
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert not ok and "jit-freshness" in failures
+
+
+def test_merge_gate_future_jit_fails():
+    jit = _jit(read_at=_iso(NOW + timedelta(minutes=1)))
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert not ok and "jit-freshness" in failures
+
+
+def test_merge_gate_verdict_after_jit_reading_fails():
+    verdict = _verdict(durable_ts=_iso(NOW))
+    jit = _jit(read_at=_iso(NOW - timedelta(seconds=30)))
+    ok, failures = cp.evaluate_gate_readings(verdict, jit, NOW)
+    assert not ok and "verdict-provenance" in failures
+
+
+def test_verdict_requires_durable_carrier():
+    with pytest.raises(cp.ProtocolError, match="durable_ref"):
+        cp.validate_verdict(_verdict(durable_ref=None))
+    with pytest.raises(cp.ProtocolError):
+        cp.validate_verdict(_verdict(durable_ts=None))
+
+
+def test_verdict_inbox_before_durable_rejected():
+    bad = _verdict(inbox_ts=_iso(NOW - timedelta(minutes=10)))
+    with pytest.raises(cp.ProtocolError, match="before or simultaneously"):
+        cp.validate_verdict(bad)
+
+
+# --------------------------------- round 4: unambiguous repro killers
+
+
+def test_flip_generation_is_single_use():
+    records = [
+        _flip(NOW),
+        _flip(NOW + timedelta(minutes=5), flip_id="f1"),  # reused id
+    ]
+    with pytest.raises(cp.ProtocolError, match="reused"):
+        cp.check_references(records)
+
+
+def test_irreversible_rejects_blanket_grant(bless_grants, bless_acks):
+    """Cross-PR walk: an unscoped merge grant must not authorize this PR."""
+    intent = _intent(reversible=False)
+    at = NOW + timedelta(minutes=2)
+    blanket = _authority("repo-policy", subject="merge")  # no work_object
+    allowed, reason = cp.may_act(intent, [_ack(), blanket], at)
+    assert not allowed and "authority" in reason
+    scoped = _authority("repo-policy", subject="merge", work_object=WO)
+    allowed, _ = cp.may_act(intent, [_ack(), scoped], at)
+    assert allowed
+
+
+# ------------------------- round 4: the nine reproductions, dead
+
+
+CRED = {"runtime": "codex", "app_id": "1", "private_key_file": "/dev/null"}
+
+
+def test_repro1_fabricated_durable_ref_rejected_by_merge_path(monkeypatch):
+    """The merge path authenticates the runtime, then verifies the durable
+    carrier; a fabricated ref never reaches gate evaluation."""
+    monkeypatch.setattr(cp, "authenticate_runtime", lambda *a: None)
+    verdict = _verdict(durable_ref="not-a-github-comment")
+    ok, failures = cp.run_merge_gate(verdict, CRED, now=NOW)
+    assert not ok and failures[0].startswith("durable-verdict:")
+
+
+def test_repro1_durable_ref_for_wrong_pr_rejected():
+    verdict = _verdict(
+        durable_ref="https://github.com/TobiasEdman/other-repo/pull/1#issuecomment-5"
+    )
+    with pytest.raises(cp.ProtocolError, match="not a comment URL"):
+        cp.verify_durable_verdict(verdict)
+
+
+def _policy_repo(tmp_path):
+    """A real git repo with a real committed policy — the verifier's
+    positive case, and the source of truth its negative cases lie about."""
+    import subprocess
+
+    root = tmp_path / "repo"
+    root.mkdir()
+
+    def git(*args):
+        subprocess.run(
+            ["git", "-C", str(root), *args],
+            check=True,
+            capture_output=True,
+            env={
+                "GIT_AUTHOR_NAME": "t",
+                "GIT_AUTHOR_EMAIL": "t@t",
+                "GIT_COMMITTER_NAME": "t",
+                "GIT_COMMITTER_EMAIL": "t@t",
+                "PATH": "/usr/bin:/bin",
+                "HOME": str(tmp_path),
+            },
+        )
+
+    git("init", "-b", "main")
+    git("remote", "add", "origin", "https://github.com/TobiasEdman/multi-agentic.git")
+    policy = root / "policy.md"
+    policy.write_bytes(POLICY_CONTENT)
+    git("add", "policy.md")
+    git("commit", "-m", "policy")
+    sha = (
+        __import__("subprocess")
+        .run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, check=True)
+        .stdout.decode()
+        .strip()
+    )
+    return root, sha
+
+
+def test_repro2_fabricated_policy_dies_at_git(tmp_path):
+    root, sha = _policy_repo(tmp_path)
+    fabricated = _authority("repo-policy")
+    fabricated["policy_ref"] = {
+        "repository": "attacker/not-a-repository",
+        "path": "does/not/exist.md",
+        "commit_sha": "1" * 40,
+        "content_sha256": hashlib.sha256(b"attacker bytes").hexdigest(),
+        "merged_proof": "2" * 40,
+    }
+    with pytest.raises(cp.ProtocolError):
+        cp.verify_policy_binding(fabricated, root)
+    allowed, reason = cp.evaluate_authority([fabricated], "merge", "claude", NOW, repo_root=root)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_repro2_genuine_policy_verifies(tmp_path, monkeypatch):
+    root, sha = _policy_repo(tmp_path)
+    monkeypatch.setattr(cp, "_protected_tip", lambda r: sha)
+    genuine = _authority("repo-policy")
+    genuine["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "policy.md",
+        "commit_sha": sha,
+        "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+        "merged_proof": sha,
+    }
+    cp.verify_policy_binding(genuine, root)
+    assert cp.evaluate_authority([genuine], "merge", "claude", NOW, repo_root=root)[0]
+
+
+def test_repro2_no_verifier_means_no_grant():
+    grant = _authority("repo-policy")
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_repro3_fabricated_grant_cannot_unlock_irreversible(bless_acks):
+    intent = _intent(reversible=False)
+    grant = _authority("repo-policy", subject="merge", work_object=WO)
+    allowed, reason = cp.may_act(intent, [_ack(), grant], NOW + timedelta(minutes=2))
+    assert not allowed and "unverified-grant" in reason
+
+
+def test_repro4_cross_object_ack_does_not_authorize():
+    ack = _ack(work_object="TobiasEdman/multi-agentic#48")
+    allowed, _ = cp.may_act(_intent(reversible=True), [ack], NOW + timedelta(minutes=2))
+    assert not allowed
+
+
+def test_repro5_second_flip_generation_needs_its_own_rearm():
+    """A rearm answers one generation, and duplicate flip ids are refused
+    outright — either way the second flip cannot ride the first's rearm."""
+    records = [
+        _expectation("registered"),
+        _flip(NOW + timedelta(minutes=1)),
+        _expectation("rearmed", ts=NOW + timedelta(minutes=2), flip_id="f1"),
+        _flip(NOW + timedelta(minutes=30), flip_id="f2"),
+    ]
+    violations = cp.detect_missed_rearms(records, NOW + timedelta(hours=2))
+    assert len(violations) == 1 and violations[0]["flip_id"] == "f2"
+
+
+def test_repro5_rearm_before_flip_does_not_count():
+    records = [
+        _expectation("registered"),
+        _flip(NOW + timedelta(minutes=1)),
+        _expectation("rearmed", ts=NOW + timedelta(minutes=2), flip_id="f1"),
+    ]
+    # a second flip reusing f1 is refused at reference level
+    records.append(_flip(NOW + timedelta(minutes=30), flip_id="f1"))
+    with pytest.raises(cp.ProtocolError, match="reused"):
+        cp.check_references(records)
+
+
+# ---------------------- round 5: source-auth bypasses, dead
+
+
+def test_r5_remote_identity_is_exact():
+    assert cp.normalize_remote("https://github.com/TobiasEdman/multi-agentic.git") == (
+        "TobiasEdman/multi-agentic"
+    )
+    assert cp.normalize_remote("git@github.com:TobiasEdman/multi-agentic.git") == (
+        "TobiasEdman/multi-agentic"
+    )
+    with pytest.raises(cp.ProtocolError):
+        cp.normalize_remote("https://evil.example/TobiasEdman/multi-agentic")
+
+
+def test_r5_evil_suffix_repo_is_rejected(tmp_path):
+    """The substring bypass: multi-agentic-evil must not satisfy a claim
+    of multi-agentic."""
+    import subprocess
+
+    root, sha = _policy_repo(tmp_path)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/TobiasEdman/multi-agentic-evil.git",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    grant = _authority("repo-policy")
+    grant["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "policy.md",
+        "commit_sha": sha,
+        "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+        "merged_proof": sha,
+    }
+    with pytest.raises(cp.ProtocolError, match="exact-equal"):
+        cp.verify_policy_binding(grant, root)
+
+
+def _comment(body, html_url, issue_url, login="multi-agentic-coordinator[bot]", created=None):
+    return {
+        "body": body,
+        "html_url": html_url,
+        "issue_url": issue_url,
+        "user": {"login": login},
+        "created_at": created or _iso(NOW - timedelta(minutes=5)),
+    }
+
+
+CANON = f"VERDICT PASS {WO} head={HEAD} baseRefName=main base={BASE} reviewer=codex author=claude"
+GOOD_HTML = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-1"
+GOOD_ISSUE = "https://api.github.com/repos/TobiasEdman/multi-agentic/issues/47"
+
+
+def _with_comment(monkeypatch, comment, thread=()):
+    def fake(args):
+        if "/comments/" not in args[-1]:
+            return list(thread)
+        return comment
+
+    monkeypatch.setattr(cp, "_gh_json", fake)
+
+
+def test_r5_verdict_happy_path_exact_bound(monkeypatch):
+    _with_comment(
+        monkeypatch, _comment(f"Review text.\n{CANON}\nMore text.", GOOD_HTML, GOOD_ISSUE)
+    )
+    cp.verify_durable_verdict(_verdict())
+
+
+def test_r5_cross_pr_carrier_rejected(monkeypatch):
+    """API html_url reveals where the comment truly lives."""
+    other = "https://github.com/TobiasEdman/multi-agentic/pull/40#issuecomment-1"
+    _with_comment(monkeypatch, _comment(CANON, other, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="html_url"):
+        cp.verify_durable_verdict(_verdict())
+
+
+def test_r5_wrong_issue_url_rejected(monkeypatch):
+    wrong = "https://api.github.com/repos/TobiasEdman/multi-agentic/issues/40"
+    _with_comment(monkeypatch, _comment(CANON, GOOD_HTML, wrong))
+    with pytest.raises(cp.ProtocolError, match="issue_url"):
+        cp.verify_durable_verdict(_verdict())
+
+
+def test_r5_untrusted_author_rejected(monkeypatch):
+    _with_comment(monkeypatch, _comment(CANON, GOOD_HTML, GOOD_ISSUE, login="attacker"))
+    with pytest.raises(cp.ProtocolError, match="trusted verdict carrier"):
+        cp.verify_durable_verdict(_verdict())
+
+
+def test_r5_negated_prose_binds_nothing(monkeypatch):
+    """The round-5 body: 'BLOCK ... No PASS' — no canonical line, no bind."""
+    _with_comment(monkeypatch, _comment(f"BLOCK {HEAD} {BASE} ... No PASS", GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="exactly one canonical VERDICT line"):
+        cp.verify_durable_verdict(_verdict())
+
+
+def test_r5_ambiguous_double_verdict_rejected(monkeypatch):
+    _with_comment(monkeypatch, _comment(f"{CANON}\n{CANON}", GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="found 2"):
+        cp.verify_durable_verdict(_verdict())
+
+
+def test_r5_wrong_base_ref_in_canonical_line_rejected(monkeypatch):
+    line = f"VERDICT PASS {WO} head={HEAD} baseRefName=release base={BASE} reviewer=codex author=claude"
+    _with_comment(monkeypatch, _comment(line, GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="exact-match"):
+        cp.verify_durable_verdict(_verdict())
+
+
+def test_r5_principal_grant_authenticated(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    granted_at = grant["granted_at"]
+    _with_comment(
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude",
+            evidence,
+            GOOD_ISSUE,
+            login="TobiasEdman",
+            created=granted_at,
+        ),
+    )
+    assert cp.evaluate_authority([grant], "merge", "claude", NOW)[0]
+    # untrusted author on the same evidence -> dead
+    _with_comment(
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude",
+            evidence,
+            GOOD_ISSUE,
+            login="attacker",
+            created=granted_at,
+        ),
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_r5_irreversible_ack_needs_authenticated_evidence(bless_grants):
+    """A runtime-label ack with no evidence_ref never unlocks irreversible."""
+    intent = _intent(reversible=False)
+    allowed, reason = cp.may_act(intent, [_ack()], NOW + timedelta(minutes=2))
+    assert not allowed and "authenticated ack" in reason
+
+
+def test_r5_ack_evidence_verified(monkeypatch, bless_grants):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-7"
+    intent = _intent(reversible=False)
+    ack = _ack()
+    ack["evidence_ref"] = evidence
+    line = f"ACK i1 {WO} by codex intent_sha256={cp.intent_digest(intent)}"
+    _with_comment(
+        monkeypatch,
+        _comment(
+            line, evidence, GOOD_ISSUE, login="multi-agentic-reviewer-codex[bot]", created=ack["ts"]
+        ),
+    )
+    grant = _authority("repo-policy", subject="merge", work_object=WO)
+    allowed, reason = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
+    assert allowed and reason == "addressee ack + live authority"
+    # digest of a different intent -> consent was to something else
+    other = f"ACK i1 {WO} by codex intent_sha256={'0' * 64}"
+    _with_comment(
+        monkeypatch,
+        _comment(
+            other,
+            evidence,
+            GOOD_ISSUE,
+            login="multi-agentic-reviewer-codex[bot]",
+            created=ack["ts"],
+        ),
+    )
+    allowed, _ = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
+    assert not allowed
+
+
+# ---------------------- round 6: trust-boundary bypasses, dead
+
+
+def test_r6_role_swapped_verdict_rejected(monkeypatch):
+    swapped = (
+        f"VERDICT PASS {WO} head={HEAD} baseRefName=main base={BASE} reviewer=claude author=codex"
+    )
+    _with_comment(monkeypatch, _comment(swapped, GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="reviewer/author roles"):
+        cp.verify_durable_verdict(_verdict())
+
+
+def test_r6_unrelated_bytes_are_not_a_grant(tmp_path):
+    """Finding 2: existing bytes without the semantic GRANT line prove
+    nothing."""
+    import subprocess
+
+    root, sha = _policy_repo(tmp_path)
+    notes = root / "notes.md"
+    notes.write_bytes(b"just notes, no grants\n")
+    subprocess.run(["git", "-C", str(root), "add", "notes.md"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "notes",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    sha2 = (
+        subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, check=True
+        )
+        .stdout.decode()
+        .strip()
+    )
+    grant = _authority("repo-policy")
+    grant["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "notes.md",
+        "commit_sha": sha2,
+        "content_sha256": hashlib.sha256(b"just notes, no grants\n").hexdigest(),
+        "merged_proof": sha2,
+    }
+    with pytest.raises(cp.ProtocolError, match="exactly one GRANT line"):
+        cp.verify_policy_binding(grant, root)
+
+
+def test_r6_removed_grant_line_is_revocation(tmp_path, monkeypatch):
+    import subprocess
+
+    root, sha = _policy_repo(tmp_path)
+    (root / "policy.md").write_bytes(b"# governance policy\n")  # line removed
+    subprocess.run(["git", "-C", str(root), "add", "policy.md"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "revoke",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    grant = _authority("repo-policy")
+    grant["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "policy.md",
+        "commit_sha": sha,
+        "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+        "merged_proof": sha,
+    }
+    tip = (
+        subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, check=True
+        )
+        .stdout.decode()
+        .strip()
+    )
+    monkeypatch.setattr(cp, "_protected_tip", lambda r: tip)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp.verify_policy_binding(grant, root)
+
+
+def test_r6_principal_grant_cannot_redate_old_comment(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    stale = _iso(NOW - timedelta(days=30))  # comment predates the claimed grant
+    _with_comment(
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude", evidence, GOOD_ISSUE, login="TobiasEdman", created=stale
+        ),
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_r6_one_comment_cannot_authorize_every_object(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-9"
+    grant = _authority("principal-direct", work_object=WO)
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    # objectless GRANT line cannot satisfy an object-scoped record
+    _with_comment(
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude",
+            evidence,
+            GOOD_ISSUE,
+            login="TobiasEdman",
+            created=grant["granted_at"],
+        ),
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=WO)
+    assert not allowed and reason == "unverified-grant"
+    # correctly scoped line on the object's own issue verifies
+    line = f"GRANT allow merge to claude object={WO}"
+    _with_comment(
+        monkeypatch,
+        _comment(line, evidence, GOOD_ISSUE, login="TobiasEdman", created=grant["granted_at"]),
+    )
+    assert cp.evaluate_authority([grant], "merge", "claude", NOW, work_object=WO)[0]
+
+
+def test_r6_edited_evidence_is_dead(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    comment = _comment(
+        "GRANT allow merge to claude",
+        evidence,
+        GOOD_ISSUE,
+        login="TobiasEdman",
+        created=grant["granted_at"],
+    )
+    comment["updated_at"] = _iso(NOW)  # edited after creation
+    _with_comment(monkeypatch, comment)
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_r6_ack_wrong_actor_or_time_not_proven(monkeypatch, bless_grants):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-7"
+    intent = _intent(reversible=False)
+    ack = _ack()
+    ack["evidence_ref"] = evidence
+    grant = _authority("repo-policy", subject="merge", work_object=WO)
+    # line claims a different counterparty
+    line = f"ACK i1 {WO} by mistral intent_sha256={cp.intent_digest(intent)}"
+    _with_comment(monkeypatch, _comment(line, evidence, GOOD_ISSUE, created=ack["ts"]))
+    assert not cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))[0]
+    # right line but wrong server time
+    line = f"ACK i1 {WO} by codex intent_sha256={cp.intent_digest(intent)}"
+    _with_comment(
+        monkeypatch, _comment(line, evidence, GOOD_ISSUE, created=_iso(NOW - timedelta(days=1)))
+    )
+    assert not cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))[0]
+
+
+def test_r6_open_gates_derived_from_ledger(bless_gates):
+    def gate(event, gate_id, minutes):
+        record = {
+            "schema_version": "1",
+            "kind": "gate",
+            "event": event,
+            "gate_id": gate_id,
+            "work_object": WO,
+            "ts": _iso(NOW + timedelta(minutes=minutes)),
+            "from_runtime": "claude",
+            "evidence_ref": GOOD_HTML,
+        }
+        if event == "declared":
+            record["description"] = "base-bound sibling gate"
+        return record
+
+    records = [gate("declared", "g1", 0), gate("declared", "g2", 1), gate("cleared", "g1", 2)]
+    for record in records:
+        cp.validate_record(record)
+    assert cp.open_gates(records, WO) == ["g2"]
+
+
+# ---------------- round 7: identity and lifecycle bypasses, dead
+
+
+def test_r7_unauthenticated_runtime_fails_closed():
+    """No key, no identity: with a dead credential the gate never opens."""
+    ok, failures = cp.run_merge_gate(_verdict(), CRED, now=NOW)
+    assert not ok and failures[0].startswith("runtime-identity:")
+
+
+def test_r7_executing_runtime_must_be_carrier_reviewer(monkeypatch):
+    monkeypatch.setattr(cp, "authenticate_runtime", lambda *a: None)
+    monkeypatch.setattr(cp, "verify_durable_verdict", lambda v: None)
+    cred = {"runtime": "claude", "app_id": "1", "private_key_file": "/dev/null"}
+    ok, failures = cp.run_merge_gate(_verdict(), cred, now=NOW)  # reviewer is codex
+    assert not ok and "not the carrier-bound reviewer" in failures[0]
+
+
+def test_r7_unknown_runtime_has_no_app_identity():
+    with pytest.raises(cp.ProtocolError, match="no registered App identity"):
+        cp.authenticate_runtime("mistral", "1", "/dev/null")
+
+
+def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path, monkeypatch, bless_gates):
+    """The []-suppression repro: gates come from the canonical ledger."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    ledger_dir = tmp_path / "comms-protocol"
+    ledger_dir.mkdir()
+    path = ledger_dir / "multi-agentic--abc123.jsonl"
+    gate = {
+        "schema_version": "1",
+        "kind": "gate",
+        "event": "declared",
+        "gate_id": "g1",
+        "work_object": WO,
+        "description": "base-bound sibling",
+        "ts": _iso(NOW),
+        "from_runtime": "claude",
+        "evidence_ref": GOOD_HTML,
+    }
+    cp.append_record(path, gate)
+    records = cp.canonical_ledger_records(WO)
+    assert cp.open_gates(records, WO) == ["g1"]
+    # ambiguity fails closed
+    cp.append_record(ledger_dir / "multi-agentic--def456.jsonl", dict(gate, gate_id="g2"))
+    with pytest.raises(cp.ProtocolError, match="expected exactly one"):
+        cp.canonical_ledger_records(WO)
+
+
+def test_r8_missing_ledger_fails_closed(tmp_path, monkeypatch):
+    """An absent ledger must never read as 'no gates declared'."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    with pytest.raises(cp.ProtocolError, match="expected exactly one"):
+        cp.canonical_ledger_records(WO)
+
+
+def test_r7_revoked_prefix_is_not_a_live_grant(tmp_path, monkeypatch):
+    """'REVOKED: GRANT ...' at the tip is not an anchored GRANT line."""
+    import subprocess
+
+    root, sha = _policy_repo(tmp_path)
+    (root / "policy.md").write_bytes(b"REVOKED: GRANT allow merge to claude\n")
+    subprocess.run(["git", "-C", str(root), "add", "policy.md"], check=True, capture_output=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-m",
+            "revoke-by-prefix",
+        ],
+        check=True,
+        capture_output=True,
+    )
+    tip = (
+        subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, check=True
+        )
+        .stdout.decode()
+        .strip()
+    )
+    monkeypatch.setattr(cp, "_protected_tip", lambda r: tip)
+    grant = _authority("repo-policy")
+    grant["policy_ref"] = {
+        "repository": "TobiasEdman/multi-agentic",
+        "path": "policy.md",
+        "commit_sha": sha,
+        "content_sha256": hashlib.sha256(POLICY_CONTENT).hexdigest(),
+        "merged_proof": sha,
+    }
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp.verify_policy_binding(grant, root)
+
+
+def test_r7_expiry_lives_in_the_line_not_the_record(monkeypatch):
+    """Omitting expires_at cannot make time-limited evidence permanent."""
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")  # record carries no expires_at
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    line = "GRANT allow merge to claude expires=2026-09-01T00:00:00Z"
+    _with_comment(
+        monkeypatch,
+        _comment(line, evidence, GOOD_ISSUE, login="TobiasEdman", created=grant["granted_at"]),
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+    # mirroring the line's expiry makes the grant well-bound — and expired
+    grant2 = _authority("principal-direct", expires_at="2026-09-01T00:00:00Z")
+    grant2["channel_evidence"] = dict(grant["channel_evidence"])
+    _with_comment(
+        monkeypatch,
+        _comment(line, evidence, GOOD_ISSUE, login="TobiasEdman", created=grant2["granted_at"]),
+    )
+    allowed, reason = cp.evaluate_authority([grant2], "merge", "claude", NOW)
+    assert not allowed and reason == "no-live-authority"
+
+
+def test_r7_later_revoke_kills_the_grant(monkeypatch):
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    revoke = _comment(
+        "REVOKE merge to claude",
+        evidence,
+        GOOD_ISSUE,
+        login="TobiasEdman",
+        created=_iso(NOW - timedelta(hours=1)),
+    )
+    _with_comment(
+        monkeypatch,
+        _comment(
+            "GRANT allow merge to claude",
+            evidence,
+            GOOD_ISSUE,
+            login="TobiasEdman",
+            created=grant["granted_at"],
+        ),
+        thread=[revoke],
+    )
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+
+
+def test_r7_principal_authored_by_codex_ack_is_dead(monkeypatch, bless_grants):
+    """The round-7 repro: a Tobias comment saying 'by codex' is not Codex."""
+    evidence = "https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-7"
+    intent = _intent(reversible=False)
+    ack = _ack()
+    ack["evidence_ref"] = evidence
+    line = f"ACK i1 {WO} by codex intent_sha256={cp.intent_digest(intent)}"
+    _with_comment(
+        monkeypatch,
+        _comment(line, evidence, GOOD_ISSUE, login="TobiasEdman", created=ack["ts"]),
+    )
+    grant = _authority("repo-policy", subject="merge", work_object=WO)
+    allowed, _ = cp.may_act(intent, [ack, grant], NOW + timedelta(minutes=2))
+    assert not allowed
+
+
+# ---------------- round 8: root, clearing, pagination — dead
+
+
+def test_r8_continuity_root_is_not_a_parameter():
+    import inspect
+
+    assert "continuity_root" not in inspect.signature(cp.canonical_ledger_records).parameters
+    assert "continuity_root" not in inspect.signature(cp.run_merge_gate).parameters
+
+
+def _gate(event, gate_id, minutes, runtime="claude", **extra):
+    record = {
+        "schema_version": "1",
+        "kind": "gate",
+        "event": event,
+        "gate_id": gate_id,
+        "work_object": WO,
+        "ts": _iso(NOW + timedelta(minutes=minutes)),
+        "from_runtime": runtime,
+        "evidence_ref": GOOD_HTML,
+    }
+    if event == "declared":
+        record["description"] = "hold"
+    record.update(extra)
+    return record
+
+
+def test_r8_foreign_gate_clear_fails_closed(bless_gates):
+    """A counterparty cannot wave away someone else's declared hold."""
+    records = [
+        _gate("declared", "g1", 0, runtime="claude"),
+        _gate("cleared", "g1", 1, runtime="codex"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="only its declarer"):
+        cp.open_gates(records, WO)
+
+
+def test_r8_clearing_undeclared_gate_fails_closed(bless_gates):
+    with pytest.raises(cp.ProtocolError, match="undeclared gate"):
+        cp.open_gates([_gate("cleared", "ghost", 0)], WO)
+
+
+def test_r8_declarer_clears_own_gate(bless_gates):
+    records = [_gate("declared", "g1", 0), _gate("cleared", "g1", 1)]
+    assert cp.open_gates(records, WO) == []
+
+
+def test_r8_revocation_found_on_later_page(monkeypatch):
+    """The pagination repro: a REVOKE on page two still kills the grant."""
+    evidence = "https://github.com/TobiasEdman/multi-agentic/issues/44#issuecomment-9"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "TobiasEdman"}
+    comment = _comment(
+        "GRANT allow merge to claude",
+        evidence,
+        GOOD_ISSUE,
+        login="TobiasEdman",
+        created=grant["granted_at"],
+    )
+    revoke = _comment(
+        "REVOKE merge to claude",
+        evidence,
+        GOOD_ISSUE,
+        login="TobiasEdman",
+        created=_iso(NOW - timedelta(hours=1)),
+    )
+    seen_paths = []
+
+    def fake(args):
+        seen_paths.append(args[-1])
+        if "/comments/" not in args[-1]:
+            filler = [dict(comment, body="page one noise", user={"login": "someone"})] * 100
+            return [filler, [revoke]]  # --slurp page shape: list of pages
+        return comment
+
+    monkeypatch.setattr(cp, "_gh_json", fake)
+    allowed, reason = cp.evaluate_authority([grant], "merge", "claude", NOW)
+    assert not allowed and reason == "unverified-grant"
+    assert any("per_page=100" in path for path in seen_paths)
+
+
+def test_r8_gh_json_all_paginates(monkeypatch):
+    calls = []
+
+    def fake(args):
+        calls.append(args)
+        return [[{"a": 1}], [{"a": 2}]]
+
+    monkeypatch.setattr(cp, "_gh_json", fake)
+    assert cp._gh_json_all("repos/x/y/issues/1/comments") == [{"a": 1}, {"a": 2}]
+    assert "--paginate" in calls[0] and "--slurp" in calls[0]
+
+
+# ------------- round 9: gate identity, owner binding, id ordering
+
+
+def _gate_comment(event, gate_id, runtime, ts, login=None):
+    return _comment(
+        f"GATE {event} {gate_id} {WO} by {runtime}",
+        GOOD_HTML,
+        GOOD_ISSUE,
+        login=login or cp.RUNTIME_ACK_AUTHORS[runtime],
+        created=ts,
+    )
+
+
+def test_r9_spoofed_gate_runtime_is_dead(monkeypatch):
+    """A ledger row claiming from_runtime=codex, published by claude's own
+    identity, is not codex's gate."""
+    record = _gate("declared", "g1", 0, runtime="codex")
+    _with_comment(
+        monkeypatch,
+        _gate_comment(
+            "declared", "g1", "codex", record["ts"], login=cp.RUNTIME_ACK_AUTHORS["claude"]
+        ),
+    )
+    with pytest.raises(cp.ProtocolError, match="not that runtime's own identity"):
+        cp.open_gates([record], WO)
+
+
+def test_r9_authenticated_gate_is_accepted(monkeypatch):
+    record = _gate("declared", "g1", 0, runtime="codex")
+    _with_comment(monkeypatch, _gate_comment("declared", "g1", "codex", record["ts"]))
+    assert cp.open_gates([record], WO) == ["g1"]
+
+
+def test_r9_gate_line_must_match_the_record(monkeypatch):
+    record = _gate("declared", "g1", 0)
+    _with_comment(monkeypatch, _gate_comment("declared", "OTHER", "claude", record["ts"]))
+    with pytest.raises(cp.ProtocolError, match="does not exact-match"):
+        cp.open_gates([record], WO)
+
+
+def test_r9_gate_generation_is_single_use(bless_gates):
+    """The ownership-theft repro: a second declaration cannot re-own a
+    gate_id and then clear it."""
+    records = [
+        _gate("declared", "g1", 0, runtime="claude"),
+        _gate("declared", "g1", 1, runtime="codex"),
+        _gate("cleared", "g1", 2, runtime="codex"),
+    ]
+    with pytest.raises(cp.ProtocolError, match="redeclared"):
+        cp.open_gates(records, WO)
+
+
+def test_r9_cleared_gate_id_cannot_be_reused(bless_gates):
+    records = [
+        _gate("declared", "g1", 0),
+        _gate("cleared", "g1", 1),
+        _gate("declared", "g1", 2),
+    ]
+    with pytest.raises(cp.ProtocolError, match="redeclared"):
+        cp.open_gates(records, WO)
+
+
+def _write_ledger(root, filename, work_object, gate_id="g1"):
+    path = root / "comms-protocol" / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "schema_version": "1",
+        "kind": "gate",
+        "event": "declared",
+        "gate_id": gate_id,
+        "work_object": work_object,
+        "description": "hold",
+        "ts": _iso(NOW),
+        "from_runtime": "claude",
+        "evidence_ref": GOOD_HTML,
+    }
+    cp.append_record(path, record)
+    return path
+
+
+def test_r9_other_owner_ledger_is_not_accepted(tmp_path, monkeypatch, bless_gates):
+    """The owner-binding repro: a sole ledger for OtherOwner/multi-agentic
+    must not satisfy a lookup for TobiasEdman/multi-agentic."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    _write_ledger(tmp_path, "multi-agentic--abc123.jsonl", "OtherOwner/multi-agentic#47")
+    with pytest.raises(cp.ProtocolError, match="expected exactly one provably owned"):
+        cp.canonical_ledger_records(WO)
+
+
+def test_r9_owned_ledger_is_selected_among_namesakes(tmp_path, monkeypatch, bless_gates):
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    _write_ledger(tmp_path, "multi-agentic--aaa111.jsonl", "OtherOwner/multi-agentic#47")
+    _write_ledger(tmp_path, "multi-agentic--bbb222.jsonl", WO, gate_id="mine")
+    records = cp.canonical_ledger_records(WO)
+    assert cp.open_gates(records, WO) == ["mine"]
+
+
+def test_r9_mixed_owner_ledger_fails_closed(tmp_path, monkeypatch, bless_gates):
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    path = _write_ledger(tmp_path, "multi-agentic--abc123.jsonl", WO)
+    cp.append_record(
+        path,
+        {
+            "schema_version": "1",
+            "kind": "gate",
+            "event": "declared",
+            "gate_id": "g2",
+            "work_object": "OtherOwner/multi-agentic#48",
+            "description": "smuggled",
+            "ts": _iso(NOW + timedelta(minutes=1)),
+            "from_runtime": "claude",
+            "evidence_ref": GOOD_HTML,
+        },
+    )
+    with pytest.raises(cp.ProtocolError, match="ambiguous ownership"):
+        cp.canonical_ledger_records(WO)
+
+
+def test_r9_same_second_later_block_is_seen(monkeypatch):
+    """Second-resolution timestamps hid a BLOCK posted in the carrier's own
+    second; immutable comment ids do not."""
+    carrier_ts = _iso(NOW - timedelta(minutes=5))
+    verdict = _verdict(
+        durable_ref="https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-100",
+        durable_ts=carrier_ts,
+    )
+    later_block = {
+        "id": 101,  # same second, later id
+        "body": f"VERDICT BLOCK {WO} head={HEAD} ...",
+        "created_at": carrier_ts,
+    }
+    carrier_echo = {
+        "id": 100,
+        "body": f"VERDICT PASS {WO} head={HEAD} BLOCK-free",
+        "created_at": carrier_ts,
+    }
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [carrier_echo, later_block])
+    monkeypatch.setattr(
+        cp,
+        "_gh_json",
+        lambda args: (
+            {
+                "headRefOid": HEAD,
+                "baseRefName": "main",
+                "baseRefOid": BASE,
+                "state": "OPEN",
+                "mergeable": "MERGEABLE",
+                "reviewDecision": "",
+            }
+            if "view" in args
+            else [{"name": "t", "bucket": "pass"}]
+        ),
+    )
+    jit = cp.gh_jit_snapshot(verdict, "codex", [])
+    assert jit["later_blocks"] == 1  # the same-second BLOCK is counted
+
+
+def test_r9_carrier_itself_is_not_a_later_block(monkeypatch):
+    carrier_ts = _iso(NOW - timedelta(minutes=5))
+    verdict = _verdict(
+        durable_ref="https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-100",
+        durable_ts=carrier_ts,
+    )
+    carrier = {"id": 100, "body": f"VERDICT BLOCK {WO} head={HEAD}", "created_at": carrier_ts}
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [carrier])
+    monkeypatch.setattr(
+        cp,
+        "_gh_json",
+        lambda args: (
+            {
+                "headRefOid": HEAD,
+                "baseRefName": "main",
+                "baseRefOid": BASE,
+                "state": "OPEN",
+                "mergeable": "MERGEABLE",
+                "reviewDecision": "",
+            }
+            if "view" in args
+            else [{"name": "t", "bucket": "pass"}]
+        ),
+    )
+    assert cp.gh_jit_snapshot(verdict, "codex", [])["later_blocks"] == 0
