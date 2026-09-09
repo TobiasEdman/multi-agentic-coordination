@@ -1,23 +1,24 @@
 # Kommunikationsprotokoll — regler att lyfta in i AGENTS.md
 
-**Status:** NIONDE VARVET av den adversariella korsgranskningen (varv 2:
+**Status:** TIONDE VARVET av den adversariella korsgranskningen (varv 2:
 `TobiasEdman/multi-agentic#46`-BLOCK; varv 3-9: `TobiasEdman/multi-agentic#47`
 -BLOCK:arna — källautentisering, förtroendegränser, runtime-identitet,
-paginering, och nu grind-autentisering + ägarskapsbevisad ledger).
+paginering, grind-autentisering + ägarskapsbevisad ledger; varv 10: PASS).
 Merge-gaten är exekverbar med autentiserad källbindning, auktoritet är
 käll-, aktörs- och identitetsbunden med verifiering INUTI
 enforcement-gränsen, referenser och övergångar valideras i replay, och
 kanoniska bärarrader ersätter prosa. Regel 3c är inte längre öppen.
-**Scope-deklaration:** denna PR är en KONTRAKTS-/BIBLIOTEKSÄNDRING —
-`run_merge_gate` är körbar via modulen, men aktivt merge-skydd är
-skeppat först när hook-wiringen (nästa PR) konsumerar den. Ingen text i
-detta dokument ska läsas som att skyddet redan är aktivt. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
+**Scope-deklaration:** kontraktet mergades i `TobiasEdman/multi-agentic#47`.
+Uppföljningsändringen kopplar nu `run_merge_gate` till båda runtimernas
+`PreToolUse:Bash` för explicita `gh pr merge`-anrop. Hooken kräver
+repo-kvalificerat objekt, full `--match-head-commit`, en kanonisk durabel
+PASS-bärare och en godkänd JIT-grind; tvetydighet, `--auto` och varje
+grindfel nekas fail-closed. Direkt REST/GraphQL-merge ligger utanför denna
+första konsuments scope och får inte beskrivas som skyddad av hooken. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
 utan test driftar (consumer-g-lärdomen, governance-doc-drift). De
 exekverbara delarna bor i `src/agentic_task/comms_protocol.py` med
 tester i `tests/test_comms_protocol.py`; detta dokument är den normativa
-källan de implementerar. **Inte i detta varv:** CLI-/hook-wiring av
-protokollmodulen — kontraktet korsgranskas först, operationaliseringen
-är nästa PR.
+källan de implementerar.
 
 ---
 

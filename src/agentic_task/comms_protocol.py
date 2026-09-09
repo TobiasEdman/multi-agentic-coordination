@@ -39,7 +39,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import shlex
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -1567,3 +1570,183 @@ def run_merge_gate(
     declared = open_gates(records, verdict["work_object"])
     jit = gh_jit_snapshot(verdict, merger_runtime, declared)
     return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))
+
+
+def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
+    """Return one explicit ``gh pr merge --repo owner/repo`` target.
+
+    The first wired consumer is deliberately narrow. A command that appears
+    to invoke ``gh pr merge`` but cannot be parsed to exactly one
+    repository-qualified target is rejected instead of guessed.
+    """
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or re.search(r"\bgh\s+pr\s+merge\b", command) is None:
+        return None
+    try:
+        words = shlex.split(command)
+    except ValueError as error:
+        raise ProtocolError(f"cannot parse merge command: {error}") from error
+    starts = [
+        index
+        for index in range(len(words) - 2)
+        if words[index : index + 3] == ["gh", "pr", "merge"]
+    ]
+    _require(len(starts) == 1, "merge hook requires exactly one explicit gh pr merge command")
+    tail = words[starts[0] + 3 :]
+    repo = None
+    number = None
+    matched_head = None
+    index = 0
+    while index < len(tail):
+        word = tail[index]
+        if word == "--repo":
+            _require(index + 1 < len(tail), "--repo requires owner/repo")
+            repo = tail[index + 1]
+            index += 2
+            continue
+        if word == "--match-head-commit":
+            _require(index + 1 < len(tail), "--match-head-commit requires a full SHA")
+            matched_head = tail[index + 1]
+            index += 2
+            continue
+        if word.startswith("--repo="):
+            repo = word.partition("=")[2]
+        elif word.startswith("--match-head-commit="):
+            matched_head = word.partition("=")[2]
+        elif not word.startswith("-") and number is None:
+            number = word
+        index += 1
+    _require(repo is not None and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) is not None,
+             "merge hook requires --repo owner/repo")
+    _require(number is not None and number.isdecimal() and int(number) > 0,
+             "merge hook requires an explicit positive PR number")
+    _require("--auto" not in tail, "scheduled --auto merges are not JIT-safe")
+    _require(matched_head is not None and COMMIT_SHA_RE.fullmatch(matched_head) is not None,
+             "merge hook requires --match-head-commit with a full SHA")
+    return repo, int(number), matched_head
+
+
+def latest_pass_verdict(work_object: str, reviewer_runtime: str) -> dict:
+    """Load the newest canonical PASS carrier for one work object."""
+    repo, number = _split_work_object(work_object)
+    candidates: list[tuple[int, dict]] = []
+    for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
+        lines = VERDICT_LINE_RE.findall(str(comment.get("body", "")))
+        if len(lines) != 1:
+            continue
+        decision, line_object, head, base_name, base, reviewer, author = lines[0]
+        if decision != "PASS" or line_object != work_object or reviewer != reviewer_runtime:
+            continue
+        try:
+            comment_id = int(comment["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        candidates.append(
+            (
+                comment_id,
+                {
+                    "schema_version": SCHEMA_VERSION,
+                    "decision": decision,
+                    "work_object": line_object,
+                    "head_sha": head,
+                    "base_ref_name": base_name,
+                    "base_sha": base,
+                    "reviewer_runtime": reviewer,
+                    "author_runtime": author,
+                    "durable_ref": comment.get("html_url"),
+                    "durable_ts": comment.get("created_at"),
+                },
+            )
+        )
+    _require(bool(candidates), f"no canonical PASS by {reviewer_runtime} for {work_object}")
+    return max(candidates, key=lambda item: item[0])[1]
+
+
+def reviewer_credential(runtime: str, home: Path | None = None) -> dict:
+    """Read only the executing runtime's reviewer identity configuration."""
+    _require(runtime in RUNTIME_APP_SLUGS, f"unsupported reviewer runtime {runtime!r}")
+    root = home or Path.home()
+    values = dict(os.environ)
+    env_file = root / ".agents" / "secrets" / "github-apps" / "app-ids.env"
+    try:
+        for raw in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values.setdefault(key.strip(), value.strip().strip("'\""))
+    except OSError as error:
+        raise ProtocolError(f"reviewer credential configuration unavailable: {error}") from error
+    prefix = f"AGENTIC_REVIEWER_{runtime.upper()}"
+    app_id = values.get(f"{prefix}_APP_ID", "")
+    private_key = values.get(f"{prefix}_PRIVATE_KEY_FILE", "")
+    _require(app_id.isdecimal() and int(app_id) > 0, f"{prefix}_APP_ID is unavailable")
+    _require(bool(private_key), f"{prefix}_PRIVATE_KEY_FILE is unavailable")
+    return {"runtime": runtime, "app_id": app_id, "private_key_file": Path(private_key)}
+
+
+def hook_merge_gate(payload: dict, runtime: str, home: Path | None = None) -> dict | None:
+    """Fail-closed PreToolUse consumer for explicit ``gh pr merge`` calls."""
+    try:
+        target = merge_target_from_hook(payload)
+    except ProtocolError as error:
+        allowed, failures = False, [f"command-target: {error}"]
+    else:
+        if target is None:
+            return None
+        repo, number, matched_head = target
+        work_object = f"{repo}#{number}"
+        try:
+            verdict = latest_pass_verdict(work_object, runtime)
+            _require(
+                matched_head == verdict["head_sha"],
+                "--match-head-commit does not match the durable PASS head",
+            )
+            allowed, failures = run_merge_gate(verdict, reviewer_credential(runtime, home))
+        except Exception as error:
+            allowed, failures = False, [f"gate-error: {type(error).__name__}: {error}"]
+    output = {
+        "hookEventName": str(payload.get("hook_event_name") or "PreToolUse"),
+    }
+    if not allowed:
+        output["permissionDecision"] = "deny"
+        output["permissionDecisionReason"] = (
+            "comms merge gate failed closed: " + "; ".join(failures)
+        )
+    else:
+        output["additionalContext"] = (
+            f"comms merge gate PASS for {verdict['work_object']} at {verdict['head_sha']}"
+        )
+    return {"hookSpecificOutput": output}
+
+
+def _merge_hook_main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Fail-closed comms merge hook")
+    parser.add_argument("--hook-runtime", choices=sorted(RUNTIME_APP_SLUGS), required=True)
+    args = parser.parse_args(argv)
+    try:
+        payload = json.load(sys.stdin)
+        _require(isinstance(payload, dict), "hook payload must be an object")
+        result = hook_merge_gate(payload, args.hook_runtime)
+    except Exception as error:
+        result = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    f"comms merge gate failed closed: {type(error).__name__}: {error}"
+                ),
+            }
+        }
+    if result is not None:
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":  # installed hook payload entry point
+    raise SystemExit(_merge_hook_main())
