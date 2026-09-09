@@ -23,6 +23,20 @@ Storage is an append-only JSONL ledger per repository key under the shared
 continuity root, next to the session inbox. State is derived by replay;
 nothing is ever rewritten in place.
 
+What this module's hook can and cannot do (stated plainly, because
+overclaiming is worse than a narrow guarantee): the PreToolUse consumer is
+a CONVENIENCE GUARD against an accidental direct CLI merge. It is NOT a
+security boundary, for two reasons that no amount of parsing removes.
+First, command-string interpretation cannot be made complete — an
+arbitrary interpreter (``python -c``, ``perl -e``, ssh, a wrapper script)
+reaches the same API without the phrase ever appearing. Second, and
+decisively, gate evaluation and the merge have no shared linearization
+point: the hook reads state, exits, and only then does the shell run the
+merge, so a gate arriving in that window is missed. Enforcing last-moment
+gates would require evaluation and merge to occur inside one
+repository-locked executor. The deployed outer authority for these
+repositories is the principal plus GitHub's own checks and reviews.
+
 Trust model (round 4, explicit): every record and every gate input is a
 CLAIM by the party that wrote it. A local library cannot stop a party from
 lying to itself — validation here guarantees well-formedness, reference
@@ -86,6 +100,10 @@ ESCALATION_REQUIRED_KEYS = (
 # The merge phrase inside one of their arguments is an invocation in
 # disguise; inside any other command's argument it is data — prose, a grep
 # pattern, or a coordination message.
+# Operators that end one command and begin another. Flags after one of
+# these belong to a different command.
+SEGMENT_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n"})
+
 SHELL_INDIRECTION = frozenset(
     {"bash", "sh", "zsh", "dash", "ksh", "fish", "env", "eval", "nohup", "xargs", "script"}
 )
@@ -329,10 +347,93 @@ _VALIDATORS = {
 }
 
 
+def _replay_gate_transitions(
+    transitions: list[tuple[int, str, str, str]], work_object: str
+) -> list[str]:
+    """Replay ordered (key, event, gate_id, runtime) transitions.
+
+    Ordering is by an immutable key — the numeric comment id for the
+    primary source — never by a timestamp, which has second resolution
+    and is writer-controlled.
+    """
+    state: dict[str, bool] = {}
+    declarer: dict[str, str] = {}
+    for key, event, gate_id, runtime in sorted(transitions, key=lambda item: item[0]):
+        if event == "declared":
+            # Gate generations are single-use: a second declaration cannot
+            # re-own a live or already-cleared id and then clear it.
+            _require(
+                gate_id not in declarer,
+                f"gate {gate_id!r} redeclared at {key} — gate generations are "
+                "single-use and immutably owned by their first declarer",
+            )
+            state[gate_id] = True
+            declarer[gate_id] = runtime
+        else:
+            _require(gate_id in declarer, f"clearing undeclared gate {gate_id!r} at {key}")
+            _require(
+                runtime == declarer[gate_id],
+                f"gate {gate_id!r} cleared by {runtime!r} at {key}, but only its "
+                f"declarer {declarer[gate_id]!r} may clear it",
+            )
+            state[gate_id] = False
+    return [gate_id for gate_id, is_open in state.items() if is_open]
+
+
+def authenticated_gates(work_object: str) -> list[str]:
+    """Open gates for one work object, derived from the PRIMARY SOURCE.
+
+    Gate declarations are published as canonical GATE lines on the work
+    object's own issue by the declaring runtime's authenticated GitHub
+    identity. Deriving from those comments rather than from a local file
+    removes the deletion hole entirely: a local ledger can be erased by
+    whoever runs the gate, and since both runtimes share one continuity
+    root that erasure would hide gates from both at once. GitHub cannot be
+    edited away by a local actor, and an edited comment is detectable.
+
+    Zero authenticated matching transitions is a primary-source zero: the
+    work object genuinely has no declared gates. The local ledger is a
+    cache and is never consulted here.
+    """
+    repo, number = _split_work_object(work_object)
+    transitions: list[tuple[int, str, str, str]] = []
+    for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
+        body = str(comment.get("body", ""))
+        lines = GATE_LINE_RE.findall(body)
+        if not lines:
+            continue
+        author = comment.get("user", {}).get("login")
+        try:
+            comment_id = int(comment["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if comment.get("updated_at") is not None and comment.get("created_at") is not None:
+            if parse_ts(comment["updated_at"]) != parse_ts(comment["created_at"]):
+                # An edited carrier cannot be trusted to still say what it
+                # said when it was authenticated.
+                continue
+        for event, gate_id, line_object, runtime in lines:
+            if line_object != work_object:
+                continue
+            expected = (
+                TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),)
+            )
+            if author not in expected:
+                # "by <runtime>" means nothing unless that runtime's own
+                # authenticated identity published it.
+                continue
+            transitions.append((comment_id, event, gate_id, runtime))
+    return _replay_gate_transitions(transitions, work_object)
+
+
 def open_gates(records: list[dict], work_object: str) -> list[str]:
-    """Round-6 finding 1: declared gates are derived from the ledger, not
-    supplied by the caller. A gate is open once declared and until a
-    ``cleared`` record with the same gate_id lands."""
+    """Open gates according to the local CACHE.
+
+    Retained for inspection and for replaying a ledger's own consistency.
+    It is NOT the enforcement path: ``authenticated_gates`` derives the
+    same state from the primary source, because a local file can be
+    deleted by whoever runs the gate.
+    """
     validate_work_object(work_object)
     state: dict[str, bool] = {}
     declarer: dict[str, str] = {}
@@ -514,9 +615,6 @@ def append_record(path: Path, record: dict) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
-    work_object = record.get("work_object")
-    if isinstance(work_object, str) and WORK_OBJECT_RE.match(work_object):
-        _attest_ledger_presence(path, work_object.rsplit("#", 1)[0], parse_ts(record["ts"]))
     return record
 
 
@@ -1508,36 +1606,6 @@ def authenticate_runtime(runtime: str, app_id: str, private_key_file: Path) -> N
     )
 
 
-def _ledger_attestation_path(name: str) -> Path:
-    """Where a repository's ledger presence is recorded.
-
-    Deliberately OUTSIDE the ledger directory: the point of this record is
-    to survive deletion of the ledger, so that a later absence is
-    distinguishable from a repository that never had one.
-    """
-    return CONTINUITY_ROOT / "attestations" / "comms-protocol" / f"{name}.json"
-
-
-def _attest_ledger_presence(path: Path, repository: str, when: datetime) -> None:
-    """Record, once, that this repository's ledger exists."""
-    attestation = _ledger_attestation_path(path.stem.split("--", 1)[0])
-    if attestation.exists():
-        return
-    attestation.parent.mkdir(parents=True, exist_ok=True)
-    attestation.write_text(
-        json.dumps(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "repository": repository,
-                "ledger": path.name,
-                "attested_at": when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-            },
-            sort_keys=True,
-        ),
-        encoding="utf-8",
-    )
-
-
 def canonical_ledger_records(work_object: str) -> list[dict]:
     """Rounds 7-8, finding 1: the ledger is located and loaded inside the
     boundary from the module's own canonical continuity root — neither the
@@ -1556,17 +1624,9 @@ def canonical_ledger_records(work_object: str) -> list[dict]:
     # exact owner/repo.
     candidates = sorted((root / "comms-protocol").glob(f"{name}--*.jsonl"))
     if not candidates:
-        # Absence has two very different meanings and they must not be
-        # conflated. Both runtimes share ONE continuity root, so a
-        # counterparty re-run reads the same file: deleting a ledger would
-        # erase declared gates for both at once. Presence is therefore
-        # attested outside the ledger, and absence after attestation is
-        # treated as deletion rather than as "nothing was ever declared".
-        _require(
-            not _ledger_attestation_path(name).exists(),
-            f"ledger for {repo!r} is attested present but its file is absent — "
-            "refusing: this is deletion, not a repository without gates",
-        )
+        # The cache simply has nothing for this repository yet. Absence
+        # here is not security-relevant: enforcement derives gates from
+        # GitHub, so a deleted or missing cache cannot hide a gate.
         # No ledger exists for this repository at all. That is the ordinary
         # state of a repository which has never declared a gate, and "no
         # gates are declared" is a TRUE statement about it rather than an
@@ -1629,8 +1689,7 @@ def run_merge_gate(
     if runtime_credential["runtime"] != verdict["reviewer_runtime"]:
         return False, ["runtime-identity: the executing runtime is not the carrier-bound reviewer"]
     merger_runtime = verdict["reviewer_runtime"]
-    records = canonical_ledger_records(verdict["work_object"])
-    declared = open_gates(records, verdict["work_object"])
+    declared = authenticated_gates(verdict["work_object"])
     jit = gh_jit_snapshot(verdict, merger_runtime, declared)
     return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))
 
@@ -1646,16 +1705,23 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     if not isinstance(tool_input, dict):
         return None
     command = tool_input.get("command")
-    if not isinstance(command, str) or re.search(r"\bgh\s+pr\s+merge\b", command) is None:
+    if not isinstance(command, str) or not command.strip():
         return None
+    # Parse FIRST; never pre-filter on the raw string. A quoted invocation
+    # such as gh "pr" merge yields exactly the same argv but matches no
+    # text pattern, so a raw-string pre-filter skipped it silently.
     try:
         words = shlex.split(command)
     except ValueError as error:
-        raise ProtocolError(f"cannot parse merge command: {error}") from error
+        if re.search(r"\bgh\s+pr\s+merge\b", command):
+            raise ProtocolError(f"cannot parse merge command: {error}") from error
+        return None
+    # An absolute or relative path still invokes the same executable:
+    # /usr/local/bin/gh is gh. Compare on the basename.
     starts = [
         index
         for index in range(len(words) - 2)
-        if words[index : index + 3] == ["gh", "pr", "merge"]
+        if Path(words[index]).name == "gh" and words[index + 1 : index + 3] == ["pr", "merge"]
     ]
     if len(starts) != 1:
         # The phrase matched the raw string but is not an argv sequence, so
@@ -1664,15 +1730,31 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         # command — including an outage report about this gate, and the
         # command that authored this fix. Indirection through a shell is
         # still refused: there the phrase really is a command being run.
-        embedded = any(re.search("\\bgh\\s+pr\\s+merge\\b", word) for word in words)
+        within_one_word = any(re.search("\\bgh\\s+pr\\s+merge\\b", word) for word in words)
+        spans_words = re.search("\\bgh\\s+pr\\s+merge\\b", " ".join(words)) is not None
         first = Path(words[0]).name if words else ""
-        if embedded and (first in SHELL_INDIRECTION or "eval" in words):
+        if within_one_word and (first in SHELL_INDIRECTION or "eval" in words):
             raise ProtocolError(
                 "merge through a shell command string is not JIT-safe; invoke the merge directly"
             )
+        if spans_words and not within_one_word:
+            # Quote composition: the invocation was split across argument
+            # boundaries so the argv sequence check would miss it, e.g.
+            # gh "pr" merge. Refuse rather than guess.
+            raise ProtocolError(
+                "merge invocation appears composed across quoted fragments; "
+                "invoke it as a plain command"
+            )
         _require(not starts, "merge hook requires exactly one explicit merge invocation")
         return None
-    tail = words[starts[0] + 3 :]
+    # Flags belong to the invocation only if they are in ITS command
+    # segment. Reading to the end of the line let a later segment supply
+    # --match-head-commit for an earlier invocation that lacked it.
+    tail: list[str] = []
+    for word in words[starts[0] + 3 :]:
+        if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
+            break
+        tail.append(word)
     repo = None
     number = None
     matched_head = None

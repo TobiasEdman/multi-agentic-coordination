@@ -121,9 +121,18 @@ exekverande runtime bevisar sig med sin egen reviewer-App-nyckel
 `RUNTIME_APP_SLUGS`) och måste VARA bärarens granskare; en ack "by
 <runtime>" räknas bara författad av den runtimens egen App-bot
 (`RUNTIME_ACK_AUTHORS`) — en principal-författad "by codex" är död.
-Kanoniska ledgern laddas inuti gränsen (`canonical_ledger_records`) och
-öppna grindar härleds ur den (`open_gates`) — aldrig ur
-anropar-argument. Nionde varvet: ledgerns ÄGARSKAP bevisas ur innehållet
+Öppna grindar härleds ur PRIMÄRKÄLLAN, inte ur en lokal fil
+(`authenticated_gates`): alla kommentarer på arbetsobjektets egen issue
+pagineras, kanoniska GATE-rader parsas, varje transition binds till den
+deklarerande runtimens autentiserade GitHub-identitet och till exakt
+repo-kvalificerat objekt, ordningen avgörs av oföränderligt numeriskt
+kommentar-ID, och engångs-ägarskap samt clears replayas. **Noll
+autentiserade transitioner är en äkta primärkälle-nolla** — objektet har
+inga deklarerade grindar. Den lokala ledgern är ENBART cache och
+konsulteras aldrig i grindvägen. Skälet är att båda runtimes delar EN
+continuity-rot: en lokal fil kan raderas av den som kör grinden, och den
+raderingen skulle dölja grindar för båda samtidigt. En lokal
+närvaromarkör löser inte detta eftersom den kan raderas i samma svep. Nionde varvet: ledgerns ÄGARSKAP bevisas ur innehållet
 (continuity-nyckeln är en LOKAL identitet och kan inte bära ägaren, så
 varje arbetsobjekt i ledgern måste tillhöra exakt detta `owner/repo`;
 blandat ägarskap och obevisbart ägarskap faller stängt). Grindövergångar
@@ -255,6 +264,30 @@ Auktoritetens livscykel, exekverbart modellerad i
 **Acceptanstest (exekverbart):** ett testfall per livscykelklass plus
 relay-avvisning — `test_comms_protocol.py::test_authority_*` (initial,
 standing, expired, revoked, conflicting, relay-never).
+
+
+## Vad hooken INTE är
+
+**PreToolUse-hooken är en BEKVÄMLIGHETSGRIND mot oavsiktliga direkta
+CLI-merges. Den är INTE en säkerhetsgräns.** Det står här för att ett
+överdrivet anspråk är farligare än en smal garanti — den som tror sig
+skyddad slutar kontrollera.
+
+Två skäl, och inget av dem går att parsa bort:
+
+1. **Kommandotolkning kan inte göras komplett.** En godtycklig
+   interpretator (`python -c`, `perl -e`, ssh, ett wrapper-skript) når
+   samma API utan att frasen någonsin förekommer. Uppräkning av
+   interpretatorer är en förlorande strategi.
+2. **Det finns ingen linjariseringspunkt.** Hooken läser grindtillstånd,
+   avslutar, och FÖRST DÄREFTER kör skalet mergen. En grind som deklareras
+   i det glappet missas. Att upprätthålla sistaminuten-grindar kräver att
+   utvärdering och merge sker inuti EN repo-låst exekutor.
+
+**Den utrullade yttre auktoriteten för dessa repon är principalen plus
+GitHubs egna checks och reviews** — inte en App-only-policy, eftersom
+repona är personliga. Hooken fångar slarv; den stoppar inte en motiverad
+aktör och kan inte ersätta serversidans grindar.
 
 ## Regel 4 — Eskaleringens form (schema för kommande kö)
 

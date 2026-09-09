@@ -1382,20 +1382,6 @@ def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path, monkeypatch, bless
         cp.canonical_ledger_records(WO)
 
 
-def test_r11_absent_ledger_means_zero_gates(tmp_path, monkeypatch):
-    """REVERSES the round-8 rule, deliberately.
-
-    Treating an absent ledger as an unprovable state made the installed
-    gate deny every merge in every repository, because absence is the
-    ordinary state of a repo that never declared a gate. "No gates are
-    declared" is a true statement about such a repo. A ledger that does
-    exist must still be ownership-proven and unique — see the tests
-    below, which are unchanged."""
-    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
-    assert cp.canonical_ledger_records(WO) == []
-    assert cp.open_gates(cp.canonical_ledger_records(WO), WO) == []
-
-
 def test_r7_revoked_prefix_is_not_a_live_grant(tmp_path, monkeypatch):
     """'REVOKED: GRANT ...' at the tip is not an anchored GRANT line."""
     import subprocess
@@ -1916,20 +1902,157 @@ def test_r11_two_invocations_still_denied():
         cp.merge_target_from_hook(_cmd(f"{one}; {one}"))
 
 
-def test_r11_virgin_absence_is_benign(tmp_path, monkeypatch):
-    """Never had a ledger: no gates declared, and that is simply true."""
-    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
-    assert not cp._ledger_attestation_path("multi-agentic").exists()
-    assert cp.canonical_ledger_records(WO) == []
+# ---- round 2 of PR 49: gates come from the primary source, not a file
 
 
-def test_r11_deletion_after_presence_fails_closed(tmp_path, monkeypatch, bless_gates):
-    """Codex's correction: shared storage means a re-run is not independent,
-    so a deleted ledger must be detectable rather than read as 'no gates'."""
-    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
-    path = _write_ledger(tmp_path, "multi-agentic--abc123.jsonl", WO)
-    assert cp._ledger_attestation_path("multi-agentic").exists()
-    assert cp.canonical_ledger_records(WO) != []
-    path.unlink()  # the sabotage
-    with pytest.raises(cp.ProtocolError, match="attested present but its file is absent"):
-        cp.canonical_ledger_records(WO)
+def _gate_comment_json(comment_id, event, gate_id, runtime, obj=None, login=None, edited=False):
+    created = "2026-09-09T09:00:00Z"
+    body = f"GATE {event} {gate_id} {obj or WO} by {runtime}"
+    return {
+        "id": comment_id,
+        "body": body,
+        "created_at": created,
+        "updated_at": "2026-09-09T10:00:00Z" if edited else created,
+        "user": {"login": login or cp.RUNTIME_ACK_AUTHORS.get(runtime, "someone")},
+    }
+
+
+def _with_comments(monkeypatch, comments):
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: list(comments))
+
+
+def test_pr49_zero_authenticated_transitions_is_a_real_zero(monkeypatch):
+    """The universal-deny regression: no gates anywhere must mean zero, not
+    an exception. This is now answered by the primary source rather than by
+    the presence or absence of a local file."""
+    _with_comments(monkeypatch, [])
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_pr49_declared_gate_is_open(monkeypatch):
+    _with_comments(monkeypatch, [_gate_comment_json(10, "declared", "g1", "claude")])
+    assert cp.authenticated_gates(WO) == ["g1"]
+
+
+def test_pr49_declarer_clears_its_own_gate(monkeypatch):
+    _with_comments(
+        monkeypatch,
+        [
+            _gate_comment_json(10, "declared", "g1", "claude"),
+            _gate_comment_json(11, "cleared", "g1", "claude"),
+        ],
+    )
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_pr49_foreign_clear_is_refused(monkeypatch):
+    _with_comments(
+        monkeypatch,
+        [
+            _gate_comment_json(10, "declared", "g1", "claude"),
+            _gate_comment_json(11, "cleared", "g1", "codex"),
+        ],
+    )
+    with pytest.raises(cp.ProtocolError, match="only its declarer"):
+        cp.authenticated_gates(WO)
+
+
+def test_pr49_spoofed_author_is_ignored(monkeypatch):
+    """A comment claiming 'by codex' but published by another identity is
+    not codex's gate, so it never enters the replay."""
+    _with_comments(
+        monkeypatch,
+        [_gate_comment_json(10, "declared", "g1", "codex", login="TobiasEdman")],
+    )
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_pr49_other_work_object_is_ignored(monkeypatch):
+    _with_comments(
+        monkeypatch,
+        [_gate_comment_json(10, "declared", "g1", "claude", obj="TobiasEdman/multi-agentic#40")],
+    )
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_pr49_edited_carrier_is_ignored(monkeypatch):
+    _with_comments(monkeypatch, [_gate_comment_json(10, "declared", "g1", "claude", edited=True)])
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_pr49_ordering_is_by_comment_id_not_arrival(monkeypatch):
+    """Same-second timestamps cannot order these; the immutable id can."""
+    _with_comments(
+        monkeypatch,
+        [
+            _gate_comment_json(20, "cleared", "g1", "claude"),
+            _gate_comment_json(10, "declared", "g1", "claude"),
+        ],
+    )
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_pr49_gate_generation_is_single_use(monkeypatch):
+    _with_comments(
+        monkeypatch,
+        [
+            _gate_comment_json(10, "declared", "g1", "claude"),
+            _gate_comment_json(11, "declared", "g1", "codex"),
+        ],
+    )
+    with pytest.raises(cp.ProtocolError, match="redeclared"):
+        cp.authenticated_gates(WO)
+
+
+# ---- round 2 of PR 49: parser hardening
+
+
+def _c(command):
+    return {"tool_input": {"command": command}}
+
+
+SHA40 = "a" * 40
+
+
+def test_pr49_absolute_path_executable_is_an_invocation():
+    """Regression I introduced: /usr/local/bin/gh is still gh."""
+    assert cp.merge_target_from_hook(
+        _c(f"/usr/local/bin/gh pr merge 48 --repo o/r --match-head-commit {SHA40}")
+    ) == ("o/r", 48, SHA40)
+
+
+def test_pr49_flags_cannot_be_smuggled_across_a_separator():
+    """A later segment must not supply the flags an earlier invocation lacks."""
+    with pytest.raises(cp.ProtocolError, match="match-head-commit"):
+        cp.merge_target_from_hook(
+            _c(f"gh pr merge 48 --repo o/r ; echo --match-head-commit {SHA40}")
+        )
+
+
+def test_pr49_quoted_but_resolvable_invocation_is_parsed():
+    """shlex resolves quotes exactly as the shell does, so gh "pr" merge is
+    a real invocation and must reach the gate rather than slip past it."""
+    assert cp.merge_target_from_hook(
+        _c(f'gh "pr" merge 48 --repo o/r --match-head-commit {SHA40}')
+    ) == ("o/r", 48, SHA40)
+    assert cp.merge_target_from_hook(
+        _c(f'g"h" pr merge 48 --repo o/r --match-head-commit {SHA40}')
+    ) == ("o/r", 48, SHA40)
+
+
+def test_pr49_composition_that_does_not_resolve_is_refused():
+    """gh pr" "merge hands gh a single bogus argument, so it never merges —
+    but the phrase spans token boundaries, so refuse rather than guess."""
+    with pytest.raises(cp.ProtocolError, match="composed across quoted fragments"):
+        cp.merge_target_from_hook(_c(f'gh pr" "merge 48 --repo o/r --match-head-commit {SHA40}'))
+
+
+def test_pr49_prose_still_passes_through():
+    assert cp.merge_target_from_hook(_c("grep -r 'gh pr merge' docs/")) is None
+
+
+def test_pr49_shell_indirection_still_refused():
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(
+            _c(f'bash -c "gh pr merge 48 --repo o/r --match-head-commit {SHA40}"')
+        )
