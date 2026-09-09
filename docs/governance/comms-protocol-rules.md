@@ -1,8 +1,9 @@
 # Kommunikationsprotokoll — regler att lyfta in i AGENTS.md
 
-**Status:** FEMTE VARVET av den adversariella korsgranskningen (varv 2:
-`TobiasEdman/multi-agentic#46`-BLOCK; varv 3-4:
-`TobiasEdman/multi-agentic#47`-BLOCK:arna; varv 5: källautentisering).
+**Status:** NIONDE VARVET av den adversariella korsgranskningen (varv 2:
+`TobiasEdman/multi-agentic#46`-BLOCK; varv 3-9: `TobiasEdman/multi-agentic#47`
+-BLOCK:arna — källautentisering, förtroendegränser, runtime-identitet,
+paginering, och nu grind-autentisering + ägarskapsbevisad ledger).
 Merge-gaten är exekverbar med autentiserad källbindning, auktoritet är
 käll-, aktörs- och identitetsbunden med verifiering INUTI
 enforcement-gränsen, referenser och övergångar valideras i replay, och
