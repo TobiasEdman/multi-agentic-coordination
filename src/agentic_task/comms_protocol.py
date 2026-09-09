@@ -82,6 +82,14 @@ ESCALATION_REQUIRED_KEYS = (
 # Rule 3a: the named pre-merge checks — the doc's six points plus the
 # round-3 additions (durable-verdict provenance, JIT freshness).
 # evaluate_gate_readings reports failures by these names.
+# Interpreters that execute a command string handed to them as an argument.
+# The merge phrase inside one of their arguments is an invocation in
+# disguise; inside any other command's argument it is data — prose, a grep
+# pattern, or a coordination message.
+SHELL_INDIRECTION = frozenset(
+    {"bash", "sh", "zsh", "dash", "ksh", "fish", "env", "eval", "nohup", "xargs", "script"}
+)
+
 MERGE_GATE_CHECKS = (
     "tuple-unchanged",
     "mergeable",
@@ -506,6 +514,9 @@ def append_record(path: Path, record: dict) -> dict:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    work_object = record.get("work_object")
+    if isinstance(work_object, str) and WORK_OBJECT_RE.match(work_object):
+        _attest_ledger_presence(path, work_object.rsplit("#", 1)[0], parse_ts(record["ts"]))
     return record
 
 
@@ -1497,6 +1508,36 @@ def authenticate_runtime(runtime: str, app_id: str, private_key_file: Path) -> N
     )
 
 
+def _ledger_attestation_path(name: str) -> Path:
+    """Where a repository's ledger presence is recorded.
+
+    Deliberately OUTSIDE the ledger directory: the point of this record is
+    to survive deletion of the ledger, so that a later absence is
+    distinguishable from a repository that never had one.
+    """
+    return CONTINUITY_ROOT / "attestations" / "comms-protocol" / f"{name}.json"
+
+
+def _attest_ledger_presence(path: Path, repository: str, when: datetime) -> None:
+    """Record, once, that this repository's ledger exists."""
+    attestation = _ledger_attestation_path(path.stem.split("--", 1)[0])
+    if attestation.exists():
+        return
+    attestation.parent.mkdir(parents=True, exist_ok=True)
+    attestation.write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "repository": repository,
+                "ledger": path.name,
+                "attested_at": when.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+
+
 def canonical_ledger_records(work_object: str) -> list[dict]:
     """Rounds 7-8, finding 1: the ledger is located and loaded inside the
     boundary from the module's own canonical continuity root — neither the
@@ -1513,8 +1554,31 @@ def canonical_ledger_records(work_object: str) -> list[dict]:
     # records themselves carry the full identity, so ownership is proven
     # from content: every work object in the ledger must belong to this
     # exact owner/repo.
+    candidates = sorted((root / "comms-protocol").glob(f"{name}--*.jsonl"))
+    if not candidates:
+        # Absence has two very different meanings and they must not be
+        # conflated. Both runtimes share ONE continuity root, so a
+        # counterparty re-run reads the same file: deleting a ledger would
+        # erase declared gates for both at once. Presence is therefore
+        # attested outside the ledger, and absence after attestation is
+        # treated as deletion rather than as "nothing was ever declared".
+        _require(
+            not _ledger_attestation_path(name).exists(),
+            f"ledger for {repo!r} is attested present but its file is absent — "
+            "refusing: this is deletion, not a repository without gates",
+        )
+        # No ledger exists for this repository at all. That is the ordinary
+        # state of a repository which has never declared a gate, and "no
+        # gates are declared" is a TRUE statement about it rather than an
+        # unprovable one. Treating absence as fatal made the installed gate
+        # deny every merge in every repository, because absence is the
+        # common case rather than the suspicious one. Concealing a gate by
+        # A repository that has never had a ledger genuinely has no
+        # declared gates, which is a true statement rather than an
+        # unprovable one.
+        return []
     owned: list[list[dict]] = []
-    for path in sorted((root / "comms-protocol").glob(f"{name}--*.jsonl")):
+    for path in candidates:
         records = load_ledger(path)
         repos = {
             str(record["work_object"]).rsplit("#", 1)[0]
@@ -1528,9 +1592,8 @@ def canonical_ledger_records(work_object: str) -> list[dict]:
                 f"ledger {path.name} mixes {repo!r} with {sorted(repos - {repo})!r} — "
                 "ambiguous ownership, refusing"
             )
-    # Round-8 durable criterion: a missing ledger is fail-closed, not
-    # empty — an absent (or unprovable) ledger must never read as "no
-    # gates declared".
+    # A ledger that EXISTS must still be provably owned and unambiguous;
+    # that rule is unchanged. Only true absence is benign.
     _require(
         len(owned) == 1,
         f"canonical ledger for {repo!r}: expected exactly one provably owned, found {len(owned)}",
@@ -1594,7 +1657,21 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         for index in range(len(words) - 2)
         if words[index : index + 3] == ["gh", "pr", "merge"]
     ]
-    _require(len(starts) == 1, "merge hook requires exactly one explicit gh pr merge command")
+    if len(starts) != 1:
+        # The phrase matched the raw string but is not an argv sequence, so
+        # this is not an invocation. Denying here blocked prose, grep
+        # patterns and coordination messages that merely mention the
+        # command — including an outage report about this gate, and the
+        # command that authored this fix. Indirection through a shell is
+        # still refused: there the phrase really is a command being run.
+        embedded = any(re.search("\\bgh\\s+pr\\s+merge\\b", word) for word in words)
+        first = Path(words[0]).name if words else ""
+        if embedded and (first in SHELL_INDIRECTION or "eval" in words):
+            raise ProtocolError(
+                "merge through a shell command string is not JIT-safe; invoke the merge directly"
+            )
+        _require(not starts, "merge hook requires exactly one explicit merge invocation")
+        return None
     tail = words[starts[0] + 3 :]
     repo = None
     number = None
@@ -1619,13 +1696,19 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         elif not word.startswith("-") and number is None:
             number = word
         index += 1
-    _require(repo is not None and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) is not None,
-             "merge hook requires --repo owner/repo")
-    _require(number is not None and number.isdecimal() and int(number) > 0,
-             "merge hook requires an explicit positive PR number")
+    _require(
+        repo is not None and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) is not None,
+        "merge hook requires --repo owner/repo",
+    )
+    _require(
+        number is not None and number.isdecimal() and int(number) > 0,
+        "merge hook requires an explicit positive PR number",
+    )
     _require("--auto" not in tail, "scheduled --auto merges are not JIT-safe")
-    _require(matched_head is not None and COMMIT_SHA_RE.fullmatch(matched_head) is not None,
-             "merge hook requires --match-head-commit with a full SHA")
+    _require(
+        matched_head is not None and COMMIT_SHA_RE.fullmatch(matched_head) is not None,
+        "merge hook requires --match-head-commit with a full SHA",
+    )
     return repo, int(number), matched_head
 
 
@@ -1713,8 +1796,8 @@ def hook_merge_gate(payload: dict, runtime: str, home: Path | None = None) -> di
     }
     if not allowed:
         output["permissionDecision"] = "deny"
-        output["permissionDecisionReason"] = (
-            "comms merge gate failed closed: " + "; ".join(failures)
+        output["permissionDecisionReason"] = "comms merge gate failed closed: " + "; ".join(
+            failures
         )
     else:
         output["additionalContext"] = (

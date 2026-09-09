@@ -1382,11 +1382,18 @@ def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path, monkeypatch, bless
         cp.canonical_ledger_records(WO)
 
 
-def test_r8_missing_ledger_fails_closed(tmp_path, monkeypatch):
-    """An absent ledger must never read as 'no gates declared'."""
+def test_r11_absent_ledger_means_zero_gates(tmp_path, monkeypatch):
+    """REVERSES the round-8 rule, deliberately.
+
+    Treating an absent ledger as an unprovable state made the installed
+    gate deny every merge in every repository, because absence is the
+    ordinary state of a repo that never declared a gate. "No gates are
+    declared" is a true statement about such a repo. A ledger that does
+    exist must still be ownership-proven and unique — see the tests
+    below, which are unchanged."""
     monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
-    with pytest.raises(cp.ProtocolError, match="expected exactly one"):
-        cp.canonical_ledger_records(WO)
+    assert cp.canonical_ledger_records(WO) == []
+    assert cp.open_gates(cp.canonical_ledger_records(WO), WO) == []
 
 
 def test_r7_revoked_prefix_is_not_a_live_grant(tmp_path, monkeypatch):
@@ -1807,7 +1814,9 @@ def test_merge_hook_consumes_run_merge_gate(monkeypatch):
 
     monkeypatch.setattr(cp, "run_merge_gate", gate)
     result = cp.hook_merge_gate(
-        _merge_hook_payload(f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"),
+        _merge_hook_payload(
+            f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"
+        ),
         "codex",
     )
     assert "permissionDecision" not in result["hookSpecificOutput"]
@@ -1818,7 +1827,9 @@ def test_merge_hook_consumes_run_merge_gate(monkeypatch):
 def test_merge_hook_propagates_gate_block(monkeypatch):
     monkeypatch.setattr(cp, "latest_pass_verdict", lambda work_object, runtime: _verdict())
     monkeypatch.setattr(cp, "reviewer_credential", lambda runtime, home=None: CRED)
-    monkeypatch.setattr(cp, "run_merge_gate", lambda verdict, credential: (False, ["tuple-unchanged"]))
+    monkeypatch.setattr(
+        cp, "run_merge_gate", lambda verdict, credential: (False, ["tuple-unchanged"])
+    )
     result = cp.hook_merge_gate(
         _merge_hook_payload(
             f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"
@@ -1852,6 +1863,73 @@ def test_merge_hook_rejects_head_not_bound_to_pass(monkeypatch):
         "codex",
     )
     assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "does not match the durable PASS head" in result["hookSpecificOutput"][
-        "permissionDecisionReason"
-    ]
+    assert (
+        "does not match the durable PASS head"
+        in result["hookSpecificOutput"]["permissionDecisionReason"]
+    )
+
+
+# ------------- round 11: the universal-deny regression, dead
+
+
+def test_r11_present_but_unowned_ledger_still_fails(tmp_path, monkeypatch, bless_gates):
+    """Absence is benign; an unprovable ledger that EXISTS is not."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    _write_ledger(tmp_path, "multi-agentic--abc123.jsonl", "OtherOwner/multi-agentic#47")
+    with pytest.raises(cp.ProtocolError, match="expected exactly one provably owned"):
+        cp.canonical_ledger_records(WO)
+
+
+def _cmd(command):
+    return {"tool_input": {"command": command}}
+
+
+def test_r11_prose_mentioning_the_command_passes_through():
+    """The regression that blocked an outage report about this gate."""
+    sha = "a" * 40
+    text = f"gh pr merge {sha} is the phrase this message is about"
+    assert cp.merge_target_from_hook(_cmd(f"send-message --body {text!r}")) is None
+    assert cp.merge_target_from_hook(_cmd("grep -r 'gh pr merge' docs/")) is None
+
+
+def test_r11_shell_indirection_is_still_refused():
+    """Passing the command to an interpreter remains an invocation."""
+    sha = "a" * 40
+    for shell in ("bash", "sh", "/bin/zsh", "env"):
+        with pytest.raises(cp.ProtocolError, match="shell command string"):
+            cp.merge_target_from_hook(
+                _cmd(f'{shell} -c "gh pr merge 48 --repo o/r --match-head-commit {sha}"')
+            )
+
+
+def test_r11_direct_invocation_still_parses():
+    sha = "a" * 40
+    assert cp.merge_target_from_hook(
+        _cmd(f"gh pr merge 48 --repo o/r --match-head-commit {sha}")
+    ) == ("o/r", 48, sha)
+
+
+def test_r11_two_invocations_still_denied():
+    sha = "a" * 40
+    one = f"gh pr merge 48 --repo o/r --match-head-commit {sha}"
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(f"{one}; {one}"))
+
+
+def test_r11_virgin_absence_is_benign(tmp_path, monkeypatch):
+    """Never had a ledger: no gates declared, and that is simply true."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    assert not cp._ledger_attestation_path("multi-agentic").exists()
+    assert cp.canonical_ledger_records(WO) == []
+
+
+def test_r11_deletion_after_presence_fails_closed(tmp_path, monkeypatch, bless_gates):
+    """Codex's correction: shared storage means a re-run is not independent,
+    so a deleted ledger must be detectable rather than read as 'no gates'."""
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path)
+    path = _write_ledger(tmp_path, "multi-agentic--abc123.jsonl", WO)
+    assert cp._ledger_attestation_path("multi-agentic").exists()
+    assert cp.canonical_ledger_records(WO) != []
+    path.unlink()  # the sabotage
+    with pytest.raises(cp.ProtocolError, match="attested present but its file is absent"):
+        cp.canonical_ledger_records(WO)
