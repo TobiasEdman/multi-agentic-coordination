@@ -322,7 +322,17 @@ class CoordinationASGIApp:
             if operation == "start_session":
                 self._check_requested_roles(trusted_request, claims)
 
-            result = getattr(self._backend, operation)(trusted_request)
+            try:
+                invoke = getattr(self._backend, "invoke_authenticated", None)
+                result = (
+                    invoke(operation, trusted_request, claims)
+                    if callable(invoke)
+                    else getattr(self._backend, operation)(trusted_request)
+                )
+            except CredentialError as exc:
+                raise _ServiceError(
+                    401, "authentication_failed", "bearer credential is invalid or expired",
+                ) from exc
             status, envelope = self._backend_envelope(result, request_id)
             await self._send_json(send, status, envelope)
         except _ServiceError as exc:

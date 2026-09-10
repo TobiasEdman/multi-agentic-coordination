@@ -142,10 +142,12 @@ class PostgresStore:
         self,
         project_id: str,
         mutation: Callable[[dict[str, Any] | None], tuple[Mapping[str, Any], Result]],
+        *,
+        authorize: Callable[[Cursor, dict[str, Any] | None], None] | None = None,
     ) -> Result:
         """Serialize one project transition and append its immutable snapshot."""
         with self.transaction() as cursor:
-            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (_project_lock_id(project_id),))
+            lock_project(cursor, project_id)
             cursor.execute(
                 "SELECT enabled, emergency_stopped_at FROM repositories WHERE project_id = %s",
                 (project_id,),
@@ -162,6 +164,8 @@ class PostgresStore:
             )
             previous = cursor.fetchone()
             old_state = _json_object(previous[0]) if previous else None
+            if authorize is not None:
+                authorize(cursor, old_state)
             new_state, result = mutation(old_state)
             encoded = json.dumps(new_state, sort_keys=True, separators=(",", ":"))
             state_hash = hashlib.sha256(encoded.encode()).hexdigest()
@@ -188,6 +192,11 @@ def _all_first_column(cursor: Cursor) -> set[int]:
 def _migration_lock_id() -> int:
     digest = hashlib.sha256(b"multi-agentic-schema-migrations").digest()[:8]
     return int.from_bytes(digest, "big", signed=True)
+
+
+def lock_project(cursor: Cursor, project_id: str) -> None:
+    """One lock domain for coordination transitions and credential rotation."""
+    cursor.execute("SELECT pg_advisory_xact_lock(%s)", (_project_lock_id(project_id),))
 
 
 def _project_lock_id(project_id: str) -> int:

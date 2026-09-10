@@ -31,7 +31,8 @@ from agentic_task.approval import (
     Role,
     WorkerRegistration,
 )
-from agentic_task.auth import CredentialIssuer, CredentialVerifier
+from agentic_task.auth import CredentialClaims, CredentialError, CredentialIssuer, CredentialVerifier
+from agentic_task.credential_authority import PostgresCredentialAuthority
 from agentic_task.claim_authority import (
     ClaimAuthorityError,
     claim_authority_digest,
@@ -921,6 +922,7 @@ class GovernanceBackendFactory:
         active_binding_signing_key: bytes | None = None,
         autonomous_watcher_principals: tuple[str, ...] | None = None,
         watcher_credential_revoked: Callable[[str], bool] | None = None,
+        watcher_credential_current: Callable[[Mapping[str, Any]], bool] | None = None,
         canonical_remote: str,
     ) -> None:
         self.catalog = catalog
@@ -933,6 +935,7 @@ class GovernanceBackendFactory:
         self.active_binding_signing_key = active_binding_signing_key
         self.autonomous_watcher_principals = autonomous_watcher_principals
         self.watcher_credential_revoked = watcher_credential_revoked
+        self.watcher_credential_current = watcher_credential_current
         # Process-local authority: snapshots may carry this value but cannot
         # choose it. A new factory after restart invalidates all old polls.
         self._watcher_boot_id = uuid.uuid4().hex
@@ -993,6 +996,7 @@ class GovernanceBackendFactory:
             watcher_boot_id=self._watcher_boot_id,
             autonomous_watcher_principals=self.autonomous_watcher_principals,
             watcher_credential_revoked=self.watcher_credential_revoked,
+            watcher_credential_current=self.watcher_credential_current,
         )
 
     def restore(self, state: Mapping[str, Any]) -> Any:
@@ -1011,6 +1015,7 @@ class GovernanceBackendFactory:
             watcher_boot_id=self._watcher_boot_id,
             autonomous_watcher_principals=self.autonomous_watcher_principals,
             watcher_credential_revoked=self.watcher_credential_revoked,
+            watcher_credential_current=self.watcher_credential_current,
         )
 
 
@@ -1730,10 +1735,13 @@ class PostgresSnapshotBackend:
         store: PostgresStore,
         project_id: str,
         factory: GovernanceBackendFactory,
+        *,
+        credential_authority: PostgresCredentialAuthority | None = None,
     ) -> None:
         self._store = store
         self._project_id = project_id
         self._factory = factory
+        self._credential_authority = credential_authority
 
     def _load(self, snapshot: Mapping[str, Any] | None) -> Any:
         if snapshot is None:
@@ -1760,12 +1768,33 @@ class PostgresSnapshotBackend:
         backend = self._load(self._store.latest_snapshot(self._project_id))
         return backend.capabilities()
 
-    def _invoke(self, operation: str, request: Mapping[str, Any]) -> Mapping[str, Any]:
+    def invoke_authenticated(
+        self, operation: str, request: Mapping[str, Any], claims: CredentialClaims,
+    ) -> Mapping[str, Any]:
+        # Claims travel separately: persisted idempotency fingerprints stay stable.
+        return self._invoke(operation, request, claims=claims)
+
+    def _invoke(
+        self, operation: str, request: Mapping[str, Any],
+        *, claims: CredentialClaims | None = None,
+    ) -> Mapping[str, Any]:
+        if operation not in OPERATION_PATHS:
+            raise AttributeError(operation)
+        if self._credential_authority is not None and claims is None:
+            raise CredentialError("authenticated credentials required")
         def mutation(snapshot: Mapping[str, Any] | None) -> tuple[Mapping[str, Any], Any]:
             backend = self._load(snapshot)
             result = getattr(backend, operation)(request)
             return self._dump(backend), result
 
+        if self._credential_authority is not None:
+            assert claims is not None
+            return self._store.mutate_snapshot(
+                self._project_id, mutation,
+                authorize=lambda cursor, snapshot: self._credential_authority.require_current(
+                    cursor, snapshot, claims,
+                ),
+            )
         return self._store.mutate_snapshot(self._project_id, mutation)
 
     def __getattr__(self, name: str) -> Callable[[Mapping[str, Any]], Mapping[str, Any]]:
@@ -1918,7 +1947,7 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         and worker_attestation_key is not None
         else None
     )
-    is_revoked = assignment_aware_revocation_check(store)
+    credential_authority = PostgresCredentialAuthority(store, EXPECTED_PROJECT_ID)
     backend = PostgresSnapshotBackend(
         store,
         EXPECTED_PROJECT_ID,
@@ -1931,13 +1960,14 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
             monitor_signal_gateway=git_host_gateway,
             worker_attestation_verifier=worker_attestation_verifier,
             active_binding_signing_key=signing_key,
-            watcher_credential_revoked=is_revoked,
+            watcher_credential_current=credential_authority.actor_is_current,
             canonical_remote=str(registration["canonical_remote"]),
         ),
+        credential_authority=credential_authority,
     )
     verifier = CredentialVerifier(
         signing_key,
-        is_revoked=is_revoked,
+        is_current=credential_authority.is_current,
     )
     app = create_app(
         backend,

@@ -144,12 +144,14 @@ class CredentialVerifier:
         *,
         clock: Clock = time.time,
         is_revoked: RevocationCheck = lambda _: False,
+        is_current: Callable[[CredentialClaims], bool] | None = None,
     ) -> None:
         if len(signing_key) < 32:
             raise ValueError("signing key must contain at least 32 bytes")
         self._key = signing_key
         self._clock = clock
         self._is_revoked = is_revoked
+        self._is_current = is_current
 
     def verify(
         self,
@@ -263,7 +265,7 @@ class CredentialVerifier:
             except ValueError as exc:
                 raise CredentialError("invalid assignment scope") from exc
 
-        return CredentialClaims(
+        claims = CredentialClaims(
             organization_id=str(payload["organization_id"]),
             project_id=str(payload["project_id"]),
             human_principal_id=str(payload["human_principal_id"]),
@@ -277,3 +279,11 @@ class CredentialVerifier:
             submission_id=submission_id,
             assignment_id=assignment_id,
         )
+        if self._is_current is not None:
+            try:
+                current = self._is_current(claims)
+            except Exception as exc:
+                raise CredentialError("credential authority unavailable") from exc
+            if current is not True:
+                raise CredentialError("credential is no longer current")
+        return claims

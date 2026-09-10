@@ -635,6 +635,7 @@ class GovernanceCoordinationBackend:
         autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
         autonomous_watcher_principals: Sequence[str] | None = None,
         watcher_credential_revoked: Callable[[str], bool] | None = None,
+        watcher_credential_current: Callable[[Mapping[str, Any]], bool] | None = None,
         watcher_lease_seconds: int = 900,
         watcher_boot_id: str | None = None,
     ) -> None:
@@ -760,6 +761,7 @@ class GovernanceCoordinationBackend:
             raise ValueError("autonomous watcher principals must name distinct configured principals")
         self._autonomous_watcher_principals = watcher_principals
         self._watcher_credential_revoked = watcher_credential_revoked
+        self._watcher_credential_current = watcher_credential_current
         self._watcher_lease_seconds = watcher_lease_seconds
         if watcher_boot_id is not None and (
             not isinstance(watcher_boot_id, str)
@@ -2519,6 +2521,12 @@ class GovernanceCoordinationBackend:
                         continue
                 except Exception:
                     continue  # A failed authority lookup cannot establish availability.
+            if self._watcher_credential_current is not None:
+                try:
+                    if self._watcher_credential_current(claims) is not True:
+                        continue
+                except Exception:
+                    continue
             live.append({
                 "project_id": proof["request"]["project_id"],
                 "agent_principal_id": actor.principal_id,
@@ -3867,6 +3875,7 @@ class GovernanceCoordinationBackend:
         autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
         autonomous_watcher_principals: Sequence[str] | None = None,
         watcher_credential_revoked: Callable[[str], bool] | None = None,
+        watcher_credential_current: Callable[[Mapping[str, Any]], bool] | None = None,
         watcher_lease_seconds: int = 900,
         watcher_boot_id: str | None = None,
     ) -> "GovernanceCoordinationBackend":
@@ -3906,6 +3915,7 @@ class GovernanceCoordinationBackend:
             autonomous_watcher_runtimes=autonomous_watcher_runtimes,
             autonomous_watcher_principals=autonomous_watcher_principals,
             watcher_credential_revoked=watcher_credential_revoked,
+            watcher_credential_current=watcher_credential_current,
             watcher_lease_seconds=watcher_lease_seconds,
             watcher_boot_id=watcher_boot_id,
         )
