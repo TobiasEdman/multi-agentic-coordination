@@ -485,6 +485,16 @@ bounded cadence, invokes the host-configured wake command per delivery
 (fail-closed: a non-zero exit leaves the delivery unacknowledged for
 redelivery), and maintains the durable handled journal.
 
+Handled receipts are written to a private temporary file, fsynced, and published
+with an exclusive hard link before syncing the directory. A process exit during
+writing therefore cannot expose a torn final receipt. Retries revalidate and sync
+an existing receipt before ACK; competing receipts are never overwritten. Orphaned
+temporary files are ignored. Existing malformed final receipts still fail closed
+and require reconciliation; the service must not silently treat them as handled.
+This protects the journal boundary. A wake followed by a crash or journal failure
+can still repeat, so receiver acceptance and effects must be reconciled by delivery
+ID. A successful wake command alone does not establish agent acceptance.
+
 Every authenticated poll refreshes that principal and session's watcher lease in the
 governance service. The backend refuses `authorize_merge` and `record_merge`
 with `autonomous_stack_unavailable` unless **all** of the following are live:

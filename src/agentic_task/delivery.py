@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 import re
+import tempfile
 import time
 from bisect import bisect_right
 from collections.abc import Callable, Mapping
@@ -1217,22 +1218,36 @@ class DurableRuntimeWatcher:
             "wake_status": wake_status,
         }
         encoded = _canonical_json(value) + b"\n"
+        # Publish only a complete, fsynced inode. A process interruption must
+        # never leave a partial receipt at the final path and wedge polling.
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".handled-", suffix=".tmp", dir=self._journal_root,
+        )
         try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            return
-        try:
-            view = memoryview(encoded)
-            while view:
-                written = os.write(descriptor, view)
-                if written <= 0:
-                    raise DeliveryError(
-                        "watcher_journal_write_failed", "handled receipt write made no progress"
-                    )
-                view = view[written:]
-            os.fsync(descriptor)
+            try:
+                view = memoryview(encoded)
+                while view:
+                    written = os.write(descriptor, view)
+                    if written <= 0:
+                        raise DeliveryError(
+                            "watcher_journal_write_failed", "handled receipt write made no progress"
+                        )
+                    view = view[written:]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            try:
+                # Unlike replace(), link() cannot overwrite a competing
+                # receipt. A prior winner must match before we acknowledge.
+                os.link(temporary, path)
+            except FileExistsError:
+                if not self._handled(delivery):
+                    raise DeliveryError("invalid_watcher_journal", "competing receipt disappeared")
         finally:
-            os.close(descriptor)
+            os.unlink(temporary)
+        self._sync_journal_directory()
+
+    def _sync_journal_directory(self) -> None:
         directory = os.open(self._journal_root, os.O_RDONLY)
         try:
             os.fsync(directory)
@@ -1242,10 +1257,14 @@ class DurableRuntimeWatcher:
     def _handled(self, delivery: Mapping[str, Any]) -> bool:
         path = self._handled_path(str(delivery["delivery_id"]))
         try:
-            decoded = json.loads(path.read_bytes())
+            with path.open("rb") as receipt:
+                decoded = json.load(receipt)
+                # Also covers a complete pre-upgrade receipt or publication
+                # interrupted before directory fsync in the previous poll.
+                os.fsync(receipt.fileno())
         except FileNotFoundError:
             return False
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise DeliveryError(
                 "invalid_watcher_journal", "watcher handled receipt is malformed"
             ) from exc
@@ -1262,6 +1281,7 @@ class DurableRuntimeWatcher:
             )
         if decoded.get("wake_status") not in {"delivered", "advisory_degraded"}:
             raise DeliveryError("invalid_watcher_journal", "watcher handled status is malformed")
+        self._sync_journal_directory()
         return True
 
     def poll_once(self) -> int:

@@ -1,14 +1,16 @@
 """Production supervisor for the durable cross-runtime wakeup watcher.
 
 This is the deployed counterpart of :class:`agentic_task.delivery.DurableRuntimeWatcher`.
-It authenticates one receiver runtime against the governance service, polls the
+It authenticates one receiver principal against the governance service, polls the
 signed delivery outbox on a fixed cadence, executes a host-configured wake
-command per delivery, and keeps the durable handled journal that makes wakeups
-at-least-once without double invocation.
+command per delivery, and keeps a durable handled journal. The journal prevents
+repeat wake calls after a durable receipt, including a lost ACK response. A wake
+followed by a crash or journal failure can still repeat: the receiver must accept
+and reconcile work by delivery ID before producing non-idempotent effects.
 
-Every successful authenticated poll doubles as the runtime's watcher-liveness
+Every successful authenticated poll doubles as the participant's watcher-liveness
 proof: the governance backend refuses autonomous merge authorization unless
-each required runtime has polled within its lease window.  Running this
+each required principal has a valid session proof within its lease window. Running this
 supervisor is therefore a hard deployment precondition for autonomy, not an
 optional convenience.
 
