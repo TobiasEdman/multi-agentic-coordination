@@ -72,6 +72,7 @@ from agentic_task.delivery import (
     DeliveryError,
     DeliveryGateway,
     DurableDeliveryOutbox,
+    validate_delivery_request,
 )
 from agentic_task.governance_policy import normalize_remote
 from agentic_task.record_policy import SECRET_IDENTITY_KEYS
@@ -196,7 +197,7 @@ _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
     "observe_delivery": frozenset({"delivery_id", "delivery_signature"}),
     "acknowledge_delivery": frozenset({"delivery_id", "delivery_signature"}),
     "retry_delivery": frozenset({"delivery_id", "delivery_signature"}),
-    "read_deliveries": frozenset({"limit", "after_event_id"}),
+    "read_deliveries": frozenset({"limit", "after_event_id", "recover_previous_sessions"}),
     "submit_change": frozenset(
         {
             "organization_id",
@@ -1220,11 +1221,36 @@ class GovernanceCoordinationBackend:
         self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
     ) -> JsonObject:
         try:
+            kind, receiver, payload = validate_delivery_request({
+                "delivery_kind": request.get("delivery_kind"),
+                "receiver": request.get("receiver"), "payload": request.get("payload"),
+            })
+            if kind == "runtime_wakeup":
+                state = self._coordination.export_state()
+                principal_id = receiver["runtime_principal"]
+                principal = self._principal_catalog.get(principal_id)
+                registered = state["identities"].get(principal_id, {})
+                session = state["sessions"].get(receiver["runtime_session"], {})
+                if (
+                    principal is None or principal.runtime != receiver["runtime"]
+                    or request.get("project_id") not in registered.get("project_ids", ())
+                    or any(session.get(field) != value for field, value in {
+                        "agent_principal_id": principal_id,
+                        "runtime": receiver["runtime"], "project_id": request.get("project_id"),
+                        "human_principal_id": registered.get("human_principal_id"),
+                        "delegation_root_id": principal.delegation_root_id,
+                        "device_id": principal.device_id, "model": principal.model,
+                    }.items())
+                ):
+                    raise DeliveryError(
+                        "delivery_receiver_binding_mismatch",
+                        "runtime receiver does not match its registered principal and session",
+                    )
             result = self._delivery_outbox.request(
                 project_id=_required_string(request, "project_id"),
-                delivery_kind=_required_string(request, "delivery_kind"),
-                receiver=request.get("receiver"),
-                payload=request.get("payload"),
+                delivery_kind=kind,
+                receiver=receiver,
+                payload=payload,
                 sender=self._delivery_sender(request, actor),
                 now=now,
             )
@@ -1305,6 +1331,47 @@ class GovernanceCoordinationBackend:
             lambda req, actor, now: self._advance_delivery("retry", req, actor, now),
         )
 
+    def _delivery_recovery_sources(self, actor: AgentIdentity, now: datetime) -> frozenset[str]:
+        """Select ended predecessors using trusted session records, not client IDs."""
+        state = self._coordination.export_state()
+        sessions = state["sessions"]
+        current = sessions[actor.session_id]
+        if actor.credential_id != current["credential_id"]:
+            raise ApprovalError(
+                "delivery_polling_credential_required",
+                "session recovery requires the principal's polling credential",
+            )
+        fields = (
+            "project_id", "agent_principal_id", "human_principal_id", "delegation_root_id",
+            "device_id", "clone_id", "worktree_id", "runtime", "model", "roles",
+        )
+        if any(current.get(field) is None for field in fields):
+            raise ApprovalError("invalid_state", "receiver session binding is incomplete")
+        sources = set()
+        for session_id, prior in sessions.items():
+            if session_id == actor.session_id or any(
+                prior.get(field) != current[field] for field in fields
+            ):
+                continue
+            try:
+                prior_expiry = _parse_timestamp(str(prior["expires_at"]))
+                prior_started = _parse_timestamp(str(prior["started_at"]))
+                current_started = _parse_timestamp(str(current["started_at"]))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ApprovalError("invalid_state", "receiver session times are malformed") from exc
+            # Even a revoked bearer does not prove its process stopped. As in
+            # provisioning, wait for a stopped session or heartbeat expiry.
+            if prior.get("status") == "active" and now < prior_expiry:
+                raise ApprovalError(
+                    "delivery_session_ambiguous",
+                    "another live session has the same receiver binding",
+                )
+            if prior.get("status") not in {"active", "stopped"}:
+                raise ApprovalError("invalid_state", "receiver session status is malformed")
+            if prior_started <= current_started:
+                sources.add(session_id)
+        return frozenset(sources)
+
     def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         with self._lock:
             now = self._now()
@@ -1320,12 +1387,12 @@ class GovernanceCoordinationBackend:
                 self._validate_request_fields("read_deliveries", request)
                 actor = self._trusted_actor(request)
                 limit = request.get("limit", 100)
-                deliveries, newly_observed = self._delivery_outbox.read_for_receiver(
-                    project_id=_required_string(request, "project_id"),
-                    actor=self._delivery_sender(request, actor),
-                    now=now,
-                    limit=limit,
-                )
+                if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+                    raise DeliveryError("invalid_delivery_limit", "delivery limit must be 1 through 100")
+                recover = request.get("recover_previous_sessions", False)
+                if not isinstance(recover, bool):
+                    raise ApprovalError("invalid_request", "recover_previous_sessions must be boolean")
+                # Validate the event cursor before changing receipt bindings.
                 events = self._delivery_outbox.tail_events(
                     project_id=_required_string(request, "project_id"),
                     after_event_id=(
@@ -1333,6 +1400,19 @@ class GovernanceCoordinationBackend:
                         if request.get("after_event_id") is not None
                         else None
                     ),
+                    limit=limit,
+                )
+                recovered = self._delivery_outbox.recover_for_receiver(
+                    project_id=_required_string(request, "project_id"),
+                    actor=self._delivery_sender(request, actor),
+                    previous_session_ids=self._delivery_recovery_sources(actor, now),
+                    now=now,
+                    limit=limit,
+                ) if recover else []
+                deliveries, newly_observed = self._delivery_outbox.read_for_receiver(
+                    project_id=_required_string(request, "project_id"),
+                    actor=self._delivery_sender(request, actor),
+                    now=now,
                     limit=limit,
                 )
                 # Only a fully validated poll establishes a proof. The snapshot
@@ -1351,6 +1431,11 @@ class GovernanceCoordinationBackend:
                 }
             except (ApprovalError, DeliveryError) as exc:
                 return self._response(_error(exc.code, str(exc)), now)
+            for recovery in recovered:
+                self._audit(
+                    "delivery.receiver_rebound", now,
+                    _required_string(request, "project_id"), self._actor_claims(request), recovery,
+                )
             for delivery_id in newly_observed:
                 self._audit(
                     "delivery.receiver_observed",
@@ -1363,6 +1448,7 @@ class GovernanceCoordinationBackend:
                 {
                     "ok": True,
                     "deliveries": deliveries,
+                    "recovered_deliveries": recovered,
                     "events": events,
                     "next_event_id": events[-1]["event_id"] if events else None,
                     "delivery_semantics": "at_least_once_until_durable_handled_receipt",
@@ -3669,6 +3755,7 @@ class GovernanceCoordinationBackend:
                 "constitutional_principal_catalog": True,
                 "restart_safe_assignment_rebinding": True,
                 "bound_session_heartbeat": True,
+                "receiver_session_recovery": True,
                 "service_policy_evidence": True,
                 "durable_delivery_outbox": self._delivery_outbox.available,
                 "observation_gated_delivery_ack": True,
