@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -9,12 +10,16 @@ from typing import Any
 import pytest
 
 from agentic_task.pilot_watcher import (
+    MAX_HEARTBEAT_FAILURES,
+    SessionRenewal,
     WatcherConfigurationError,
     WatcherWakeError,
+    _SessionBinding,
     build_watcher,
     command_wake_handler,
     run_supervisor,
 )
+from agentic_task.remote import RemoteAPIError, RemoteCoordinationError
 
 
 DELIVERY: dict[str, Any] = {
@@ -32,9 +37,24 @@ class FakeBackend:
         self.sessions: list[Mapping[str, Any]] = []
         self.acknowledged: list[str] = []
         self.polls = 0
+        self.heartbeats: list[Mapping[str, Any]] = []
 
     def start_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.sessions.append(dict(request))
+        # The service binds identity, so it returns the session and credential
+        # the watcher must present when renewing.
+        return {
+            "ok": True,
+            "session": {
+                "session_id": "session-watcher",
+                "credential_id": "credential-watcher",
+            },
+        }
+
+    def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        assert request["session_id"] == "session-watcher"
+        assert request["credential_id"] == "credential-watcher"
+        self.heartbeats.append(dict(request))
         return {"ok": True, "session_id": "session-watcher"}
 
     def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -100,8 +120,8 @@ def test_wake_handler_fails_closed_on_nonzero_exit_and_timeout() -> None:
 
 def test_build_watcher_bootstraps_receiver_session(tmp_path: Path) -> None:
     backend = FakeBackend()
-    watcher, poll_seconds = build_watcher(environment(tmp_path), backend=backend)
-    assert poll_seconds == 60
+    runtime = build_watcher(environment(tmp_path), backend=backend)
+    assert runtime.poll_seconds == 60
     assert len(backend.sessions) == 1
     session = backend.sessions[0]
     assert session["roles"] == ["monitor"]
@@ -109,7 +129,28 @@ def test_build_watcher_bootstraps_receiver_session(tmp_path: Path) -> None:
     journal = tmp_path / "journal"
     assert journal.is_dir()
     assert (journal.stat().st_mode & 0o777) == 0o700
-    assert watcher.poll_once() == 0
+    assert runtime.watcher.poll_once() == 0
+
+
+def test_build_watcher_binds_a_renewable_session(tmp_path: Path) -> None:
+    backend = FakeBackend()
+    runtime = build_watcher(environment(tmp_path), backend=backend)
+    # Renewal must reach the service with the identifiers heartbeat needs.
+    runtime.renewal.heartbeat_once()
+    assert runtime.renewal.renewals == 1
+    assert backend.heartbeats[0]["project_id"] == "example-consumer-pilot"
+
+
+def test_build_watcher_fails_closed_without_a_renewable_session(tmp_path: Path) -> None:
+    class NoBindingBackend(FakeBackend):
+        def start_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+            self.sessions.append(dict(request))
+            return {"ok": True, "session": {"session_id": "session-watcher"}}
+
+    # Without a credential the watcher could never renew.  Degrading silently to
+    # "no renewal" is the defect this check exists to prevent, so it must raise.
+    with pytest.raises(WatcherConfigurationError):
+        build_watcher(environment(tmp_path), backend=NoBindingBackend())
 
 
 def test_supervisor_polls_wakes_and_acknowledges(tmp_path: Path) -> None:
@@ -180,3 +221,100 @@ def test_supervisor_exits_nonzero_after_persistent_failure(tmp_path: Path) -> No
 def test_configuration_is_fail_closed(tmp_path: Path, overrides: dict[str, str]) -> None:
     with pytest.raises(WatcherConfigurationError):
         build_watcher(environment(tmp_path, **overrides), backend=FakeBackend())
+
+
+def _expired() -> RemoteAPIError:
+    return RemoteAPIError(
+        "session_expired",
+        "session heartbeat lease has expired",
+        request_id="watcher-test-request",
+        status=403,
+    )
+
+
+def test_supervisor_exits_managed_when_poll_reports_session_expired(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    class ExpiringBackend(FakeBackend):
+        def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+            self.polls += 1
+            raise _expired()
+
+    backend = ExpiringBackend()
+    exit_code = run_supervisor(
+        environment(tmp_path),
+        backend=backend,
+        sleep=lambda _seconds: None,
+        should_stop=lambda: False,
+    )
+    # Expiry is unrecoverable in-process because identity is bound once at
+    # bootstrap, so the supervisor must exit immediately for a clean restart
+    # rather than burn ten backoff rounds against a dead lease.
+    assert exit_code == 1
+    assert backend.polls == 1
+    events = [
+        json.loads(line)["event"]
+        for line in capsys.readouterr().out.splitlines()
+        if line.startswith("{")
+    ]
+    assert "watcher.session_expired" in events
+
+
+def test_supervisor_exits_when_heartbeat_reports_session_expired(
+    tmp_path: Path,
+) -> None:
+    class ExpiringHeartbeat(FakeBackend):
+        def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+            raise _expired()
+
+    runtime = build_watcher(environment(tmp_path), backend=ExpiringHeartbeat())
+    renewal = SessionRenewal(
+        ExpiringHeartbeat(),
+        _SessionBinding("session-watcher", "credential-watcher"),
+        project_id="example-consumer-pilot",
+        interval_seconds=0,
+        emit=lambda _event, _detail=None: None,
+    )
+    renewal.start()
+    renewal.stop()
+    assert renewal.expired is True
+    assert isinstance(renewal.failure, RemoteAPIError)
+    assert runtime.renewal.expired is False
+
+
+def test_renewal_continues_while_a_wake_outlasts_the_lease() -> None:
+    backend = FakeBackend()
+    renewal = SessionRenewal(
+        backend,
+        _SessionBinding("session-watcher", "credential-watcher"),
+        project_id="example-consumer-pilot",
+        interval_seconds=0.01,
+        emit=lambda _event, _detail=None: None,
+    )
+    renewal.start()
+    # Stand in for a wake command that runs longer than one session lease: the
+    # caller's thread is busy, and renewal must still be making progress.
+    time.sleep(0.25)
+    renewal.stop()
+    assert renewal.renewals >= 2, renewal.renewals
+    assert renewal.failure is None
+
+
+def test_renewal_gives_up_after_consecutive_heartbeat_failures() -> None:
+    class RefusingBackend(FakeBackend):
+        def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+            return {"ok": False}
+
+    renewal = SessionRenewal(
+        RefusingBackend(),
+        _SessionBinding("session-watcher", "credential-watcher"),
+        project_id="example-consumer-pilot",
+        interval_seconds=0,
+        emit=lambda _event, _detail=None: None,
+    )
+    renewal.start()
+    renewal.stop()
+    # A refused heartbeat is never treated as success.
+    assert isinstance(renewal.failure, RemoteCoordinationError)
+    assert renewal.renewals == 0
+    assert MAX_HEARTBEAT_FAILURES >= 1

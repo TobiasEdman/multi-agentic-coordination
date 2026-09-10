@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  DEVELOPMENT-ONLY macOS supervisor for the durable runtime watcher.
+
+  This exists because the watcher has no in-process session recovery: identity
+  is bound once at startup, so an expired session can only be recovered by
+  restarting the process.  On Linux the systemd unit does that.  Without an
+  equivalent on macOS the watcher stops at the first session expiry and stays
+  stopped, which silently disables autonomy.
+
+  It is NOT equivalent to deploy/systemd/multi-agentic-runtime-watcher@.service.
+  Read deploy/launchd/README.md before using it for anything that matters.
+  In particular it does not pin a reviewed toolchain and does not confine the
+  process.  Production autonomy belongs on the Linux host.
+
+  Replace every REPLACE- placeholder.  One file per receiver runtime.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.multi-agentic.runtime-watcher.REPLACE-RUNTIME</string>
+
+  <!-- launchd has no EnvironmentFile.  The wrapper sources the same
+       watcher.env the systemd unit loads, then execs the watcher, so the two
+       platforms read one configuration file rather than drifting. -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>REPLACE-PREFIX/libexec/agentic-watcher-launchd.sh</string>
+    <string>REPLACE-RUNTIME</string>
+  </array>
+
+  <key>RunAtLoad</key>
+  <true/>
+
+  <!-- KeepAlive/SuccessfulExit=false is the launchd analogue of
+       Restart=on-failure: restart on non-zero exit, stay stopped on exit 0 so
+       a SIGTERM-driven clean shutdown is not fought. -->
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+
+  <!-- Analogue of RestartSec=5s.  launchd's floor is 10s unless set; below
+       10 it warns and clamps, so 10 is the honest value to write here. -->
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+
+  <key>ExitTimeOut</key>
+  <integer>30</integer>
+
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>WorkingDirectory</key>
+  <string>REPLACE-STATE-DIR</string>
+
+  <key>StandardOutPath</key>
+  <string>REPLACE-STATE-DIR/watcher.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>REPLACE-STATE-DIR/watcher.err.log</string>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfProcesses</key>
+    <integer>64</integer>
+  </dict>
+</dict>
+</plist>
