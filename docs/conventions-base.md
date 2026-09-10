@@ -27,6 +27,14 @@ Conventions in this file do not assume a specific agent runtime. File paths, sch
 
 If your repo only ever uses one runtime, this is just good hygiene. If it later adopts a second, no convention has to be unlearned.
 
+### Pronouns for models and agents
+
+In Swedish, refer to models and agents as **den** in the singular and **de** in
+the plural, rather than **han** or **hon**. This applies in conversation,
+documentation, issues, reviews and handoffs, regardless of vendor, model name
+or agent role. Examples: "Claude har svarat; den föreslår en ändring" and
+"Agenterna har granskat förslaget; de är överens."
+
 ## <a id="per-task-commits"></a>2. Per-task commits
 
 Each scaffolding step, each feature, each fix is **its own commit**. No `WIP`, no `init everything`, no bundled refactors-plus-features.
