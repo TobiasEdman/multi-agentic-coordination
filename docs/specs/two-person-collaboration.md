@@ -319,3 +319,124 @@ production service activation is claimed.
   "operational_two_host_verified": false
 }
 ```
+
+## Slow-reader stdin regression (PR 57 H1, task 0019)
+
+Claude posted a BLOCK on PR 57 head `bbb4453` in
+https://github.com/TobiasEdman/multi-agentic/pull/57#issuecomment-5622313534.
+H1 was reproduced locally: both new large-record/slow-reader tests failed on
+Python 3.11.15 and 3.12.13 because repeated `communicate(input=None)` waits
+dropped unfinished pipe input. The receiver could not finish reading to EOF.
+
+The fix supplies stdin from an anonymous temporary file at offset zero and
+keeps that file inside the supervised process lifetime. Renewal remains
+synchronous; the independent deadline monitor remains separate. A regression
+also injects a close-time error after real spawn and verifies that the child
+cannot survive its deadline and produce a late effect. The file exists only
+for that invocation; it is not a durable work-acceptance receipt.
+
+After the fix, 47 tests passed on each of Python 3.11 and 3.12. On Python 3.14,
+109 passed and one PostgreSQL test was explicitly skipped because no database
+was configured for this pass. Independent review returned LGTM after the
+close-error cleanup fix. All reported passing runs exited with code 0.
+These are local tests with fixture deliveries and child processes, not agent
+execution or a deployed two-host test.
+
+H2, H3, H4 and the review's other findings remain open for verification and
+resolution. PR 57 and its dependent stack are not merge-ready; H1 still needs
+Claude's review against the new exact head/base tuple. Task 0021 is now narrowed
+by Claude to the Mac supervisor in PR 59; its competing renewal was withdrawn.
+
+```json
+{
+  "task_id": "0019",
+  "source_commit": "a9e87f896177fa6da5be83756cfac416c2401f31",
+  "baseline_commit": "013fd63b67fb51f645199a3f1e1d48098ab0cace",
+  "before_fix": {
+    "py311": {
+      "result": {
+        "tests": 2,
+        "failures": 2,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "5d323a6918cf0a9ba13cecd451450d3b91f9974d4159fba2d43e966cd2d54128"
+    },
+    "py312": {
+      "result": {
+        "tests": 2,
+        "failures": 2,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "6dfef2942c8c0c9d110295bec7ca963434fb8c7e4bfebba8d1a9181ceb05a77f"
+    }
+  },
+  "after_fix": [
+    {
+      "python": "3.11.15",
+      "result": {
+        "tests": 47,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "0d265dc3fbb99fbcaf18c6c7cffc17bae301f5c0fa60a847abfe85196ddcff6d",
+      "test_files": [
+        "tests/test_watcher_stdin.py",
+        "tests/test_watcher_sessions.py",
+        "tests/test_pilot_watcher.py",
+        "tests/test_watcher_receipts.py"
+      ]
+    },
+    {
+      "python": "3.12.13",
+      "result": {
+        "tests": 47,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "29e9d15eb905a64408dc7c7a2e405735a5cca4aa2fda1425cebe0fdcd86190a7",
+      "test_files": [
+        "tests/test_watcher_stdin.py",
+        "tests/test_watcher_sessions.py",
+        "tests/test_pilot_watcher.py",
+        "tests/test_watcher_receipts.py"
+      ]
+    },
+    {
+      "python": "3.14.3",
+      "result": {
+        "tests": 110,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 1
+      },
+      "junit_sha256": "322646991cc1942aa75e64530b25723a89e2ed1139022e07def1ccf78345b40c",
+      "test_files": [
+        "tests/test_watcher_stdin.py",
+        "tests/test_watcher_sessions.py",
+        "tests/test_pilot_watcher.py",
+        "tests/test_watcher_receipts.py",
+        "tests/test_delivery.py",
+        "tests/test_delivery_recovery.py",
+        "tests/test_participant_watchers.py"
+      ]
+    }
+  ],
+  "source_sha256": {
+    "src/agentic_task/pilot_watcher.py": "1768bdd40f1906925575a73d73374cf7133e889235c2eb7869ad202f7c3d02d9",
+    "tests/test_watcher_stdin.py": "102941d61d5c40b8554d9b36e33028859e5d9281751a298624ccb28ec36052bf",
+    "tests/test_watcher_sessions.py": "ec139a951a0a5157f4d567c2eb2f692c4617f5ee57378cca09788b9accba9a2f",
+    "tests/test_pilot_watcher.py": "99003fa27d961a206939db60dcb2a36fabba626a0aa99912a91f106dc7a528dd",
+    "tests/test_watcher_receipts.py": "e7a34a94b5aaeb5f0ddff8a5b00dae8b79ae519d60a3d12a88ddc73f06694611",
+    "tests/test_delivery.py": "c4d2fa47191f99aa9970066fa1f212fefcbbd519fb06dc55785b301a78340cec",
+    "tests/test_delivery_recovery.py": "0ec5c9c1e2aeb1222ba093ecbc72e695981c298cbc2d0962141cc0e5444bc931",
+    "tests/test_participant_watchers.py": "70c7a48aca523183a2363a571d17be7aca8e6158e1ed64c3e76103ac344ecdb6"
+  },
+  "independent_review": "Codex LGTM; 3 stdin tests passed separately on Python 3.11 and 3.12",
+  "claude_rereview_required": true,
+  "operational_two_host_verified": false
+}
+```
