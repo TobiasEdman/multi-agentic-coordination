@@ -172,3 +172,41 @@ Host availability, Tailscale, additional runtimes and automatic-start mode remai
 The runtime/vendor review-independence policy remains in force with multiple agents per person.
 Production credential-renewal design and the initial autonomy/cost window remain open.
 Implementation must use the repo's task-claim workflow; no claim has been fabricated here.
+
+## Verified launcher prerequisite (task 0022)
+
+The local launcher/runtime/deployment/session suite passed **454 tests**, no
+skips, in 100.51 seconds. Independent review passed 43 focused tests, including
+worker compatibility, and separately probed denied/unexpected exec returns.
+Ruff, import smoke and diff checks passed. The real subprocess dispatch test
+retains PID and SIGTERM delivery, but substitutes explicit unsigned release
+and receiver fixtures: it does not prove a published runtime or live service.
+No Mac service was installed, and task 0021's local changes were preserved.
+
+The exact source and verification inputs are recorded below so later integration
+can distinguish these results from the required physical two-host acceptance.
+
+```json
+{
+  "task_id": "0022",
+  "source_commit": "74cbd39613cb24a73353fc4485ea23047295623e",
+  "tests": {
+    "tests": 454,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "command": "PYTHONPATH=.:src python -m pytest tests/test_watcher_launcher.py tests/test_installed_review_resources.py tests/test_deployment.py tests/test_watcher_sessions.py tests/test_pilot_watcher.py -q",
+  "source_sha256": {
+    "src/agentic_task/verified_toolchain.py": "77fe30e7289543844672c3c9d555b6bb04968c61c53a5481f83b2dc49a885b8a",
+    "tests/test_watcher_launcher.py": "b213abf1f6f5535e6382cd4a6bdf15982f2feca2d2d61059369d0b6abfe394e7",
+    "tests/test_installed_review_resources.py": "41aa749894088f5ed50507bc16a227657f02a5cb10d73155af893d652ff0beef",
+    "tests/test_deployment.py": "bb344e097bf785be169251c640bbb5098db53a10605c612a6226b4dd480862ed",
+    "tests/test_watcher_sessions.py": "ec139a951a0a5157f4d567c2eb2f692c4617f5ee57378cca09788b9accba9a2f",
+    "tests/test_pilot_watcher.py": "99003fa27d961a206939db60dcb2a36fabba626a0aa99912a91f106dc7a528dd",
+    "deploy/systemd/multi-agentic-runtime-watcher@.service": "9be445da0d71518549b5685bc6dff0d55bc16980d75a1be52d3d4c227cebc332",
+    "deploy/watcher.env.example": "550bd21157f9a5ac1ea4f85088a4492038c9db907ceec3727c7cf63b0eddaf96"
+  },
+  "junit_sha256": "60edf56869cca52d70b11d7455bbaeaff98ece4c7dfadd1f3e7636e7e19f26c8"
+}
+```
