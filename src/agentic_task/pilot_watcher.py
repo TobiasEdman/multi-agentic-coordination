@@ -104,10 +104,63 @@ class _SessionLease:
         if self.binding["runtime"] not in ALLOWED_RUNTIMES:
             raise WatcherConfigurationError(f"{RUNTIME_ENV} must be one of claude or codex")
         self.interval = MAX_HEARTBEAT_SECONDS
+        self._identity: dict[str, str] | None = None
+        self._principal_identity: dict[str, str] | None = None
 
     def _request(self) -> dict[str, Any]:
         request_id = "watcher-session-" + uuid.uuid4().hex
-        return {**self.binding, "request_id": request_id, "idempotency_key": request_id}
+        return self.bound_request({
+            **self.binding, "request_id": request_id, "idempotency_key": request_id,
+        })
+
+    def bound_request(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        identity = {"project_id": self.binding["project_id"]}
+        if self._identity is not None:
+            identity.update({key: value for key, value in self._identity.items() if key not in {"device_id", "started_at"}})
+        if any(key in request and request[key] != value for key, value in identity.items()):
+            raise WatcherSessionError("session_binding_mismatch")
+        return {**request, **identity}
+
+    def _accept_response(
+        self, response: Mapping[str, Any], *, request_id: str, heartbeat: bool,
+    ) -> None:
+        session = response.get("session_binding" if heartbeat else "session")
+        if not isinstance(session, Mapping):
+            raise WatcherSessionError("session_binding_required")
+        if heartbeat and (
+            session.get("schema_version") != "1"
+            or session.get("request_id") != request_id
+            or any(session.get(field) != response.get(field) for field in (
+                "session_id", "expires_at", "server_time",
+            ))
+        ):
+            raise WatcherSessionError("session_binding_mismatch")
+        if session.get("status") != "active":
+            raise WatcherSessionError("session_binding_mismatch")
+        if any(session.get(field) != value for field, value in self.binding.items()):
+            raise WatcherSessionError("session_binding_mismatch")
+        identity = {field: session.get(field) for field in (
+            "session_id", "credential_id", "agent_principal_id", "human_principal_id",
+            "delegation_root_id", "device_id", "started_at",
+        )}
+        if any(not isinstance(value, str) or not value or value != value.strip()
+               for value in identity.values()):
+            raise WatcherSessionError("session_binding_mismatch")
+        if self._identity is not None and identity != self._identity:
+            raise WatcherSessionError("session_binding_mismatch")
+        try:
+            started = datetime.fromisoformat(identity["started_at"].replace("Z", "+00:00"))
+            if started.tzinfo is None:
+                raise ValueError("timezone required")
+        except (ValueError, OverflowError) as exc:
+            raise WatcherSessionError("session_binding_mismatch") from exc
+        principal = {key: value for key, value in identity.items()
+                     if key not in {"session_id", "credential_id", "started_at"}}
+        if self._principal_identity is not None and principal != self._principal_identity:
+            raise WatcherSessionError("session_binding_mismatch")
+        self._read_lease(response)
+        self._identity = identity
+        self._principal_identity = principal
 
     def _read_lease(self, response: Mapping[str, Any]) -> None:
         session = response.get("session", response)
@@ -128,17 +181,25 @@ class _SessionLease:
         self.interval = min(MAX_HEARTBEAT_SECONDS, remaining / 3)
 
     def bootstrap(self) -> None:
+        # Rebootstrap may adopt operator-rotated session material for this
+        # principal, but never silently switch people, agents or devices.
+        self._identity = None
+        request = self._request()
         try:
-            response = _successful_response(self.backend.start_session(self._request()))
+            response = _successful_response(self.backend.start_session(request))
         except (RemoteAPIError, WatcherSessionError) as exc:
             if exc.code != "session_id_conflict":
                 raise
             self.renew()
             return
-        self._read_lease(response)
+        self._accept_response(response, request_id=request["request_id"], heartbeat=False)
 
     def renew(self) -> None:
-        self._read_lease(_successful_response(self.backend.heartbeat(self._request())))
+        request = {**self._request(), "require_session_binding": True}
+        self._accept_response(
+            _successful_response(self.backend.heartbeat(request)),
+            request_id=request["request_id"], heartbeat=True,
+        )
 
     def idle(
         self,
@@ -161,11 +222,11 @@ class _RenewingDeliveryClient:
 
     def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.lease.renew()
-        return self.lease.backend.read_deliveries(request)
+        return self.lease.backend.read_deliveries(self.lease.bound_request(request))
 
     def acknowledge_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.lease.renew()
-        return self.lease.backend.acknowledge_delivery(request)
+        return self.lease.backend.acknowledge_delivery(self.lease.bound_request(request))
 
 
 @dataclass(frozen=True)
@@ -414,8 +475,8 @@ def _build_runtime(
         )
     lease = _SessionLease(backend, environment)
     features = backend.capabilities().get("features", {})
-    if not isinstance(features, Mapping) or features.get("bound_session_heartbeat") is not True:
-        raise WatcherConfigurationError("service does not support bound session heartbeat")
+    if not isinstance(features, Mapping) or features.get("session_binding_receipts") is not True:
+        raise WatcherConfigurationError("service does not support bound session heartbeat receipts")
     lease.bootstrap()
     wake = command_wake_handler(
         wake_argv,

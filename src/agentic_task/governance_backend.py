@@ -190,6 +190,9 @@ _COMMON_REQUEST_FIELDS = frozenset(
     }
 )
 _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
+    "heartbeat": frozenset({
+        "clone_id", "worktree_id", "runtime", "model", "roles", "require_session_binding",
+    }),
     "register_active_binding": frozenset({"binding"}),
     "revoke_active_binding": frozenset({"active_binding_id", "active_binding_sha256"}),
     "request_delivery": frozenset({"delivery_kind", "receiver", "payload"}),
@@ -812,28 +815,45 @@ class GovernanceCoordinationBackend:
 
     def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         expected_fields = ("clone_id", "worktree_id", "runtime", "model", "roles")
-        if any(field in request for field in expected_fields):
-            # A receiver restarting with the same bearer must prove that the
-            # still-live session matches its configured role and worktree.
-            # Requests without these optional assertions keep their old shape
-            # and idempotency fingerprints.
-            with self._lock:
-                try:
-                    # These fields are assertions against stored state, never
-                    # inputs to actor construction or grants of authority.
-                    actor = self._trusted_actor(
-                        {key: value for key, value in request.items() if key not in expected_fields}
-                    )
-                    session = self._coordination.export_state()["sessions"][actor.session_id]
-                    for field in expected_fields:
-                        if field not in request or request[field] != session.get(field):
-                            raise ApprovalError(
-                                "session_binding_mismatch",
-                                "heartbeat session differs from the configured receiver binding",
-                            )
-                except ApprovalError as exc:
-                    return self._response(_error(exc.code, str(exc)))
-        return self._coordination.heartbeat(request)
+        mode = request.get("require_session_binding", False)
+        if not isinstance(mode, bool):
+            return self._response(_error("invalid_request", "session binding mode must be boolean"))
+        if not mode and not any(field in request for field in expected_fields):
+            # Explicitly advertised legacy contract: no binding receipt is issued.
+            return self._coordination.heartbeat(request)
+        with self._lock:
+            try:
+                if mode:
+                    self._validate_request_fields("heartbeat", request)
+                    if any(field not in request for field in (*expected_fields, "project_id")):
+                        raise ApprovalError(
+                            "session_binding_required", "heartbeat requires the complete session binding",
+                        )
+                actor = self._trusted_actor({
+                    key: value for key, value in request.items()
+                    if key not in (*expected_fields, "require_session_binding")
+                })
+                session = self._coordination.export_state()["sessions"][actor.session_id]
+                for field in (*expected_fields, "project_id"):
+                    if field not in request or request[field] != session.get(field):
+                        raise ApprovalError(
+                            "session_binding_mismatch",
+                            "heartbeat session differs from the configured receiver binding",
+                        )
+                result = dict(self._coordination.heartbeat(request))
+                if mode and result.get("ok") is True:
+                    result["session_binding"] = {
+                        "schema_version": "1", "request_id": request["request_id"],
+                        **{field: session[field] for field in (
+                            "project_id", "clone_id", "worktree_id", "runtime", "model", "roles",
+                            "session_id", "credential_id", "agent_principal_id", "human_principal_id",
+                            "delegation_root_id", "device_id", "started_at", "status",
+                        )},
+                        "expires_at": result["expires_at"], "server_time": result["server_time"],
+                    }
+                return result
+            except ApprovalError as exc:
+                return self._response(_error(exc.code, str(exc)))
 
     def stop_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._coordination.stop_session(request)
@@ -3762,7 +3782,8 @@ class GovernanceCoordinationBackend:
                 "principal_catalog_binding": True,
                 "constitutional_principal_catalog": True,
                 "restart_safe_assignment_rebinding": True,
-                "bound_session_heartbeat": True,
+                "session_binding_receipts": True,
+                "legacy_session_heartbeat": True,
                 "receiver_session_recovery": True,
                 "service_policy_evidence": True,
                 "durable_delivery_outbox": self._delivery_outbox.available,

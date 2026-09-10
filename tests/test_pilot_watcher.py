@@ -34,14 +34,17 @@ class FakeBackend:
         self.acknowledged: list[str] = []
         self.polls = 0
         self.heartbeats: list[Mapping[str, Any]] = []
+        self.started_at = datetime.now(timezone.utc).isoformat()
 
     def capabilities(self) -> Mapping[str, Any]:
-        return {"features": {"bound_session_heartbeat": True}}
+        return {"features": {"session_binding_receipts": True, "legacy_session_heartbeat": True}}
 
     def _lease(self) -> dict[str, Any]:
         now = datetime.now(timezone.utc)
         return {
             "ok": True,
+            "started_at": self.started_at,
+            "status": "active",
             "session_id": "session-watcher",
             "server_time": now.isoformat(),
             "expires_at": (now + timedelta(seconds=300)).isoformat(),
@@ -49,11 +52,22 @@ class FakeBackend:
 
     def start_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.sessions.append(dict(request))
-        return self._lease()
+        result = self._lease()
+        result["session"] = {**request, **result,
+            "credential_id": "credential-watcher", "agent_principal_id": "agent-watcher",
+            "human_principal_id": "human-watcher", "delegation_root_id": "root-watcher",
+            "device_id": "device-watcher"}
+        return result
 
     def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.heartbeats.append(dict(request))
-        return self._lease()
+        result = self._lease()
+        if request.get("require_session_binding") is True:
+            result["session_binding"] = {**request, **result, "schema_version": "1",
+                "credential_id": "credential-watcher", "agent_principal_id": "agent-watcher",
+                "human_principal_id": "human-watcher", "delegation_root_id": "root-watcher",
+                "device_id": "device-watcher"}
+        return result
 
     def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         assert request["project_id"] == "example-consumer-pilot"
