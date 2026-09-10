@@ -829,11 +829,10 @@ class GovernanceCoordinationBackend:
                         raise ApprovalError(
                             "session_binding_required", "heartbeat requires the complete session binding",
                         )
-                actor = self._trusted_actor({
+                _, session = self._trusted_actor_session({
                     key: value for key, value in request.items()
                     if key not in (*expected_fields, "require_session_binding")
                 })
-                session = self._coordination.export_state()["sessions"][actor.session_id]
                 for field in (*expected_fields, "project_id"):
                     if field not in request or request[field] != session.get(field):
                         raise ApprovalError(
@@ -4327,6 +4326,12 @@ class GovernanceCoordinationBackend:
             )
 
     def _trusted_actor(self, request: Mapping[str, Any]) -> AgentIdentity:
+        actor, _ = self._trusted_actor_session(request)
+        return actor
+
+    def _trusted_actor_session(
+        self, request: Mapping[str, Any],
+    ) -> tuple[AgentIdentity, Mapping[str, Any]]:
         forbidden = _find_forbidden_identity_key(request)
         if forbidden:
             raise ApprovalError(
@@ -4371,8 +4376,10 @@ class GovernanceCoordinationBackend:
                 "authenticated delegation_root_id does not match the trusted principal catalogue",
             )
         project_id = _required_string(request, "project_id")
-        state = self._coordination.export_state()
-        registered = state["identities"].get(constitutional.principal_id)
+        context = self._coordination.authorization_context(
+            constitutional.principal_id, values["session_id"],
+        )
+        registered = context["identity"]
         if not isinstance(registered, Mapping):
             raise ApprovalError("identity_not_registered", "principal is not registered")
         registration_checks = {
@@ -4397,7 +4404,7 @@ class GovernanceCoordinationBackend:
             )
         if not set(roles) <= registered_roles:
             raise ApprovalError("role_denied", "credential role exceeds registered authority")
-        session = state["sessions"].get(values["session_id"])
+        session = context["session"]
         if not isinstance(session, Mapping):
             raise ApprovalError("session_not_found", "authenticated session is not registered")
         polling_credential_id = session.get("credential_id")
@@ -4408,7 +4415,7 @@ class GovernanceCoordinationBackend:
                 "session_identity_mismatch",
                 "session credential differs from the current principal registration",
             )
-        if polling_credential_id in state["revoked_credentials"]:
+        if context["session_credential_revoked"]:
             raise ApprovalError("credential_revoked", "credential has been revoked")
         session_checks = {
             "agent_principal_id": constitutional.principal_id,
@@ -4509,9 +4516,7 @@ class GovernanceCoordinationBackend:
             session_id=values["session_id"],
             credential_id=presented_credential_id,
         )
-        if scoped_credential:
-            return live_identity
-        return live_identity
+        return live_identity, session
 
     @staticmethod
     def _require_actor_role(claims: Mapping[str, Any], allowed: set[str]) -> None:

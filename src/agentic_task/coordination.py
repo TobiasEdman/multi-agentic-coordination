@@ -1119,6 +1119,24 @@ class InMemoryCoordinationBackend:
         with self._lock:
             self._available = bool(available)
 
+    def authorization_context(self, principal_id: str, session_id: str) -> JsonObject:
+        """Read one detached identity/session pair; this does not grant authority.
+
+        Keep the pair and revocation observation under one lock without copying
+        unrelated history. Only internal governance validation uses this lookup;
+        it is not a remotely callable operation or client-supplied context.
+        """
+        with self._lock:
+            session = self._sessions.get(session_id)
+            credential_id = session.get("credential_id") if isinstance(session, Mapping) else None
+            return copy.deepcopy({
+                "identity": self._identities.get(principal_id),
+                "session": session,
+                "session_credential_revoked": (
+                    isinstance(credential_id, str) and credential_id in self._revoked_credentials
+                ),
+            })
+
     def export_state(self) -> JsonObject:
         """Export JSON-serializable durable state for restart/fault tests."""
 
