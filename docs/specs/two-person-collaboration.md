@@ -342,8 +342,9 @@ close-error cleanup fix. All reported passing runs exited with code 0.
 These are local tests with fixture deliveries and child processes, not agent
 execution or a deployed two-host test.
 
-H2, H3, H4 and the review's other findings remain open for verification and
-resolution. PR 57 and its dependent stack are not merge-ready; H1 still needs
+At this checkpoint H2, H3, H4 and the other findings remained open. The H2
+implementation and verification are recorded below. The stack is not
+merge-ready; H1 still needs
 Claude's review against the new exact head/base tuple. Task 0021 is now narrowed
 by Claude to the Mac supervisor in PR 59; its competing renewal was withdrawn.
 
@@ -438,5 +439,82 @@ by Claude to the Mac supervisor in PR 59; its competing renewal was withdrawn.
   "independent_review": "Codex LGTM; 3 stdin tests passed separately on Python 3.11 and 3.12",
   "claude_rereview_required": true,
   "operational_two_host_verified": false
+}
+```
+
+
+## Current credential authority (PR 57 H2, task 0023)
+
+Operator rotation keeps a stable credential ID but changes its authoritative
+session. Signature verification and an ID-only revocation lookup did not
+reject an older, still-signed bearer. In particular, rotation before the
+first session start could leave the old bearer usable afterward.
+
+The production service now checks the complete root identity, session, roles,
+scope hash and active database relationships. Assignment credentials require
+an active current parent with their recorded session and assignment scope.
+An assignment token may outlive its parent's encoded lifetime, as the existing
+issuer permits, but every use requires the parent to remain live and current.
+Stored watcher proofs are rechecked against the same current authority.
+
+HTTP authentication provides an early refusal. Each authoritative operation
+also rechecks the signed claims inside the snapshot transaction after taking
+the project lock. Operator rotation now takes that same lock, including when
+no prior coordination snapshot exists. The prior-session guard compares the
+exact database time to the full-precision session expiry. Ordinary session
+start does not take over another live session. Live operator takeover remains
+a separate contract. Generic backends without a configured authority retain
+their existing behavior; the production application always configures it.
+
+Claims pass separately from persisted operation requests, so credential
+metadata does not change existing idempotency fingerprints. Real PostgreSQL
+regressions cover rotation before first start, ended predecessors, stale
+start/heartbeat requests already authenticated before rotation, competing
+rotation waiting for start/heartbeat commits, rollback of credentials and
+operator authorization, scope substitution, disabled identities, old live
+watcher snapshots, assignment issuance, and identical heartbeat replay.
+
+Verification: 409 tests passed on Python 3.14.3 and 139 on Python 3.11.15,
+with real PostgreSQL and no skips in either run. Ruff and diff checks passed.
+The independent Codex reviewer found and verified the assignment-expiry
+compatibility fix, then returned a scoped LGTM; its separate regression run
+had 161 passes and 9 explicit database skips. This is same-vendor evidence,
+not Claude approval. Only disposable databases and fixture identities were
+used; nothing was provisioned on either participant's computer.
+
+H1 and H2 still require Claude review against the published replacement
+head/base tuples. H3/H4, the other review findings, external effect delivery,
+work acceptance, verified Mac supervision and physical two-host acceptance
+remain open under task 0019. No merge or live rollout is implied by this slice.
+
+```json
+{
+  "task_id": "0023",
+  "parent_task_id": "0019",
+  "source_commit": "6c9eea905536306564dc5b19d114de07f498ff63",
+  "baseline_commit": "a592145a9634a684a41c0d0757d48c4d28c3f09f",
+  "claim_ref": "965260f83668fea22bdf60ccaec635b888aa6464",
+  "verification": {
+    "python_3_14": {
+      "result": {
+        "tests": 409,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "seconds": "23.041",
+      "junit_sha256": "eb65ad0ac0028145455abaa65a304d4d2cf471bf801a9de3b4026378483b96af"
+    },
+    "python_3_11": {
+      "result": {
+        "tests": 139,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "seconds": "15.241",
+      "junit_sha256": "03bf330d09f6840d67154b5bceaeeea26b9bf9644e8fa1fc384f5ff4816bb2bb"
+    }
+  }
 }
 ```
