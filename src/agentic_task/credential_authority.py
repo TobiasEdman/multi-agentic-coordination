@@ -39,15 +39,18 @@ class PostgresCredentialAuthority:
             with self._store.transaction() as cursor:
                 snapshot = None
                 if actor.get("assignment_id") is not None:
-                    cursor.execute(
-                        "SELECT state FROM coordination_snapshots WHERE project_id = %s "
-                        "ORDER BY sequence DESC LIMIT 1",
-                        (self._project_id,),
-                    )
-                    row = cursor.fetchone()
-                    snapshot = row[0] if row else None
-                    if isinstance(snapshot, str):
-                        snapshot = json.loads(snapshot)
+                    from agentic_task.session_persistence import read_head
+
+                    if read_head(cursor, self._project_id) is None:
+                        cursor.execute(
+                            "SELECT state FROM coordination_snapshots WHERE project_id = %s "
+                            "ORDER BY sequence DESC LIMIT 1",
+                            (self._project_id,),
+                        )
+                        row = cursor.fetchone()
+                        snapshot = row[0] if row else None
+                        if isinstance(snapshot, str):
+                            snapshot = json.loads(snapshot)
                 return self._current(cursor, snapshot, actor)
         except Exception:
             return False
@@ -126,11 +129,17 @@ class PostgresCredentialAuthority:
             return False
         record = None
         if assignment_id is not None:
+            from agentic_task.session_persistence import read_head, record as indexed_record
+
             backend = snapshot.get("backend", {}) if isinstance(snapshot, Mapping) else {}
             records = (
                 backend.get("assignment_credentials", {}) if isinstance(backend, Mapping) else {}
             )
             record = records.get(credential_id) if isinstance(records, Mapping) else None
+            if read_head(cursor, self._project_id) is not None:
+                record = indexed_record(
+                    cursor, self._project_id, "assignment_credentials", credential_id,
+                )
             if not isinstance(record, Mapping) or record.get("revoked_at") is not None:
                 return False
             credential_id = record.get("parent_credential_id")

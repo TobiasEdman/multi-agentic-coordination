@@ -854,6 +854,23 @@ class GovernanceCoordinationBackend:
             except ApprovalError as exc:
                 return self._response(_error(exc.code, str(exc)))
 
+    def heartbeat_view(
+        self, coordination: InMemoryCoordinationBackend,
+        assignment_credentials: Mapping[str, Any],
+    ) -> "GovernanceCoordinationBackend":
+        """Internal isolated view for heartbeat dispatch over indexed context.
+
+        Only heartbeat may run on this view. Constitutional configuration is
+        inherited from a fresh factory instance; live registration, revocation,
+        session and assignment authority come from the current DB transaction.
+        Heartbeat shares the normal validator and never accesses approval state.
+        """
+        view = copy.copy(self)
+        view._lock = threading.RLock()
+        view._coordination = coordination
+        view._assignment_credentials = copy.deepcopy(dict(assignment_credentials))
+        return view
+
     def stop_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._coordination.stop_session(request)
 

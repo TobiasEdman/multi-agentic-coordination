@@ -58,7 +58,7 @@ def test_snapshot_migration_preserves_records_and_round_trips_nul(
         cursor.execute("SELECT state, state_hash, sequence, created_at FROM coordination_snapshots")
         original = cursor.fetchone()
 
-    assert store.apply_migrations(ROOT / "migrations") == [4]
+    assert store.apply_migrations(ROOT / "migrations") == [4, 5]
     assert store.apply_migrations(ROOT / "migrations") == []
     with store.transaction() as cursor:
         cursor.execute("SELECT state, state_hash, sequence, created_at FROM coordination_snapshots")

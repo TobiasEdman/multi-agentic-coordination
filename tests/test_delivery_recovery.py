@@ -435,7 +435,7 @@ def test_real_postgres_recovery_concurrent_retry_rollback_and_restart(service: A
     dsn = urlsplit(admin_dsn)._replace(path="/" + database).geturl()
     try:
         store = PostgresStore(dsn)
-        assert store.apply_migrations(Path(__file__).parents[1] / "migrations") == [1, 2, 3, 4]
+        assert store.apply_migrations(Path(__file__).parents[1] / "migrations") == [1, 2, 3, 4, 5]
         with store.transaction() as cursor:
             cursor.execute(
                 "INSERT INTO organizations(id, name) VALUES ('recovery-test', 'Recovery test')"

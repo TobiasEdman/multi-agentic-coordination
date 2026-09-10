@@ -1253,6 +1253,19 @@ def write_rotated_tokens(tokens: Mapping[str, str], token_directory: Path) -> No
 def _coordination_sessions(cursor: Any) -> Mapping[str, Any]:
     """Return the latest durable service sessions or fail on malformed state."""
 
+    from agentic_task.session_persistence import read_head, records
+
+    head = read_head(cursor, PROJECT_ID)
+    if head is not None:
+        cursor.execute(
+            "SELECT sequence FROM coordination_snapshots WHERE project_id=%s "
+            "ORDER BY sequence DESC LIMIT 1", (PROJECT_ID,),
+        )
+        row = cursor.fetchone()
+        if row is None or row[0] != head["sequence"]:
+            raise ProvisioningError("indexed coordination authority checkpoint diverged")
+        return records(cursor, PROJECT_ID, "sessions")
+
     cursor.execute(
         "SELECT state FROM coordination_snapshots WHERE project_id=%s "
         "ORDER BY sequence DESC LIMIT 1 FOR UPDATE",

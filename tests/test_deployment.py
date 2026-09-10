@@ -2807,13 +2807,17 @@ class _RevocationCursor:
         self.row = row
         self.parent_row = parent_row
         self.parent_query = False
+        self.head_query = False
 
     def execute(self, query: str, params: tuple[str]) -> None:
-        assert "FROM credentials" in query
+        assert "FROM credentials" in query or "FROM coordination_heads" in query
         assert params
         self.parent_query = "JOIN agent_principals" in query
+        self.head_query = "FROM coordination_heads" in query
 
     def fetchone(self) -> tuple[Any, ...] | None:
+        if self.head_query:
+            return None  # This fixture deliberately exercises legacy v2 state.
         return self.parent_row if self.parent_query else self.row
 
 
@@ -2930,7 +2934,15 @@ def test_runtime_database_grants_are_exactly_read_and_snapshot_append_only() -> 
             "audit_events",
             "coordination_snapshots",
         )
-    ] + [("coordination_snapshots", "INSERT")]
+    ] + [("coordination_snapshots", "INSERT")] + [
+        (table, privilege)
+        for table in ("coordination_heads", "coordination_records")
+        for privilege in ("SELECT", "INSERT", "UPDATE")
+    ] + [
+        (table, privilege)
+        for table in ("coordination_audit", "coordination_replay")
+        for privilege in ("SELECT", "INSERT")
+    ]
     flags = (True, True, False, True, True, False, False, False, True)
 
     class Cursor:

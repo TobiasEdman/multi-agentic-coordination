@@ -61,7 +61,7 @@ def test_real_postgres_migration_and_immutability() -> None:
     assert DSN is not None
     store = PostgresStore(DSN)
     root = Path(__file__).parents[1]
-    assert store.apply_migrations(root / "migrations") == [1, 2, 3, 4]
+    assert store.apply_migrations(root / "migrations") == [1, 2, 3, 4, 5]
     assert store.apply_migrations(root / "migrations") == []
 
     with store.transaction() as cursor:

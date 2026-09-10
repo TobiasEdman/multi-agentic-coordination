@@ -1672,16 +1672,25 @@ def assignment_aware_revocation_check(
                 row = cursor.fetchone()
             if row is not None:
                 return bool(row[0]) or bool(row[1])
-            snapshot = store.latest_snapshot(EXPECTED_PROJECT_ID)
-            if not isinstance(snapshot, Mapping):
-                return True
-            backend_state = snapshot.get("backend")
-            if not isinstance(backend_state, Mapping):
-                return True
-            credentials = backend_state.get("assignment_credentials")
-            if not isinstance(credentials, Mapping):
-                return True
-            record = credentials.get(credential_id)
+            from agentic_task.session_persistence import read_head, record as indexed_record
+
+            with store.transaction() as cursor:
+                head = read_head(cursor, EXPECTED_PROJECT_ID)
+                record = (
+                    indexed_record(cursor, EXPECTED_PROJECT_ID, "assignment_credentials", credential_id)
+                    if head is not None else None
+                )
+            if head is None:
+                snapshot = store.latest_snapshot(EXPECTED_PROJECT_ID)
+                if not isinstance(snapshot, Mapping):
+                    return True
+                backend_state = snapshot.get("backend")
+                if not isinstance(backend_state, Mapping):
+                    return True
+                credentials = backend_state.get("assignment_credentials")
+                if not isinstance(credentials, Mapping):
+                    return True
+                record = credentials.get(credential_id)
             if not isinstance(record, Mapping) or record.get("revoked_at") is not None:
                 return True
             parent_credential_id = record.get("parent_credential_id")
@@ -1737,11 +1746,17 @@ class PostgresSnapshotBackend:
         factory: GovernanceBackendFactory,
         *,
         credential_authority: PostgresCredentialAuthority | None = None,
+        indexed_sessions: bool = False,
     ) -> None:
         self._store = store
         self._project_id = project_id
         self._factory = factory
         self._credential_authority = credential_authority
+        self._indexed_sessions = None
+        if indexed_sessions:
+            from agentic_task.session_persistence import IndexedSessionPersistence
+
+            self._indexed_sessions = IndexedSessionPersistence(self)
 
     def _load(self, snapshot: Mapping[str, Any] | None) -> Any:
         if snapshot is None:
@@ -1765,6 +1780,8 @@ class PostgresSnapshotBackend:
         }
 
     def capabilities(self) -> Mapping[str, Any]:
+        if self._indexed_sessions is not None:
+            return self._indexed_sessions.invoke("capabilities", {})
         backend = self._load(self._store.latest_snapshot(self._project_id))
         return backend.capabilities()
 
@@ -1782,6 +1799,8 @@ class PostgresSnapshotBackend:
             raise AttributeError(operation)
         if self._credential_authority is not None and claims is None:
             raise CredentialError("authenticated credentials required")
+        if self._indexed_sessions is not None:
+            return self._indexed_sessions.invoke(operation, request, claims)
         def mutation(snapshot: Mapping[str, Any] | None) -> tuple[Mapping[str, Any], Any]:
             backend = self._load(snapshot)
             result = getattr(backend, operation)(request)
@@ -1964,6 +1983,7 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
             canonical_remote=str(registration["canonical_remote"]),
         ),
         credential_authority=credential_authority,
+        indexed_sessions=True,
     )
     verifier = CredentialVerifier(
         signing_key,
@@ -2046,7 +2066,15 @@ def require_runtime_database_privileges(store: PostgresStore) -> None:
             "audit_events",
             "coordination_snapshots",
         )
-    } | {("coordination_snapshots", "INSERT")}
+    } | {("coordination_snapshots", "INSERT")} | {
+        (table, privilege)
+        for table in ("coordination_heads", "coordination_records")
+        for privilege in ("SELECT", "INSERT", "UPDATE")
+    } | {
+        (table, privilege)
+        for table in ("coordination_replay", "coordination_audit")
+        for privilege in ("SELECT", "INSERT")
+    }
     with store.transaction() as cursor:
         cursor.execute(
             "SELECT table_name,privilege_type FROM information_schema.role_table_grants "
