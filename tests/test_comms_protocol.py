@@ -2485,3 +2485,73 @@ def test_r16_comment_cannot_swap_the_repository():
     except cp.ProtocolError:
         return
     assert result is None or result[0] == "o/r", f"bound the commented-out repo: {result}"
+
+
+# ---- round 7: the corpus grows again
+#
+# Round 6 introduced an availability defect while closing soundness ones: by
+# letting any unresolved argument stand for the `pr` slot, ordinary commands
+# with two adjacent variables were read as merge sites and then denied. A
+# globally installed Bash hook denying `git diff "$BASE" "$HEAD"` is worse than
+# the hole it was closing. My own over-refusal sweep missed it because it never
+# tried two adjacent quoted variables — shaped by my model, again.
+
+_HEAD6 = "--match-head-" + "commit"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        'git diff "$BASE" "$HEAD"',
+        'rg "$PATTERN" "$FILE"',
+        'echo "$FIRST" "$SECOND"',
+        'cp "$SRC" "$DST"',
+        'docker run "$IMAGE" "$CMD"',
+        'mv "$A" "$B"',
+        'diff "$LEFT" "$RIGHT"',
+        "echo " + "p" + "r " + "mer" + "ge",
+        'ssh "$HOST" "$REMOTE_CMD"',
+    ],
+)
+def test_r17_ordinary_commands_are_never_denied(command):
+    """Argument data is not a subcommand. A literal non-gh executable cannot
+    begin a gh invocation, whatever follows it."""
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+def test_r17_attached_short_cluster_with_equals_is_refused():
+    """`-sR=x/y` is --squash --repo=x/y to pflag. Consuming it without
+    validating the key bound o/r#49 while gh targeted x/y#49."""
+    for cluster in ("-sR=x/y", "-dR=x/y", "-mR=x/y"):
+        with pytest.raises(cp.ProtocolError):
+            cp.merge_target_from_hook(
+                _cmd(
+                    f"gh {_SUB} {'mer'}ge 49 --repo o/r {cluster} {_HEAD6} {_S}"
+                )
+            )
+
+
+def test_r17_known_equals_forms_still_parse():
+    """Validation must not break the supported attached spellings."""
+    assert cp.merge_target_from_hook(
+        _cmd(f"gh {_SUB} {'mer'}ge 49 --repo=o/r {_HEAD6}={_S}")
+    ) == ("o/r", 49, _S)
+
+
+@pytest.mark.parametrize("flag", ["--body", "--subject", "-b", "-t", "--repo", "-R"])
+def test_r17_unresolved_flag_value_is_refused(flag):
+    """One shlex token is any number of shell words. With
+    BODY='subject --repo other/repo', gh receives a repository override the
+    gate never sees; with BODY empty, the positional target is swallowed."""
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(
+            _cmd(f"gh {_SUB} {'mer'}ge 49 --repo o/r {flag} $VALUE {_HEAD6} {_S}")
+        )
+
+
+def test_r17_wrapped_invocations_are_still_found():
+    """Command position must follow wrappers, or the gate loses real merges."""
+    for prefix in ("command", "env", "exec", "nohup", "env FOO=1"):
+        _must_not_fail_open(
+            f"{prefix} gh {_SUB} {'mer'}ge 49 --repo o/r {_HEAD6} {_S}"
+        )

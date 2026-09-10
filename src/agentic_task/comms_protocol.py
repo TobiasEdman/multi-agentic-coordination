@@ -1831,6 +1831,40 @@ _UNRESOLVED_WORD = re.compile(r"[$`]")
 _ASCII_PR_NUMBER = re.compile(r"[1-9][0-9]*")
 
 
+# Words that run another command, so the word after them is also a command
+# name. `env` additionally accepts NAME=value assignments first.
+_COMMAND_WRAPPERS = frozenset(
+    {"command", "builtin", "exec", "env", "nohup", "sudo", "time", "nice", "stdbuf"}
+)
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _command_positions(words: list[str]) -> set[int]:
+    """Indices that are in COMMAND position, not argument position.
+
+    Round 6, finding 1: without this, any argument could stand for `pr` and
+    the next for `merge`, so `git diff "$BASE" "$HEAD"` and `rg "$PATTERN"
+    "$FILE"` were read as merge sites and then denied for not being gh. A
+    globally installed hook must not deny ordinary read-only work; argument
+    data is not a subcommand.
+    """
+    positions: set[int] = set()
+    expect_command = True
+    for index, word in enumerate(words):
+        if expect_command:
+            positions.add(index)
+            expect_command = False
+            if Path(word).name in _COMMAND_WRAPPERS:
+                expect_command = True
+            continue
+        if _ENV_ASSIGNMENT.match(word) and index - 1 in positions:
+            expect_command = True
+            continue
+        if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
+            expect_command = True
+    return positions
+
+
 def _scan_flags(words: list[str], cursor: int) -> tuple[int, list[str], bool]:
     """Consume a run of flags, honouring each flag's arity.
 
@@ -1871,7 +1905,17 @@ def _merge_sites(words: list[str]) -> list[dict]:
     # `gh --repo o/r pr merge` — also looks like an executable, and counting
     # those separately made one ordinary command look like two.
     by_verb: dict[int, dict] = {}
+    positions = _command_positions(words)
     for start in range(len(words)):
+        if start not in positions:
+            continue
+        # A LITERAL executable that is not gh is definitively not a gh
+        # invocation, whatever follows it. Only gh itself, or a name we
+        # cannot read, can begin one. This is what keeps `rg "$A" "$B"` from
+        # being interpreted as `rg <pr> <merge>`.
+        executable = words[start]
+        if not _UNRESOLVED_WORD.search(executable) and Path(executable).name != "gh":
+            continue
         cursor, pre, unknown_pre = _scan_flags(words, start + 1)
         if cursor >= len(words):
             continue
@@ -2065,6 +2109,20 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         if not end_of_options and word.startswith("-") and word != "--":
             key, sep, value = word.partition("=")
             if sep:
+                # Round 6, finding 2: the key was never validated, so the
+                # short cluster -sR=x/y was silently ignored while pflag
+                # reads it as --squash --repo=x/y. The gate bound o/r#49 and
+                # gh targeted x/y#49. An unrecognised key is not a flag we
+                # may skip; it is a flag we cannot interpret.
+                _require(
+                    key in _GH_FLAGS_WITH_VALUE or key in _GH_FLAGS_BOOLEAN,
+                    f"merge invocation carries flag {key!r} in attached form; "
+                    "spell supported flags separately",
+                )
+                _require(
+                    not _UNRESOLVED_WORD.search(value),
+                    f"flag {key!r} has a value that cannot be resolved statically",
+                )
                 if key in _GH_REPO_FLAGS:
                     repo = value
                 elif key == "--match-head-commit":
@@ -2073,6 +2131,17 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
                 continue
             if word in _GH_FLAGS_WITH_VALUE:
                 _require(index + 1 < len(tail), f"{word} requires a value")
+                # Round 6, finding 3: an unquoted expansion is ONE shlex token
+                # but any number of shell words. `--body $BODY` with
+                # BODY='subject --repo other/repo' hands gh a repository
+                # override the parser never sees, and an empty BODY swallows
+                # the positional target instead. shlex's token count is not
+                # the shell's argv count.
+                _require(
+                    not _UNRESOLVED_WORD.search(tail[index + 1]),
+                    f"{word} has a value that cannot be resolved statically; its "
+                    "expansion can add or remove words the gate cannot see",
+                )
                 if word in _GH_REPO_FLAGS:
                     repo = tail[index + 1]
                 elif word == "--match-head-commit":

@@ -432,3 +432,28 @@ rapporterad i efterhand).
 `tests/test_comms_protocol.py` — bl.a. `test_rearm_within_deadline`,
 `test_missed_rearm_is_violation`, `test_silence_consents_only_reversible`,
 `test_scope_change_needs_new_intent`, `test_negative_claim_is_binding`.
+
+6. **Varv 7: en soliditetsfix införde en tillgänglighetsdefekt.** Varv 6 lät
+   vilket oläst argument som helst stå för `pr`-ordet. Följden var att vanliga
+   kommandon med två intilliggande variabler — `git diff "$BASE" "$HEAD"`,
+   `rg "$PATTERN" "$FILE"`, `cp "$SRC" "$DST"` — lästes som merge-platser och
+   sedan **nekades** för att de inte var `gh`. En globalt installerad
+   Bash-hook som nekar vanligt läsarbete är värre än hålet den stängde.
+
+   Rättningen är att skilja **kommandoposition** från argumentposition, och
+   att en *bokstavlig* binär som inte är `gh` definitionsmässigt inte kan
+   inleda ett gh-anrop oavsett vad som följer. Argumentdata är inte ett
+   underkommando.
+
+   Två felbindningar till, båda med säkra repron: `-sR=x/y` konsumerades utan
+   att nyckeln validerades, medan pflag läser klustret som
+   `--squash --repo=x/y` — grinden band `o/r#49`, gh siktade på `x/y#49`. Och
+   `--body $BODY` är ETT shlex-token men godtyckligt många skalord: med
+   `BODY='subject --repo other/repo'` får gh en repo-override grinden aldrig
+   ser, med tomt `BODY` sväljs positionsargumentet. **shlex antal tokens är
+   inte skalets antal argv.**
+
+   Noteras eftersom mönstret upprepades: mitt eget över-nekningssvep i varv 6
+   missade detta, därför att det aldrig prövade två intilliggande citerade
+   variabler. Svepet formades av föregående fynd — tredje gången samma
+   struktur.
