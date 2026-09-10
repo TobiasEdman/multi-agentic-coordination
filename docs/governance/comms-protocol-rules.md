@@ -457,3 +457,39 @@ rapporterad i efterhand).
    missade detta, därför att det aldrig prövade två intilliggande citerade
    variabler. Svepet formades av föregående fynd — tredje gången samma
    struktur.
+
+7. **Varv 8: ordningen mellan igenkänning och bedömning.** Varv 7 körde
+   merge-specifika regler på RÅTEXT, innan något anrop var identifierat.
+   Följden var att `echo gh pr merge`, koordinationsprosa som innehöll frasen
+   och ett `#`, samt `echo "$gh" pr "$merge"` alla nekades trots att de inte
+   mergar något. Reglerna körs nu FÖRST när en verklig merge-plats är
+   etablerad. Igenkänning före bedömning.
+
+   Fyra defekter till, alla med säkra repron ur den durabla verdikten:
+
+   - **Prefix passerade grinden osedda.** `FOO=1 gh …`, `env FOO=1 gh …` och
+     `command -p gh …` är verkliga merge-kommandon, men tilldelningen
+     respektive wrapper-flaggan togs för binären, så `gh` hamnade aldrig i
+     kommandoposition. Kommandopositionsparsningen hanterar nu inledande
+     tilldelningar och wrapper-grammatik.
+   - **Klammerexpansion band om repot efter auktorisering.**
+     `--body {subject,--repo=other/repo}` är ETT shlex-token men flera skalord;
+     gh fick en repo-override grinden aldrig såg. Klammerexpansion sker inte
+     inuti citat, och shlex har redan kastat citaten — därför bedöms detta på
+     råtexten med citatspårning. Att behålla den lexikala informationen var
+     hela poängen.
+   - **`--help` och `--disable-auto` behandlades som merges.** Att kräva
+     PASS för att AVBRYTA en schemalagd auto-merge gör grinden till faran
+     den finns för att förhindra. Båda klassificeras nu före
+     merge-förutsättningarna.
+   - **Redigerad GATE-bärare försvann tyst.** `authenticated_gates` hoppade
+     över den, vilket gav en primärkälle-NOLLA — ordagrant samma svar som för
+     ett rent objekt. Att redigera en bärare öppnade alltså grinden. En
+     bärare som matchar arbetsobjektet failar nu stängt; orelaterade
+     redigerade kommentarer hoppas fortfarande över. Radering kräver
+     fortfarande behörighetsisolering eller ett append-only-ankare.
+
+   **Täckningsluckan var lika viktig som defekterna:** mitt wrapper-test
+   accepterade vilket `ProtocolError` som helst som framgång, så det bevisade
+   aldrig att anropet nådde auktoriseringsgrinden. Alla varv-8-regressioner
+   binder exakt utfall, inte "nekar något".

@@ -419,7 +419,17 @@ def authenticated_gates(work_object: str) -> list[str]:
         if comment.get("updated_at") is not None and comment.get("created_at") is not None:
             if parse_ts(comment["updated_at"]) != parse_ts(comment["created_at"]):
                 # An edited carrier cannot be trusted to still say what it
-                # said when it was authenticated.
+                # said when it was authenticated. Round 8: skipping it
+                # silently produced a primary-source ZERO — "no gates
+                # declared" — which is byte-identical to the answer for a
+                # clean object, so editing a carrier opened the gate. A
+                # carrier that matches THIS work object now fails closed;
+                # unrelated edited comments are still skipped.
+                if any(line_object == work_object for _, _, line_object, _ in lines):
+                    raise ProtocolError(
+                        "an authenticated GATE carrier for this work object has been "
+                        "edited; gate state is unprovable — refusing"
+                    )
                 continue
         for event, gate_id, line_object, runtime in lines:
             if line_object != work_object:
@@ -1762,6 +1772,16 @@ _SUBSTITUTION_BODY = re.compile(r"\$\(([^()]*)\)|`([^`]*)`", re.S)
 _NAME_CHAR = re.compile(r"[\w./-]")
 
 
+def _unreadable(word: str) -> bool:
+    """True when a word's value cannot be known statically.
+
+    Expansions and substitutions hide the value; a brace expansion hides the
+    word COUNT as well. Either way the shell may run something we did not
+    read, so in a name-bearing position both must refuse.
+    """
+    return bool(_UNRESOLVED_WORD.search(word) or _BRACE_EXPANSION.search(word))
+
+
 def _decomposed(command: str) -> str:
     """The command with name-splicing constructs collapsed away.
 
@@ -1829,6 +1849,33 @@ _UNRESOLVED_WORD = re.compile(r"[$`]")
 # Same class as reading a flag value as the target, entered through the
 # selector's lexical form instead of its argv position.
 _ASCII_PR_NUMBER = re.compile(r"[1-9][0-9]*")
+# Round 8, finding 2: brace expansion produces MORE WORDS than shlex reports,
+# so `--body {subject,--repo=other/repo}` handed gh a repository override the
+# parser never saw. It does not apply inside quotes, and shlex has already
+# discarded the quotes by the time we see tokens — so this must be judged on
+# the raw text, tracking quote state. Retaining that lexical information is
+# the whole point.
+_BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
+
+
+def _unquoted_brace_expansion(command: str) -> bool:
+    """True when an argv-changing brace expansion appears outside quotes."""
+    exposed: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote is None and char == "\\":
+            index += 2
+            continue
+        if quote is None and char in "'\"":
+            quote = char
+        elif quote is not None and char == quote:
+            quote = None
+        elif quote is None:
+            exposed.append(char)
+        index += 1
+    return _BRACE_EXPANSION.search("".join(exposed)) is not None
 
 
 # Words that run another command, so the word after them is also a command
@@ -1849,19 +1896,32 @@ def _command_positions(words: list[str]) -> set[int]:
     data is not a subcommand.
     """
     positions: set[int] = set()
+    index = 0
     expect_command = True
-    for index, word in enumerate(words):
+    while index < len(words):
+        word = words[index]
         if expect_command:
+            # Round 8, finding 1: `FOO=1 gh …` and `command -p gh …` are real
+            # merge commands. Treating the assignment or the wrapper's own
+            # option as the executable meant the gh that follows was never in
+            # command position, so the invocation was never seen at all.
+            if _ENV_ASSIGNMENT.match(word):
+                index += 1
+                continue
             positions.add(index)
-            expect_command = False
             if Path(word).name in _COMMAND_WRAPPERS:
-                expect_command = True
-            continue
-        if _ENV_ASSIGNMENT.match(word) and index - 1 in positions:
-            expect_command = True
+                index += 1
+                while index < len(words) and (
+                    words[index].startswith("-") or _ENV_ASSIGNMENT.match(words[index])
+                ):
+                    index += 1
+                continue  # the wrapped word is itself in command position
+            expect_command = False
+            index += 1
             continue
         if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
             expect_command = True
+        index += 1
     return positions
 
 
@@ -1914,7 +1974,7 @@ def _merge_sites(words: list[str]) -> list[dict]:
         # cannot read, can begin one. This is what keeps `rg "$A" "$B"` from
         # being interpreted as `rg <pr> <merge>`.
         executable = words[start]
-        if not _UNRESOLVED_WORD.search(executable) and Path(executable).name != "gh":
+        if not _unreadable(executable) and Path(executable).name != "gh":
             continue
         cursor, pre, unknown_pre = _scan_flags(words, start + 1)
         if cursor >= len(words):
@@ -1926,14 +1986,14 @@ def _merge_sites(words: list[str]) -> list[dict]:
         # returned None — caught by accident, because `${` happens to be in
         # SHELL_COMPLEXITY, rather than by this grammar.
         subcommand = words[cursor]
-        sub_unresolved = bool(_UNRESOLVED_WORD.search(subcommand))
+        sub_unresolved = _unreadable(subcommand)
         if _decomposed(subcommand) != "pr" and not sub_unresolved:
             continue
         cursor, mid, unknown_mid = _scan_flags(words, cursor + 1)
         if cursor >= len(words):
             continue
         verb = words[cursor]
-        unresolved = bool(_UNRESOLVED_WORD.search(verb))
+        unresolved = _unreadable(verb)
         if _decomposed(verb) != "merge" and not unresolved:
             continue
         candidate = {
@@ -1993,11 +2053,13 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     # \bgh\b, so g''h and g${UNSET}h — which the shell resolves to gh — never
     # reached the refusal and the hook returned no decision at all. That is a
     # fail-open in the one place the gate exists to close.
+    # Round 8, finding 3: merge-only rules run ONLY once a real merge site is
+    # established. Applying them to raw text denied `echo gh pr merge`,
+    # coordination prose containing the phrase and a `#`, and `echo "$gh" pr
+    # "$merge"` — none of which merge anything. Establish the command first,
+    # then judge it.
     probe = _decomposed(command)
     looks_merge = re.search(r"\bmerge\b", probe) is not None
-    looks_gh = re.search(r"\bgh\b", probe) is not None
-    if looks_merge and looks_gh:
-        _refuse_shell_complexity(command)
     try:
         words = shlex.split(command)
     except ValueError as error:
@@ -2021,7 +2083,13 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
             raise ProtocolError(
                 "merge through a shell command string is not JIT-safe; invoke the merge directly"
             )
-        if spans_words and not within_one_word:
+        # Only when a gh actually stands in COMMAND position. Without that,
+        # `echo gh pr merge` matched the joined phrase and was denied, though
+        # it merges nothing — the phrase appearing in argument data is prose.
+        gh_in_command_position = any(
+            Path(words[index]).name == "gh" for index in _command_positions(words)
+        )
+        if spans_words and not within_one_word and gh_in_command_position:
             # Quote composition: the invocation was split across argument
             # boundaries so the argv sequence check would miss it, e.g.
             # gh "pr" merge. Refuse rather than guess.
@@ -2047,10 +2115,41 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
             word == "--match-head-commit" or word.startswith("--match-head-commit=")
             for word in words
         )
+        # …and only when the COMMAND-position word is itself gh or unreadable.
+        # Without that, `echo "$gh" pr "$merge"` tripped the backstop: it has a
+        # `pr` word and unresolved words, but `echo` is a literal non-gh
+        # executable, so it definitively merges nothing.
+        # A substitution body is a command in its own right, so run the same
+        # grammar over it. `echo "$(gh pr merge …)"` really merges; recursing
+        # proves it rather than inferring it from raw-text patterns, which is
+        # what the earlier round did before the checks moved behind site
+        # detection.
+        for match in _SUBSTITUTION_BODY.finditer(command):
+            body = match.group(1) or match.group(2) or ""
+            if not body.strip():
+                continue
+            try:
+                inner_words = shlex.split(body)
+            except ValueError:
+                continue
+            if _merge_sites(inner_words):
+                raise ProtocolError(
+                    "merge command contains a command substitution that itself "
+                    "invokes a merge; invoke the merge as a single plain command"
+                )
+        # A command substitution runs a command of its own, whatever the outer
+        # word is. So a substitution anywhere also counts as suspect for the
+        # backstop below, even when the outer executable is a literal non-gh
+        # name.
+        command_word_suspect = any(
+            _unreadable(words[index]) or Path(words[index]).name == "gh"
+            for index in _command_positions(words)
+        ) or any("$(" in word or "`" in word for word in words)
         _require(
             not (
                 (looks_merge or head_flag)
-                and any(_UNRESOLVED_WORD.search(word) for word in words)
+                and command_word_suspect
+                and any(_unreadable(word) for word in words)
                 and ("pr" in words or head_flag or _splices_a_name(command))
             ),
             "merge-bearing command contains a word that cannot be resolved "
@@ -2059,12 +2158,19 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         _require(not starts, "merge hook requires exactly one explicit merge invocation")
         return None
     site = starts[0]
+    # A real merge site exists. Merge-only rules apply from here and not
+    # before, so prose and unrelated commands never reach them.
+    _refuse_shell_complexity(command)
+    _require(
+        not _unquoted_brace_expansion(command),
+        "merge command contains an unquoted brace expansion, which changes the "
+        "argv gh receives; invoke the merge as a single plain command",
+    )
     # The executable must be the literal name, fully resolved. ${CMD}, $(printf
     # %s g h) and $'g'$'h' all spell gh to the shell and none of them can be
     # read here, so none of them may pass.
     _require(
-        not _UNRESOLVED_WORD.search(site["executable"])
-        and Path(site["executable"]).name == "gh",
+        not _unreadable(site["executable"]) and Path(site["executable"]).name == "gh",
         "the executable in a merge invocation must be the literal name gh, "
         "not a value produced by expansion or substitution",
     )
@@ -2086,6 +2192,14 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
             break
         tail.append(word)
+    # Round 8, finding 4: classify before applying merge prerequisites.
+    # `gh pr merge --help` prints help and merges nothing. `--disable-auto`
+    # CANCELS a scheduled auto-merge — refusing it for lack of a PASS blocks a
+    # safety-reducing operation, which makes the gate the hazard.
+    if any(word in ("--help", "-h") for word in tail):
+        return None
+    if any(word == "--disable-auto" for word in tail):
+        return None
     repo = None
     number = None
     positionals: list[str] = []

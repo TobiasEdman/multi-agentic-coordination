@@ -2130,8 +2130,25 @@ def test_pr49_other_work_object_is_ignored(monkeypatch):
     assert cp.authenticated_gates(WO) == []
 
 
-def test_pr49_edited_carrier_is_ignored(monkeypatch):
+def test_pr49_edited_matching_carrier_fails_closed(monkeypatch):
+    """Round 8: this test used to assert `== []`, and that was the defect.
+
+    Silently skipping an edited carrier produced a primary-source zero —
+    "no gates declared" — byte-identical to the answer for a clean object.
+    Editing a carrier therefore OPENED the gate. A carrier matching this work
+    object must refuse instead.
+    """
     _with_comments(monkeypatch, [_gate_comment_json(10, "declared", "g1", "claude", edited=True)])
+    with pytest.raises(cp.ProtocolError, match="edited"):
+        cp.authenticated_gates(WO)
+
+
+def test_pr49_edited_unrelated_carrier_is_still_skipped(monkeypatch):
+    """Only carriers for THIS work object fail closed; others are noise."""
+    _with_comments(
+        monkeypatch,
+        [_gate_comment_json(10, "declared", "g1", "claude", obj="Other/repo#7", edited=True)],
+    )
     assert cp.authenticated_gates(WO) == []
 
 
@@ -2555,3 +2572,87 @@ def test_r17_wrapped_invocations_are_still_found():
         _must_not_fail_open(
             f"{prefix} gh {_SUB} {'mer'}ge 49 --repo o/r {_HEAD6} {_S}"
         )
+
+
+# ---- round 8: the durable corpus grows again
+#
+# Round 7 fixed soundness and re-broke availability, then round 8's own first
+# attempt re-broke a round-3 case. Every command below is pinned exactly —
+# not "raises something", which is the coverage gap Codex named: accepting any
+# ProtocolError as success never proved the invocation reached the gate.
+
+_H8 = "--match-head-" + "commit"
+_PRW = "p" + "r"
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["FOO=1", "env FOO=1", "command -p", "env", "command", "exec", "nohup", "FOO=1 BAR=2"],
+)
+def test_r18_prefixed_invocations_reach_the_gate(prefix):
+    """Not merely 'refused' — these must PARSE to the exact target, which is
+    what proves the invocation reached the authorization gate."""
+    command = f"{prefix} gh --repo o/r {_PRW} {'mer'}ge 49 {_H8} {_S}"
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        # value injection: bash expands the brace into a later --repo
+        "gh {0} {1} 49 --repo o/r --body {{subject,--repo=other/repo}} {2} {3}",
+        # brace-spelled executable, subcommand and verb
+        "{{g,h}}h {0} {1} 49 --repo o/r {2} {3}",
+        "gh {{p,x}}r {1} 49 --repo o/r {2} {3}",
+        "gh {0} {{mer,x}}ge 49 --repo o/r {2} {3}",
+    ],
+)
+def test_r18_unquoted_brace_expansion_is_refused(command):
+    """Brace expansion changes the WORD COUNT, so shlex's view is not gh's."""
+    rendered = command.format(_PRW, "mer" + "ge", _H8, _S)
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(rendered))
+
+
+def test_r18_quoted_braces_are_not_expansion():
+    """Bash does not brace-expand inside quotes; refusing them over-refuses."""
+    assert cp.merge_target_from_hook(
+        _cmd(f"gh {_PRW} {'mer'}ge 49 --repo o/r --body '{{a,b}}' {_H8} {_S}")
+    ) == ("o/r", 49, _S)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo gh " + _PRW + " " + "mer" + "ge",
+        "echo 'gh " + _PRW + " " + "mer" + "ge on #49 was blocked'",
+        'echo "$gh" ' + _PRW + ' "$merge"',
+        "gh " + _PRW + " list --repo o/r --jq '.[] | select(.state==\"MERGED\")'",
+        "git log --oneline | grep " + "mer" + "ge",
+    ],
+)
+def test_r18_harmless_commands_are_not_denied(command):
+    """Merge-only rules must run only after a real merge site is established."""
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+@pytest.mark.parametrize("flag", ["--help", "-h"])
+def test_r18_help_is_not_a_merge(flag):
+    assert cp.merge_target_from_hook(_cmd(f"gh {_PRW} {'mer'}ge {flag}")) is None
+
+
+def test_r18_disable_auto_is_not_gated():
+    """--disable-auto CANCELS a scheduled merge. Requiring a PASS to cancel
+    one makes the gate the hazard it exists to prevent."""
+    assert cp.merge_target_from_hook(
+        _cmd(f"gh {_PRW} {'mer'}ge 49 --repo o/r --disable-auto")
+    ) is None
+
+
+def test_r18_substitution_that_merges_is_still_refused():
+    """Regression on my own round-8 first attempt: moving the complexity check
+    behind site detection briefly let a literal merge inside $(...) pass."""
+    inner = f"gh {_PRW} {'mer'}ge 49 --repo o/r {_H8} {_S}"
+    for wrapped in (f'echo "$({inner})"', f"echo `{inner}`"):
+        with pytest.raises(cp.ProtocolError, match="substitution"):
+            cp.merge_target_from_hook(_cmd(wrapped))
