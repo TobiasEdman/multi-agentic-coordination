@@ -929,6 +929,9 @@ class GovernanceBackendFactory:
         self.monitor_signal_gateway = monitor_signal_gateway
         self.worker_attestation_verifier = worker_attestation_verifier
         self.active_binding_signing_key = active_binding_signing_key
+        # Process-local authority: snapshots may carry this value but cannot
+        # choose it. A new factory after restart invalidates all old polls.
+        self._watcher_boot_id = uuid.uuid4().hex
         self.canonical_remote = pilot_remote_identity(canonical_remote)[0]
         self.repository_binding_hash = _canonical_hash(
             {
@@ -983,6 +986,7 @@ class GovernanceBackendFactory:
             monitor_signal_gateway=self.monitor_signal_gateway,
             worker_attestation_verifier=self.worker_attestation_verifier,
             active_binding_signing_key=self.active_binding_signing_key,
+            watcher_boot_id=self._watcher_boot_id,
         )
 
     def restore(self, state: Mapping[str, Any]) -> Any:
@@ -998,6 +1002,7 @@ class GovernanceBackendFactory:
             monitor_signal_gateway=self.monitor_signal_gateway,
             worker_attestation_verifier=self.worker_attestation_verifier,
             active_binding_signing_key=self.active_binding_signing_key,
+            watcher_boot_id=self._watcher_boot_id,
         )
 
 

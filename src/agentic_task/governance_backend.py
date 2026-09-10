@@ -633,6 +633,7 @@ class GovernanceCoordinationBackend:
         delivery_retry_base_seconds: int = 5,
         autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
         watcher_lease_seconds: int = 900,
+        watcher_boot_id: str | None = None,
     ) -> None:
         configured = dict(principal_catalog)
         if any(key != identity.principal_id for key, identity in configured.items()):
@@ -745,9 +746,17 @@ class GovernanceCoordinationBackend:
             raise ValueError("watcher lease must be between 60 seconds and 24 hours")
         self._autonomous_watcher_runtimes = watcher_runtimes
         self._watcher_lease_seconds = watcher_lease_seconds
-        # Liveness is deliberately not persisted: after a service restart every
-        # production watcher must re-prove itself with a fresh authenticated
-        # poll before any autonomous merge can be authorized again.
+        if watcher_boot_id is not None and (
+            not isinstance(watcher_boot_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", watcher_boot_id) is None
+        ):
+            raise ValueError("watcher boot ID must be 32 lowercase hexadecimal characters")
+        # The service factory supplies a fresh ID at process startup and keeps
+        # it across transaction-local backend reconstructions. Persist leases
+        # with that ID so rollback is atomic, but never recover the trusted ID
+        # from the snapshot: after a service restart every watcher must prove
+        # itself with a fresh authenticated poll before autonomous merge.
+        self._watcher_boot_id = watcher_boot_id or secrets.token_hex(16)
         self._runtime_watcher_polls: dict[str, datetime] = {}
         self._lock = threading.RLock()
         self._idempotency: dict[str, JsonObject] = {}
@@ -1274,9 +1283,6 @@ class GovernanceCoordinationBackend:
             try:
                 self._validate_request_fields("read_deliveries", request)
                 actor = self._trusted_actor(request)
-                # An authenticated receiver poll is the production watcher's
-                # liveness proof; the lease feeds the autonomous-merge gate.
-                self._runtime_watcher_polls[actor.runtime] = now
                 limit = request.get("limit", 100)
                 deliveries, newly_observed = self._delivery_outbox.read_for_receiver(
                     project_id=_required_string(request, "project_id"),
@@ -1293,6 +1299,9 @@ class GovernanceCoordinationBackend:
                     ),
                     limit=limit,
                 )
+                # Only a fully validated poll establishes a proof. The snapshot
+                # adapter commits it atomically with this operation's effects.
+                self._runtime_watcher_polls[actor.runtime] = now
             except (ApprovalError, DeliveryError) as exc:
                 return self._response(_error(exc.code, str(exc)), now)
             for delivery_id in newly_observed:
@@ -2374,7 +2383,7 @@ class GovernanceCoordinationBackend:
             )
         for runtime in self._autonomous_watcher_runtimes:
             seen = self._runtime_watcher_polls.get(runtime)
-            if seen is None or (now - seen).total_seconds() > self._watcher_lease_seconds:
+            if seen is None or not 0 <= (now - seen).total_seconds() <= self._watcher_lease_seconds:
                 raise ApprovalError(
                     "autonomous_stack_unavailable",
                     f"autonomous merge requires a live {runtime} runtime watcher lease",
@@ -3566,7 +3575,7 @@ class GovernanceCoordinationBackend:
                 "live_runtime_watchers": sorted(
                     runtime
                     for runtime, seen in self._runtime_watcher_polls.items()
-                    if (self._now() - seen).total_seconds() <= self._watcher_lease_seconds
+                    if 0 <= (self._now() - seen).total_seconds() <= self._watcher_lease_seconds
                 ),
             }
         )
@@ -3630,6 +3639,13 @@ class GovernanceCoordinationBackend:
                 "terminal_goal_escalations": self._terminal_goal_escalations,
                 "active_bindings": self._active_bindings,
                 "delivery_outbox": self._delivery_outbox.export_state(),
+                "watcher_liveness": {
+                    "boot_id": self._watcher_boot_id,
+                    "polls": {
+                        runtime: _timestamp(seen)
+                        for runtime, seen in self._runtime_watcher_polls.items()
+                    },
+                },
                 "governance_audit": self._governance_audit,
                 "audit_counter": self._audit_counter,
             }
@@ -3661,6 +3677,7 @@ class GovernanceCoordinationBackend:
         delivery_retry_base_seconds: int = 5,
         autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
         watcher_lease_seconds: int = 900,
+        watcher_boot_id: str | None = None,
     ) -> "GovernanceCoordinationBackend":
         if state.get("state_version") != cls.STATE_VERSION:
             raise ValueError("unsupported governance backend state version")
@@ -3697,8 +3714,35 @@ class GovernanceCoordinationBackend:
             delivery_retry_base_seconds=delivery_retry_base_seconds,
             autonomous_watcher_runtimes=autonomous_watcher_runtimes,
             watcher_lease_seconds=watcher_lease_seconds,
+            watcher_boot_id=watcher_boot_id,
         )
         with backend._lock:
+            liveness = state.get("watcher_liveness")
+            if liveness is not None:
+                if not isinstance(liveness, Mapping):
+                    raise ApprovalError("invalid_state", "watcher liveness state is malformed")
+                if liveness.get("boot_id") == backend._watcher_boot_id:
+                    polls = liveness.get("polls")
+                    if not isinstance(polls, Mapping):
+                        raise ApprovalError("invalid_state", "watcher poll state is malformed")
+                    for runtime, timestamp in polls.items():
+                        if (
+                            not isinstance(runtime, str)
+                            or not runtime
+                            or runtime != runtime.strip()
+                            or not isinstance(timestamp, str)
+                        ):
+                            raise ApprovalError("invalid_state", "watcher poll state is malformed")
+                        try:
+                            seen = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                            if seen.tzinfo is None or seen.utcoffset() is None:
+                                raise ValueError("timezone required")
+                            seen = seen.astimezone(timezone.utc)
+                        except (ValueError, OverflowError) as exc:
+                            raise ApprovalError(
+                                "invalid_state", "watcher poll timestamp is malformed"
+                            ) from exc
+                        backend._runtime_watcher_polls[runtime] = seen
             backend._idempotency = copy.deepcopy(dict(state["idempotency"]))
             backend._submission_ids = [str(item) for item in state["submission_ids"]]
             backend._accepted_assignments = copy.deepcopy(dict(state["accepted_assignments"]))

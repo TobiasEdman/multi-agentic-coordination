@@ -487,8 +487,13 @@ governance service. The backend refuses `authorize_merge` and `record_merge`
 with `autonomous_stack_unavailable` unless **all** of the following are live:
 the Git-host merge gateway, the signed delivery outbox, its
 external-observation gateway, and a fresh lease (default 900 s) for every
-required runtime. Leases are not persisted: after a service restart each
-watcher must poll again before autonomy resumes. Running both watcher units
+required runtime. Leases are persisted with the current service startup ID,
+so they survive separate database transactions. A new service factory generates
+a new ID independently of the stored snapshot: after restart each watcher must
+poll again before autonomy resumes. Run one active service process per project,
+as the shipped `workers=1` entrypoint does. Multiple overlapping instances are
+unsupported: their distinct startup IDs invalidate one another's leases.
+Running both watcher units
 is therefore a deployment precondition for autonomous merge, not an optional
 convenience; without them every merge stays human-gated.
 
