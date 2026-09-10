@@ -518,3 +518,92 @@ remain open under task 0019. No merge or live rollout is implied by this slice.
   }
 }
 ```
+
+
+## Session binding receipts (PR 57 H3, task 0019)
+
+The old `bound_session_heartbeat` capability was ambiguous: assertions were
+optional, and a body normalizer could remove them while the watcher accepted
+the successful legacy response. The service now advertises two separate
+contracts: `legacy_session_heartbeat` and `session_binding_receipts`. It no
+longer advertises the ambiguous capability. Legacy callers keep their existing
+response shape and idempotency behavior.
+
+For strict renewal, send `require_session_binding: true`, `clone_id`,
+`worktree_id`, `runtime`, `model` and `roles`, with the usual request ID and
+idempotency key. The service binds `project_id` to the authenticated bearer;
+a supplied project hint must match. All configuration assertions are required
+and must match the authenticated stored session. Missing assertions fail with
+`session_binding_required`; mismatches fail with `session_binding_mismatch`.
+Malformed mode values are rejected. A legacy response never contains a strict
+receipt.
+
+A successful strict response adds `session_binding` with schema version `1`,
+request ID, project/configuration, session/credential/principal/human/device/
+delegation identity, session start time and active status, and the returned
+expiry/server time. This is an authenticated HTTPS response assertion, not a
+portable signed artifact or independent authority. The watcher validates it
+on every renewal, even when capabilities are cached. It validates a complete
+successful start response too. Missing receipts, request/lease mismatches,
+changed configuration or changed session identity stop processing before
+polling or acknowledging work.
+
+Polls and ACKs carry the identity pinned by renewal. A credential file changed
+between those requests therefore causes an identity mismatch at the service.
+Rebootstrap can adopt a fresh operator-provisioned session and credential,
+but preserves the same principal, human, device and delegation identity.
+
+Rollout must update the service and watcher together: old watcher binaries
+that require `bound_session_heartbeat` refuse the new service, and new watchers
+refuse services without receipt support. Existing ordinary legacy heartbeat
+clients remain compatible. No service was deployed in this verification.
+
+Before the fix, 22 of 27 targeted regressions failed and five existing binding
+checks passed. After the fix, 396 tests passed on Python 3.14 with one explicit
+PostgreSQL recovery skip (no database configured in this run), and 84 passed on
+Python 3.11. Tests exercise the real ASGI contract through a body normalizer,
+per-response alteration, a bearer change between renewal and poll/ACK, complete
+bootstrap validation, principal-preserving rebootstrap and existing process
+supervision. Independent Codex review returned scoped LGTM with 169 passing
+tests; this is not Claude approval. Ruff and diff checks passed.
+
+H4 state/cadence cost and the remaining review findings are still open, along
+with the broader two-host goal. H1/H2/H3 need Claude review against their exact
+published tuples before the stacked changes can progress toward merge.
+
+```json
+{
+  "task_id": "0019",
+  "source_commit": "bed7aa81179f120776a705d34b464b9bbfb9ec03",
+  "baseline_commit": "ccad542a7d51e705c8d043830d511635c8d281f4",
+  "verification": {
+    "before_fix": {
+      "result": {
+        "tests": 27,
+        "failures": 22,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "a110a8669f9cc26e39914201c00e63106e9f26089ab243ae70dfde7efe1b3a01"
+    },
+    "python_3_14": {
+      "result": {
+        "tests": 397,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 1
+      },
+      "junit_sha256": "99e7223640291db0369584ca85297568db47f4f79e89eb49493e016c4dd2ba61"
+    },
+    "python_3_11": {
+      "result": {
+        "tests": 84,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "273f9dafe7777e8b73dba14ffb0b6729ad5bfdad107d98b2f17593edde290162"
+    }
+  }
+}
+```
