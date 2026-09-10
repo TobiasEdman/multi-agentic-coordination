@@ -1735,6 +1735,45 @@ SHELL_COMPLEXITY = (
 )
 
 
+# Round 4, finding 1: constructs that splice an executable or verb name out
+# of fragments. The shell resolves g''h, g""h, g${UNSET}h and g\h all to the
+# name gh, so a precondition that looks for the literal bytes "gh" is testing
+# something the caller controls and can trivially avoid.
+_NAME_SPLICE = re.compile(r"''|\"\"|\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`|\\.", re.S)
+# A character that can be part of a command name, so a construct touching one
+# is splicing rather than standing alone as its own word.
+_NAME_CHAR = re.compile(r"[\w./-]")
+
+
+def _decomposed(command: str) -> str:
+    """The command with name-splicing constructs collapsed away.
+
+    Used only to decide whether the strict rule applies. Refusal itself
+    always inspects the original text, so this view can never authorise
+    anything — it can only cause more commands to be examined.
+    """
+    probe = re.sub(r"\\\r?\n", "", command)
+    probe = re.sub(r"\$\{[^}]*\}", "", probe)
+    probe = probe.replace("''", "").replace('""', "")
+    return re.sub(r"\\(.)", r"\1", probe, flags=re.S)
+
+
+def _splices_a_name(command: str) -> bool:
+    """True when a quoting or expansion construct abuts a name character.
+
+    ``echo "merged at $(date)"`` does not splice: the substitution stands as
+    its own word. ``g$(printf h) pr merge`` does, and no static rule can know
+    what name it produces — which is precisely why it must not be waved
+    through.
+    """
+    for match in _NAME_SPLICE.finditer(command):
+        before = command[match.start() - 1] if match.start() else ""
+        after = command[match.end()] if match.end() < len(command) else ""
+        if (before and _NAME_CHAR.fullmatch(before)) or (after and _NAME_CHAR.fullmatch(after)):
+            return True
+    return False
+
+
 def _refuse_shell_complexity(command: str) -> None:
     """Refuse a merge-bearing command that is not a single simple command.
 
@@ -1765,15 +1804,28 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     command = tool_input.get("command")
     if not isinstance(command, str) or not command.strip():
         return None
-    # Parse FIRST; never pre-filter on the raw string. A quoted invocation
-    # such as gh "pr" merge yields exactly the same argv but matches no
-    # text pattern, so a raw-string pre-filter skipped it silently.
-    if re.search(r"\bmerge\b", command) and re.search(r"\bgh\b", command):
-        # Cheap pre-check only to decide whether the strict rule applies;
-        # it never decides the outcome, so missing a form here cannot
-        # authorise anything — it only skips a refusal for a command that
-        # the argv check below still inspects.
+    # Round 4, finding 1: the precondition is evaluated on a DECOMPOSED view,
+    # never on the raw string. Round 3 gated the strict rule behind a literal
+    # \bgh\b, so g''h and g${UNSET}h — which the shell resolves to gh — never
+    # reached the refusal and the hook returned no decision at all. That is a
+    # fail-open in the one place the gate exists to close.
+    probe = _decomposed(command)
+    looks_merge = re.search(r"\bmerge\b", probe) is not None
+    looks_gh = re.search(r"\bgh\b", probe) is not None
+    if looks_merge and looks_gh:
         _refuse_shell_complexity(command)
+    # EITHER token is enough to trigger the splice check, not both. Requiring
+    # both left `gh pr $(printf mer)ge` open: the verb is as composable as the
+    # executable, and a rule that needs to see both can be beaten by hiding
+    # one. We cannot resolve what a substitution prints, so an unresolvable
+    # construct glued to a name on a plausibly merge-bearing command is
+    # refused. This over-refuses a spliced non-merge `gh` invocation; that
+    # costs a rephrase, whereas the converse costs the gate.
+    _require(
+        not ((looks_merge or looks_gh) and _splices_a_name(command)),
+        "merge command assembles a name from quoted or expanded fragments; "
+        "invoke the merge as a single plain command",
+    )
     try:
         words = shlex.split(command)
     except ValueError as error:

@@ -1902,6 +1902,82 @@ def test_r11_two_invocations_still_denied():
         cp.merge_target_from_hook(_cmd(f"{one}; {one}"))
 
 
+# ---- round 4 of PR 49: the precondition itself was composable
+#
+# Round 3 gated the strict refusal behind a literal \bgh\b in the RAW command.
+# The shell resolves g''h, g${UNSET}h and g\h to gh, so none of those reached
+# the refusal and merge_target_from_hook returned None — no decision, shell
+# proceeds. Verified against a real zsh: g''h --version and g${EMPTY}h
+# --version both run the installed gh. These pin the fix.
+
+# Assembled from fragments so this file does not itself trip the installed hook.
+_G, _H = "g", "h"
+_VERB = " pr " + "mer" + "ge 48 --repo o/r --match-head-commit " + "a" * 40
+
+
+@pytest.mark.parametrize(
+    "name,command",
+    [
+        ("empty single quotes", _G + "''" + _H + _VERB),
+        ("empty double quotes", _G + '""' + _H + _VERB),
+        ("unset parameter expansion", _G + "${EMPTY}" + _H + _VERB),
+        ("backslash escape", _G + "\\" + _H + _VERB),
+        ("command substitution", 'echo "$(' + _G + "''" + _H + _VERB + ')"'),
+        ("backticks", "echo `" + _G + "''" + _H + _VERB + "`"),
+    ],
+)
+def test_r12_composed_executable_name_never_fails_open(name, command):
+    """No composed spelling may return None; None means the shell proceeds."""
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+@pytest.mark.parametrize(
+    "verb",
+    ["mer${X}ge", "mer''ge", "$(printf mer)ge"],
+)
+def test_r12_composed_verb_is_also_covered(verb):
+    """The verb is as composable as the executable.
+
+    ``$(printf mer)ge`` is the one my own adversarial sweep found still open
+    after the first fix: the probe contains no literal ``merge`` at all, so a
+    rule requiring BOTH tokens waved it through. Either token now arms the
+    splice check.
+    """
+    command = _G + _H + f" pr {verb} 48 --repo o/r --match-head-commit " + "a" * 40
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r12_spliced_executable_without_a_literal_verb_is_refused():
+    """`$(printf g)h` — neither name is fully visible; refuse rather than guess."""
+    command = "$(printf g)h pr " + "mer" + "ge 48 --repo o/r --match-head-commit " + "a" * 40
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r12_substitution_that_stands_alone_is_not_splicing():
+    """Over-refusal has cost us before: a whole word is not a spliced name.
+
+    ``$(date)`` here is its own argument, not fragments glued to a name, so
+    prose about a merge must still pass through untouched.
+    """
+    assert cp.merge_target_from_hook(_cmd('echo "merged cleanly at $(date)"')) is None
+    assert cp.merge_target_from_hook(_cmd("git log --oneline | grep merge")) is None
+
+
+def test_r12_decomposition_only_widens_never_authorises():
+    """The decomposed view may add refusals; it may never produce a target."""
+    sha = "a" * 40
+    plain = f"gh pr merge 48 --repo o/r --match-head-commit {sha}"
+    assert cp.merge_target_from_hook(_cmd(plain)) == ("o/r", 48, sha)
+    # A decomposed probe that looks merge-bearing must not be parsed AS the
+    # command: the target still comes from the real argv, or from nothing.
+    assert cp._decomposed(_G + "${X}" + _H) == "gh"
+    assert cp._splices_a_name('echo "$(date)"') is False
+    assert cp._splices_a_name(_G + "${X}" + _H) is True
+
+
 # ---- round 2 of PR 49: gates come from the primary source, not a file
 
 

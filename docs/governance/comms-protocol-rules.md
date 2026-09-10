@@ -283,6 +283,27 @@ Två skäl, och inget av dem går att parsa bort:
    avslutar, och FÖRST DÄREFTER kör skalet mergen. En grind som deklareras
    i det glappet missas. Att upprätthålla sistaminuten-grindar kräver att
    utvärdering och merge sker inuti EN repo-låst exekutor.
+3. **Även själva namnet kan komponeras.** Varv 4 (Codex fynd, 2026-09-10):
+   den strikta vägran låg bakom ett villkor som sökte de råa tecknen `gh`.
+   Skalet löser `g''h`, `g""h`, `g${UNSET}h` och `g\h` till `gh`, så ingen av
+   dem nådde vägran och hooken returnerade *inget beslut alls* — fail-open
+   precis där grinden finns för att stänga. Villkoret prövas nu mot en
+   **dekomponerad** vy där tomma citattecken, parameterexpansioner och
+   escape-tecken har fallit bort, och en konstruktion som gränsar till ett
+   namntecken avvisas på plats. Vägran läser alltid originaltexten, så vyn
+   kan bara göra att fler kommandon granskas — aldrig färre.
+
+   En egen adversariell svep mot den första rättningen hittade ett kvarvarande
+   hål: `gh pr $(printf mer)ge` — verbet komponerat av en substitution, så
+   ingen bokstavlig `merge` finns i vyn och en regel som krävde BÅDA orden
+   släppte igenom det. **Endera** ordet armerar nu splitskontrollen. Priset är
+   att en spliten icke-merge-`gh`-invokation också avvisas; det kostar en
+   omformulering, medan det omvända kostar grinden.
+
+   **Kvarvarande gräns, uttalad:** detta stänger de komponerade *stavningarna*,
+   inte punkt 1. En godtycklig interpretator når fortfarande samma API utan
+   att frasen förekommer alls. Anspråket här är smalt med flit — två varv i
+   rad har kostat oss att anspråket var bredare än garantin.
 
 **Den utrullade yttre auktoriteten för dessa repon är principalen plus
 GitHubs egna checks och reviews** — inte en App-only-policy, eftersom
