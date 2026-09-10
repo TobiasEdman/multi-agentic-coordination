@@ -1739,7 +1739,24 @@ SHELL_COMPLEXITY = (
 # of fragments. The shell resolves g''h, g""h, g${UNSET}h and g\h all to the
 # name gh, so a precondition that looks for the literal bytes "gh" is testing
 # something the caller controls and can trivially avoid.
-_NAME_SPLICE = re.compile(r"''|\"\"|\$\{[^}]*\}|\$\([^)]*\)|`[^`]*`|\\.", re.S)
+# Order matters: ANSI-C quoting must match as one unit, otherwise the inner
+# '...' matches and the character before it is the '$' rather than the name
+# character it is glued to, and g$'h' reads as non-splicing.
+_NAME_SPLICE = re.compile(
+    r"\$'(?:\\.|[^'])*'"  # ANSI-C quoting: g$'h' is gh
+    r"|'[^']*'"  # single quotes, empty or not: g'h' is gh
+    r'|"[^"]*"'  # double quotes, empty or not
+    r"|\$\{[^}]*\}"  # parameter expansion
+    r"|\$\([^)]*\)"  # command substitution
+    r"|`[^`]*`"  # backticks
+    r"|\\.",  # escape
+    re.S,
+)
+# Substitution bodies are themselves shell text. Round 5: treating $(...) as
+# one opaque unit let an inner splice hide inside it — the outer match
+# swallowed g'h' and only the quotes around the whole substitution were
+# examined for adjacency.
+_SUBSTITUTION_BODY = re.compile(r"\$\(([^()]*)\)|`([^`]*)`", re.S)
 # A character that can be part of a command name, so a construct touching one
 # is splicing rather than standing alone as its own word.
 _NAME_CHAR = re.compile(r"[\w./-]")
@@ -1771,7 +1788,47 @@ def _splices_a_name(command: str) -> bool:
         after = command[match.end()] if match.end() < len(command) else ""
         if (before and _NAME_CHAR.fullmatch(before)) or (after and _NAME_CHAR.fullmatch(after)):
             return True
+    # A substitution body is shell text in its own right; splices inside it
+    # are invisible to the scan above because the outer match consumed them.
+    for match in _SUBSTITUTION_BODY.finditer(command):
+        body = match.group(1) or match.group(2) or ""
+        if body and _splices_a_name(body):
+            return True
     return False
+
+
+# gh accepts global flags before the subcommand, and the ones that name a
+# repository take a separate value word.
+_GH_VALUE_GLOBALS = frozenset({"--repo", "-R"})
+
+
+def _merge_invocations(words: list[str]) -> list[tuple[int, list[str]]]:
+    """Locate every ``gh … pr merge`` invocation in an argv sequence.
+
+    Round 5, finding 2: requiring ``pr merge`` to sit immediately after the
+    executable made the gate miss ``gh --repo o/r pr merge 49`` — not an
+    attack, just the ordinary way the command is written. gh takes global
+    flags before the subcommand, and those flags still configure the merge,
+    so they are returned with it rather than discarded.
+
+    Each entry is ``(index just past the verb, flag words seen before it)``.
+    """
+    found: list[tuple[int, list[str]]] = []
+    for index, word in enumerate(words):
+        if Path(word).name != "gh":
+            continue
+        cursor = index + 1
+        leading: list[str] = []
+        while cursor < len(words) and words[cursor].startswith("-"):
+            flag = words[cursor]
+            leading.append(flag)
+            cursor += 1
+            if flag in _GH_VALUE_GLOBALS and cursor < len(words):
+                leading.append(words[cursor])
+                cursor += 1
+        if words[cursor : cursor + 2] == ["pr", "merge"]:
+            found.append((cursor + 2, leading))
+    return found
 
 
 def _refuse_shell_complexity(command: str) -> None:
@@ -1814,18 +1871,6 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     looks_gh = re.search(r"\bgh\b", probe) is not None
     if looks_merge and looks_gh:
         _refuse_shell_complexity(command)
-    # EITHER token is enough to trigger the splice check, not both. Requiring
-    # both left `gh pr $(printf mer)ge` open: the verb is as composable as the
-    # executable, and a rule that needs to see both can be beaten by hiding
-    # one. We cannot resolve what a substitution prints, so an unresolvable
-    # construct glued to a name on a plausibly merge-bearing command is
-    # refused. This over-refuses a spliced non-merge `gh` invocation; that
-    # costs a rephrase, whereas the converse costs the gate.
-    _require(
-        not ((looks_merge or looks_gh) and _splices_a_name(command)),
-        "merge command assembles a name from quoted or expanded fragments; "
-        "invoke the merge as a single plain command",
-    )
     try:
         words = shlex.split(command)
     except ValueError as error:
@@ -1834,11 +1879,7 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         return None
     # An absolute or relative path still invokes the same executable:
     # /usr/local/bin/gh is gh. Compare on the basename.
-    starts = [
-        index
-        for index in range(len(words) - 2)
-        if Path(words[index]).name == "gh" and words[index + 1 : index + 3] == ["pr", "merge"]
-    ]
+    starts = _merge_invocations(words)
     if len(starts) != 1:
         # The phrase matched the raw string but is not an argv sequence, so
         # this is not an invocation. Denying here blocked prose, grep
@@ -1861,13 +1902,25 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
                 "merge invocation appears composed across quoted fragments; "
                 "invoke it as a plain command"
             )
+        # Last: a name spliced from fragments shlex could NOT resolve. This
+        # runs only after the argv path has failed, so a composition the
+        # shell and shlex agree on — g"h", g''h — is parsed and gated
+        # normally rather than refused. What reaches here is a name we
+        # genuinely cannot evaluate, and on a plausibly merge-bearing
+        # command "cannot tell" must not resolve to "allow".
+        _require(
+            not ((looks_merge or looks_gh) and _splices_a_name(command)),
+            "merge command assembles a name from fragments that cannot be "
+            "resolved statically; invoke the merge as a single plain command",
+        )
         _require(not starts, "merge hook requires exactly one explicit merge invocation")
         return None
     # Flags belong to the invocation only if they are in ITS command
     # segment. Reading to the end of the line let a later segment supply
     # --match-head-commit for an earlier invocation that lacked it.
-    tail: list[str] = []
-    for word in words[starts[0] + 3 :]:
+    verb_end, leading = starts[0]
+    tail: list[str] = list(leading)
+    for word in words[verb_end:]:
         if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
             break
         tail.append(word)
@@ -1877,8 +1930,8 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     index = 0
     while index < len(tail):
         word = tail[index]
-        if word == "--repo":
-            _require(index + 1 < len(tail), "--repo requires owner/repo")
+        if word in _GH_VALUE_GLOBALS:
+            _require(index + 1 < len(tail), f"{word} requires owner/repo")
             repo = tail[index + 1]
             index += 2
             continue
@@ -1887,7 +1940,7 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
             matched_head = tail[index + 1]
             index += 2
             continue
-        if word.startswith("--repo="):
+        if word.startswith("--repo=") or word.startswith("-R="):
             repo = word.partition("=")[2]
         elif word.startswith("--match-head-commit="):
             matched_head = word.partition("=")[2]
@@ -1902,7 +1955,13 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         number is not None and number.isdecimal() and int(number) > 0,
         "merge hook requires an explicit positive PR number",
     )
-    _require("--auto" not in tail, "scheduled --auto merges are not JIT-safe")
+    # Round 5, finding 3: this was a list-membership test, so the word
+    # "--auto=true" was simply not the word "--auto" and the JIT prohibition
+    # was defeated by adding a value. Match the flag, not one spelling of it.
+    _require(
+        not any(word == "--auto" or word.startswith("--auto=") for word in tail),
+        "scheduled --auto merges are not JIT-safe",
+    )
     _require(
         matched_head is not None and COMMIT_SHA_RE.fullmatch(matched_head) is not None,
         "merge hook requires --match-head-commit with a full SHA",

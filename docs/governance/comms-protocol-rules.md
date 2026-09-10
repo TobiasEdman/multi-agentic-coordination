@@ -293,17 +293,37 @@ Två skäl, och inget av dem går att parsa bort:
    namntecken avvisas på plats. Vägran läser alltid originaltexten, så vyn
    kan bara göra att fler kommandon granskas — aldrig färre.
 
-   En egen adversariell svep mot den första rättningen hittade ett kvarvarande
-   hål: `gh pr $(printf mer)ge` — verbet komponerat av en substitution, så
-   ingen bokstavlig `merge` finns i vyn och en regel som krävde BÅDA orden
-   släppte igenom det. **Endera** ordet armerar nu splitskontrollen. Priset är
-   att en spliten icke-merge-`gh`-invokation också avvisas; det kostar en
-   omformulering, medan det omvända kostar grinden.
+   Splitskontrollen körs **efter** att argv-vägen misslyckats, så en
+   komposition som skalet och `shlex` är överens om — `g"h"`, `g''h` — parsas
+   och grindas normalt i stället för att avvisas. Det som når vägran är ett
+   namn vi genuint inte kan evaluera.
 
-   **Kvarvarande gräns, uttalad:** detta stänger de komponerade *stavningarna*,
-   inte punkt 1. En godtycklig interpretator når fortfarande samma API utan
-   att frasen förekommer alls. Anspråket här är smalt med flit — två varv i
-   rad har kostat oss att anspråket var bredare än garantin.
+4. **Varv 5: sveper man en axel hittar man bara den axeln.** Varv 4 påstod
+   "noll kvarvarande fail-open" efter ett adversariellt svep. Svepet var
+   endimensionellt — det prövade bara namnkomposition, den axel varv 3 just
+   bränt oss på, och varierade aldrig argumentordning, flaggstavning eller
+   citatstil. Codex granskning hittade åtta defekter till, och **tre av dem
+   var inte angrepp utan helt vanlig användning**:
+
+   - `gh --repo o/r pr merge 49` — globala flaggor före underkommandot är
+     normalt `gh`-bruk. Kravet på att `pr merge` skulle ligga omedelbart
+     efter binären gjorde att grinden **tyst ignorerade vanliga anrop** medan
+     den såg ut att fungera. Det är värre än de exotiska fallen: ingen
+     behövde vara adversariell.
+   - `-R` avvisades som om det inte vore `--repo`.
+   - `--auto=true` passerade, eftersom `"--auto" not in tail` är ett
+     listmedlemskapstest och `--auto=true` helt enkelt är ett annat ord.
+     Förbudet mot tidsförskjutna merges gällde alltså bara en stavning.
+
+   Övriga fem var ANSI-C-citat (`g$'h'`) och icke-tomma citat nästlade i
+   kommandosubstitution, där den yttre matchningen svalde den inre splitsen.
+
+   **Kvarvarande gräns, uttalad:** detta stänger stavningar och
+   flaggplacering, inte punkt 1. En godtycklig interpretator når fortfarande
+   samma API utan att frasen förekommer alls. Anspråket hålls smalt med
+   flit — tre varv i rad har kostat oss att anspråket var bredare än
+   garantin, och den mest användbara lärdomen är att ett svep som bara
+   prövar förra fyndets axel bekräftar sig självt.
 
 **Den utrullade yttre auktoriteten för dessa repon är principalen plus
 GitHubs egna checks och reviews** — inte en App-only-policy, eftersom

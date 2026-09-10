@@ -1915,6 +1915,22 @@ _G, _H = "g", "h"
 _VERB = " pr " + "mer" + "ge 48 --repo o/r --match-head-commit " + "a" * 40
 
 
+def _must_not_fail_open(command):
+    """The actual security property: the hook reaches a decision.
+
+    Refusing and parsing are both fine — one denies, the other hands the
+    caller a target that the gate then checks. Returning ``None`` is the
+    only bad outcome: it means no decision was emitted and the shell runs
+    the command unexamined. Round 4 asserted ``raises`` instead, which
+    wrongly failed when a fix made a resolvable spelling parse correctly.
+    """
+    try:
+        result = cp.merge_target_from_hook(_cmd(command))
+    except cp.ProtocolError:
+        return
+    assert result is not None, f"FAIL-OPEN: no decision emitted for {command!r}"
+
+
 @pytest.mark.parametrize(
     "name,command",
     [
@@ -1924,12 +1940,17 @@ _VERB = " pr " + "mer" + "ge 48 --repo o/r --match-head-commit " + "a" * 40
         ("backslash escape", _G + "\\" + _H + _VERB),
         ("command substitution", 'echo "$(' + _G + "''" + _H + _VERB + ')"'),
         ("backticks", "echo `" + _G + "''" + _H + _VERB + "`"),
+        # round 5: ANSI-C quoting, and non-empty quotes nested in $()
+        ("ANSI-C quoting", _G + "$'" + _H + "'" + _VERB),
+        ("ANSI-C whole name", "$'" + _G + _H + "'" + _VERB),
+        ("nonempty quote splice", _G + "'" + _H + "'" + _VERB),
+        ("nonempty quotes in $()", 'echo "$(' + _G + "'" + _H + "'" + _VERB + ')"'),
+        ("ANSI-C in $()", 'echo "$(' + _G + "$'" + _H + "'" + _VERB + ')"'),
     ],
 )
 def test_r12_composed_executable_name_never_fails_open(name, command):
     """No composed spelling may return None; None means the shell proceeds."""
-    with pytest.raises(cp.ProtocolError):
-        cp.merge_target_from_hook(_cmd(command))
+    _must_not_fail_open(command)
 
 
 @pytest.mark.parametrize(
@@ -1945,8 +1966,7 @@ def test_r12_composed_verb_is_also_covered(verb):
     splice check.
     """
     command = _G + _H + f" pr {verb} 48 --repo o/r --match-head-commit " + "a" * 40
-    with pytest.raises(cp.ProtocolError):
-        cp.merge_target_from_hook(_cmd(command))
+    _must_not_fail_open(command)
 
 
 def test_r12_spliced_executable_without_a_literal_verb_is_refused():
@@ -1954,6 +1974,64 @@ def test_r12_spliced_executable_without_a_literal_verb_is_refused():
     command = "$(printf g)h pr " + "mer" + "ge 48 --repo o/r --match-head-commit " + "a" * 40
     with pytest.raises(cp.ProtocolError):
         cp.merge_target_from_hook(_cmd(command))
+
+
+# ---- round 5 of PR 49: ordinary usage, not just adversarial spellings
+#
+# The round-4 sweep probed only the axis it had just been burned on — name
+# composition — and missed argument order entirely. `gh --repo o/r pr merge`
+# is how the command is normally typed, and it returned None: the gate was
+# ignoring ordinary invocations while appearing to work.
+
+_MH = "--match-head-commit " + "a" * 40
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"gh --repo o/r pr {'mer'}ge 48 {_MH}",
+        f"gh -R o/r pr {'mer'}ge 48 {_MH}",
+        f"gh --repo=o/r pr {'mer'}ge 48 {_MH}",
+        f"gh --verbose --repo o/r pr {'mer'}ge 48 {_MH}",
+    ],
+)
+def test_r13_global_flags_before_the_subcommand_are_still_gated(command):
+    """gh takes global flags before the verb; those flags configure the merge."""
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 48, "a" * 40)
+
+
+def test_r13_short_repo_flag_in_the_tail_is_accepted():
+    """`-R` is `--repo`; refusing it rejected a legitimate invocation."""
+    assert cp.merge_target_from_hook(
+        _cmd(f"gh pr {'mer'}ge 48 -R o/r {_MH}")
+    ) == ("o/r", 48, "a" * 40)
+
+
+@pytest.mark.parametrize("spelling", ["--auto", "--auto=true", "--auto=1", "--auto=false"])
+def test_r13_auto_is_matched_as_a_flag_not_as_one_spelling(spelling):
+    """`"--auto" not in tail` was list membership, so `--auto=true` was a
+    different word entirely and the JIT prohibition simply did not apply."""
+    with pytest.raises(cp.ProtocolError, match="not JIT-safe"):
+        cp.merge_target_from_hook(_cmd(f"gh pr {'mer'}ge 48 --repo o/r {_MH} {spelling}"))
+
+
+def test_r13_auto_before_the_verb_is_also_caught():
+    with pytest.raises(cp.ProtocolError, match="not JIT-safe"):
+        cp.merge_target_from_hook(_cmd(f"gh --auto pr {'mer'}ge 48 --repo o/r {_MH}"))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh pr view 49 --repo o/r",
+        "gh pr list --repo o/r --json 'number,title'",
+        'echo "merged cleanly at $(date)"',
+        "git log --oneline | grep " + "mer" + "ge",
+    ],
+)
+def test_r13_ordinary_commands_are_not_over_refused(command):
+    """Widening the gate must not start rejecting unrelated work."""
+    assert cp.merge_target_from_hook(_cmd(command)) is None
 
 
 def test_r12_substitution_that_stands_alone_is_not_splicing():
