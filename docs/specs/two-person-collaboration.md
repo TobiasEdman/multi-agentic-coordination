@@ -677,3 +677,110 @@ before effects. Neither storage nor cadence behavior changes in task 0024.
   }
 }
 ```
+
+## Indexed session authority and core history — H4 storage (task 0025)
+
+Production now opts into a v3 persistence boundary. Canonical coordination
+sessions, registered identities, revocations and assignment credential records
+live in indexed records; core replay and audit have separate append-only tables.
+The existing SQL `sessions` table remains the issuance registry and cannot prove
+that a runtime started. Business snapshots omit canonical collections and core
+history, so ordinary operations cannot overwrite a recently renewed lease with
+an older embedded copy.
+
+After activation, heartbeat takes the shared project lock, checks current bearer
+authority, loads the selected context and runs the existing governance/core
+heartbeat validation. It flushes only context changes, new core replay/audit
+records and the audit counter. It never reads or appends a business snapshot.
+Assignment-token verification also uses indexed records. Ordinary operations,
+capabilities, receiver recovery, watcher proofs and credential rotation read the
+same canonical session state. A heartbeat still cannot establish a watcher poll
+proof; a new service factory requires fresh authenticated polls.
+
+Migration 0005 adds storage and restricted runtime grants. On first use of the
+indexed adapter, a valid v2 checkpoint is promoted under the project lock in one
+transaction, preserving leases, original replay fingerprints/responses and audit
+IDs. Historical snapshots remain immutable. A separate `storage_version` column
+fences old snapshot writers after activation without decoding NUL-containing
+JSON. The preceding v2 provisioner refuses snapshots lacking embedded sessions;
+the updated provisioner reads canonical sessions. Downgrade is refused after any
+project activates this format. Apply schema migration 0005 before starting the
+updated production service. Reverting the executable after activation is not a
+supported rollback; recovery requires a coordinated storage migration.
+
+The tests exposed a pre-existing replay problem: fresh service policy
+observations change `verified_at` and `expires_at` even for an identical client
+heartbeat. Heartbeat comparison now ignores only these two immediate fields
+inside service-owned policy evidence. Stored fingerprints are unchanged,
+including migrated records. All other policy, actor and request fields retain
+canonical JSON comparison, including boolean/number distinctions. Current policy
+validation and locked credential checks still run before replay; governance and
+other core operation comparisons are unchanged.
+
+Verification covers zero business snapshot reads/writes/exports, 10,000 archived
+responses with unchanged query count and bounded serialized fetched-row size,
+legacy migration and exact replay/conflicts, transactional rollback, restricted
+runtime-role writes, concurrent rotation, fresh factory/store restart, four
+participants over twelve simulated 60-second intervals, and receiver recovery
+plus ACK after restart. These are isolated PostgreSQL scenarios using test identities.
+They do not establish physical two-machine acceptance or actual runtime wake
+execution. Same-vendor peer review is not Claude approval.
+
+This addresses history-proportional heartbeat work. Total archive growth and the
+cost of ordinary business operations remain unbounded by this change. The shared
+project lock can still delay a heartbeat behind another operation; the tests do
+not claim constant wall-clock latency or measure PostgreSQL wire bytes. H4 renewal
+cadence and the remaining task0019 integration/physical acceptance work remain
+open.
+
+Final verification: all 2,166 collected Python 3.14 cases passed across two
+batches. The first full run was interrupted; the remaining batch reran every
+uncovered case and all deployment tests after correcting a legacy cursor test
+double. The union of passing case IDs equals the full collection. This is not a
+single uninterrupted green run. On Python 3.11, 179 focused PostgreSQL and
+regression cases passed without skips on a fresh database. An earlier 3.11 run
+hit credential-time-window fixture failures; an unchanged rerun passed. Ruff,
+import smoke and diff checks passed. Independent Codex review returned scoped
+LGTM, including 17 full/minimal-context heartbeat differential probes.
+
+```json
+{
+  "task_id": "0025",
+  "parent_task_id": "0019",
+  "baseline_commit": "5afee36eb08b1b0fe1dab7e8d819bf9a70e764f7",
+  "claim_ref": "86920d8e3130a7f8bec8d4bc69bfb3a6875f1fa3",
+  "verification": {
+    "python_3_14": {
+      "unique_passing_test_cases": 2166,
+      "completed_initial_cases": 1348,
+      "remaining_and_regression_cases": 903,
+      "method": "Interrupted full run excludes its incomplete final case and failed legacy test-double case. Resume runs every uncovered case and the entire corrected deployment test module; passing-case union equals complete collection."
+    },
+    "python_3_11": {
+      "tests": 179,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    },
+    "artifacts": {
+      "indexed-sessions-0025-full-py314.xml": {
+        "sha256": "7fb2460cdd4c7cb07a1f874b000ed195e9b0324bd9d9b09952fb5d931f12b36c"
+      },
+      "indexed-sessions-0025-remaining-py314.xml": {
+        "sha256": "fdbfa8dcde9ea6ccdfa1fa497dc5fe33ce7e5d2e8bfa4421364958471a421a49"
+      },
+      "indexed-sessions-0025-final-py311b.xml": {
+        "sha256": "05cefdd04dad9167ac0de41affdebf0602e5ad35ce0796ee9880021776465b95"
+      },
+      "indexed-sessions-0025-collected.txt": {
+        "sha256": "f4b67435ed726652f3bae967012c61e9edf572aa26212fd4d4020c81f3ea3b65"
+      },
+      "indexed-sessions-0025-remaining.txt": {
+        "sha256": "6b207d30ac7deef68b6b8f7b9627997c130cdcf4e17561833e75caa2bc57e270"
+      }
+    },
+    "independent_review": "Codex scoped LGTM; code and documentation review, 17 full/minimal-context differential probes. Not cross-vendor approval."
+  },
+  "source_commit": "3cd61752462c3570d0747a58b0986bc0762bbbca"
+}
+```
