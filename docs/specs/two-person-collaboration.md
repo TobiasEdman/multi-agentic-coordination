@@ -607,3 +607,73 @@ published tuples before the stacked changes can progress toward merge.
   }
 }
 ```
+
+
+## Narrow authorization lookup (partial H4, task 0024)
+
+Trusted actor validation now reads one detached identity/session pair and the
+relevant credential revocation flag under the coordination lock. Strict
+heartbeat reuses that same validated session. This removes its two full
+coordination exports without exposing a mutable session, adding a wire
+operation or accepting client-supplied authorization context. The existing
+identity, project, role, runtime, credential, expiry and receipt checks remain.
+
+Tests poison full-state export and put 10,000 unrelated opaque history entries
+in the fixture, then verify that actor validation and strict heartbeat still
+work. They verify one lookup per heartbeat, detached-object mutation isolation,
+unknown identities, revocation/expiry/inactive/mismatched session refusals and
+rejection of caller-supplied context. This establishes the narrow lookup
+behavior; it is not an end-to-end PostgreSQL performance benchmark.
+
+Verification: 421 passed with one explicit PostgreSQL recovery skip on Python
+3.14 (no database configured); 124 passed on Python 3.11. Independent Codex
+review ran 260 passing tests and returned scoped LGTM. Ruff/diff checks passed.
+The initial regression run had nine failures and one passing existing refusal.
+
+H4 remains open. PostgreSQL still restores, exports, hashes and appends growing
+snapshots; each actual heartbeat still adds audit and replay records. Follow-up
+work must preserve queryable append-only history and exact replay/conflicts
+while separating indexed durable history from the frequently accessed state.
+Deleting replay entries or reusing one heartbeat ID would change semantics.
+Due-based renewal must also preserve the current pre-wake authority check or
+replace it explicitly: merely skipping that check delays revocation detection
+before effects. Neither storage nor cadence behavior changes in task 0024.
+
+```json
+{
+  "task_id": "0024",
+  "parent_task_id": "0019",
+  "source_commit": "c97fb141112a0a28abeb4e5998571e757ed8e4e7",
+  "baseline_commit": "0103be8b83be9066fd61fb288989e3dfe7ba3034",
+  "claim_ref": "1cd751213f52ec48ae4c0277b98353f46775cbec",
+  "verification": {
+    "before": {
+      "result": {
+        "tests": 10,
+        "failures": 9,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "b872cff3dcd228c9eb6dc9fc76a4cd4cec6d973ccfd613629d108ebfbeb32dcc"
+    },
+    "python_3_14": {
+      "result": {
+        "tests": 422,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 1
+      },
+      "junit_sha256": "40dd4cb66c53ec7f1dbddbdce9102b1299711434e91945b32216d4e6fc53eb10"
+    },
+    "python_3_11": {
+      "result": {
+        "tests": 124,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "236fe0dae69b3b7f9511c6ba1f0ac1050b3a460c4c9dff674405685d5d6a3ffa"
+    }
+  }
+}
+```
