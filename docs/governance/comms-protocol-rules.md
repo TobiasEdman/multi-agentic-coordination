@@ -318,10 +318,40 @@ Två skäl, och inget av dem går att parsa bort:
    Övriga fem var ANSI-C-citat (`g$'h'`) och icke-tomma citat nästlade i
    kommandosubstitution, där den yttre matchningen svalde den inre splitsen.
 
-   **Kvarvarande gräns, uttalad:** detta stänger stavningar och
-   flaggplacering, inte punkt 1. En godtycklig interpretator når fortfarande
+5. **Varv 6: en avgränsad grammatik i stället för fler stavningsregler.**
+   Fem varv av mönsterlappar gav en detektor som missade vanligt bruk och —
+   värre — band fel objekt. Nu parsas EN avgränsad form,
+   `gh [flaggor] pr [flaggor] merge [flaggor] <mål>`, där varje flagga
+   konsumeras enligt sin aritet och allt oläsbart avvisas.
+
+   Tre defekter av **felbindningsklassen**, alla värre än fail-open eftersom
+   grinden rapporterar framgång medan skalet gör något annat:
+
+   - `--body 48 49` lästes som mål 48 medan gh mergar 49. Utan aritet går ett
+     flaggvärde inte att skilja från positionsargumentet.
+   - `４９` (och 359 andra icke-ASCII-siffror) passerade `str.isdecimal()` men
+     faller igenom gh:s ASCII-bara `strconv.Atoi` **till att tolkas som ett
+     grennamn**. Grinden poängsatte `o/r#49`; gh mergade en PR vars gren
+     heter `４９`. Samma klass, men via selektorns *lexikala form* i stället
+     för dess argv-position.
+   - `--` avslutade inte flaggtolkningen, så ett efterföljande `--repo`
+     tillskrevs ett anrop gh inte ger det.
+
+   **Metodfyndet är viktigare än defekterna.** Varv 4 och 5 påstod båda noll
+   kvarvarande hål efter egna svep. Båda hade fel, eftersom svepet och koden
+   delade författare och därmed blindfläck. Varv 6 vände ordningen: korpus
+   först — varje repro ur de durabla BLOCK-kommentarerna som permanent
+   regression, rött innan en rad kod ändrades — och därefter oberoende
+   granskare med *olika* linser. De hittade det egna svepet aldrig kunde
+   hitta, bland annat att `pr`-ordet var det enda som krävdes bokstavligt och
+   det enda som aldrig prövats: `gh $SUB merge` och `gh ${SUB} merge` ger
+   identisk argv, men den ena avvisades och den andra släpptes igenom —
+   täckning av misstag, inte av grammatik.
+
+   **Kvarvarande gräns, uttalad:** detta stänger stavningar, flaggplacering
+   och bindning, inte punkt 1. En godtycklig interpretator når fortfarande
    samma API utan att frasen förekommer alls. Anspråket hålls smalt med
-   flit — tre varv i rad har kostat oss att anspråket var bredare än
+   flit — fyra varv i rad har kostat oss att anspråket var bredare än
    garantin, och den mest användbara lärdomen är att ett svep som bara
    prövar förra fyndets axel bekräftar sig självt.
 

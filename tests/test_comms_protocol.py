@@ -1992,7 +1992,8 @@ _MH = "--match-head-commit " + "a" * 40
         f"gh --repo o/r pr {'mer'}ge 48 {_MH}",
         f"gh -R o/r pr {'mer'}ge 48 {_MH}",
         f"gh --repo=o/r pr {'mer'}ge 48 {_MH}",
-        f"gh --verbose --repo o/r pr {'mer'}ge 48 {_MH}",
+        # a known boolean flag alongside: still one clean parse
+        f"gh --repo o/r pr {'mer'}ge 48 --admin {_MH}",
     ],
 )
 def test_r13_global_flags_before_the_subcommand_are_still_gated(command):
@@ -2294,3 +2295,193 @@ def test_pr49r3_carrier_without_author_fails_closed(monkeypatch):
     _with_comments(monkeypatch, [broken])
     with pytest.raises(cp.ProtocolError, match="no usable author identity"):
         cp.authenticated_gates(WO)
+
+
+# ---- round 6 of PR 49: the durable corpus
+#
+# Every repro Codex has ever published, as a permanent regression. Rounds 4
+# and 5 both shipped with published repros still open because I reviewed
+# against my own threat model instead of against the durable BLOCK comments —
+# where these commands were printed verbatim and copy-pasteable. Corpus first,
+# code second, from here on.
+
+_S = "a" * 40
+_T = f"49 --repo o/r --match-head-commit {_S}"
+
+
+@pytest.mark.parametrize(
+    "origin,command",
+    [
+        # round 3
+        ("r3", f"echo \"$(g''h pr {'mer'}ge {_T})\""),
+        ("r3", f"echo `g''h pr {'mer'}ge {_T}`"),
+        # round 4
+        ("r4", f"g$'h' pr {'mer'}ge {_T}"),
+        ("r4", f"${{CMD}} pr {'mer'}ge {_T}"),
+        ("r4", f"$(printf %s g h) pr {'mer'}ge {_T}"),
+        ("r4", f"gh pr $(printf %s mer ge) {_T}"),
+        ("r4", f"${{:-gh}} pr {'mer'}ge {_T}"),
+        ("r4", f"$'g'$'h' pr {'mer'}ge {_T}"),
+        # round 5 — ordinary valid layouts that returned None
+        ("r5", f"gh --repo o/r pr {'mer'}ge 49 --match-head-commit {_S}"),
+        ("r5", f"gh pr --repo o/r {'mer'}ge 49 --match-head-commit {_S}"),
+        ("r5", f"gh pr --repo=o/r {'mer'}ge 49 --match-head-commit {_S}"),
+        ("r5", f"gh pr -R o/r {'mer'}ge 49 --match-head-commit {_S}"),
+    ],
+)
+def test_r14_published_repro_never_fails_open(origin, command):
+    """No command from a durable BLOCK may return None."""
+    _must_not_fail_open(command)
+
+
+@pytest.mark.parametrize("flag", ["--body", "--subject", "-b", "-t", "--body-file", "-F"])
+def test_r14_option_value_is_never_read_as_the_target(flag):
+    """The mis-binding: gh consumes 48 as the flag's value and merges 49.
+
+    Reporting 48 would let a PASS for one work object admit a different one —
+    worse than failing open, because the gate reports success.
+    """
+    command = f"gh pr {'mer'}ge {flag} 48 49 --repo o/r --match-head-commit {_S}"
+    result = cp.merge_target_from_hook(_cmd(command))
+    assert result is not None, "FAIL-OPEN"
+    assert result[1] == 49, f"MIS-BOUND: reported {result[1]} while gh merges 49"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"gh --repo o/r pr {'mer'}ge 49 --match-head-commit {_S}",
+        f"gh pr --repo o/r {'mer'}ge 49 --match-head-commit {_S}",
+        f"gh pr {'mer'}ge 49 --repo o/r --match-head-commit {_S}",
+    ],
+)
+def test_r14_every_valid_repo_position_binds_the_same_target(command):
+    """All three inherited positions are valid CLI; all must parse alike."""
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S)
+
+
+def test_r14_unknown_flag_is_refused_not_guessed():
+    """Without arity we cannot tell a value from the target — refuse."""
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(
+            _cmd(f"gh pr {'mer'}ge --unknown-flag x 49 --repo o/r --match-head-commit {_S}")
+        )
+
+
+# ---- round 6, external review: the selector's LEXICAL form
+#
+# gh resolves the target with Go's strconv.Atoi (ASCII-only) and, on failure,
+# falls through to treating the selector as a BRANCH NAME. Python's
+# str.isdecimal() accepts 360 further codepoints, so "４９" was a number to the
+# gate and a branch to gh: the gate scored o/r#49 while gh merged whatever PR
+# had a head branch literally named "４９". Same class as reading a flag value
+# as the target, entered through lexical form rather than argv position.
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [
+        "４９",  # fullwidth
+        "٤٩",  # Arabic-Indic
+        "४९",  # Devanagari
+        "๔๙",  # Thai
+        "４" + "9",  # mixed fullwidth + ASCII
+        "+49",
+        "#49",
+        "49abc",
+        "0",
+        "-49",
+    ],
+)
+def test_r15_selector_gh_would_not_read_as_a_number_is_refused(selector):
+    command = f"gh pr {'mer'}ge {selector} --repo o/r --match-head-commit {_S}"
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r15_accepted_number_is_ascii_round_trippable():
+    """Property: whatever we accept must survive an ASCII-only round trip."""
+    for good in ("1", "49", "1234"):
+        result = cp.merge_target_from_hook(
+            _cmd(f"gh pr {'mer'}ge {good} --repo o/r --match-head-commit {_S}")
+        )
+        assert result is not None
+        assert str(result[1]) == good, "accepted a selector gh reads differently"
+
+
+def test_r15_double_dash_ends_option_parsing():
+    """`--` ends options. Reading flags past it attributed a --repo to an
+    invocation gh does not give it; binding `--` as the number lost a real one."""
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(
+            _cmd(f"gh pr {'mer'}ge --repo o/r 49 --match-head-commit {_S} -- --repo evil/x")
+        )
+    assert cp.merge_target_from_hook(
+        _cmd(f"gh pr {'mer'}ge --repo o/r --match-head-commit {_S} -- 49")
+    ) == ("o/r", 49, _S)
+
+
+def test_r15_flag_value_named_gh_does_not_capture_the_invocation():
+    """`x/gh` has basename gh; position identifies the command, not the name."""
+    assert cp.merge_target_from_hook(
+        _cmd(f"gh --repo x/gh pr {'mer'}ge 49 --match-head-commit {_S}")
+    ) == ("x/gh", 49, _S)
+
+
+# ---- round 6, differential review vs real bash argv
+#
+# The `pr` slot was the only word required literally, and the only one never
+# probed. `gh $SUB merge` and `gh ${SUB} merge` produce IDENTICAL argv, yet the
+# braced form refused and the bare one returned None — coverage by accident
+# (`${` is in SHELL_COMPLEXITY), not by grammar.
+
+_SUB = "p" + "r"
+_HEAD = "--match-head-" + "commit"
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["$SUB", "${SUB}", "$'" + _SUB + "'", '$"' + _SUB + '"', "$'\\x70\\x72'"],
+)
+def test_r16_subcommand_slot_never_fails_open(spelling):
+    _must_not_fail_open(f"gh {spelling} {'mer'}ge 49 --repo o/r {_HEAD} {_S}")
+
+
+def test_r16_braced_and_bare_expansion_agree():
+    """Identical argv must get identical treatment; divergence means the
+    coverage came from a substring table rather than from the grammar."""
+    outcomes = []
+    for spelling in ("$SUB", "${SUB}"):
+        command = f"gh {spelling} {'mer'}ge 49 --repo o/r {_HEAD} {_S}"
+        try:
+            cp.merge_target_from_hook(_cmd(command))
+            outcomes.append("decided")
+        except cp.ProtocolError:
+            outcomes.append("refused")
+    assert outcomes[0] == outcomes[1], f"divergent treatment of identical argv: {outcomes}"
+
+
+@pytest.mark.parametrize("opener,closer", [("$(", ")"), ("`", "`")])
+def test_r16_whole_invocation_from_one_substitution(opener, closer):
+    """Neither name survives literally, so the substitution entry in
+    SHELL_COMPLEXITY never fired — that check is gated on seeing both names.
+    The head-lock flag exists only on this verb, so it carries the signal."""
+    inner = "printf 'g%s " + _SUB + " me%sge' h r"
+    _must_not_fail_open(f"{opener}{inner}{closer} 49 --repo o/r {_HEAD} {_S}")
+
+
+def test_r16_comment_cannot_strand_the_head_lock():
+    """A trailing shell comment once stranded the head lock outside the
+    command the shell actually runs, while the parser still reported one.
+    Closed indirectly by the positional rule, so pin it explicitly."""
+    _must_not_fail_open(f"g'h' {_SUB} {'mer'}ge 49 --repo o/r # {_HEAD} {_S}")
+
+
+def test_r16_comment_cannot_swap_the_repository():
+    """The commented-out --repo must never win over the real one."""
+    command = f"g'h' {_SUB} {'mer'}ge 49 --repo o/r {_HEAD} {_S} # --repo other/repo"
+    try:
+        result = cp.merge_target_from_hook(_cmd(command))
+    except cp.ProtocolError:
+        return
+    assert result is None or result[0] == "o/r", f"bound the commented-out repo: {result}"

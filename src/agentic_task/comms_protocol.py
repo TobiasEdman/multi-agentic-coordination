@@ -1797,38 +1797,121 @@ def _splices_a_name(command: str) -> bool:
     return False
 
 
-# gh accepts global flags before the subcommand, and the ones that name a
-# repository take a separate value word.
-_GH_VALUE_GLOBALS = frozenset({"--repo", "-R"})
+# Round 6: one bounded grammar for the supported form
+#
+#     gh [flags] pr [flags] merge [flags] <target>
+#
+# instead of another spelling regex. Five rounds of pattern patches produced a
+# detector that missed ordinary usage and, worse, mis-bound the target. Arity
+# is the load-bearing part: without knowing whether a flag consumes the next
+# word, `--body 48 49` reads 48 as the PR number while gh merges 49, so the
+# gate validates one work object and admits another.
+_GH_REPO_FLAGS = frozenset({"--repo", "-R"})
+_GH_FLAGS_WITH_VALUE = _GH_REPO_FLAGS | frozenset(
+    {"--match-head-commit", "--body", "-b", "--body-file", "-F", "--subject", "-t",
+     "--author-email", "-A"}
+)
+_GH_FLAGS_BOOLEAN = frozenset(
+    {"--auto", "--disable-auto", "--admin", "--merge", "-m", "--squash", "-s",
+     "--rebase", "-r", "--delete-branch", "-d", "--help", "-h", "--version"}
+)
+# A word still carrying an expansion or substitution after shlex has done the
+# quoting is one whose value we do not know. Position decides the danger, not
+# adjacency: round 5 allowed whole-word expansions like ${CMD} precisely
+# because they splice nothing, and ${CMD} is exactly how you spell gh.
+_UNRESOLVED_WORD = re.compile(r"[$`]")
+# Round 6, external review: the selector must be ASCII decimal, because that
+# is the only thing gh reads as a number. gh calls Go's strconv.Atoi, which is
+# ASCII-only, and ON FAILURE FALLS THROUGH TO TREATING THE SELECTOR AS A
+# BRANCH NAME. Python's str.isdecimal() accepts 360 further codepoints, so
+# "４９" was a number here and a branch name there: the gate scored o/r#49
+# while gh merged a pull request whose head branch is literally named "４９".
+# Same class as reading a flag value as the target, entered through the
+# selector's lexical form instead of its argv position.
+_ASCII_PR_NUMBER = re.compile(r"[1-9][0-9]*")
 
 
-def _merge_invocations(words: list[str]) -> list[tuple[int, list[str]]]:
-    """Locate every ``gh … pr merge`` invocation in an argv sequence.
+def _scan_flags(words: list[str], cursor: int) -> tuple[int, list[str], bool]:
+    """Consume a run of flags, honouring each flag's arity.
 
-    Round 5, finding 2: requiring ``pr merge`` to sit immediately after the
-    executable made the gate miss ``gh --repo o/r pr merge 49`` — not an
-    attack, just the ordinary way the command is written. gh takes global
-    flags before the subcommand, and those flags still configure the merge,
-    so they are returned with it rather than discarded.
-
-    Each entry is ``(index just past the verb, flag words seen before it)``.
+    Returns the new cursor, the words consumed, and whether any flag of
+    unknown arity was seen. Unknown arity is fatal for the caller: we cannot
+    tell that flag's value from the positional target.
     """
-    found: list[tuple[int, list[str]]] = []
-    for index, word in enumerate(words):
-        if Path(word).name != "gh":
+    consumed: list[str] = []
+    unknown = False
+    while cursor < len(words) and words[cursor].startswith("-") and words[cursor] != "--":
+        flag = words[cursor]
+        consumed.append(flag)
+        cursor += 1
+        if "=" in flag:
             continue
-        cursor = index + 1
-        leading: list[str] = []
-        while cursor < len(words) and words[cursor].startswith("-"):
-            flag = words[cursor]
-            leading.append(flag)
-            cursor += 1
-            if flag in _GH_VALUE_GLOBALS and cursor < len(words):
-                leading.append(words[cursor])
+        if flag in _GH_FLAGS_WITH_VALUE:
+            if cursor < len(words):
+                consumed.append(words[cursor])
                 cursor += 1
-        if words[cursor : cursor + 2] == ["pr", "merge"]:
-            found.append((cursor + 2, leading))
-    return found
+        elif flag not in _GH_FLAGS_BOOLEAN:
+            unknown = True
+    return cursor, consumed, unknown
+
+
+def _merge_sites(words: list[str]) -> list[dict]:
+    """Every position in argv that is shaped like a ``pr merge`` invocation.
+
+    Scanning forward from each candidate executable handles both inherited
+    flag positions — ``gh --repo o/r pr merge`` and ``gh pr --repo o/r
+    merge`` — which are equally valid CLI and were both invisible before.
+    A site is recorded whenever the verb resolves to ``merge`` OR cannot be
+    resolved at all; the caller decides what to do about an executable or
+    verb it cannot read.
+    """
+    # Keyed by the verb's position: one verb is one invocation, however many
+    # candidate executables happen to precede it. Scanning forward from every
+    # word means a flag VALUE sitting just before `pr` — the o/r in
+    # `gh --repo o/r pr merge` — also looks like an executable, and counting
+    # those separately made one ordinary command look like two.
+    by_verb: dict[int, dict] = {}
+    for start in range(len(words)):
+        cursor, pre, unknown_pre = _scan_flags(words, start + 1)
+        if cursor >= len(words):
+            continue
+        # The `pr` slot gets the same treatment as the executable and the
+        # verb. It was the only word required LITERALLY, and the only one
+        # never probed: `gh $SUB merge` and `gh ${SUB} merge` produce
+        # identical argv, yet the braced form refused and the bare one
+        # returned None — caught by accident, because `${` happens to be in
+        # SHELL_COMPLEXITY, rather than by this grammar.
+        subcommand = words[cursor]
+        sub_unresolved = bool(_UNRESOLVED_WORD.search(subcommand))
+        if _decomposed(subcommand) != "pr" and not sub_unresolved:
+            continue
+        cursor, mid, unknown_mid = _scan_flags(words, cursor + 1)
+        if cursor >= len(words):
+            continue
+        verb = words[cursor]
+        unresolved = bool(_UNRESOLVED_WORD.search(verb))
+        if _decomposed(verb) != "merge" and not unresolved:
+            continue
+        candidate = {
+            "executable": words[start],
+            "start": start,
+            "verb_unresolved": unresolved or sub_unresolved,
+            "tail_start": cursor + 1,
+            "flags": pre + mid,
+            "unknown_flag": unknown_pre or unknown_mid,
+        }
+        existing = by_verb.get(cursor)
+        if existing is None:
+            by_verb[cursor] = candidate
+            continue
+        # Keep the OUTERMOST reading — the earliest start index. Preferring
+        # "whose executable happens to be named gh" let a flag VALUE win the
+        # slot: in `gh --repo x/gh … pr merge`, the value x/gh has basename
+        # gh, so the real invocation's flag set was discarded. Position is the
+        # thing that identifies the command; the name is attacker-adjacent.
+        if candidate["start"] < existing["start"]:
+            by_verb[cursor] = candidate
+    return [by_verb[key] for key in sorted(by_verb)]
 
 
 def _refuse_shell_complexity(command: str) -> None:
@@ -1879,7 +1962,7 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         return None
     # An absolute or relative path still invokes the same executable:
     # /usr/local/bin/gh is gh. Compare on the basename.
-    starts = _merge_invocations(words)
+    starts = _merge_sites(words)
     if len(starts) != 1:
         # The phrase matched the raw string but is not an argv sequence, so
         # this is not an invocation. Denying here blocked prose, grep
@@ -1902,57 +1985,124 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
                 "merge invocation appears composed across quoted fragments; "
                 "invoke it as a plain command"
             )
-        # Last: a name spliced from fragments shlex could NOT resolve. This
-        # runs only after the argv path has failed, so a composition the
-        # shell and shlex agree on — g"h", g''h — is parsed and gated
-        # normally rather than refused. What reaches here is a name we
-        # genuinely cannot evaluate, and on a plausibly merge-bearing
+        # Backstop: the grammar found no site, but the command is
+        # merge-bearing, names the `pr` subcommand, and contains a word we
+        # cannot resolve. We cannot prove it is not a merge, and on this
         # command "cannot tell" must not resolve to "allow".
+        # `pr` as its own word covers the flat forms. A whole invocation
+        # nested inside one substitution is a single argv word, so `pr` never
+        # appears on its own — the splice scan recurses into substitution
+        # bodies and catches that shape instead.
+        # `--match-head-commit` exists only on `gh pr merge`, so its presence
+        # makes a command merge-bearing even when neither name survives
+        # literally — `$(printf 'g%s pr me%sge' h r)` leaves no readable gh or
+        # merge at all, and the substitution entry in SHELL_COMPLEXITY never
+        # fired because that check is itself gated on seeing both names. A
+        # guard gated on the thing it guards is not a guard.
+        head_flag = any(
+            word == "--match-head-commit" or word.startswith("--match-head-commit=")
+            for word in words
+        )
         _require(
-            not ((looks_merge or looks_gh) and _splices_a_name(command)),
-            "merge command assembles a name from fragments that cannot be "
-            "resolved statically; invoke the merge as a single plain command",
+            not (
+                (looks_merge or head_flag)
+                and any(_UNRESOLVED_WORD.search(word) for word in words)
+                and ("pr" in words or head_flag or _splices_a_name(command))
+            ),
+            "merge-bearing command contains a word that cannot be resolved "
+            "statically; invoke the merge as a single plain command",
         )
         _require(not starts, "merge hook requires exactly one explicit merge invocation")
         return None
+    site = starts[0]
+    # The executable must be the literal name, fully resolved. ${CMD}, $(printf
+    # %s g h) and $'g'$'h' all spell gh to the shell and none of them can be
+    # read here, so none of them may pass.
+    _require(
+        not _UNRESOLVED_WORD.search(site["executable"])
+        and Path(site["executable"]).name == "gh",
+        "the executable in a merge invocation must be the literal name gh, "
+        "not a value produced by expansion or substitution",
+    )
+    _require(
+        not site["verb_unresolved"],
+        "the pr subcommand and merge verb must be literal, not values "
+        "produced by expansion or substitution",
+    )
+    _require(
+        not site["unknown_flag"],
+        "merge invocation carries a flag of unknown arity; its value cannot "
+        "be told from the pull-request target",
+    )
     # Flags belong to the invocation only if they are in ITS command
     # segment. Reading to the end of the line let a later segment supply
     # --match-head-commit for an earlier invocation that lacked it.
-    verb_end, leading = starts[0]
-    tail: list[str] = list(leading)
-    for word in words[verb_end:]:
+    tail: list[str] = list(site["flags"])
+    for word in words[site["tail_start"] :]:
         if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
             break
         tail.append(word)
     repo = None
     number = None
+    positionals: list[str] = []
     matched_head = None
     index = 0
+    # Arity-aware: a flag's value is consumed AS a value and can never be
+    # mistaken for the positional target. `--body 48 49` binds 49, which is
+    # what gh merges; reading 48 let the gate check one work object while a
+    # different one was sent to merge.
+    end_of_options = False
     while index < len(tail):
         word = tail[index]
-        if word in _GH_VALUE_GLOBALS:
-            _require(index + 1 < len(tail), f"{word} requires owner/repo")
-            repo = tail[index + 1]
-            index += 2
+        if word == "--" and not end_of_options:
+            # Bare `--` ends option parsing. Treating it as a positional bound
+            # it AS the PR number, and continuing to read flags after it let a
+            # later `--repo` be attributed to an invocation gh does not give
+            # it — the parser and gh disagreeing about the same argv.
+            end_of_options = True
+            index += 1
             continue
-        if word == "--match-head-commit":
-            _require(index + 1 < len(tail), "--match-head-commit requires a full SHA")
-            matched_head = tail[index + 1]
-            index += 2
+        if not end_of_options and word.startswith("-") and word != "--":
+            key, sep, value = word.partition("=")
+            if sep:
+                if key in _GH_REPO_FLAGS:
+                    repo = value
+                elif key == "--match-head-commit":
+                    matched_head = value
+                index += 1
+                continue
+            if word in _GH_FLAGS_WITH_VALUE:
+                _require(index + 1 < len(tail), f"{word} requires a value")
+                if word in _GH_REPO_FLAGS:
+                    repo = tail[index + 1]
+                elif word == "--match-head-commit":
+                    matched_head = tail[index + 1]
+                index += 2
+                continue
+            _require(
+                word in _GH_FLAGS_BOOLEAN,
+                f"merge invocation carries flag {word!r} of unknown arity",
+            )
+            index += 1
             continue
-        if word.startswith("--repo=") or word.startswith("-R="):
-            repo = word.partition("=")[2]
-        elif word.startswith("--match-head-commit="):
-            matched_head = word.partition("=")[2]
-        elif not word.startswith("-") and number is None:
+        positionals.append(word)
+        if number is None:
             number = word
         index += 1
+    # gh declares MaximumNArgs(1): a second positional makes it reject the
+    # command outright. Reporting a target for something gh will not run means
+    # the gate scores a work object no merge corresponds to.
+    _require(
+        len(positionals) <= 1,
+        f"merge invocation carries {len(positionals)} positional arguments; "
+        "gh accepts at most one pull-request target",
+    )
     _require(
         repo is not None and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) is not None,
         "merge hook requires --repo owner/repo",
     )
     _require(
-        number is not None and number.isdecimal() and int(number) > 0,
+        number is not None and _ASCII_PR_NUMBER.fullmatch(number) is not None,
         "merge hook requires an explicit positive PR number",
     )
     # Round 5, finding 3: this was a list-membership test, so the word
