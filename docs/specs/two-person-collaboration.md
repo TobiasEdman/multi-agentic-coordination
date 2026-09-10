@@ -4,6 +4,61 @@ Created: 2026-09-10. Repository: multi-agentic.
 Status: proposed execution scope; inventory verified against `d02d0a8`.
 This records the goal and acceptance requirements; it does not activate or change policy.
 
+### External-delivery contract review (2026-09-10)
+
+The independent Codex design review of source `ef241335` found that wiring an
+object into `delivery_gateway` is insufficient. No production producer or
+resolver currently binds `pointer`/`artifact_id` to a permitted GitHub effect.
+The three GitHub kinds share a state machine that checks returned ID/SHA only;
+the fake tests even acknowledge `github_merge` with a `github-review:*` ID.
+A pointer comment cannot establish that a review or merge occurred.
+
+The next gateway slice needs a service-owned immutable resolver binding the
+project, repository, exact target, content/attestation, digest meaning and
+publishing identity. Reuse the coordination-author transport for comments,
+adding narrow independent readback and lost-response reconciliation. Define
+review publication/authorship explicitly. Merge delivery must retain the
+governed `_record_merge -> PilotGitHubMergeGateway -> GitHubIntegration` path,
+including fresh authorization checks on retries. Do not call the outer
+PostgreSQL snapshot adapter recursively while its project lock is held.
+Keep production autonomy unavailable until the actual effects are supported;
+a gateway's presence is not proof of those effects. This was a same-vendor
+design review with three existing transition tests, not cross-vendor approval.
+
+### Receiver-session recovery (task 0019, implementation)
+
+`read_deliveries` now accepts the explicit boolean `recover_previous_sessions`.
+`DurableRuntimeWatcher` opts in; library callers can disable it when connecting
+to an older service. The service authenticates the current polling credential
+and selects ended predecessor sessions from its own records. Person, agent
+principal, delegation root, device, project, clone, worktree, runtime, model
+and roles must all match. Another live session with that same binding makes
+recovery ambiguous and denies it. Revocation alone does not prove an old
+process has stopped: its session must be stopped or its heartbeat expired.
+The watcher still needs an externally provisioned credential for the new session.
+
+Recovery preserves the original signed envelope, delivery ID and expiry, and
+adds a separately signed receiver binding. The receiver index follows that
+binding; the old session cannot fetch or acknowledge it. A new authenticated
+fetch is required after rebinding. A saved handled receipt remains valid under
+the original signature, including when the earlier ACK response was lost.
+Retries and further replacements retain the same logical delivery ID. Expired,
+acknowledged and dead-lettered records are never resurrected.
+
+Each poll bounds recovery by its delivery limit (at most 100 records). New
+runtime deliveries must match the registered receiver principal/session. An
+older signed notification with an inconsistent runtime label is isolated as
+`dead_letter` with `delivery_receiver_binding_mismatch`; it cannot poison
+recovery of valid notifications sharing the same receiver index.
+
+Outbox snapshot version 2 accepts legacy version 1 without receiver bindings.
+Older code rejects version 2; do not downgrade a service after it has saved the
+new snapshot format. Recovery does not reconnect sender authority, accept an
+assignment, refresh an approval or guarantee a single code effect in the
+wake-before-journal crash window. Those remain separate goal requirements.
+These implementation details require the local verification recorded below;
+they do not establish deployment or a physical two-host result.
+
 ## Goal and provenance
 
 [user-stated 2026-09-10] Fill the identified gaps for Tobias and Colleague B's agent-driven collaboration.
@@ -208,5 +263,59 @@ can distinguish these results from the required physical two-host acceptance.
     "deploy/watcher.env.example": "550bd21157f9a5ac1ea4f85088a4492038c9db907ceec3727c7cf63b0eddaf96"
   },
   "junit_sha256": "60edf56869cca52d70b11d7455bbaeaff98ece4c7dfadd1f3e7636e7e19f26c8"
+}
+```
+
+## Receiver-recovery verification (task 0019)
+
+The selected delivery, session, governance, worker and PostgreSQL suites passed
+**361 tests**, no failures or skips, in 83.78 seconds with process exit 0.
+The independent reviewer passed 83 focused tests, skipped its PostgreSQL
+case, and returned LGTM after the runtime-mismatch blocker was fixed. The
+main run includes the real PostgreSQL rollback/concurrency/restart case.
+Ruff, import smoke and diff checks also passed. The isolated database uses
+fixture identities and no model execution; no physical two-host test or
+production service activation is claimed.
+
+```json
+{
+  "task_id": "0019",
+  "source_commit": "7b28945796eb9cee9781cda787a62155a61c8b8c",
+  "tests": {
+    "tests": 361,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "command": "AGENTIC_TEST_POSTGRES_DSN=<isolated-test-dsn> PYTHONPATH=.:src python -m pytest -q tests/test_delivery_recovery.py tests/test_delivery.py tests/test_watcher_receipts.py tests/test_watcher_sessions.py tests/test_participant_watchers.py tests/test_watcher_liveness.py tests/test_watcher_postgres_integration.py tests/test_governance_backend.py tests/test_service_publication.py tests/test_service.py tests/test_remote.py tests/test_pilot_watcher.py tests/test_worker_runtime.py tests/test_worker.py tests/test_postgres_integration.py tests/test_postgres_snapshot_json.py --junitxml=/private/tmp/receiver-recovery-0019-tests.xml",
+  "source_sha256": {
+    "src/agentic_task/delivery.py": "0f6c25aa6523b06eb68f925f78b93d561448190c653a4b1ff1d8cb99fb8e3a8c",
+    "src/agentic_task/governance_backend.py": "39d2a93a35b5a5da455578f017f0dee33990d7ac1519a28ce69085eb7b21996d",
+    "tests/test_delivery_recovery.py": "0ec5c9c1e2aeb1222ba093ecbc72e695981c298cbc2d0962141cc0e5444bc931",
+    "tests/test_delivery.py": "c4d2fa47191f99aa9970066fa1f212fefcbbd519fb06dc55785b301a78340cec",
+    "tests/test_watcher_receipts.py": "e7a34a94b5aaeb5f0ddff8a5b00dae8b79ae519d60a3d12a88ddc73f06694611",
+    "tests/test_watcher_sessions.py": "ec139a951a0a5157f4d567c2eb2f692c4617f5ee57378cca09788b9accba9a2f",
+    "tests/test_participant_watchers.py": "70c7a48aca523183a2363a571d17be7aca8e6158e1ed64c3e76103ac344ecdb6",
+    "tests/test_watcher_liveness.py": "d726dde311d1ba4ef11cfe4bf436f0a882863efaf17b35a084d6dc92e4141075",
+    "tests/test_watcher_postgres_integration.py": "41d7b8934b109b61081549637ca718797ea49c8f3e27c1a536e406e7a298b0c7",
+    "tests/test_governance_backend.py": "b22b8c85776cdbc4c82bb0eea704dfcf03660f12f631e804d8adec1b0e49a59e",
+    "tests/test_service_publication.py": "9c86aa11973313fb8ca3478ac64fbc279d2e67908fc5b7e8b56c777a23afb07c",
+    "tests/test_service.py": "d359e53563ad0adf26d7e0b6efcaa44c277af5bb467dd15869bea668ab2a2036",
+    "tests/test_remote.py": "8acacf905c4126b3545aaebb085c2a4ebf1110fc13334f716ddad22abb4c8b7f",
+    "tests/test_pilot_watcher.py": "99003fa27d961a206939db60dcb2a36fabba626a0aa99912a91f106dc7a528dd",
+    "tests/test_worker_runtime.py": "2689d8768f44c5399b5540935f2590326f82663c444bf54e301eb64c49bbeb07",
+    "tests/test_worker.py": "968ac87f7e4f1fadc181b272263c8d74a9884c1ca22598fe0853fd9272afa935",
+    "tests/test_postgres_integration.py": "caca9d9cba41c9515d35f68e74bcb5a5eb5aa970ef92cdbedf8f0dbf2f295850",
+    "tests/test_postgres_snapshot_json.py": "1c949487824e104dc88f2beff8b7cd542c645cb33749c65f231cc18879cfbda8"
+  },
+  "junit_sha256": "49f49225e5924324977597f83467de44ca8f1ce22b996b9d56e4ff5611420981",
+  "independent_review": {
+    "runtime": "codex",
+    "verdict": "LGTM",
+    "tests_passed": 83,
+    "tests_skipped": 1,
+    "cross_vendor_approval": false
+  },
+  "operational_two_host_verified": false
 }
 ```
