@@ -67,6 +67,11 @@ Interrupted sessions must recover without duplicate work or reuse of obsolete ap
 10. Injecting the real `RemoteAPIError(session_expired)` into `run_supervisor` confirms
     that it escapes with only `watcher.started` emitted. Expiry needs explicit handling
     and recovery semantics; simply restarting does not prove old obligations reconnect.
+11. Claude's independent review (`9465f71`, finding F10) reproduces a torn final handled
+    receipt: interruption after exclusive creation but before writing leaves an empty file,
+    permanently stopping subsequent polls with `invalid_watcher_journal`. Atomic publication
+    of a complete receipt is required. Journal-write failures also repeat wake calls without
+    a process crash (F9); a durable receiver acceptance/reconciliation step remains necessary.
 
 ## Proposed implementation order
 
