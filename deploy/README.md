@@ -485,6 +485,23 @@ bounded cadence, invokes the host-configured wake command per delivery
 (fail-closed: a non-zero exit leaves the delivery unacknowledged for
 redelivery), and maintains the durable handled journal.
 
+The verified launcher takes `agentic-pilot-watcher -- --environment-file
+ABSOLUTE_PATH`. The configuration must be a direct child of the already verified
+credential root, owned by that watcher's OS user with mode 0600 and no links.
+`deploy/watcher.env.example` lists the exact accepted keys. It is parsed as data;
+unknown keys, duplicate entries, shell `export` syntax and mismatched launcher
+bindings are refused. Ambient watcher variables are discarded. The launcher
+executes the watcher in place after verification, so it retains the supervised
+PID and signal delivery without the short-command runner's 120-second limit.
+
+Create the journal and `TMPDIR` directories before starting the unit, both
+current-owner mode 0700. They must be disjoint from one another, the repository,
+Git metadata, credential root, release trust root and verified runtime. The wake
+adapter remains an operator-configured executable on a read-only path; parsing
+its absolute argv does not itself establish receiver acceptance or code trust.
+The same explicit environment-file interface is available to the macOS
+supervisor owned by task 0021; this launcher change does not install that service.
+
 The supervisor requires the service capability `bound_session_heartbeat`. It
 starts the bearer-bound session or resumes that exact live session only when
 clone, worktree, role, runtime and model match. It renews before polls and ACKs,

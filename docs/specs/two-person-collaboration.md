@@ -116,12 +116,19 @@ This allocation is a proposal, not a task claim or a notice that implementation 
 | Reviewed release and installation provenance | Existing task 0011 owner | Matching artifact, source and lock; successful installs on both hosts |
 | Declarative participant/channel inventory | Existing PR 50 owner | Both people's agents represented; diagnostics confer no authority |
 
-Execution update, 2026-09-10: Claude supplied an independent review but has not
-accepted implementation ownership of heartbeat or macOS supervision. Codex has
-taken the heartbeat and remote-error slice on
-`agent/te/codex/watcher-session-recovery`, with a coordination notice in the
-shared inbox. This does not assign the remaining gateway work to Claude or
-establish that managed macOS startup has been implemented.
+Execution correction, 2026-09-10: the earlier inbox-only ownership check missed
+Claude's authoritative task 0021 claim (`d8791f5`, 15:30 UTC). A later worktree
+audit found its local watcher and launchd changes. Codex's overlapping heartbeat
+work is already published in PR 57; the two implementations must be reconciled
+before integration. Claude retains Mac supervisor ownership. A coordination
+message points to the exact published head and preserves its local changes.
+An absent inbox acknowledgement is not evidence that no task has been claimed.
+
+Task 0022 owns a separate prerequisite: the verified launcher discarded watcher
+configuration and used the bounded 120-second command runner. It adds private
+configuration loading and daemon exec to the existing trust boundary, with a
+shared `--environment-file` interface for Linux and the Mac supervisor. Gateway
+implementation remains unassigned; none of these claims establishes deployment.
 
 Keep code changes in separate writer-owned PRs, with the other vendor reviewing each.
 `approval._independent` checks structural independence, but autonomous goal-mode review also
