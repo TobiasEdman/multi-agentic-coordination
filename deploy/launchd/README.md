@@ -15,10 +15,12 @@ Because the governance backend refuses autonomous merge unless every required
 runtime holds a live watcher lease, that failure is silent: autonomy simply
 stops being available, with no error at the point of use.
 
-Session renewal (`AGENTIC_WATCHER_HEARTBEAT_SECONDS`, default 120 s against a
-300 s service TTL) makes ordinary expiry much rarer. It does not remove the need
-for a supervisor: renewal can still fail, credentials still get revoked, and the
-supervisor still exits non-zero by design so that something restarts it.
+Session renewal — added separately, under task 0019 — makes ordinary expiry much
+rarer by heartbeating on the lease the service reports. It does not remove the
+need for a supervisor: renewal can still fail, credentials still get revoked, a
+service restart still drops sessions, and the supervisor still exits non-zero by
+design so that something restarts it. Renewal and supervision solve different
+halves of the same problem, and only one of them was ever present on macOS.
 
 ## This is not equivalent to the systemd unit
 
@@ -51,6 +53,43 @@ user is logged in, and stops when the Mac sleeps. A `LaunchDaemon` in
 `UserName` is set, which conflicts with the point above. Neither answers "is a
 receiver reachable while the laptop is closed" — that is a host-availability
 question, not a supervision one, and both participants run laptops.
+
+## Restarting is not free: the predecessor session is not de-authorized
+
+Every restart starts a new session. `coordination.start_session` registers the new
+one and touches nothing else — `status = "stopped"` is set only by an explicit
+`stop_session` — so the session the restart replaced stays `active` until its lease
+lapses.
+
+Today that is bounded at one `session_ttl_seconds` (default 300 s), because nothing
+renews a session that no process is driving. It is worth knowing anyway, because
+this supervisor's whole purpose is to restart aggressively: after a laptop wake you
+can briefly have two sessions for one receiver, and deliveries are indexed by
+`session_id` while the autonomy gate matches only on principal and runtime.
+
+**This becomes unbounded once session renewal lands.** A still-running predecessor
+that renews itself survives as long as its bearer does, not as long as its lease —
+see the H2 blocker on
+[PR #57](https://github.com/TobiasEdman/multi-agentic/pull/57#issuecomment-5622313534).
+Until `start_session` supersedes the session it replaces, do not pair renewal with
+a short `ThrottleInterval` here, and treat credential revocation as part of
+replacing a receiver rather than as an afterthought.
+
+## Open interface question
+
+The wrapper below sources `watcher.env` and then execs the console script
+directly. That works because it bypasses `verified_toolchain`, but it means the
+two platforms configure the watcher by different mechanisms, which will drift.
+
+`verified_toolchain` currently accepts **no** watcher arguments at all —
+`_require_bound_repo` raises "pilot watcher does not accept child command
+arguments" and states the watcher "is configured exclusively through its
+verified environment file" (`src/agentic_task/verified_toolchain.py:5817`). A
+proposal is open to add an explicit `--environment-file ABSOLUTE_PATH` under the
+private credential root and then execve. If that lands, this wrapper should pass
+the same flag instead of sourcing the file itself, so that macOS and Linux read
+one configuration path through one grammar. Revisit this section when that
+interface is settled rather than letting the two diverge silently.
 
 ## Install (development)
 
