@@ -315,6 +315,10 @@ class CoordinationASGIApp:
             self._require_active_policy(policy_evidence)
             self._require_assignment_scope(operation, body, claims)
             trusted_request = self._bind_credential_claims(body, claims, policy_evidence)
+            if operation == "read_deliveries":
+                # Lease metadata belongs only to polls. Adding it to mutations
+                # changes their fingerprint and breaks pre-upgrade retries.
+                trusted_request["_authenticated_actor"]["credential_expires_at"] = claims.expires_at
             if operation == "start_session":
                 self._check_requested_roles(trusted_request, claims)
 

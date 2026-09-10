@@ -270,7 +270,9 @@ class FakeSubmissionVerifier:
 
 
 class Fixture:
-    def __init__(self) -> None:
+    def __init__(
+        self, *, watcher_principals: tuple[str, ...] = ("agent-proposer", "agent-correct"),
+    ) -> None:
         self.clock = Clock()
         self.nonces = Nonces()
         roles = {
@@ -407,6 +409,7 @@ class Fixture:
             active_binding_signing_key=self.active_binding_key,
             active_binding_ttl_seconds=30 * 60,
             delivery_gateway=FakeDeliveryGateway(),
+            autonomous_watcher_principals=watcher_principals,
             # Long lease so single-proof setup survives the clock advances the
             # scenario tests perform; the default production lease is 900s and
             # is exercised by the dedicated deployed-stack tests below.
@@ -1447,6 +1450,7 @@ def test_atomic_merge_rejects_stale_service_claim_after_restart(
         worker_attestation_verifier=fixture.worker_attestor,
         active_binding_signing_key=fixture.active_binding_key,
         delivery_gateway=FakeDeliveryGateway(),
+        autonomous_watcher_principals=("agent-proposer", "agent-correct"),
         watcher_lease_seconds=24 * 60 * 60,
     )
     fixture.prove_runtime_watchers()
@@ -1979,6 +1983,7 @@ def test_lost_merge_response_reconciles_with_same_request_after_restart() -> Non
         worker_attestation_verifier=fixture.worker_attestor,
         active_binding_signing_key=fixture.active_binding_key,
         delivery_gateway=FakeDeliveryGateway(),
+        autonomous_watcher_principals=("agent-proposer", "agent-correct"),
         watcher_lease_seconds=24 * 60 * 60,
     )
     fixture.prove_runtime_watchers()
@@ -2970,6 +2975,7 @@ def test_autonomous_merge_is_impossible_without_the_deployed_stack() -> None:
         worker_attestation_verifier=fixture.worker_attestor,
         active_binding_signing_key=fixture.active_binding_key,
         delivery_gateway=FakeDeliveryGateway(),
+        autonomous_watcher_principals=("agent-proposer", "agent-correct"),
     )
 
     no_observation = GovernanceCoordinationBackend.from_state(

@@ -632,6 +632,8 @@ class GovernanceCoordinationBackend:
         delivery_max_failures: int = 5,
         delivery_retry_base_seconds: int = 5,
         autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
+        autonomous_watcher_principals: Sequence[str] | None = None,
+        watcher_credential_revoked: Callable[[str], bool] | None = None,
         watcher_lease_seconds: int = 900,
         watcher_boot_id: str | None = None,
     ) -> None:
@@ -745,6 +747,18 @@ class GovernanceCoordinationBackend:
         ):
             raise ValueError("watcher lease must be between 60 seconds and 24 hours")
         self._autonomous_watcher_runtimes = watcher_runtimes
+        watcher_principals = tuple(
+            sorted(catalog) if autonomous_watcher_principals is None
+            else autonomous_watcher_principals
+        )
+        if (
+            (autonomous_watcher_principals is not None and not watcher_principals)
+            or any(not isinstance(item, str) or item not in catalog for item in watcher_principals)
+            or len(set(watcher_principals)) != len(watcher_principals)
+        ):
+            raise ValueError("autonomous watcher principals must name distinct configured principals")
+        self._autonomous_watcher_principals = watcher_principals
+        self._watcher_credential_revoked = watcher_credential_revoked
         self._watcher_lease_seconds = watcher_lease_seconds
         if watcher_boot_id is not None and (
             not isinstance(watcher_boot_id, str)
@@ -757,7 +771,7 @@ class GovernanceCoordinationBackend:
         # from the snapshot: after a service restart every watcher must prove
         # itself with a fresh authenticated poll before autonomous merge.
         self._watcher_boot_id = watcher_boot_id or secrets.token_hex(16)
-        self._runtime_watcher_polls: dict[str, datetime] = {}
+        self._watcher_polls: dict[str, JsonObject] = {}
         self._lock = threading.RLock()
         self._idempotency: dict[str, JsonObject] = {}
         self._submission_ids: list[str] = []
@@ -1301,7 +1315,18 @@ class GovernanceCoordinationBackend:
                 )
                 # Only a fully validated poll establishes a proof. The snapshot
                 # adapter commits it atomically with this operation's effects.
-                self._runtime_watcher_polls[actor.runtime] = now
+                proof_request = {
+                    "project_id": _required_string(request, "project_id"),
+                    "_authenticated_actor": copy.deepcopy(dict(self._actor_claims(request))),
+                    **{
+                        key: request[key]
+                        for key in ("credential_submission_id", "credential_assignment_id")
+                        if key in request
+                    },
+                }
+                self._watcher_polls[actor.session_id] = {
+                    "seen_at": _timestamp(now), "request": proof_request,
+                }
             except (ApprovalError, DeliveryError) as exc:
                 return self._response(_error(exc.code, str(exc)), now)
             for delivery_id in newly_observed:
@@ -2081,7 +2106,7 @@ class GovernanceCoordinationBackend:
             prospective_merge_sha=head_sha,
         )
         policy = self._validate_policy_for_submission(request, submission)
-        self._require_deployed_autonomous_stack(now)
+        self._require_deployed_autonomous_stack(now, project_id=submission.repository_id)
         required_ci = self._require_autonomous_merge_contract(submission)
         candidate_state = self._merge_candidates.get(submission_id)
         if (
@@ -2356,14 +2381,55 @@ class GovernanceCoordinationBackend:
             "state": self._approval.state(submission_id).value,
         }
 
-    def _require_deployed_autonomous_stack(self, now: datetime) -> None:
+    def _live_watcher_sessions(self, now: datetime) -> list[JsonObject]:
+        """Revalidate the original authenticated session; never infer identity from runtime."""
+
+        live = []
+        for session_id, proof in self._watcher_polls.items():
+            seen = _parse_timestamp(proof["seen_at"])
+            if not 0 <= (now - seen).total_seconds() <= self._watcher_lease_seconds:
+                continue
+            claims = proof["request"].get("_authenticated_actor", {})
+            credential_expiry = (
+                claims.get("credential_expires_at") if isinstance(claims, Mapping) else None
+            )
+            if credential_expiry is not None and (
+                isinstance(credential_expiry, bool)
+                or not isinstance(credential_expiry, int)
+                or now.timestamp() >= credential_expiry
+            ):
+                continue
+            try:
+                actor = self._trusted_actor(proof["request"])
+            except ApprovalError:
+                continue
+            if actor.session_id != session_id:
+                continue
+            if self._watcher_credential_revoked is not None:
+                try:
+                    if self._watcher_credential_revoked(actor.credential_id):
+                        continue
+                except Exception:
+                    continue  # A failed authority lookup cannot establish availability.
+            live.append({
+                "project_id": proof["request"]["project_id"],
+                "agent_principal_id": actor.principal_id,
+                "session_id": actor.session_id,
+                "runtime": actor.runtime,
+                "seen_at": proof["seen_at"],
+            })
+        return sorted(live, key=lambda item: (item["agent_principal_id"], item["session_id"]))
+
+    def _require_deployed_autonomous_stack(
+        self, now: datetime, *, project_id: str | None = None,
+    ) -> None:
         """Refuse autonomy until the production governance stack is live.
 
         Autonomous merge requires every deployed control at once: the Git-host
         merge gateway, the signed delivery outbox, its external-observation
         gateway, and a fresh authenticated receiver poll from every required
-        runtime watcher.  Legacy tell/inbox channels are invisible to this
-        gate by construction and can never satisfy it.
+        principal, in addition to runtime coverage. Legacy tell/inbox channels
+        are invisible to this gate by construction and can never satisfy it.
         """
 
         if self._merge_gateway is None:
@@ -2381,9 +2447,22 @@ class GovernanceCoordinationBackend:
                 "autonomous_stack_unavailable",
                 "autonomous merge requires the external-observation delivery gateway",
             )
+        live = [
+            item for item in self._live_watcher_sessions(now)
+            if project_id is None or item["project_id"] == project_id
+        ]
+        if not self._autonomous_watcher_principals:
+            raise ApprovalError(
+                "autonomous_stack_unavailable", "autonomous watcher principals are not configured",
+            )
+        for principal_id in self._autonomous_watcher_principals:
+            if not any(item["agent_principal_id"] == principal_id for item in live):
+                raise ApprovalError(
+                    "autonomous_stack_unavailable",
+                    f"autonomous merge requires a live watcher for principal {principal_id}",
+                )
         for runtime in self._autonomous_watcher_runtimes:
-            seen = self._runtime_watcher_polls.get(runtime)
-            if seen is None or not 0 <= (now - seen).total_seconds() <= self._watcher_lease_seconds:
+            if not any(item["runtime"] == runtime for item in live):
                 raise ApprovalError(
                     "autonomous_stack_unavailable",
                     f"autonomous merge requires a live {runtime} runtime watcher lease",
@@ -2642,7 +2721,7 @@ class GovernanceCoordinationBackend:
         ):
             raise ApprovalError("authorization_invalid", "authorization scope does not match")
         policy = self._validate_policy_for_submission(request, submission)
-        self._require_deployed_autonomous_stack(now)
+        self._require_deployed_autonomous_stack(now, project_id=submission.repository_id)
         required_ci = self._require_autonomous_merge_contract(submission)
         context = dict(submission.trusted_context)
         claim_authority = self._require_current_claim_authority(submission)
@@ -3549,6 +3628,8 @@ class GovernanceCoordinationBackend:
         operations.update(_GOVERNANCE_OPERATIONS)
         operations.update(_EXTENSION_OPERATIONS)
         features = dict(core.get("features", {}))
+        with self._lock:
+            live_watchers = self._live_watcher_sessions(self._now())
         features.update(
             {
                 "autonomous_approval": True,
@@ -3571,11 +3652,11 @@ class GovernanceCoordinationBackend:
                 "runtime_wakeup_polling": True,
                 "delivery_observation_gateway": self._delivery_outbox.gatewayed,
                 "autonomous_watcher_runtimes": list(self._autonomous_watcher_runtimes),
+                "autonomous_watcher_principals": list(self._autonomous_watcher_principals),
+                "live_watcher_sessions": live_watchers,
                 "watcher_lease_seconds": self._watcher_lease_seconds,
                 "live_runtime_watchers": sorted(
-                    runtime
-                    for runtime, seen in self._runtime_watcher_polls.items()
-                    if 0 <= (self._now() - seen).total_seconds() <= self._watcher_lease_seconds
+                    {item["runtime"] for item in live_watchers}
                 ),
             }
         )
@@ -3640,11 +3721,9 @@ class GovernanceCoordinationBackend:
                 "active_bindings": self._active_bindings,
                 "delivery_outbox": self._delivery_outbox.export_state(),
                 "watcher_liveness": {
+                    "schema_version": "2",
                     "boot_id": self._watcher_boot_id,
-                    "polls": {
-                        runtime: _timestamp(seen)
-                        for runtime, seen in self._runtime_watcher_polls.items()
-                    },
+                    "polls": self._watcher_polls,
                 },
                 "governance_audit": self._governance_audit,
                 "audit_counter": self._audit_counter,
@@ -3676,6 +3755,8 @@ class GovernanceCoordinationBackend:
         delivery_max_failures: int = 5,
         delivery_retry_base_seconds: int = 5,
         autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
+        autonomous_watcher_principals: Sequence[str] | None = None,
+        watcher_credential_revoked: Callable[[str], bool] | None = None,
         watcher_lease_seconds: int = 900,
         watcher_boot_id: str | None = None,
     ) -> "GovernanceCoordinationBackend":
@@ -3713,6 +3794,8 @@ class GovernanceCoordinationBackend:
             delivery_max_failures=delivery_max_failures,
             delivery_retry_base_seconds=delivery_retry_base_seconds,
             autonomous_watcher_runtimes=autonomous_watcher_runtimes,
+            autonomous_watcher_principals=autonomous_watcher_principals,
+            watcher_credential_revoked=watcher_credential_revoked,
             watcher_lease_seconds=watcher_lease_seconds,
             watcher_boot_id=watcher_boot_id,
         )
@@ -3721,19 +3804,24 @@ class GovernanceCoordinationBackend:
             if liveness is not None:
                 if not isinstance(liveness, Mapping):
                     raise ApprovalError("invalid_state", "watcher liveness state is malformed")
-                if liveness.get("boot_id") == backend._watcher_boot_id:
+                if (
+                    liveness.get("boot_id") == backend._watcher_boot_id
+                    and liveness.get("schema_version") == "2"
+                ):
                     polls = liveness.get("polls")
                     if not isinstance(polls, Mapping):
                         raise ApprovalError("invalid_state", "watcher poll state is malformed")
-                    for runtime, timestamp in polls.items():
+                    for session_id, proof in polls.items():
                         if (
-                            not isinstance(runtime, str)
-                            or not runtime
-                            or runtime != runtime.strip()
-                            or not isinstance(timestamp, str)
+                            not isinstance(session_id, str)
+                            or not session_id
+                            or not isinstance(proof, Mapping)
+                            or not isinstance(proof.get("seen_at"), str)
+                            or not isinstance(proof.get("request"), Mapping)
                         ):
                             raise ApprovalError("invalid_state", "watcher poll state is malformed")
                         try:
+                            timestamp = proof["seen_at"]
                             seen = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
                             if seen.tzinfo is None or seen.utcoffset() is None:
                                 raise ValueError("timezone required")
@@ -3742,7 +3830,10 @@ class GovernanceCoordinationBackend:
                             raise ApprovalError(
                                 "invalid_state", "watcher poll timestamp is malformed"
                             ) from exc
-                        backend._runtime_watcher_polls[runtime] = seen
+                        backend._watcher_polls[session_id] = {
+                            "seen_at": _timestamp(seen),
+                            "request": copy.deepcopy(dict(proof["request"])),
+                        }
             backend._idempotency = copy.deepcopy(dict(state["idempotency"]))
             backend._submission_ids = [str(item) for item in state["submission_ids"]]
             backend._accepted_assignments = copy.deepcopy(dict(state["accepted_assignments"]))

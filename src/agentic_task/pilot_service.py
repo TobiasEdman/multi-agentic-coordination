@@ -919,6 +919,8 @@ class GovernanceBackendFactory:
         monitor_signal_gateway: Any | None = None,
         worker_attestation_verifier: Any | None = None,
         active_binding_signing_key: bytes | None = None,
+        autonomous_watcher_principals: tuple[str, ...] | None = None,
+        watcher_credential_revoked: Callable[[str], bool] | None = None,
         canonical_remote: str,
     ) -> None:
         self.catalog = catalog
@@ -929,6 +931,8 @@ class GovernanceBackendFactory:
         self.monitor_signal_gateway = monitor_signal_gateway
         self.worker_attestation_verifier = worker_attestation_verifier
         self.active_binding_signing_key = active_binding_signing_key
+        self.autonomous_watcher_principals = autonomous_watcher_principals
+        self.watcher_credential_revoked = watcher_credential_revoked
         # Process-local authority: snapshots may carry this value but cannot
         # choose it. A new factory after restart invalidates all old polls.
         self._watcher_boot_id = uuid.uuid4().hex
@@ -987,6 +991,8 @@ class GovernanceBackendFactory:
             worker_attestation_verifier=self.worker_attestation_verifier,
             active_binding_signing_key=self.active_binding_signing_key,
             watcher_boot_id=self._watcher_boot_id,
+            autonomous_watcher_principals=self.autonomous_watcher_principals,
+            watcher_credential_revoked=self.watcher_credential_revoked,
         )
 
     def restore(self, state: Mapping[str, Any]) -> Any:
@@ -1003,6 +1009,8 @@ class GovernanceBackendFactory:
             worker_attestation_verifier=self.worker_attestation_verifier,
             active_binding_signing_key=self.active_binding_signing_key,
             watcher_boot_id=self._watcher_boot_id,
+            autonomous_watcher_principals=self.autonomous_watcher_principals,
+            watcher_credential_revoked=self.watcher_credential_revoked,
         )
 
 
@@ -1910,6 +1918,7 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         and worker_attestation_key is not None
         else None
     )
+    is_revoked = assignment_aware_revocation_check(store)
     backend = PostgresSnapshotBackend(
         store,
         EXPECTED_PROJECT_ID,
@@ -1922,12 +1931,13 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
             monitor_signal_gateway=git_host_gateway,
             worker_attestation_verifier=worker_attestation_verifier,
             active_binding_signing_key=signing_key,
+            watcher_credential_revoked=is_revoked,
             canonical_remote=str(registration["canonical_remote"]),
         ),
     )
     verifier = CredentialVerifier(
         signing_key,
-        is_revoked=assignment_aware_revocation_check(store),
+        is_revoked=is_revoked,
     )
     app = create_app(
         backend,

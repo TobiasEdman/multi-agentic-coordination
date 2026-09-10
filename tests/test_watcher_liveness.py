@@ -119,7 +119,13 @@ def test_failed_poll_or_rolled_back_transaction_cannot_establish_proof(service: 
 def test_restored_proof_does_not_extend_its_lease(service: Any) -> None:
     source, backend, _, _, _ = service
     assert poll(source, backend, "proposer")["ok"]
-    source.clock.advance(899)
+    for index, seconds in enumerate((299, 299, 299, 2)):
+        source.clock.advance(seconds)
+        identity = source.identities["proposer"]
+        assert backend.heartbeat({
+            "request_id": f"heartbeat-{index}", "project_id": PROJECT,
+            "session_id": identity.session_id, "credential_id": identity.credential_id,
+        })["ok"]
     assert live(backend) == ["codex"]
     source.clock.advance(2)
     assert live(backend) == []
@@ -136,7 +142,7 @@ def test_backward_clock_cannot_make_a_future_proof_live(service: Any) -> None:
 def test_malformed_persisted_poll_fails_with_invalid_state(service: Any, timestamp: str) -> None:
     source, backend, store, _, _ = service
     assert poll(source, backend, "proposer")["ok"]
-    store.snapshot["backend"]["watcher_liveness"]["polls"]["codex"] = timestamp
+    store.snapshot["backend"]["watcher_liveness"]["polls"]["session-proposer"]["seen_at"] = timestamp
     with pytest.raises(governance_backend.ApprovalError) as error:
         live(backend)
     assert error.value.code == "invalid_state"

@@ -476,29 +476,49 @@ of Tobias's operator key.
 ### Runtime watchers — a hard precondition for autonomy
 
 `deploy/systemd/multi-agentic-runtime-watcher@.service` supervises one
-`agentic-pilot-watcher` per receiver runtime (`claude`, `codex`). The watcher
+`agentic-pilot-watcher` per required receiver principal. Use a distinct instance
+name, OS user, credential directory and journal for each principal, including
+two principals using the same runtime. The runtime itself is set in that
+instance's environment. The watcher
 authenticates with its own bearer, polls the signed delivery outbox on a
 bounded cadence, invokes the host-configured wake command per delivery
 (fail-closed: a non-zero exit leaves the delivery unacknowledged for
 redelivery), and maintains the durable handled journal.
 
-Every authenticated poll refreshes that runtime's watcher lease in the
+Every authenticated poll refreshes that principal and session's watcher lease in the
 governance service. The backend refuses `authorize_merge` and `record_merge`
 with `autonomous_stack_unavailable` unless **all** of the following are live:
 the Git-host merge gateway, the signed delivery outbox, its
 external-observation gateway, and a fresh lease (default 900 s) for every
-required runtime. Leases are persisted with the current service startup ID,
+required principal, plus the configured runtime coverage. The default required
+set is every principal in the operator-owned worker catalogue. The factory's
+`autonomous_watcher_principals` argument can select an explicit non-empty subset
+for a deployment with optional workers; unknown and duplicate IDs are rejected.
+The shipped entrypoint uses the full catalogue. An empty bootstrap catalogue
+permits setup but never autonomous readiness. Requests and stored snapshots
+cannot choose or reduce the required set.
+
+Proofs retain their project, principal, session and credential binding. An
+expired/stopped session, revoked credential or expired bearer no longer counts,
+even while the watcher lease remains fresh. Production reuses the credential
+verifier's revocation check on each readiness calculation and fails closed if
+that authority cannot be read. A different person's agent of the same runtime
+cannot satisfy the missing principal. `live_watcher_sessions` exposes the
+validated session proofs; `live_runtime_watchers` is only an aggregate diagnostic.
+This does not transfer deliveries addressed to an old session; obligation
+reconciliation remains a separate requirement of task 0019.
+
+Leases are persisted with the current service startup ID,
 so they survive separate database transactions. A new service factory generates
 a new ID independently of the stored snapshot: after restart each watcher must
 poll again before autonomy resumes. Run one active service process per project,
 as the shipped `workers=1` entrypoint does. Multiple overlapping instances are
 unsupported: their distinct startup IDs invalidate one another's leases.
-Running both watcher units
-is therefore a deployment precondition for autonomous merge, not an optional
-convenience; without them every merge stays human-gated.
+Running a watcher for every required principal is a deployment precondition for
+autonomous merge. Runtime-only snapshots require fresh participant polls.
 
 The watcher environment file
-(`/etc/multi-agentic/watchers/<runtime>/watcher.env`) sets
+(`/etc/multi-agentic/watchers/<principal-instance>/watcher.env`) sets
 `AGENTIC_WATCHER_PROJECT_ID`, `AGENTIC_WATCHER_JOURNAL_ROOT`,
 `AGENTIC_WATCHER_WAKE_COMMAND_JSON` (absolute-path argv on a read-only path),
 `AGENTIC_WATCHER_CLONE_ID`, `AGENTIC_WATCHER_WORKTREE_ID`,

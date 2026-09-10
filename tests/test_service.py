@@ -551,6 +551,45 @@ def test_every_canonical_operation_routes_with_its_role(operation: str, role: st
     assert trusted["_service_policy_evidence"] == POLICY_EVIDENCE
 
 
+def test_only_receiver_poll_carries_authenticated_bearer_expiry() -> None:
+    app, backend = make_app()
+    assert operation_request(app, "read_deliveries", "correctness").status == 200
+    assert backend.calls[-1][1]["_authenticated_actor"]["credential_expires_at"] == int(NOW) + 300
+
+
+def test_persisted_pre_upgrade_mutation_replays_through_current_service() -> None:
+    from agentic_task.coordination import InMemoryCoordinationBackend
+    from tests.test_governance_backend import Fixture
+
+    source = Fixture()
+    body = {"protocol_version": PROTOCOL_VERSION, "request_id": "pre-upgrade-heartbeat",
+            "idempotency_key": "pre-upgrade-heartbeat"}
+    # Explicit old transport shape: no credential_expires_at in the actor.
+    legacy_request = {**body, **source.actor("proposer"), "_service_policy_evidence": POLICY_EVIDENCE}
+    legacy_request["_authenticated_actor"].update(
+        organization_id=ORGANIZATION_ID, project_id=PROJECT_ID,
+    )
+    original = source.backend.heartbeat(legacy_request)
+    assert original["ok"]
+    persisted = json.loads(json.dumps(source.backend.export_state()["coordination"]))
+    restored = InMemoryCoordinationBackend.from_state(persisted, clock=source.clock)
+    app, _ = make_app(restored)
+    identity = source.identities["proposer"]
+    token = CredentialIssuer(KEY, clock=lambda: NOW).issue(
+        organization_id=ORGANIZATION_ID, project_id=PROJECT_ID,
+        human_principal_id="human-proposer", agent_principal_id=identity.principal_id,
+        delegation_root_id=identity.delegation_root_id, session_id=identity.session_id,
+        roles=["proposer"], credential_id=identity.credential_id, ttl_seconds=300,
+    )
+    response = asgi_request(
+        app, "POST", OPERATION_PATHS["heartbeat"], token=token, body=body,
+        request_id=body["request_id"], idempotency_key=body["idempotency_key"],
+    )
+    assert response.status == 200, response.body
+    assert response.body["data"] == {key: value for key, value in original.items() if key != "request_id"}
+    assert restored.export_state() == persisted
+
+
 @pytest.mark.parametrize(
     ("operation", "role"),
     [

@@ -14,14 +14,15 @@ import pytest
 from agentic_task.pilot_service import PostgresSnapshotBackend
 from agentic_task.postgres import PostgresStore
 from tests.test_governance_backend import PROJECT
-from tests.test_watcher_liveness import live, poll, service as service
+from tests.test_watcher_liveness import live, poll
+from tests.test_participant_watchers import PEOPLE, participants as participants, ready, sessions
 
 
 DSN = os.environ.get("AGENTIC_TEST_POSTGRES_DSN")
 pytestmark = pytest.mark.skipif(not DSN, reason="AGENTIC_TEST_POSTGRES_DSN not configured")
 
 
-def test_real_postgres_watcher_commit_rollback_concurrency_and_restart(service: Any) -> None:
+def test_real_postgres_watcher_commit_rollback_concurrency_and_restart(participants: Any) -> None:
     import psycopg
     from psycopg import sql
 
@@ -43,7 +44,7 @@ def test_real_postgres_watcher_commit_rollback_concurrency_and_restart(service: 
                 (PROJECT, "watcher-test", "https://github.com/TobiasEdman/example-consumer",
                  "github-app:watcher-test", "main"),
             )
-        source, _, memory_store, factory, new_factory = service
+        source, _, memory_store, factory, new_factory = participants
         store.mutate_snapshot(PROJECT, lambda _: (memory_store.snapshot, None))
         backend = PostgresSnapshotBackend(store, PROJECT, factory)
 
@@ -62,10 +63,12 @@ def test_real_postgres_watcher_commit_rollback_concurrency_and_restart(service: 
 
         # Independent database connections contend on the real project lock;
         # neither committed poll may overwrite the other.
-        with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [executor.submit(poll, source, backend, name) for name in ("proposer", "correct")]
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            futures = [executor.submit(poll, source, backend, name) for name in PEOPLE]
             assert all(future.result()["ok"] for future in futures)
         assert live(backend) == ["claude", "codex"]
+        assert sessions(backend) == {f"session-{name}" for name in PEOPLE}
+        ready(store, factory, source)
         assert live(PostgresSnapshotBackend(PostgresStore(dsn), PROJECT, factory)) == ["claude", "codex"]
 
         restarted = PostgresSnapshotBackend(PostgresStore(dsn), PROJECT, new_factory())
