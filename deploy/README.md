@@ -485,6 +485,28 @@ bounded cadence, invokes the host-configured wake command per delivery
 (fail-closed: a non-zero exit leaves the delivery unacknowledged for
 redelivery), and maintains the durable handled journal.
 
+The supervisor requires the service capability `bound_session_heartbeat`. It
+starts the bearer-bound session or resumes that exact live session only when
+clone, worktree, role, runtime and model match. It renews before polls and ACKs,
+during idle waits and while a wake command runs, at one third of the reported
+session lease or 60 seconds, whichever is shorter. A long polling interval
+therefore does not by itself expire the five-minute session.
+
+A failed renewal stops the active wake process group and leaves the delivery
+unacknowledged. A separate watchdog enforces the command deadline and shutdown
+while renewal I/O is blocked; the supervisor still waits for that I/O's transport
+timeout to unwind (10 seconds by default). Command children must remain in that
+process group. Remote errors are logged by type without response bodies, retried
+with bounded backoff, and stop the supervisor after ten consecutive failures.
+
+Session heartbeats do not extend bearer expiry or reactivate an expired/stopped
+session. After host sleep or credential failure, the watcher reloads its credential
+file and can start an externally provisioned replacement session. The supervised
+credential rotation procedure below remains required: the watcher has no signing
+key and cannot issue its own replacement. Old deliveries are not automatically
+readdressed. These recovery paths are tested locally; actual two-host operation
+and managed macOS startup remain unverified.
+
 Handled receipts are written to a private temporary file, fsynced, and published
 with an exclusive hard link before syncing the directory. A process exit during
 writing therefore cannot expose a torn final receipt. Retries revalidate and sync

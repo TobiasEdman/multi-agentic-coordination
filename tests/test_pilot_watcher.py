@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import datetime, timedelta, timezone
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -32,10 +33,27 @@ class FakeBackend:
         self.sessions: list[Mapping[str, Any]] = []
         self.acknowledged: list[str] = []
         self.polls = 0
+        self.heartbeats: list[Mapping[str, Any]] = []
+
+    def capabilities(self) -> Mapping[str, Any]:
+        return {"features": {"bound_session_heartbeat": True}}
+
+    def _lease(self) -> dict[str, Any]:
+        now = datetime.now(timezone.utc)
+        return {
+            "ok": True,
+            "session_id": "session-watcher",
+            "server_time": now.isoformat(),
+            "expires_at": (now + timedelta(seconds=300)).isoformat(),
+        }
 
     def start_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.sessions.append(dict(request))
-        return {"ok": True, "session_id": "session-watcher"}
+        return self._lease()
+
+    def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        self.heartbeats.append(dict(request))
+        return self._lease()
 
     def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         assert request["project_id"] == "example-consumer-pilot"
@@ -45,9 +63,7 @@ class FakeBackend:
     def acknowledge_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.acknowledged.append(str(request["delivery_id"]))
         self.deliveries = [
-            item
-            for item in self.deliveries
-            if item["delivery_id"] != request["delivery_id"]
+            item for item in self.deliveries if item["delivery_id"] != request["delivery_id"]
         ]
         return {"ok": True, "state": "acknowledged"}
 
@@ -118,15 +134,12 @@ def test_supervisor_polls_wakes_and_acknowledges(tmp_path: Path) -> None:
     script = tmp_path / "wake.sh"
     script.write_text(f"#!/bin/sh\ncat >> {wake_log}\n")
     script.chmod(0o700)
-    env = environment(
-        tmp_path, AGENTIC_WATCHER_WAKE_COMMAND_JSON=json.dumps([str(script)])
-    )
-    stops = iter((False, True))
+    env = environment(tmp_path, AGENTIC_WATCHER_WAKE_COMMAND_JSON=json.dumps([str(script)]))
     exit_code = run_supervisor(
         env,
         backend=backend,
         sleep=lambda _seconds: None,
-        should_stop=lambda: next(stops, True),
+        should_stop=lambda: bool(backend.acknowledged),
     )
     assert exit_code == 0
     assert backend.acknowledged == ["delivery-1"]
@@ -137,15 +150,13 @@ def test_supervisor_polls_wakes_and_acknowledges(tmp_path: Path) -> None:
 
 def test_supervisor_leaves_delivery_unacknowledged_when_wake_fails(tmp_path: Path) -> None:
     backend = FakeBackend([dict(DELIVERY)])
-    env = environment(
-        tmp_path, AGENTIC_WATCHER_WAKE_COMMAND_JSON=json.dumps(["/usr/bin/false"])
-    )
-    stops = iter((False, True))
+    env = environment(tmp_path, AGENTIC_WATCHER_WAKE_COMMAND_JSON=json.dumps(["/usr/bin/false"]))
+    stopped = []
     exit_code = run_supervisor(
         env,
         backend=backend,
-        sleep=lambda _seconds: None,
-        should_stop=lambda: next(stops, True),
+        sleep=lambda _seconds: stopped.append(True),
+        should_stop=lambda: bool(stopped),
     )
     assert exit_code == 0
     assert backend.acknowledged == []

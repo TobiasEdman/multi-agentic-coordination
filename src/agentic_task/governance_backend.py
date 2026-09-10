@@ -808,6 +808,28 @@ class GovernanceCoordinationBackend:
         return self._coordination.start_session(request)
 
     def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        expected_fields = ("clone_id", "worktree_id", "runtime", "model", "roles")
+        if any(field in request for field in expected_fields):
+            # A receiver restarting with the same bearer must prove that the
+            # still-live session matches its configured role and worktree.
+            # Requests without these optional assertions keep their old shape
+            # and idempotency fingerprints.
+            with self._lock:
+                try:
+                    # These fields are assertions against stored state, never
+                    # inputs to actor construction or grants of authority.
+                    actor = self._trusted_actor(
+                        {key: value for key, value in request.items() if key not in expected_fields}
+                    )
+                    session = self._coordination.export_state()["sessions"][actor.session_id]
+                    for field in expected_fields:
+                        if field not in request or request[field] != session.get(field):
+                            raise ApprovalError(
+                                "session_binding_mismatch",
+                                "heartbeat session differs from the configured receiver binding",
+                            )
+                except ApprovalError as exc:
+                    return self._response(_error(exc.code, str(exc)))
         return self._coordination.heartbeat(request)
 
     def stop_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -3646,6 +3668,7 @@ class GovernanceCoordinationBackend:
                 "principal_catalog_binding": True,
                 "constitutional_principal_catalog": True,
                 "restart_safe_assignment_rebinding": True,
+                "bound_session_heartbeat": True,
                 "service_policy_evidence": True,
                 "durable_delivery_outbox": self._delivery_outbox.available,
                 "observation_gated_delivery_ack": True,

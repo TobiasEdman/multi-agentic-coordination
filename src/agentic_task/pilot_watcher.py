@@ -26,14 +26,18 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from agentic_task.delivery import DeliveryError, DurableRuntimeWatcher
 from agentic_task.governance_client import CredentialFileProvider
-from agentic_task.remote import RemoteCoordinationBackend
+from agentic_task.remote import RemoteAPIError, RemoteCoordinationBackend, RemoteCoordinationError
 
 PROJECT_ID_ENV = "AGENTIC_WATCHER_PROJECT_ID"
 JOURNAL_ROOT_ENV = "AGENTIC_WATCHER_JOURNAL_ROOT"
@@ -55,6 +59,7 @@ MIN_POLL_SECONDS = 5
 MAX_POLL_SECONDS = 300
 DEFAULT_POLL_SECONDS = 60
 DEFAULT_WAKE_TIMEOUT_SECONDS = 120
+MAX_HEARTBEAT_SECONDS = 60.0
 ALLOWED_RUNTIMES = frozenset({"claude", "codex"})
 
 
@@ -64,6 +69,109 @@ class WatcherConfigurationError(RuntimeError):
 
 class WatcherWakeError(RuntimeError):
     """A wake command failed; the delivery must stay unacknowledged."""
+
+
+class WatcherSessionError(RuntimeError):
+    """A redacted session error from a malformed or unsuccessful response."""
+
+    def __init__(self, code: str = "session_lease_invalid") -> None:
+        super().__init__("watcher session could not be renewed")
+        self.code = code
+
+
+def _successful_response(response: Any) -> Mapping[str, Any]:
+    if not isinstance(response, Mapping):
+        raise WatcherSessionError()
+    if response.get("ok") is not True:
+        error = response.get("error", {})
+        code = error.get("code") if isinstance(error, Mapping) else None
+        raise WatcherSessionError(code if isinstance(code, str) else "session_lease_invalid")
+    return response
+
+
+class _SessionLease:
+    def __init__(self, backend: RemoteCoordinationBackend, environment: Mapping[str, str]) -> None:
+        self.backend = backend
+        self.binding = {
+            "project_id": _required_string(environment, PROJECT_ID_ENV),
+            "clone_id": _required_string(environment, CLONE_ID_ENV),
+            "worktree_id": _required_string(environment, WORKTREE_ID_ENV),
+            "roles": [_required_string(environment, ROLE_ENV)],
+            "runtime": _required_string(environment, RUNTIME_ENV),
+            "model": _required_string(environment, MODEL_ENV),
+        }
+        if self.binding["runtime"] not in ALLOWED_RUNTIMES:
+            raise WatcherConfigurationError(f"{RUNTIME_ENV} must be one of claude or codex")
+        self.interval = MAX_HEARTBEAT_SECONDS
+
+    def _request(self) -> dict[str, Any]:
+        request_id = "watcher-session-" + uuid.uuid4().hex
+        return {**self.binding, "request_id": request_id, "idempotency_key": request_id}
+
+    def _read_lease(self, response: Mapping[str, Any]) -> None:
+        session = response.get("session", response)
+        try:
+            if not isinstance(session, Mapping):
+                raise ValueError("session must be an object")
+            expires = datetime.fromisoformat(session["expires_at"].replace("Z", "+00:00"))
+            server_time = datetime.fromisoformat(response["server_time"].replace("Z", "+00:00"))
+            if expires.tzinfo is None or server_time.tzinfo is None:
+                raise ValueError("timezone required")
+            remaining = (
+                expires.astimezone(timezone.utc) - server_time.astimezone(timezone.utc)
+            ).total_seconds()
+            if remaining <= 0:
+                raise ValueError("session already expired")
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise WatcherSessionError() from exc
+        self.interval = min(MAX_HEARTBEAT_SECONDS, remaining / 3)
+
+    def bootstrap(self) -> None:
+        try:
+            response = _successful_response(self.backend.start_session(self._request()))
+        except (RemoteAPIError, WatcherSessionError) as exc:
+            if exc.code != "session_id_conflict":
+                raise
+            self.renew()
+            return
+        self._read_lease(response)
+
+    def renew(self) -> None:
+        self._read_lease(_successful_response(self.backend.heartbeat(self._request())))
+
+    def idle(
+        self,
+        seconds: float,
+        sleep: Callable[[float], None],
+        stopping: Callable[[], bool],
+    ) -> None:
+        remaining = seconds
+        while remaining > 0 and not stopping():
+            step = min(remaining, self.interval)
+            sleep(step)
+            remaining -= step
+            if not stopping():
+                self.renew()
+
+
+class _RenewingDeliveryClient:
+    def __init__(self, lease: _SessionLease) -> None:
+        self.lease = lease
+
+    def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        self.lease.renew()
+        return self.lease.backend.read_deliveries(request)
+
+    def acknowledge_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        self.lease.renew()
+        return self.lease.backend.acknowledge_delivery(request)
+
+
+@dataclass(frozen=True)
+class _WatcherRuntime:
+    watcher: DurableRuntimeWatcher
+    poll_seconds: int
+    lease: _SessionLease
 
 
 def _required_string(environment: Mapping[str, str], name: str) -> str:
@@ -89,9 +197,7 @@ def _bounded_int(
     except ValueError as exc:
         raise WatcherConfigurationError(f"{name} must be an integer") from exc
     if not minimum <= value <= maximum:
-        raise WatcherConfigurationError(
-            f"{name} must be between {minimum} and {maximum} seconds"
-        )
+        raise WatcherConfigurationError(f"{name} must be between {minimum} and {maximum} seconds")
     return value
 
 
@@ -100,9 +206,7 @@ def _wake_command(environment: Mapping[str, str]) -> tuple[str, ...]:
     try:
         decoded = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise WatcherConfigurationError(
-            f"{WAKE_COMMAND_ENV} must be a JSON argv array"
-        ) from exc
+        raise WatcherConfigurationError(f"{WAKE_COMMAND_ENV} must be a JSON argv array") from exc
     if (
         not isinstance(decoded, list)
         or not decoded
@@ -120,6 +224,9 @@ def command_wake_handler(
     *,
     timeout_seconds: int,
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
+    heartbeat: Callable[[], None] | None = None,
+    heartbeat_interval: Callable[[], float] = lambda: MAX_HEARTBEAT_SECONDS,
+    should_stop: Callable[[], bool] | None = None,
 ) -> Callable[[Mapping[str, Any]], None]:
     """Forward one signed delivery record to the host wake command, fail-closed."""
 
@@ -130,54 +237,150 @@ def command_wake_handler(
             delivery, sort_keys=True, separators=(",", ":"), ensure_ascii=False
         ).encode("utf-8")
         try:
-            completed = runner(
-                list(frozen),
-                input=encoded,
-                timeout=timeout_seconds,
-                capture_output=True,
-                shell=False,
-            )
+            if heartbeat is None:
+                completed = runner(
+                    list(frozen),
+                    input=encoded,
+                    timeout=timeout_seconds,
+                    capture_output=True,
+                    shell=False,
+                )
+            else:
+                completed = _run_renewed_command(
+                    frozen,
+                    encoded,
+                    timeout_seconds,
+                    heartbeat,
+                    heartbeat_interval,
+                    should_stop,
+                )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise WatcherWakeError("wake command did not complete") from exc
         if completed.returncode != 0:
-            raise WatcherWakeError(
-                f"wake command exited with status {completed.returncode}"
-            )
+            raise WatcherWakeError(f"wake command exited with status {completed.returncode}")
 
     return wake
 
 
-def _session_bootstrap(
-    backend: RemoteCoordinationBackend,
-    environment: Mapping[str, str],
-) -> None:
-    """Start one authenticated receiver session; the service binds identity."""
+def _run_renewed_command(
+    argv: Sequence[str],
+    encoded: bytes,
+    timeout: float,
+    heartbeat: Callable[[], None],
+    interval: Callable[[], float],
+    should_stop: Callable[[], bool] | None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Renew the session with an independent deadline/cancellation watchdog.
 
-    role = _required_string(environment, ROLE_ENV)
-    runtime = _required_string(environment, RUNTIME_ENV)
-    if runtime not in ALLOWED_RUNTIMES:
-        raise WatcherConfigurationError(f"{RUNTIME_ENV} must be one of claude or codex")
-    request_id = f"watcher-session-{os.getpid()}-{int(time.time())}"
-    response = backend.start_session(
-        {
-            "request_id": request_id,
-            "idempotency_key": request_id,
-            "clone_id": _required_string(environment, CLONE_ID_ENV),
-            "worktree_id": _required_string(environment, WORKTREE_ID_ENV),
-            "roles": [role],
-            "runtime": runtime,
-            "model": _required_string(environment, MODEL_ENV),
-        }
+    Renewal I/O may block until its transport timeout. The watchdog still kills
+    the wake process group promptly; the caller waits for that I/O to unwind.
+    """
+
+    if should_stop is not None and should_stop():
+        raise WatcherWakeError("wake command cancelled")
+    heartbeat()
+    deadline = time.monotonic() + timeout
+    next_heartbeat = time.monotonic() + interval()
+    process = subprocess.Popen(
+        list(argv),
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        shell=False,
+        start_new_session=True,
     )
-    if not isinstance(response, Mapping) or response.get("ok") is not True:
-        raise WatcherConfigurationError("watcher session could not be started")
+    pending_input: bytes | None = encoded
+    monitor_done = threading.Event()
+    interruptions: list[Exception] = []
+    kill_lock = threading.Lock()
+    group_killed = False
+
+    def kill_group() -> None:
+        nonlocal group_killed
+        with kill_lock:
+            if group_killed:
+                return
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            group_killed = True
+
+    def enforce_limits() -> None:
+        while not monitor_done.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                interruption: Exception = subprocess.TimeoutExpired(argv, timeout)
+            elif should_stop is not None and should_stop():
+                interruption = WatcherWakeError("wake command cancelled")
+            else:
+                monitor_done.wait(min(0.05, remaining))
+                continue
+            interruptions.append(interruption)
+            try:
+                kill_group()
+            except OSError as exc:
+                interruptions.append(exc)
+            return
+
+    monitor = threading.Thread(target=enforce_limits, name="watcher-wake-deadline")
+    try:
+        monitor.start()
+        while True:
+            if interruptions:
+                raise interruptions[0]
+            if should_stop is not None and should_stop():
+                raise WatcherWakeError("wake command cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(argv, timeout)
+            try:
+                stdout, stderr = process.communicate(
+                    input=pending_input,
+                    timeout=min(
+                        remaining,
+                        max(0.001, next_heartbeat - time.monotonic()),
+                        1.0 if should_stop is not None else remaining,
+                    ),
+                )
+                monitor_done.set()
+                monitor.join()
+                if interruptions:
+                    raise interruptions[0]
+                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                pending_input = None
+                if time.monotonic() >= deadline:
+                    raise
+                if time.monotonic() >= next_heartbeat:
+                    heartbeat()
+                    next_heartbeat = time.monotonic() + interval()
+    except BaseException:
+        # Includes interruption and remote/authentication errors. Grandchildren
+        # must not keep running after this wake command loses its session lease.
+        try:
+            kill_group()
+        finally:
+            try:
+                process.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                for stream in (process.stdin, process.stdout, process.stderr):
+                    if stream is not None:
+                        stream.close()
+                process.wait(timeout=5)
+        raise
+    finally:
+        monitor_done.set()
+        if monitor.ident is not None:
+            monitor.join()
 
 
-def build_watcher(
+def _build_runtime(
     environment: Mapping[str, str],
     *,
     backend: RemoteCoordinationBackend | None = None,
-) -> tuple[DurableRuntimeWatcher, int]:
+    should_stop: Callable[[], bool] | None = None,
+) -> _WatcherRuntime:
     """Construct the authenticated watcher and its poll cadence."""
 
     project_id = _required_string(environment, PROJECT_ID_ENV)
@@ -196,7 +399,7 @@ def build_watcher(
         minimum=1,
         maximum=3600,
     )
-    wake = command_wake_handler(_wake_command(environment), timeout_seconds=wake_timeout)
+    wake_argv = _wake_command(environment)
     if backend is None:
         governance_url = _required_string(environment, GOVERNANCE_URL_ENV)
         token_path = Path(_required_string(environment, GOVERNANCE_TOKEN_FILE_ENV))
@@ -204,15 +407,37 @@ def build_watcher(
             governance_url,
             CredentialFileProvider(token_path, environment=environment).get_credential,
         )
-    _session_bootstrap(backend, environment)
+    lease = _SessionLease(backend, environment)
+    features = backend.capabilities().get("features", {})
+    if not isinstance(features, Mapping) or features.get("bound_session_heartbeat") is not True:
+        raise WatcherConfigurationError("service does not support bound session heartbeat")
+    lease.bootstrap()
+    wake = command_wake_handler(
+        wake_argv,
+        timeout_seconds=wake_timeout,
+        heartbeat=lease.renew,
+        heartbeat_interval=lambda: lease.interval,
+        should_stop=should_stop,
+    )
     watcher = DurableRuntimeWatcher(
-        backend,
+        _RenewingDeliveryClient(lease),
         project_id=project_id,
         journal_root=journal_root,
         wake=wake,
         safety_critical=True,
     )
-    return watcher, poll_seconds
+    return _WatcherRuntime(watcher, poll_seconds, lease)
+
+
+def build_watcher(
+    environment: Mapping[str, str],
+    *,
+    backend: RemoteCoordinationBackend | None = None,
+) -> tuple[DurableRuntimeWatcher, int]:
+    """Construct a watcher that renews its session during each poll and wake."""
+
+    runtime = _build_runtime(environment, backend=backend)
+    return runtime.watcher, runtime.poll_seconds
 
 
 def _emit(event: str, detail: Mapping[str, Any] | None = None) -> None:
@@ -231,31 +456,67 @@ def run_supervisor(
 ) -> int:
     """Poll until stopped.  Failures back off but never fake acknowledgement."""
 
-    watcher, poll_seconds = build_watcher(environment, backend=backend)
+    failures = (
+        DeliveryError,
+        WatcherWakeError,
+        WatcherSessionError,
+        RemoteCoordinationError,
+        OSError,
+    )
     stopping = should_stop or (lambda: False)
+    try:
+        runtime = _build_runtime(environment, backend=backend, should_stop=stopping)
+    except (WatcherConfigurationError, *failures) as exc:
+        _emit("watcher.startup_failed", {"error": type(exc).__name__})
+        print(f"watcher startup failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+        return 2
+    watcher, poll_seconds, lease = runtime.watcher, runtime.poll_seconds, runtime.lease
     consecutive_failures = 0
+    needs_bootstrap = False
+
+    def failed(exc: Exception) -> bool:
+        nonlocal consecutive_failures, needs_bootstrap
+        consecutive_failures += 1
+        if isinstance(exc, (WatcherSessionError, RemoteCoordinationError)):
+            needs_bootstrap = True
+        _emit(
+            "watcher.poll_failed", {"failures": consecutive_failures, "error": type(exc).__name__}
+        )
+        # Service error bodies and credential-provider details do not belong in logs.
+        print(f"watcher operation failed: {type(exc).__name__}", file=sys.stderr, flush=True)
+        if consecutive_failures >= 10:
+            _emit("watcher.giving_up", {"failures": consecutive_failures})
+            return True
+        return False
+
     _emit("watcher.started", {"poll_seconds": poll_seconds})
     while not stopping():
         try:
+            if needs_bootstrap:
+                # The provider is consulted by each request. A newly provisioned
+                # bearer can start its fresh session; an old expired/stopped
+                # session remains denied and never reactivates itself.
+                lease.bootstrap()
+                needs_bootstrap = False
             acknowledged = watcher.poll_once()
             consecutive_failures = 0
             if acknowledged:
                 _emit("watcher.acknowledged", {"count": acknowledged})
-        except (DeliveryError, WatcherWakeError, OSError) as exc:
-            consecutive_failures += 1
-            _emit(
-                "watcher.poll_failed",
-                {"failures": consecutive_failures, "error": type(exc).__name__},
-            )
-            print(f"watcher poll failed: {exc}", file=sys.stderr, flush=True)
-            if consecutive_failures >= 10:
-                # Persistent failure: exit non-zero so the service manager
-                # restarts with a fresh session instead of silently idling
-                # while the service-side lease expires.
-                _emit("watcher.giving_up", {"failures": consecutive_failures})
+        except failures as exc:
+            if failed(exc):
                 return 1
         backoff = min(poll_seconds * (2 ** min(consecutive_failures, 3)), 300)
-        sleep(backoff if consecutive_failures else poll_seconds)
+        try:
+            if needs_bootstrap:
+                # No valid lease to renew. Wait for transport recovery or a
+                # provisioned credential update without a hot retry loop.
+                if not stopping():
+                    sleep(min(backoff, MAX_HEARTBEAT_SECONDS))
+            else:
+                lease.idle(backoff if consecutive_failures else poll_seconds, sleep, stopping)
+        except failures as exc:
+            if failed(exc):
+                return 1
     _emit("watcher.stopped")
     return 0
 
@@ -271,8 +532,15 @@ def main() -> int:
     signal.signal(signal.SIGINT, request_stop)
     try:
         return run_supervisor(os.environ, should_stop=lambda: stop_requested)
-    except (WatcherConfigurationError, DeliveryError, ValueError, OSError) as exc:
-        print(f"pilot watcher startup failed: {exc}", file=sys.stderr)
+    except (
+        WatcherConfigurationError,
+        WatcherSessionError,
+        RemoteCoordinationError,
+        DeliveryError,
+        ValueError,
+        OSError,
+    ) as exc:
+        print(f"pilot watcher startup failed: {type(exc).__name__}", file=sys.stderr)
         return 2
 
 

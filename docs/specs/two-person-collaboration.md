@@ -35,6 +35,11 @@ Interrupted sessions must recover without duplicate work or reuse of obsolete ap
 
 ## Confirmed gaps and constraints
 
+These are findings from the inspected baseline. Implementation and verification
+progress is recorded in
+[`two-person-verification-2026-09-10.md`](two-person-verification-2026-09-10.md);
+the list is retained so each original gap remains traceable.
+
 1. Receiver availability is recorded by runtime name (`_runtime_watcher_polls[actor.runtime]`),
    not by participant. One Claude poll does not prove both people's Claude agents reachable.
 2. Fault injection after wake but before `_write_handled` reproduces two wake calls for one
@@ -110,6 +115,13 @@ This allocation is a proposal, not a task claim or a notice that implementation 
 | Dependency/deadline dispatcher and end-to-end scenario | Codex | Recorded owner/next action and full cross-host recovery |
 | Reviewed release and installation provenance | Existing task 0011 owner | Matching artifact, source and lock; successful installs on both hosts |
 | Declarative participant/channel inventory | Existing PR 50 owner | Both people's agents represented; diagnostics confer no authority |
+
+Execution update, 2026-09-10: Claude supplied an independent review but has not
+accepted implementation ownership of heartbeat or macOS supervision. Codex has
+taken the heartbeat and remote-error slice on
+`agent/te/codex/watcher-session-recovery`, with a coordination notice in the
+shared inbox. This does not assign the remaining gateway work to Claude or
+establish that managed macOS startup has been implemented.
 
 Keep code changes in separate writer-owned PRs, with the other vendor reviewing each.
 `approval._independent` checks structural independence, but autonomous goal-mode review also
