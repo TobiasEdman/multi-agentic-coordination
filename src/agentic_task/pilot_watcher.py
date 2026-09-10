@@ -26,6 +26,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -281,98 +282,102 @@ def _run_renewed_command(
     heartbeat()
     deadline = time.monotonic() + timeout
     next_heartbeat = time.monotonic() + interval()
-    process = subprocess.Popen(
-        list(argv),
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        shell=False,
-        start_new_session=True,
-    )
-    pending_input: bytes | None = encoded
-    monitor_done = threading.Event()
-    interruptions: list[Exception] = []
-    kill_lock = threading.Lock()
-    group_killed = False
+    # Python 3.11/3.12 do not resume a partial stdin write when communicate()
+    # is retried without input after a timeout. Give the child a complete
+    # anonymous file at offset zero instead. Keep it open through supervised
+    # cleanup; renewal/cancellation waits then only drain output pipes.
+    with tempfile.TemporaryFile() as delivery_input:
+        delivery_input.write(encoded)
+        delivery_input.seek(0)
+        process = subprocess.Popen(
+            list(argv),
+            stdin=delivery_input,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            shell=False,
+            start_new_session=True,
+        )
+        monitor_done = threading.Event()
+        interruptions: list[Exception] = []
+        kill_lock = threading.Lock()
+        group_killed = False
 
-    def kill_group() -> None:
-        nonlocal group_killed
-        with kill_lock:
-            if group_killed:
+        def kill_group() -> None:
+            nonlocal group_killed
+            with kill_lock:
+                if group_killed:
+                    return
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                group_killed = True
+
+        def enforce_limits() -> None:
+            while not monitor_done.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    interruption: Exception = subprocess.TimeoutExpired(argv, timeout)
+                elif should_stop is not None and should_stop():
+                    interruption = WatcherWakeError("wake command cancelled")
+                else:
+                    monitor_done.wait(min(0.05, remaining))
+                    continue
+                interruptions.append(interruption)
+                try:
+                    kill_group()
+                except OSError as exc:
+                    interruptions.append(exc)
                 return
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            group_killed = True
 
-    def enforce_limits() -> None:
-        while not monitor_done.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                interruption: Exception = subprocess.TimeoutExpired(argv, timeout)
-            elif should_stop is not None and should_stop():
-                interruption = WatcherWakeError("wake command cancelled")
-            else:
-                monitor_done.wait(min(0.05, remaining))
-                continue
-            interruptions.append(interruption)
-            try:
-                kill_group()
-            except OSError as exc:
-                interruptions.append(exc)
-            return
-
-    monitor = threading.Thread(target=enforce_limits, name="watcher-wake-deadline")
-    try:
-        monitor.start()
-        while True:
-            if interruptions:
-                raise interruptions[0]
-            if should_stop is not None and should_stop():
-                raise WatcherWakeError("wake command cancelled")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(argv, timeout)
-            try:
-                stdout, stderr = process.communicate(
-                    input=pending_input,
-                    timeout=min(
-                        remaining,
-                        max(0.001, next_heartbeat - time.monotonic()),
-                        1.0 if should_stop is not None else remaining,
-                    ),
-                )
-                monitor_done.set()
-                monitor.join()
+        monitor = threading.Thread(target=enforce_limits, name="watcher-wake-deadline")
+        try:
+            monitor.start()
+            while True:
                 if interruptions:
                     raise interruptions[0]
-                return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
-            except subprocess.TimeoutExpired:
-                pending_input = None
-                if time.monotonic() >= deadline:
-                    raise
-                if time.monotonic() >= next_heartbeat:
-                    heartbeat()
-                    next_heartbeat = time.monotonic() + interval()
-    except BaseException:
-        # Includes interruption and remote/authentication errors. Grandchildren
-        # must not keep running after this wake command loses its session lease.
-        try:
-            kill_group()
-        finally:
+                if should_stop is not None and should_stop():
+                    raise WatcherWakeError("wake command cancelled")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                try:
+                    stdout, stderr = process.communicate(
+                        timeout=min(
+                            remaining,
+                            max(0.001, next_heartbeat - time.monotonic()),
+                            1.0 if should_stop is not None else remaining,
+                        ),
+                    )
+                    monitor_done.set()
+                    monitor.join()
+                    if interruptions:
+                        raise interruptions[0]
+                    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+                except subprocess.TimeoutExpired:
+                    if time.monotonic() >= deadline:
+                        raise
+                    if time.monotonic() >= next_heartbeat:
+                        heartbeat()
+                        next_heartbeat = time.monotonic() + interval()
+        except BaseException:
+            # Includes interruption and remote/authentication errors. Grandchildren
+            # must not keep running after this wake command loses its session lease.
             try:
-                process.communicate(timeout=5)
-            except subprocess.TimeoutExpired:
-                for stream in (process.stdin, process.stdout, process.stderr):
-                    if stream is not None:
-                        stream.close()
-                process.wait(timeout=5)
-        raise
-    finally:
-        monitor_done.set()
-        if monitor.ident is not None:
-            monitor.join()
+                kill_group()
+            finally:
+                try:
+                    process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    for stream in (process.stdin, process.stdout, process.stderr):
+                        if stream is not None:
+                            stream.close()
+                    process.wait(timeout=5)
+            raise
+        finally:
+            monitor_done.set()
+            if monitor.ident is not None:
+                monitor.join()
 
 
 def _build_runtime(
