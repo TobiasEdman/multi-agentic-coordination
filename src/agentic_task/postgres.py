@@ -168,7 +168,7 @@ class PostgresStore:
             if previous is None or previous[1] != state_hash:
                 cursor.execute(
                     "INSERT INTO coordination_snapshots(project_id, state, state_hash) "
-                    "VALUES (%s, %s::jsonb, %s)",
+                    "VALUES (%s, %s::json, %s)",
                     (project_id, encoded, state_hash),
                 )
             return result
