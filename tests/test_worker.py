@@ -101,7 +101,10 @@ def _work(
         "identity": {"principal_id": "agent-1"},
         "input_bundle_hash": _hash(bundle),
     }
-    return {"ok": True, "assignment": assignment, "input_bundle": bundle}
+    return {
+        "ok": True, "assignment": assignment, "input_bundle": bundle,
+        "work": {"operation": "evaluate"},
+    }
 
 
 class PollingBackend:

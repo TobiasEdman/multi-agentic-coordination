@@ -271,8 +271,8 @@ _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
         }
     ),
     "authorize_revert": frozenset({"submission_id", "assignment_id", "signal"}),
-    "assignment_next": frozenset({"submission_id", "role", "include_accepted"}),
-    "assignment_accept": frozenset({"submission_id", "assignment_id"}),
+    "assignment_next": frozenset({"submission_id", "role", "include_accepted", "resume_merge"}),
+    "assignment_accept": frozenset({"submission_id", "assignment_id", "resume_merge"}),
     "approval_status": frozenset({"submission_id"}),
 }
 
@@ -3242,6 +3242,55 @@ class GovernanceCoordinationBackend:
 
     # -- Optional SPEC CLI extensions -----------------------------------
 
+    @staticmethod
+    def _supports_merge_resume(request: Mapping[str, Any]) -> bool:
+        value = request.get("resume_merge", False)
+        if not isinstance(value, bool):
+            raise ApprovalError("invalid_request", "resume_merge must be boolean")
+        return value
+
+    def _assignment_work(self, assignment: Assignment, *, resume_merge: bool) -> JsonObject | None:
+        stage = self._approval.assignment_work_stage(
+            assignment.submission_id, assignment.assignment_id
+        )
+        if stage is None or (stage == "record_merge" and not resume_merge):
+            return None
+        if stage == "record_merge":
+            authorization = self._approval.merge_resume_authorization(
+                assignment.submission_id, assignment.assignment_id
+            )
+            metadata = self._merge_authorizations.get(authorization.authorization_id)
+            if not isinstance(metadata, Mapping) or (
+                metadata.get("assignment_id") != assignment.assignment_id
+                or metadata.get("submission_id") != assignment.submission_id
+                or metadata.get("used_at") is not None
+            ):
+                return None
+            return {"operation": stage, "authorization": _jsonable(authorization)}
+        return {"operation": stage}
+
+    def _acceptance_work(
+        self, request: Mapping[str, Any], actor: AgentIdentity,
+    ) -> tuple[Assignment, JsonObject]:
+        submission_id = _required_string(request, "submission_id")
+        assignment_id = _required_string(request, "assignment_id")
+        self._validate_policy_for_submission(request, self._approval.submission(submission_id))
+        matches = [
+            item for item in self._approval.assignments(submission_id, current_only=True)
+            if item.assignment_id == assignment_id
+        ]
+        if not matches:
+            raise ApprovalError("unknown_or_stale_assignment", assignment_id)
+        assignment = matches[0]
+        self._assert_assignment_principal(assignment, actor)
+        self._require_actor_role(self._actor_claims(request), {assignment.role.value})
+        work = self._assignment_work(
+            assignment, resume_merge=self._supports_merge_resume(request)
+        )
+        if work is None:
+            raise ApprovalError("assignment_terminal", "no supported live assignment work remains")
+        return assignment, work
+
     def assignment_next(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         """Return a current service-selected assignment for the exact actor."""
 
@@ -3249,6 +3298,7 @@ class GovernanceCoordinationBackend:
             try:
                 self._validate_request_fields("assignment_next", request)
                 actor = self._trusted_actor(request)
+                resume_merge = self._supports_merge_resume(request)
                 requested_role = request.get("role")
                 if requested_role is not None and (
                     not isinstance(requested_role, str) or requested_role not in _CANONICAL_ROLES
@@ -3280,6 +3330,8 @@ class GovernanceCoordinationBackend:
                         if requested_role is not None and assignment.role.value != requested_role:
                             continue
                         self._assert_assignment_principal(assignment, actor)
+                        if self._assignment_work(assignment, resume_merge=resume_merge) is None:
+                            continue
                         accepted = self._accepted_assignments.get(assignment.assignment_id)
                         bound_to_live_session = isinstance(accepted, Mapping) and (
                             accepted.get("session_id") == actor.session_id
@@ -3319,6 +3371,7 @@ class GovernanceCoordinationBackend:
                         ),
                         "accepted": accepted is not None,
                         "rebind_required": rebind_required,
+                        "work": self._assignment_work(selected, resume_merge=resume_merge),
                     }
                 )
             except ApprovalError as exc:
@@ -3331,18 +3384,8 @@ class GovernanceCoordinationBackend:
         self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
     ) -> JsonObject:
         submission_id = _required_string(request, "submission_id")
-        assignment_id = _required_string(request, "assignment_id")
         submission = self._approval.submission(submission_id)
-        self._validate_policy_for_submission(request, submission)
-        matches = [
-            item
-            for item in self._approval.assignments(submission_id, current_only=True)
-            if item.assignment_id == assignment_id
-        ]
-        if not matches:
-            raise ApprovalError("unknown_or_stale_assignment", assignment_id)
-        assignment = matches[0]
-        self._require_actor_role(self._actor_claims(request), {assignment.role.value})
+        assignment, work = self._acceptance_work(request, actor)
         accepted = self._accepted_assignments.get(assignment.assignment_id)
         recovering = False
         rebinding = False
@@ -3616,6 +3659,7 @@ class GovernanceCoordinationBackend:
             "credential_id": issued.credential_id,
             "expires_at": _timestamp(issued.expires_at),
             "acceptance": copy.deepcopy(accepted),
+            "work": work,
         }
 
     def approval_status(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -4273,10 +4317,33 @@ class GovernanceCoordinationBackend:
                     return self._response(_error(exc.code, str(exc)), now, request_id=request_id)
                 replay = copy.deepcopy(previous["response"])
                 if operation == "assignment_accept" and replay.get("ok") is True:
+                    # The cached response is not a grant of present authority.
+                    # Decisions can have sealed since acceptance, or a session
+                    # can now be bound to a different assignment credential.
+                    try:
+                        assignment, work = self._acceptance_work(request, actor)
+                        binding = self._accepted_assignments.get(assignment.assignment_id, {})
+                        if (
+                            binding.get("session_id") != actor.session_id
+                            or binding.get("parent_credential_id") != actor.credential_id
+                            or binding.get("credential_id") != replay.get("credential_id")
+                            or binding.get("credential_id") != assignment.identity.credential_id
+                            or binding.get("revoked_at") is not None
+                        ):
+                            raise ApprovalError(
+                                "credential_binding_conflict", "acceptance binding changed"
+                            )
+                        scoped = self._assignment_credentials.get(assignment.identity.credential_id)
+                        if not isinstance(scoped, Mapping) or scoped.get("revoked_at") is not None:
+                            raise ApprovalError("credential_revoked", "assignment credential revoked")
+                    except ApprovalError as exc:
+                        return self._response(_error(exc.code, str(exc)), now, request_id=request_id)
                     token = self._volatile_assignment_tokens.get(request_id)
-                    if token is not None:
+                    if token is not None and now < _parse_timestamp(str(scoped["expires_at"])):
                         replay["credential"] = token
                         replay["credential_replay_available"] = True
+                        replay["assignment"] = _jsonable(assignment)
+                        replay["work"] = work
                         return replay
                     # A successful acceptance committed before its one-time
                     # token response was lost (for example across restart).

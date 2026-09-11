@@ -702,6 +702,7 @@ class WorkerController:
                 # a crashed worker can replay assignment_accept and recover its
                 # bounded single-assignment credential.
                 "include_accepted": True,
+                "resume_merge": True,
                 "request_id": next_id,
             }
         )
@@ -714,12 +715,15 @@ class WorkerController:
         assignment_id = str(assignment["assignment_id"])
         submission_id = str(assignment["submission_id"])
 
-        accept_id = self._request_id("assignment_accept", assignment_id)
+        # A protocol upgrade changes the request fingerprint. Existing workers
+        # upgrade through a new session, with the usual dead-session rebind.
+        accept_id = self._request_id("assignment_accept_v2", assignment_id)
         accepted = _success(
             self._polling.assignment_accept(
                 {
                     "submission_id": submission_id,
                     "assignment_id": assignment_id,
+                    "resume_merge": True,
                     "session_id": self._session_id,
                     "request_id": accept_id,
                     "idempotency_key": accept_id,
@@ -749,6 +753,46 @@ class WorkerController:
             assignment_id=assignment_id,
             interval_seconds=self._heartbeat_interval_seconds,
         ) as heartbeat:
+            work = accepted.get("work")
+            if (
+                not isinstance(work, Mapping)
+                or not isinstance(work.get("operation"), str)
+                or work["operation"] not in {"evaluate", "record_merge"}
+            ):
+                raise WorkerError("invalid_assignment_work", "unsupported assignment work stage")
+            if work["operation"] == "record_merge":
+                authorization = work.get("authorization")
+                checkout = accepted_bundle["checkout"]
+                if (
+                    accepted_assignment.get("purpose") != "integration"
+                    or not isinstance(authorization, Mapping)
+                    or set(work) != {"operation", "authorization"}
+                    or not isinstance(authorization.get("authorization_id"), str)
+                    or not authorization["authorization_id"]
+                    or authorization.get("integration_assignment_id") != assignment_id
+                    or authorization.get("submission_id") != submission_id
+                    or authorization.get("head_sha") != checkout["head_sha"]
+                    or authorization.get("target_sha") != checkout["target_sha"]
+                ):
+                    raise WorkerError("invalid_assignment_work", "merge resume binding is invalid")
+                heartbeat.check()
+                self._repository_guard()
+                result = self._mutation(
+                    scoped_backend, "record_merge", assignment_id,
+                    {
+                        "submission_id": submission_id,
+                        "assignment_id": assignment_id,
+                        "session_id": self._session_id,
+                        "authorization_id": authorization["authorization_id"],
+                    },
+                )
+                self._repository_guard()
+                return WorkerRunResult(
+                    status="completed", assignment_id=assignment_id,
+                    operation="record_merge", data=_public_result(result),
+                )
+            if set(work) != {"operation"}:
+                raise WorkerError("invalid_assignment_work", "unexpected evaluation work fields")
             if self._submission_fetcher is not None:
                 self._repository_guard()
                 self._submission_fetcher(accepted_assignment, accepted_bundle)
