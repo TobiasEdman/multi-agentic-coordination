@@ -873,3 +873,131 @@ smoke and diff checks passed.
   "source_commit": "cc36421bdbb935aaa0bc7bfa219bfc6e765c06e0"
 }
 ```
+
+## Bounded remote HTTP exchanges (task 0027)
+
+The default remote transport now runs urllib in one reusable helper process per
+transport. One parent-owned monotonic deadline covers IPC metadata serialization,
+waiting for the transport lock, helper startup elapsed time, private IPC, system
+DNS, connection, TLS, headers and body. A queued caller that expires cannot kill
+another caller's active exchange. After a transport failure, the owner closes
+the channel, kills the helper and makes one bounded reaping attempt. A later call
+can start a replacement only after the previous process has been reaped. There
+is no automatic HTTP or mutation retry. A lost or incomplete mutation response
+remains `RemoteMutationUnavailable`, with its original request ID for subsequent
+reconciliation.
+
+This retains the system resolver, urllib proxy behavior and certificate/hostname
+validation without adding a dependency or starting Python for every request.
+Redirects remain refused. The helper runs the installed sibling module with
+isolated, no-site Python startup on POSIX (the Mac/Linux pilot targets). Bearers,
+request/response bodies and URLs travel through a private socketpair, not process
+arguments or logs. Its environment contains only locale, proxy and certificate
+settings plus `REQUEST_METHOD`, which preserves urllib's CGI proxy guard. The
+helper is an execution-lifetime boundary, not a privilege sandbox.
+
+Request bodies are limited to 1 MiB, response bodies to 8 MiB by default, and each
+encoded IPC metadata frame to 64 KiB. Callers may lower the response limit. Both
+success and HTTP error responses obey the same limits; excess or malformed data
+fails closed. A per-exchange nonce binds replies to their request. Fixed-length
+bodies that end early are refused even when their received prefix is valid JSON;
+bodyless 204/304 responses retain the HTTP parser's normal semantics. Large audit
+or delivery reads must fit the response limit; this change does not add paging.
+These byte limits bound accepted wire payloads, not total Python process memory.
+
+A persistent helper watchdog enforces active deadlines, retires partial request
+frames, and exits after owner death. Explicit transport/backend close and a
+transport finalizer retire idle helpers. The supervisor closes backends it owns
+on normal exit and startup failure; injected backends remain caller-owned.
+
+Python's [monotonic clock](https://docs.python.org/3.11/library/time.html#time.monotonic)
+is shared between processes, allowing the absolute deadline to survive IPC.
+This is not a hard real-time guarantee: [process creation may not be immediately
+interruptible](https://docs.python.org/3.11/library/subprocess.html#subprocess.run),
+OS scheduling adds delay, and retirement allows one additional second for
+reaping. Credential retrieval, request-body JSON serialization and response JSON
+validation occur outside this transport deadline. If the OS does not reap the
+helper, its reference is retained and the
+transport refuses to accumulate replacements. A wake command with a shorter
+deadline may still wait for the bounded HTTP call and cleanup to return. Escaped
+wake descendants, cleanup error masking and the other supervision findings
+remain separate work. This addresses the transport portion of Claude's PR57
+review; it does not close the entire wake-supervision finding.
+
+Real loopback tests reproduce the former trickling-response bug for HTTP 200 and
+401. Tests now cover those deadlines, slow headers, oversized bodies, disconnects,
+redirect refusal, TLS handshake stalls, trusted/untrusted certificates and
+hostname validation. Fault-injected DNS/connect stalls prove that the helper is
+killed and reaped. Additional cases cover lock contention, startup charged to the
+deadline, reply framing, reuse past an old deadline, repeated timeout recovery,
+owner death while idle and blocked, finalization, partial request frames and
+bounded cleanup after a signal error. The truncation regression initially failed
+three cases and now passes, including an actual remote mutation receiving a
+valid-JSON prefix of an incomplete response.
+
+Final verification: 293 tests passed on Python 3.14, with one explicit PostgreSQL
+recovery skip because no database was configured for this run. On Python 3.11,
+163 tests passed without skips. Ruff, import smoke and diff checks passed. These
+are local transport and watcher regressions, not deployed-service or physical
+two-computer acceptance. Claude's review of the exact published versions and the
+remaining task0019 integration work are still required.
+
+Independent Codex review returned scoped source/documentation LGTM after fixing
+the truncated-response guard, signal-error reaping, CGI proxy guard and duplicate
+cleanup wait. It ran 26 HTTP cases on Python 3.12, then five final lifecycle cases
+on Python 3.11, all passing, plus parser probes on both versions. The documentation
+review clarified that the transport deadline includes IPC metadata serialization,
+not the outer JSON and credential operations. This is same-vendor verification,
+not Claude approval.
+
+```json
+{
+  "task_id": "0027",
+  "parent_task_id": "0019",
+  "baseline_commit": "b0f87e19d000d8c2d19d5bc67b86fca9f7451dc8",
+  "claim_ref": "3af65774a88810798662f87741b93a4ef920f6f4",
+  "source_commit": "9cf86f0d92f32e37735e89c7e9873e95484d2f7e",
+  "verification": {
+    "before": {
+      "artifact": "http-deadlines-0027-before-real.xml",
+      "result": {
+        "tests": 2,
+        "failures": 2,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "ee96aa8170327f47668f13fd94d75f0397c296d038347b4c88cb2c8b28e2ebb4"
+    },
+    "truncation_before": {
+      "artifact": "http-deadlines-0027-truncation-before.xml",
+      "result": {
+        "tests": 5,
+        "failures": 3,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "36a212a42cac410202ccb79669d51a863e6dd31784bd4be213076409bc69e9e9"
+    },
+    "python_3_14": {
+      "artifact": "http-deadlines-0027-finalb-py314.xml",
+      "result": {
+        "tests": 294,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 1
+      },
+      "junit_sha256": "fdbfd7344ccf40458e47a5f1e71e85e2b47e535c170f0128183c5f2940471795"
+    },
+    "python_3_11": {
+      "artifact": "http-deadlines-0027-finalb-py311.xml",
+      "result": {
+        "tests": 163,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "804484e8af80e6996508d0866290589a9b1e9b38701ac04825f7e66a0f5af543"
+    }
+  }
+}
+```
