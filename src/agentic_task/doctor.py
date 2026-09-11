@@ -25,6 +25,8 @@ import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from agentic_task.channels import inventory_problems, load_inventory
+
 # Floating action refs are tolerated in general (warning) but not in a
 # workflow that can mint an app token: a moved tag then runs arbitrary
 # upstream code with that capability.
@@ -381,12 +383,26 @@ def check_branch_and_trailers(repo: Path) -> list[Finding]:
     return findings
 
 
+def check_channels(repo: Path) -> list[Finding]:
+    """Declared channel topology versus what the task ledger shows.
+
+    The declaration answers "who am I coordinating with, and how do I reach
+    them" — the question two sessions in a row answered wrongly by inspecting
+    a local session store that hosted peers never appear in.
+    """
+    return [
+        Finding(severity, code, message)
+        for severity, code, message in inventory_problems(load_inventory(repo))
+    ]
+
+
 def run_doctor(repo: Path) -> list[Finding]:
     findings: list[Finding] = []
     findings.extend(check_workflow_pinning(repo))
     findings.extend(check_review_profile(repo))
     findings.extend(check_toolchain_provenance(repo))
     findings.extend(check_branch_and_trailers(repo))
+    findings.extend(check_channels(repo))
     return findings
 
 
