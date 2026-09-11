@@ -207,6 +207,8 @@ class ObservedDeliveryArtifact:
 class DeliveryGateway(Protocol):
     """Target adapter with deliberately separate mutate and read methods."""
 
+    supported_kinds: frozenset[str]
+
     def submit(self, request: DeliverySubmissionRequest) -> SubmittedDeliveryArtifact: ...
 
     def observe(self, request: DeliveryObservationRequest) -> ObservedDeliveryArtifact | None: ...
@@ -441,10 +443,17 @@ class DurableDeliveryOutbox:
         return self._signing_key is not None and self._signing_key_id is not None
 
     @property
-    def gatewayed(self) -> bool:
-        """Whether an external-observation gateway is actually configured."""
+    def supported_kinds(self) -> frozenset[str]:
+        kinds = getattr(self._gateway, "supported_kinds", frozenset())
+        if not isinstance(kinds, frozenset) or not kinds <= GITHUB_DELIVERY_KINDS:
+            return frozenset()
+        return kinds
 
-        return self._gateway is not None
+    @property
+    def gatewayed(self) -> bool:
+        """Whether a gateway explicitly supports every required GitHub kind."""
+
+        return GITHUB_DELIVERY_KINDS <= self.supported_kinds
 
     @staticmethod
     def _immutable_envelope(record: Mapping[str, Any]) -> JsonObject:
@@ -865,7 +874,7 @@ class DurableDeliveryOutbox:
                 artifact_sha=str(record["payload"]["artifact_sha"]),
             )
         else:
-            if self._gateway is None:
+            if self._gateway is None or kind not in self.supported_kinds:
                 self._failure(record, now, "submit", "delivery_gateway_unavailable")
                 return self._public(record)
             try:
@@ -926,7 +935,7 @@ class DurableDeliveryOutbox:
             )
         self._require_retry_due(record, now)
         record["attempt_count"] = int(record["attempt_count"]) + 1
-        if self._gateway is None:
+        if self._gateway is None or record["delivery_kind"] not in self.supported_kinds:
             self._failure(record, now, "observe", "delivery_gateway_unavailable")
             return self._public(record)
         try:

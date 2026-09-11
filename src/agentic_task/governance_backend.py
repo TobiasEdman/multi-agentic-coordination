@@ -4155,6 +4155,7 @@ class GovernanceCoordinationBackend:
                 "observation_gated_delivery_ack": True,
                 "runtime_wakeup_polling": True,
                 "delivery_observation_gateway": self._delivery_outbox.gatewayed,
+                "github_delivery_kinds": sorted(self._delivery_outbox.supported_kinds),
                 "autonomous_watcher_runtimes": list(self._autonomous_watcher_runtimes),
                 "autonomous_watcher_principals": list(self._autonomous_watcher_principals),
                 "live_watcher_sessions": live_watchers,

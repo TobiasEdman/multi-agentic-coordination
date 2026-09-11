@@ -2083,11 +2083,11 @@ def require_runtime_database_privileges(store: PostgresStore) -> None:
         )
     } | {("coordination_snapshots", "INSERT")} | {
         (table, privilege)
-        for table in ("coordination_heads", "coordination_records")
+        for table in ("coordination_heads", "coordination_records", "external_effect_attempts")
         for privilege in ("SELECT", "INSERT", "UPDATE")
     } | {
         (table, privilege)
-        for table in ("coordination_replay", "coordination_audit")
+        for table in ("coordination_replay", "coordination_audit", "external_effect_deliveries")
         for privilege in ("SELECT", "INSERT")
     }
     with store.transaction() as cursor:

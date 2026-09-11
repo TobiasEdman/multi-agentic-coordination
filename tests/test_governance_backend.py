@@ -192,6 +192,8 @@ class FakeMergeGateway:
 
 
 class FakeDeliveryGateway:
+    supported_kinds = frozenset({"github_comment", "github_review", "github_merge"})
+
     """External-observation gateway stand-in; never exercised in these tests."""
 
     def submit(self, request: object) -> object:  # pragma: no cover - unused

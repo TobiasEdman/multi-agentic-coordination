@@ -48,6 +48,11 @@ COORDINATION_AUTHOR_PERMISSIONS: Mapping[str, str] = {
     "pull_requests": "write",
 }
 
+EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
+    "issues": "write", "pull_requests": "read", "metadata": "read",
+}
+
+
 _MAX_JWT_LIFETIME_SECONDS = 10 * 60
 _JWT_CLOCK_SKEW_SECONDS = 60
 _JWT_FUTURE_LIFETIME_SECONDS = _MAX_JWT_LIFETIME_SECONDS - _JWT_CLOCK_SKEW_SECONDS
@@ -165,7 +170,7 @@ class GitHubAppTransport:
             raise ValueError("timeout is outside the safe range")
         if not 1024 <= max_response_bytes <= _DEFAULT_MAX_RESPONSE_BYTES:
             raise ValueError("max_response_bytes is outside the safe range")
-        if access_profile not in {"integration", "policy-verifier", "coordination-author"}:
+        if access_profile not in {"integration", "policy-verifier", "coordination-author", "effect-comment"}:
             raise ValueError("GitHub App access profile is unsupported")
 
         parsed_api = urlsplit(api_url)
@@ -196,7 +201,10 @@ class GitHubAppTransport:
         if isolated_verification_check == governance_check:
             raise ValueError("isolated verification check must be distinct")
         self._isolated_verification_check = isolated_verification_check
-        self._sender = sender or _default_https_sender
+        self._sender = sender or (
+            BoundedGitHubSender(max_response_bytes=max_response_bytes)
+            if access_profile == "effect-comment" else _default_https_sender
+        )
         self._jwt_encoder = jwt_encoder or _default_jwt_encoder
         self._clock = clock
         self._refresh_seconds = refresh_seconds
@@ -223,6 +231,35 @@ class GitHubAppTransport:
             authorization=f"Bearer {token}",
             body=body,
         )
+
+    def require_effect_binding(
+        self, *, owner: str, repository: str, repository_id: int,
+        repository_node_id: str, publisher_app_id: int,
+    ) -> None:
+        """Authenticate the configured App and immutable repository identity."""
+        if (self._access_profile != "effect-comment" or owner != self._owner
+                or repository != self._repository or repository_id != self._repository_id
+                or str(publisher_app_id) != self._app_id):
+            raise GitHubError("github_effect_binding_mismatch")
+        credential = self._installation_credentials()
+        if credential.repository_node_id != repository_node_id:
+            raise GitHubError("github_effect_binding_mismatch")
+
+    def effect_comment_page(self, number: int, page: int) -> list[Mapping[str, Any]]:
+        """Exactly one bounded page; arbitrary list endpoints remain denied."""
+        if (self._access_profile != "effect-comment" or type(number) is not int
+                or not 0 < number < 10**10 or type(page) is not int or not 1 <= page <= 20):
+            raise GitHubError("github_request_not_allowed")
+        path = f"/repos/{self._owner}/{self._repository}/issues/{number}/comments?per_page=100&page={page}"
+        value = self._send_json("GET", path, authorization=f"Bearer {self._installation_token()}",
+                                body=None, allow_array=True)
+        if not isinstance(value, list) or len(value) > 100 or not all(isinstance(v, Mapping) for v in value):
+            raise GitHubError("invalid_git_host_response")
+        return value
+
+    def close(self) -> None:
+        if isinstance(self._sender, BoundedGitHubSender):
+            self._sender.close()
 
     def compare_and_swap_protected_ref(
         self,
@@ -571,6 +608,16 @@ class GitHubAppTransport:
             ):
                 raise GitHubError("github_request_not_allowed")
             return
+        if self._access_profile == "effect-comment":
+            rules = (
+                ("GET", re.compile(rf"{re.escape(repo_prefix)}/pulls/[1-9][0-9]{{0,9}}")),
+                ("GET", re.compile(rf"{re.escape(repo_prefix)}/issues/comments/[1-9][0-9]*")),
+                ("POST", re.compile(rf"{re.escape(repo_prefix)}/issues/[1-9][0-9]{{0,9}}/comments")),
+            )
+            if not any(candidate == method and pattern.fullmatch(path) for candidate, pattern in rules):
+                raise GitHubError("github_request_not_allowed")
+            self._validate_request_body(method, path, body)
+            return
         if self._access_profile == "coordination-author":
             author_rules: tuple[tuple[str, re.Pattern[str]], ...] = (
                 ("POST", re.compile(rf"{re.escape(repo_prefix)}/pulls")),
@@ -623,6 +670,8 @@ class GitHubAppTransport:
         self._validate_request_body(method, path, body)
 
     def _installation_permissions(self) -> Mapping[str, str]:
+        if self._access_profile == "effect-comment":
+            return EFFECT_COMMENT_PERMISSIONS
         if self._access_profile == "policy-verifier":
             return POLICY_VERIFIER_PERMISSIONS
         if self._access_profile == "coordination-author":
@@ -775,7 +824,8 @@ class GitHubAppTransport:
         *,
         authorization: str,
         body: Mapping[str, Any] | None,
-    ) -> Mapping[str, Any]:
+        allow_array: bool = False,
+    ) -> Any:
         try:
             encoded_body = (
                 json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
@@ -842,9 +892,28 @@ class GitHubAppTransport:
             raise GitHubError(
                 "invalid_git_host_response", details={"method": method, "path": path}
             ) from None
-        if not isinstance(decoded, Mapping):
+        if not isinstance(decoded, Mapping) and not (allow_array and isinstance(decoded, list)):
             raise GitHubError("invalid_git_host_response", details={"method": method, "path": path})
         return decoded
+
+
+class BoundedGitHubSender:
+    """Preserve GitHub response validation with the shared bounded HTTP helper."""
+
+    def __init__(self, *, max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES) -> None:
+        from agentic_task.remote import UrllibHTTPTransport
+        self._transport = UrllibHTTPTransport(max_response_bytes=max_response_bytes)
+
+    def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None,
+                 timeout: float, max_response_bytes: int) -> HTTPResponse:
+        from agentic_task.remote import HTTPRequest
+        result = self._transport.send(HTTPRequest(method, url, headers, body, timeout))
+        if len(result.body) > max_response_bytes:
+            raise GitHubError("github_response_too_large")
+        return HTTPResponse(result.status, result.headers, result.body, url)
+
+    def close(self) -> None:
+        self._transport.close()
 
 
 class _NoRedirect(HTTPRedirectHandler):

@@ -35,7 +35,7 @@ def test_real_postgres_watcher_commit_rollback_concurrency_and_restart(participa
     dsn = urlsplit(DSN)._replace(path="/" + database).geturl()
     try:
         store = PostgresStore(dsn)
-        assert store.apply_migrations(Path(__file__).parents[1] / "migrations") == [1, 2, 3, 4, 5]
+        assert store.apply_migrations(Path(__file__).parents[1] / "migrations") == [1, 2, 3, 4, 5, 6]
         with store.transaction() as cursor:
             cursor.execute(
                 "INSERT INTO organizations(id, name) VALUES ('watcher-test', 'Watcher test')"
