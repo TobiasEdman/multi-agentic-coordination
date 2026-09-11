@@ -21,20 +21,27 @@
   In particular it does not pin a reviewed toolchain and does not confine the
   process.  Production autonomy belongs on the Linux host.
 
-  Replace every REPLACE- placeholder.  One file per receiver runtime.
+  Replace every REPLACE- placeholder.  One file per watcher *principal*, not
+  per runtime: deploy/README.md requires distinct persistent principals with
+  their own 0600 credential files, and two principals may share one runtime.
+  REPLACE-INSTANCE is that principal identifier.  It keys the Label, this
+  file's name, the env file and the state directory together, so a second
+  principal on the same runtime cannot collide with the first, silently
+  overwrite its install, or end up reading its governance bearer.
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.multi-agentic.runtime-watcher.REPLACE-RUNTIME</string>
+  <string>com.multi-agentic.runtime-watcher.REPLACE-RUNTIME.REPLACE-INSTANCE</string>
 
   <!-- launchd has no EnvironmentFile.  The env file and the watcher binary are
        passed to a runtime-neutral, immutable wrapper as two absolute-path
        arguments; the wrapper sources the env file and execs the watcher.  The
        paths are argv data escaped here by plistlib/XML, never interpolated into
        the wrapper's shell source, so a legal path containing $, quotes or
-       backticks is carried safely.  Both runtimes share one wrapper and differ
-       only in these two values. -->
+       backticks is carried safely.  Every principal shares one wrapper and
+       differs only in these two values; the env file is per principal, never
+       per runtime, so no principal can read another's credentials. -->
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>

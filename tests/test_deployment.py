@@ -10,6 +10,8 @@ import hashlib
 import importlib.util
 import json
 import os
+import plistlib
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -3232,3 +3234,66 @@ def test_linux_service_permission_smoke_covers_every_authority_mount() -> None:
     assert "postgres_bootstrap_password" in script
     assert "postgres_migration_password" in script
     assert "/usr/bin/sudo /usr/bin/cmp" in script
+
+
+def _render_launchd_plist(runtime: str, instance: str) -> dict[str, Any]:
+    """Render the shipped example the way deploy/launchd/README.md installs it."""
+
+    source = (ROOT / "deploy/launchd/com.multi-agentic.runtime-watcher.plist.example").read_text(
+        encoding="utf-8"
+    )
+    rendered = (
+        source.replace("REPLACE-RUNTIME", runtime)
+        .replace("REPLACE-INSTANCE", instance)
+        .replace("REPLACE-PREFIX", "/usr/local/multi-agentic")
+        .replace("REPLACE-ENV-FILE", f"/cfg/watchers/{runtime}/{instance}/watcher.env")
+        .replace("REPLACE-WATCHER-BIN", "/usr/local/bin/agentic-pilot-watcher")
+        .replace("REPLACE-STATE-DIR", f"/state/watcher-{runtime}-{instance}")
+    )
+    # plistlib is a strict XML parser; plutil accepts some malformed comments it
+    # rejects, so parsing here is the real gate on the shipped example.
+    return plistlib.loads(rendered.encode("utf-8"))
+
+
+def test_launchd_watchers_are_keyed_by_principal_not_only_runtime() -> None:
+    """Two principals sharing one runtime must not collide on any install path.
+
+    deploy/README.md requires distinct persistent principals, each holding its own
+    0600 governance bearer. Keying the supervisor by runtime alone gave the second
+    principal the first's Label, plist name, env file and state directory, which
+    silently overwrites the install and shares one credential file.
+    """
+
+    first = _render_launchd_plist("claude", "reviewer-01")
+    second = _render_launchd_plist("claude", "adjudicator-02")
+
+    assert first["Label"] == "com.multi-agentic.runtime-watcher.claude.reviewer-01"
+    assert second["Label"] == "com.multi-agentic.runtime-watcher.claude.adjudicator-02"
+
+    # Every per-install value must differ, not just the label.
+    for key in ("Label", "WorkingDirectory", "StandardOutPath", "StandardErrorPath"):
+        assert first[key] != second[key], f"{key} collides between principals"
+    # The env file is the one that carries the governance bearer path.
+    assert first["ProgramArguments"][2] != second["ProgramArguments"][2]
+
+    # The runtime binding stays a separate, visible component of the label.
+    assert first["Label"].split(".")[-2] == "claude"
+    assert _render_launchd_plist("codex", "reviewer-01")["Label"].endswith(
+        ".codex.reviewer-01"
+    )
+
+
+def test_launchd_readme_validates_the_principal_identifier() -> None:
+    """The installer must constrain INSTANCE before building any path from it."""
+
+    readme = (ROOT / "deploy/launchd/README.md").read_text(encoding="utf-8")
+
+    assert "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" in readme
+    # INSTANCE participates in all four derived install locations.
+    assert "watchers/$RUNTIME/$INSTANCE/watcher.env" in readme
+    assert "watcher-$RUNTIME-$INSTANCE" in readme
+    assert "com.multi-agentic.runtime-watcher.$RUNTIME.$INSTANCE.plist" in readme
+    assert 'f"com.multi-agentic.runtime-watcher.{runtime}.{instance}"' in readme
+    # launchctl targets the same instance-qualified label.
+    assert "runtime-watcher.$RUNTIME.$INSTANCE" in readme
+    assert re.search(r"runtime-watcher\.\$RUNTIME(?![.$])", readme) is None
