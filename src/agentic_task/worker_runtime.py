@@ -2619,6 +2619,21 @@ class WorkerDaemon:
 
         self._stop.set()
 
+    def run_delivery(self, delivery: Mapping[str, Any]) -> WorkerRunResult:
+        """Run exactly one authenticated delivery without stopping its watcher session."""
+        if self._stop.is_set():
+            raise WorkerRuntimeError("delivery_cancelled", "delivery was cancelled")
+        binding = self._binding_factory()
+        if not isinstance(binding, WorkerBinding) or binding.stop_session_on_shutdown:
+            raise WorkerRuntimeError("delivery_binding_invalid", "delivery requires an attached session")
+        self._heartbeat(binding)
+        if self._stop.is_set():
+            raise WorkerRuntimeError("delivery_cancelled", "delivery was cancelled")
+        result = binding.controller.run_once(delivery=delivery)
+        if not isinstance(result, WorkerRunResult) or result.status != "completed":
+            raise WorkerRuntimeError("delivery_work_pending", "delivery did not complete its work stage")
+        return result
+
     def run(
         self,
         *,

@@ -254,11 +254,14 @@ class _SessionLease:
 
 
 class _RenewingDeliveryClient:
-    def __init__(self, lease: _SessionLease) -> None:
+    def __init__(self, lease: _SessionLease, *, assignment_delivery: bool = False) -> None:
         self.lease = lease
+        self.assignment_delivery = assignment_delivery
 
     def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         self.lease.renew_if_due()
+        if self.assignment_delivery:
+            request = {**request, "assignment_delivery": True, "recover_previous_sessions": True}
         return self.lease.backend.read_deliveries(self.lease.bound_request(request))
 
     def acknowledge_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -561,6 +564,9 @@ def _build_runtime(
     """Construct the authenticated watcher and its poll cadence."""
 
     project_id = _required_string(environment, PROJECT_ID_ENV)
+    assignment_mode = environment.get("AGENTIC_WATCHER_ASSIGNMENT_DELIVERY", "false")
+    if assignment_mode not in {"true", "false"}:
+        raise WatcherConfigurationError("AGENTIC_WATCHER_ASSIGNMENT_DELIVERY must be true or false")
     journal_root = Path(_required_string(environment, JOURNAL_ROOT_ENV))
     poll_seconds = _bounded_int(
         environment,
@@ -590,6 +596,8 @@ def _build_runtime(
         features = backend.capabilities().get("features", {})
         if not isinstance(features, Mapping) or features.get("session_binding_receipts") is not True:
             raise WatcherConfigurationError("service does not support bound session heartbeat receipts")
+        if assignment_mode == "true" and features.get("assignment_delivery") is not True:
+            raise WatcherConfigurationError("service does not support assignment delivery")
         lease.bootstrap()
         wake = command_wake_handler(
             wake_argv,
@@ -600,7 +608,7 @@ def _build_runtime(
             should_stop=should_stop,
         )
         watcher = DurableRuntimeWatcher(
-            _RenewingDeliveryClient(lease),
+            _RenewingDeliveryClient(lease, assignment_delivery=assignment_mode == "true"),
             project_id=project_id,
             journal_root=journal_root,
             wake=wake,

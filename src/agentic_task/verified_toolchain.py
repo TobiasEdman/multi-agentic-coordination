@@ -203,6 +203,7 @@ _WORKER_ENVIRONMENT_KEYS = {
 }
 _OPTIONAL_WORKER_ENVIRONMENT_KEYS = {"AGENTIC_ROLLBACK_GIT_TOKEN_FILE"}
 _WATCHER_ENVIRONMENT_KEYS = {
+    "AGENTIC_WATCHER_ASSIGNMENT_DELIVERY",
     "AGENTIC_GOVERNANCE_URL",
     "AGENTIC_GOVERNANCE_TOKEN_FILE",
     "AGENTIC_WORKER_REPOSITORY",
@@ -220,6 +221,7 @@ _WATCHER_ENVIRONMENT_KEYS = {
     "AGENTIC_WATCHER_WAKE_TIMEOUT_SECONDS",
 }
 _OPTIONAL_WATCHER_ENVIRONMENT_KEYS = {
+    "AGENTIC_WATCHER_ASSIGNMENT_DELIVERY",
     "AGENTIC_WATCHER_POLL_SECONDS",
     "AGENTIC_WATCHER_WAKE_TIMEOUT_SECONDS",
 }
@@ -5669,7 +5671,8 @@ def _verify_operator_signer_paths(
 
 
 def _worker_environment_argument(arguments: list[str]) -> Path:
-    return _daemon_environment_argument(arguments, "pilot worker")
+    base = arguments[:-1] if len(arguments) == 3 and arguments[-1] == "--delivery-stdin" else arguments
+    return _daemon_environment_argument(base, "pilot worker")
 
 
 def _daemon_environment_argument(arguments: list[str], label: str) -> Path:
@@ -5887,6 +5890,8 @@ def _configure_watcher_environment(
         raise VerificationError("pilot watcher environment differs from launcher bindings")
     if values["AGENTIC_WATCHER_RUNTIME"] not in {"claude", "codex"}:
         raise VerificationError("pilot watcher runtime is unsupported")
+    if values.get("AGENTIC_WATCHER_ASSIGNMENT_DELIVERY", "false") not in {"true", "false"}:
+        raise VerificationError("pilot watcher assignment delivery must be true or false")
     for key, minimum, maximum in (
         ("AGENTIC_WATCHER_POLL_SECONDS", 5, 300),
         ("AGENTIC_WATCHER_WAKE_TIMEOUT_SECONDS", 1, 3600),
@@ -6251,6 +6256,8 @@ def main(argv: list[str] | None = None) -> int:
             os.fspath(site_root),
             module,
         ]
+        if args.tool == "agentic-pilot-worker" and forwarded[-1:] == ["--delivery-stdin"]:
+            worker_argv.append("--delivery-stdin")
         try:
             os.execve(trusted_python, worker_argv, environment)
         except OSError as exc:

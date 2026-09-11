@@ -691,7 +691,44 @@ class WorkerController:
         self._worker_attestor = worker_attestor
         self._repository_guard = repository_guard or (lambda: None)
 
-    def run_once(self) -> WorkerRunResult:
+    def run_once(self, *, delivery: Mapping[str, Any] | None = None) -> WorkerRunResult:
+        if delivery is None:
+            return self._run_once()
+        selector = {"delivery_id": delivery.get("delivery_id"),
+                    "delivery_signature": delivery.get("signature")}
+        if any(not isinstance(value, str) or not value or len(value) > 512
+               for value in selector.values()):
+            raise WorkerError("invalid_assignment_delivery", "delivery selector is malformed")
+        try:
+            result = self._run_once(selector=selector)
+        except Exception:
+            # A mutation may have durably completed/terminalized the stage even
+            # if its response was lost. Only a fresh exact resolution permits ACK.
+            try:
+                resolved = self._delivery_resolution(selector)
+            except Exception:
+                resolved = False
+            if not resolved:
+                raise
+            return WorkerRunResult(status="completed", operation="delivery_resolved")
+        if not self._delivery_resolution(selector):
+            raise WorkerError("assignment_work_pending", "delivery work is still actionable")
+        return result
+
+    def _delivery_resolution(self, selector: Mapping[str, Any]) -> bool:
+        response = _success(self._polling.assignment_next({
+            "session_id": self._session_id, "role": self._role,
+            "include_accepted": True, "resume_merge": True,
+            "request_id": self._request_id("delivery_resolution", str(selector["delivery_id"])),
+            **selector,
+        }), "assignment_next")
+        resolution = response.get("delivery_resolution")
+        return (isinstance(resolution, Mapping)
+                and resolution.get("delivery_id") == selector["delivery_id"]
+                and isinstance(resolution.get("obligation_id"), str)
+                and resolution.get("outcome") == "no_longer_actionable")
+
+    def _run_once(self, *, selector: Mapping[str, Any] | None = None) -> WorkerRunResult:
         self._repository_guard()
         next_id = self._request_id("assignment_next", self._agent_principal_id)
         pending = self._polling.assignment_next(
@@ -704,11 +741,16 @@ class WorkerController:
                 "include_accepted": True,
                 "resume_merge": True,
                 "request_id": next_id,
+                **(selector or {}),
             }
         )
-        if _error_code(pending) == "assignment_not_found":
+        if selector is None and _error_code(pending) == "assignment_not_found":
             return WorkerRunResult(status="idle")
         pending = _success(pending, "assignment_next")
+        if selector is not None and "delivery_resolution" in pending:
+            if self._delivery_resolution(selector):
+                return WorkerRunResult(status="completed", operation="delivery_resolved")
+            raise WorkerError("invalid_assignment_delivery", "service returned an invalid resolution")
         assignment, bundle = _validated_assignment(
             pending, agent_principal_id=self._agent_principal_id, role=self._role
         )
@@ -727,6 +769,7 @@ class WorkerController:
                     "session_id": self._session_id,
                     "request_id": accept_id,
                     "idempotency_key": accept_id,
+                    **(selector or {}),
                 }
             ),
             "assignment_accept",
@@ -752,6 +795,7 @@ class WorkerController:
             session_id=self._session_id,
             assignment_id=assignment_id,
             interval_seconds=self._heartbeat_interval_seconds,
+            maintain_delivery_poll=selector is not None,
         ) as heartbeat:
             work = accepted.get("work")
             if (
@@ -849,6 +893,7 @@ class WorkerController:
                 accepted_bundle,
                 decision,
                 verification,
+                defer_merge=selector is not None,
             )
             self._repository_guard()
         return WorkerRunResult(
@@ -968,9 +1013,12 @@ class WorkerController:
             or not _FULL_SHA.fullmatch(str(candidate["prospective_merge_sha"]))
             or not normalized_apps
             or len(normalized_apps) != len(set(normalized_apps))
-            or not normalized_results
+            # Construction precedes verification. An empty result list grants
+            # no CI approval; the service verifies current checks at authorization.
+            or not isinstance(check_results, (list, tuple))
+            or (bool(check_results) and not normalized_results)
             or len(normalized_results) != len(set(normalized_results))
-            or {item[:2] for item in normalized_results} != set(normalized_apps)
+            or (bool(normalized_results) and {item[:2] for item in normalized_results} != set(normalized_apps))
             or any(
                 item[2] != candidate.get("prospective_merge_sha") or item[3] != "success"
                 for item in normalized_results
@@ -987,6 +1035,8 @@ class WorkerController:
         bundle: Mapping[str, Any],
         decision: WorkerDecision,
         verification: RunnerResult | None,
+        *,
+        defer_merge: bool = False,
     ) -> tuple[str, Mapping[str, Any]]:
         purpose = str(assignment["purpose"])
         submission_id = str(assignment["submission_id"])
@@ -1084,6 +1134,8 @@ class WorkerController:
                 raise WorkerError(
                     "merge_authorization_missing", "integration authorization is malformed"
                 )
+            if defer_merge:
+                return "authorize_merge", authorized
             merged = self._mutation(
                 backend,
                 "record_merge",
@@ -1377,11 +1429,13 @@ class _HeartbeatLease:
         session_id: str,
         assignment_id: str,
         interval_seconds: int,
+        maintain_delivery_poll: bool = False,
     ) -> None:
         self._backend = backend
         self._session_id = session_id
         self._assignment_id = assignment_id
         self._interval_seconds = interval_seconds
+        self._maintain_delivery_poll = maintain_delivery_poll
         self._stop = threading.Event()
         self._failure: WorkerError | None = None
         self._thread = threading.Thread(
@@ -1409,8 +1463,9 @@ class _HeartbeatLease:
         while not self._stop.wait(self._interval_seconds):
             try:
                 self._beat()
-            except WorkerError as exc:
-                self._failure = exc
+            except Exception as exc:
+                self._failure = (exc if isinstance(exc, WorkerError) else
+                                 WorkerError("session_lease_failed", "worker lease refresh failed"))
                 self._stop.set()
                 return
 
@@ -1426,6 +1481,12 @@ class _HeartbeatLease:
             ),
             "heartbeat",
         )
+        if self._maintain_delivery_poll:
+            _success(self._backend.read_deliveries({
+                "session_id": self._session_id,
+                "request_id": f"worker:delivery-lease:{uuid4()}",
+                "assignment_delivery": True, "limit": 1,
+            }), "read_deliveries")
 
 
 def _validated_assignment(

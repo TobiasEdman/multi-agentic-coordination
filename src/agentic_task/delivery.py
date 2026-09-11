@@ -673,6 +673,7 @@ class DurableDeliveryOutbox:
         payload: object,
         sender: Mapping[str, Any],
         now: datetime,
+        fresh_record: bool = False,
     ) -> JsonObject:
         if not self.available:
             raise DeliveryError("delivery_unavailable", "delivery signing authority is unavailable")
@@ -694,7 +695,7 @@ class DurableDeliveryOutbox:
         }
         fingerprint = _sha256(fingerprint_body)
         duplicate_id = self._fingerprints.get(fingerprint)
-        if duplicate_id is not None:
+        if duplicate_id is not None and not fresh_record:
             duplicate = self._records.get(duplicate_id)
             if (
                 isinstance(duplicate, Mapping)
@@ -794,6 +795,39 @@ class DurableDeliveryOutbox:
         record["dead_letter_stage"] = stage
         record["last_error"] = code
         record["next_attempt_at"] = None
+
+    def inspect(self, delivery_id: str) -> JsonObject | None:
+        """Internal snapshot lookup; this does not authorize a client operation."""
+
+        if not isinstance(delivery_id, str):
+            return None
+        record = self._records.get(delivery_id)
+        return self._public(record) if record is not None else None
+
+    def quarantine(self, delivery_id: str, *, now: datetime, reason: str) -> None:
+        """Record a service-side migration rejection without granting a receipt."""
+        record = self._records[delivery_id]
+        if record["state"] not in {"acknowledged", "dead_letter"}:
+            self._dead_letter(record, now, "migration", reason)
+
+    def resolve_for_receiver(
+        self, *, delivery_id: object, signature: object,
+        actor: Mapping[str, Any], now: datetime,
+    ) -> JsonObject:
+        """Authenticate an observed reference before an internal resolver uses it."""
+
+        record = self._record(delivery_id, signature, actor, now, receiver_allowed=True)
+        receiver = self._effective_receiver(record)
+        if (
+            record["delivery_kind"] != "runtime_wakeup"
+            or receiver.get("runtime_principal") != actor.get("agent_principal_id")
+            or receiver.get("runtime_session") != actor.get("session_id")
+            or receiver.get("runtime") != actor.get("runtime")
+        ):
+            raise DeliveryError("delivery_principal_mismatch", "reference belongs to another receiver")
+        if record["state"] not in {"externally_observed", "acknowledged"}:
+            raise DeliveryError("delivery_not_observed", "reference has not been observed")
+        return self._public(record)
 
     def _failure(self, record: JsonObject, now: datetime, stage: str, code: str) -> None:
         record["failure_count"] = int(record["failure_count"]) + 1
@@ -952,6 +986,7 @@ class DurableDeliveryOutbox:
         actor: Mapping[str, Any],
         now: datetime,
         limit: int = 100,
+        eligible_ids: frozenset[str] | None = None,
     ) -> tuple[list[JsonObject], list[str]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
             raise DeliveryError("invalid_delivery_limit", "delivery limit must be 1 through 100")
@@ -963,6 +998,8 @@ class DurableDeliveryOutbox:
             (project, exact_actor["agent_principal_id"], exact_actor["session_id"])
         )
         for delivery_id in self._receiver_index.get(receiver_key, ()):
+            if eligible_ids is not None and delivery_id not in eligible_ids:
+                continue
             record = self._records.get(delivery_id)
             if record is None:
                 continue

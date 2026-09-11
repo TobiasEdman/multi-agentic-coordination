@@ -1620,19 +1620,17 @@ def assignment_credential_issuer(
 ) -> Callable[[Any, AgentIdentity, datetime], Any]:
     """Create the canonical short-lived issuer without persisting raw tokens."""
 
-    def issue(assignment: Any, actor: AgentIdentity, now: datetime) -> Any:
+    def encode(assignment: Any, actor: AgentIdentity, issued_epoch: int,
+               expiry_epoch: int, credential_id: str) -> Any:
         from agentic_task.governance_backend import IssuedAssignmentCredential
 
         human_principal_id = catalog.human_principals.get(actor.principal_id)
         if human_principal_id is None:
             raise ConfigurationError("assignment actor has no provisioned human principal")
-        now_epoch = int(now.timestamp())
-        expiry_epoch = int(assignment.expires_at.timestamp())
-        ttl_seconds = min(3600, expiry_epoch - now_epoch)
-        if ttl_seconds <= 0:
-            raise ConfigurationError("assignment expires before a scoped credential can be issued")
-        credential_id = str(uuid.uuid4())
-        token = CredentialIssuer(signing_key, clock=lambda: float(now_epoch)).issue(
+        ttl_seconds = expiry_epoch - issued_epoch
+        if not 0 < ttl_seconds <= 3600:
+            raise ConfigurationError("assignment credential lifetime is invalid")
+        token = CredentialIssuer(signing_key, clock=lambda: float(issued_epoch)).issue(
             organization_id=EXPECTED_ORGANIZATION_ID,
             project_id=EXPECTED_PROJECT_ID,
             human_principal_id=human_principal_id,
@@ -1648,9 +1646,26 @@ def assignment_credential_issuer(
         return IssuedAssignmentCredential(
             token=token,
             credential_id=credential_id,
-            expires_at=datetime.fromtimestamp(now_epoch + ttl_seconds, timezone.utc),
+            expires_at=datetime.fromtimestamp(expiry_epoch, timezone.utc),
         )
 
+    def issue(assignment: Any, actor: AgentIdentity, now: datetime) -> Any:
+        issued_epoch = int(now.timestamp())
+        return encode(assignment, actor, issued_epoch,
+                      min(issued_epoch + 3600, int(assignment.expires_at.timestamp())), str(uuid.uuid4()))
+
+    def replay(assignment: Any, actor: AgentIdentity, record: Mapping[str, Any],
+               credential_id: str, now: datetime) -> Any:
+        # Reconstruct the original bytes. This does not extend a grant or change
+        # its identity; the backend checks the persisted token hash as well.
+        issued = datetime.fromisoformat(record["issued_at"].replace("Z", "+00:00"))
+        expires = datetime.fromisoformat(record["expires_at"].replace("Z", "+00:00"))
+        if (issued.tzinfo is None or expires.tzinfo is None
+                or not issued <= now < expires <= assignment.expires_at):
+            raise ConfigurationError("assignment credential replay is outside its original lifetime")
+        return encode(assignment, actor, int(issued.timestamp()), int(expires.timestamp()), credential_id)
+
+    issue.replay = replay
     return issue
 
 
