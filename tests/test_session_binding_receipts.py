@@ -182,6 +182,9 @@ def test_credential_switch_after_renewal_cannot_change_delivery_actor(
         return result
 
     monkeypatch.setattr(remote, "heartbeat", switch)
+    # Switch immediately after a fresh forced renewal. Poll/ACK must still
+    # reject the changed credential even though another renewal is not due.
+    lease.renew()
     client = _RenewingDeliveryClient(lease)
     with pytest.raises(RemoteAPIError) as error:
         getattr(client, operation)(

@@ -133,9 +133,14 @@ def test_restart_cannot_adopt_another_binding(remote_runtime: Any, field: str, v
     assert backend.export_state()["coordination"]["sessions"][identity.session_id] == before
 
 
-def test_idle_polling_survives_six_session_ttls_through_asgi(remote_runtime: Any) -> None:
+def test_idle_polling_survives_six_session_ttls_through_asgi(
+    remote_runtime: Any, monkeypatch: Any,
+) -> None:
     clock, backend, remote, env, identity, _ = remote_runtime
     started = clock()
+    monkeypatch.setattr(
+        "agentic_task.pilot_watcher.monotonic", lambda: (clock() - started).total_seconds(),
+    )
     waits = []
 
     def sleep(seconds: float) -> None:
@@ -181,9 +186,13 @@ def test_expired_or_stopped_session_requires_a_provisioned_replacement(
 
 
 def test_supervisor_recovers_after_sleep_and_provisioned_credential_update(
-    remote_runtime: Any,
+    remote_runtime: Any, monkeypatch: Any,
 ) -> None:
     clock, backend, remote, env, _, provision = remote_runtime
+    started = clock()
+    monkeypatch.setattr(
+        "agentic_task.pilot_watcher.monotonic", lambda: (clock() - started).total_seconds(),
+    )
     sleeps = 0
 
     def sleep(seconds: float) -> None:

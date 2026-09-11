@@ -30,6 +30,7 @@ import tempfile
 import threading
 import time
 import uuid
+from time import monotonic
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -61,6 +62,8 @@ MAX_POLL_SECONDS = 300
 DEFAULT_POLL_SECONDS = 60
 DEFAULT_WAKE_TIMEOUT_SECONDS = 120
 MAX_HEARTBEAT_SECONDS = 60.0
+# Smaller effective leases cannot support a useful renewal/backoff cadence.
+MIN_EFFECTIVE_LEASE_SECONDS = 0.3
 ALLOWED_RUNTIMES = frozenset({"claude", "codex"})
 
 
@@ -104,6 +107,7 @@ class _SessionLease:
         if self.binding["runtime"] not in ALLOWED_RUNTIMES:
             raise WatcherConfigurationError(f"{RUNTIME_ENV} must be one of claude or codex")
         self.interval = MAX_HEARTBEAT_SECONDS
+        self._next_renewal: float | None = None
         self._identity: dict[str, str] | None = None
         self._principal_identity: dict[str, str] | None = None
 
@@ -123,6 +127,7 @@ class _SessionLease:
 
     def _accept_response(
         self, response: Mapping[str, Any], *, request_id: str, heartbeat: bool,
+        request_started: float,
     ) -> None:
         session = response.get("session_binding" if heartbeat else "session")
         if not isinstance(session, Mapping):
@@ -158,11 +163,13 @@ class _SessionLease:
                      if key not in {"session_id", "credential_id", "started_at"}}
         if self._principal_identity is not None and principal != self._principal_identity:
             raise WatcherSessionError("session_binding_mismatch")
-        self._read_lease(response)
+        self._read_lease(response, request_started=request_started)
         self._identity = identity
         self._principal_identity = principal
 
-    def _read_lease(self, response: Mapping[str, Any]) -> None:
+    def _read_lease(
+        self, response: Mapping[str, Any], *, request_started: float | None = None,
+    ) -> None:
         session = response.get("session", response)
         try:
             if not isinstance(session, Mapping):
@@ -178,13 +185,24 @@ class _SessionLease:
                 raise ValueError("session already expired")
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
             raise WatcherSessionError() from exc
-        self.interval = min(MAX_HEARTBEAT_SECONDS, remaining / 3)
+        received = monotonic()
+        # The server's remaining TTL was measured before its response arrived.
+        # Charge the full round trip conservatively, without comparing host clocks.
+        elapsed = 0.0 if request_started is None else max(0.0, received - request_started)
+        effective_remaining = remaining - elapsed
+        if effective_remaining < MIN_EFFECTIVE_LEASE_SECONDS:
+            raise WatcherSessionError("session_lease_too_short")
+        interval = min(MAX_HEARTBEAT_SECONDS, effective_remaining / 3)
+        self.interval = interval
+        self._next_renewal = received + interval
 
     def bootstrap(self) -> None:
         # Rebootstrap may adopt operator-rotated session material for this
         # principal, but never silently switch people, agents or devices.
         self._identity = None
+        self._next_renewal = None
         request = self._request()
+        started = monotonic()
         try:
             response = _successful_response(self.backend.start_session(request))
         except (RemoteAPIError, WatcherSessionError) as exc:
@@ -192,14 +210,29 @@ class _SessionLease:
                 raise
             self.renew()
             return
-        self._accept_response(response, request_id=request["request_id"], heartbeat=False)
+        self._accept_response(
+            response, request_id=request["request_id"], heartbeat=False, request_started=started,
+        )
 
     def renew(self) -> None:
+        """Force a fresh strict check, including immediately before every wake."""
+        # A known failed check must not leave a seemingly healthy cached schedule.
+        self._next_renewal = None
         request = {**self._request(), "require_session_binding": True}
+        started = monotonic()
         self._accept_response(
             _successful_response(self.backend.heartbeat(request)),
-            request_id=request["request_id"], heartbeat=True,
+            request_id=request["request_id"], heartbeat=True, request_started=started,
         )
+
+    def seconds_until_renewal(self) -> float:
+        if self._next_renewal is None:
+            return 0.0
+        return max(0.0, self._next_renewal - monotonic())
+
+    def renew_if_due(self) -> None:
+        if self.seconds_until_renewal() <= 0:
+            self.renew()
 
     def idle(
         self,
@@ -209,11 +242,14 @@ class _SessionLease:
     ) -> None:
         remaining = seconds
         while remaining > 0 and not stopping():
-            step = min(remaining, self.interval)
+            self.renew_if_due()
+            step = min(remaining, self.seconds_until_renewal())
+            if step <= 0:
+                continue
             sleep(step)
             remaining -= step
             if not stopping():
-                self.renew()
+                self.renew_if_due()
 
 
 class _RenewingDeliveryClient:
@@ -221,11 +257,11 @@ class _RenewingDeliveryClient:
         self.lease = lease
 
     def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-        self.lease.renew()
+        self.lease.renew_if_due()
         return self.lease.backend.read_deliveries(self.lease.bound_request(request))
 
     def acknowledge_delivery(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-        self.lease.renew()
+        self.lease.renew_if_due()
         return self.lease.backend.acknowledge_delivery(self.lease.bound_request(request))
 
 
@@ -288,6 +324,7 @@ def command_wake_handler(
     runner: Callable[..., subprocess.CompletedProcess[bytes]] = subprocess.run,
     heartbeat: Callable[[], None] | None = None,
     heartbeat_interval: Callable[[], float] = lambda: MAX_HEARTBEAT_SECONDS,
+    heartbeat_due_in: Callable[[], float] | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> Callable[[Mapping[str, Any]], None]:
     """Forward one signed delivery record to the host wake command, fail-closed."""
@@ -315,6 +352,7 @@ def command_wake_handler(
                     heartbeat,
                     heartbeat_interval,
                     should_stop,
+                    heartbeat_due_in,
                 )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise WatcherWakeError("wake command did not complete") from exc
@@ -331,6 +369,7 @@ def _run_renewed_command(
     heartbeat: Callable[[], None],
     interval: Callable[[], float],
     should_stop: Callable[[], bool] | None,
+    heartbeat_due_in: Callable[[], float] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Renew the session with an independent deadline/cancellation watchdog.
 
@@ -341,8 +380,14 @@ def _run_renewed_command(
     if should_stop is not None and should_stop():
         raise WatcherWakeError("wake command cancelled")
     heartbeat()
-    deadline = time.monotonic() + timeout
-    next_heartbeat = time.monotonic() + interval()
+    deadline = monotonic() + timeout
+    next_heartbeat = monotonic() + interval() if heartbeat_due_in is None else None
+
+    def renewal_due_in() -> float:
+        if heartbeat_due_in is not None:
+            return heartbeat_due_in()
+        assert next_heartbeat is not None
+        return max(0.0, next_heartbeat - monotonic())
     # Python 3.11/3.12 do not resume a partial stdin write when communicate()
     # is retried without input after a timeout. Give the child a complete
     # anonymous file at offset zero instead. Keep it open through supervised
@@ -376,7 +421,7 @@ def _run_renewed_command(
 
         def enforce_limits() -> None:
             while not monitor_done.is_set():
-                remaining = deadline - time.monotonic()
+                remaining = deadline - monotonic()
                 if remaining <= 0:
                     interruption: Exception = subprocess.TimeoutExpired(argv, timeout)
                 elif should_stop is not None and should_stop():
@@ -399,14 +444,14 @@ def _run_renewed_command(
                     raise interruptions[0]
                 if should_stop is not None and should_stop():
                     raise WatcherWakeError("wake command cancelled")
-                remaining = deadline - time.monotonic()
+                remaining = deadline - monotonic()
                 if remaining <= 0:
                     raise subprocess.TimeoutExpired(argv, timeout)
                 try:
                     stdout, stderr = process.communicate(
                         timeout=min(
                             remaining,
-                            max(0.001, next_heartbeat - time.monotonic()),
+                            max(0.001, renewal_due_in()),
                             1.0 if should_stop is not None else remaining,
                         ),
                     )
@@ -416,11 +461,12 @@ def _run_renewed_command(
                         raise interruptions[0]
                     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
                 except subprocess.TimeoutExpired:
-                    if time.monotonic() >= deadline:
+                    if monotonic() >= deadline:
                         raise
-                    if time.monotonic() >= next_heartbeat:
+                    if renewal_due_in() <= 0:
                         heartbeat()
-                        next_heartbeat = time.monotonic() + interval()
+                        if heartbeat_due_in is None:
+                            next_heartbeat = monotonic() + interval()
         except BaseException:
             # Includes interruption and remote/authentication errors. Grandchildren
             # must not keep running after this wake command loses its session lease.
@@ -483,6 +529,7 @@ def _build_runtime(
         timeout_seconds=wake_timeout,
         heartbeat=lease.renew,
         heartbeat_interval=lambda: lease.interval,
+        heartbeat_due_in=lease.seconds_until_renewal,
         should_stop=should_stop,
     )
     watcher = DurableRuntimeWatcher(
@@ -500,7 +547,7 @@ def build_watcher(
     *,
     backend: RemoteCoordinationBackend | None = None,
 ) -> tuple[DurableRuntimeWatcher, int]:
-    """Construct a watcher that renews its session during each poll and wake."""
+    """Construct a watcher with due-based renewal and fresh pre-wake checks."""
 
     runtime = _build_runtime(environment, backend=backend)
     return runtime.watcher, runtime.poll_seconds
