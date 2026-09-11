@@ -32,6 +32,7 @@ import time
 import uuid
 from time import monotonic
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -362,6 +363,36 @@ def command_wake_handler(
     return wake
 
 
+def _cleanup_attempt(stage: str, action: Callable[[], Any]) -> bool:
+    """Secondary cleanup/reporting failures must never replace a primary error."""
+    try:
+        action()
+        return True
+    except BaseException as exc:
+        try:
+            _emit("watcher.wake_cleanup_failed", {"stage": stage, "error": type(exc).__name__})
+        except BaseException:
+            pass
+        return False
+
+
+@contextmanager
+def _wake_input_file():
+    source = tempfile.TemporaryFile()
+    stream = source.__enter__()
+    try:
+        yield stream
+    except BaseException:
+        failure = sys.exc_info()
+        _cleanup_attempt("input_close", lambda: source.__exit__(*failure))
+        raise
+    else:
+        try:
+            source.__exit__(None, None, None)
+        except Exception as exc:
+            raise WatcherWakeError("wake input cleanup failed") from exc
+
+
 def _run_renewed_command(
     argv: Sequence[str],
     encoded: bytes,
@@ -377,7 +408,15 @@ def _run_renewed_command(
     the wake process group promptly; the caller waits for that I/O to unwind.
     """
 
-    if should_stop is not None and should_stop():
+    def stop_requested() -> bool:
+        try:
+            return should_stop is not None and should_stop()
+        except (WatcherSessionError, RemoteCoordinationError, WatcherWakeError):
+            raise
+        except Exception as exc:
+            raise WatcherWakeError("wake stop check failed") from exc
+
+    if stop_requested():
         raise WatcherWakeError("wake command cancelled")
     heartbeat()
     deadline = monotonic() + timeout
@@ -392,7 +431,14 @@ def _run_renewed_command(
     # is retried without input after a timeout. Give the child a complete
     # anonymous file at offset zero instead. Keep it open through supervised
     # cleanup; renewal/cancellation waits then only drain output pipes.
-    with tempfile.TemporaryFile() as delivery_input:
+    # Allocate synchronization before spawning: allocation failure owns no child.
+    monitor_done = threading.Event()
+    kill_lock = threading.Lock()
+    interruptions: list[BaseException] = []
+    monitor: threading.Thread | None = None
+    monitor_finished = False
+    primary_failure: BaseException | None = None
+    with _wake_input_file() as delivery_input:
         delivery_input.write(encoded)
         delivery_input.seek(0)
         process = subprocess.Popen(
@@ -403,9 +449,6 @@ def _run_renewed_command(
             shell=False,
             start_new_session=True,
         )
-        monitor_done = threading.Event()
-        interruptions: list[Exception] = []
-        kill_lock = threading.Lock()
         group_killed = False
 
         def kill_group() -> None:
@@ -419,30 +462,52 @@ def _run_renewed_command(
                     pass
                 group_killed = True
 
-        def enforce_limits() -> None:
-            while not monitor_done.is_set():
-                remaining = deadline - monotonic()
-                if remaining <= 0:
-                    interruption: Exception = subprocess.TimeoutExpired(argv, timeout)
-                elif should_stop is not None and should_stop():
-                    interruption = WatcherWakeError("wake command cancelled")
-                else:
-                    monitor_done.wait(min(0.05, remaining))
-                    continue
-                interruptions.append(interruption)
-                try:
-                    kill_group()
-                except OSError as exc:
-                    interruptions.append(exc)
-                return
+        def signal_for_cleanup() -> None:
+            if not _cleanup_attempt("signal_group", kill_group):
+                _cleanup_attempt("signal_process", process.kill)
 
-        monitor = threading.Thread(target=enforce_limits, name="watcher-wake-deadline")
+        def enforce_limits() -> None:
+            try:
+                while not monitor_done.is_set():
+                    remaining = deadline - monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    if stop_requested():
+                        raise WatcherWakeError("wake command cancelled")
+                    monitor_done.wait(min(0.05, remaining))
+            except BaseException as exc:
+                failure = exc
+                if isinstance(exc, Exception) and not isinstance(exc, (
+                    WatcherWakeError, WatcherSessionError, RemoteCoordinationError,
+                    subprocess.TimeoutExpired,
+                )):
+                    failure = WatcherWakeError("wake watchdog failed")
+                    failure.__cause__ = exc
+                interruptions.append(failure)
+                signal_for_cleanup()
+
+        def finish_monitor() -> None:
+            nonlocal monitor_finished
+            if monitor_finished:
+                return
+            monitor_done.set()
+            if monitor is not None and monitor.ident is not None:
+                try:
+                    monitor.join()
+                except Exception as exc:
+                    raise WatcherWakeError("wake watchdog cleanup failed") from exc
+            monitor_finished = True
+
         try:
-            monitor.start()
+            try:
+                monitor = threading.Thread(target=enforce_limits, name="watcher-wake-deadline")
+                monitor.start()
+            except Exception as exc:
+                raise WatcherWakeError("wake watchdog did not start") from exc
             while True:
                 if interruptions:
                     raise interruptions[0]
-                if should_stop is not None and should_stop():
+                if stop_requested():
                     raise WatcherWakeError("wake command cancelled")
                 remaining = deadline - monotonic()
                 if remaining <= 0:
@@ -455,8 +520,7 @@ def _run_renewed_command(
                             1.0 if should_stop is not None else remaining,
                         ),
                     )
-                    monitor_done.set()
-                    monitor.join()
+                    finish_monitor()
                     if interruptions:
                         raise interruptions[0]
                     return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
@@ -467,24 +531,25 @@ def _run_renewed_command(
                         heartbeat()
                         if heartbeat_due_in is None:
                             next_heartbeat = monotonic() + interval()
-        except BaseException:
-            # Includes interruption and remote/authentication errors. Grandchildren
-            # must not keep running after this wake command loses its session lease.
-            try:
-                kill_group()
-            finally:
-                try:
-                    process.communicate(timeout=5)
-                except subprocess.TimeoutExpired:
-                    for stream in (process.stdin, process.stdout, process.stderr):
-                        if stream is not None:
-                            stream.close()
-                    process.wait(timeout=5)
+        except BaseException as exc:
+            primary_failure = exc
+            # Keep the original exception: the supervisor uses session/authority
+            # failures to request rebootstrap. killpg covers this process group;
+            # detached descendants require a separate containment mechanism.
+            _cleanup_attempt("watchdog_stop_request", monitor_done.set)
+            signal_for_cleanup()
+            _cleanup_attempt("drain", lambda: process.communicate(timeout=5))
+            for name in ("stdin", "stdout", "stderr"):
+                stream = getattr(process, name)
+                if stream is not None:
+                    _cleanup_attempt(f"close_{name}", stream.close)
+            _cleanup_attempt("reap", lambda: process.wait(timeout=5))
             raise
         finally:
-            monitor_done.set()
-            if monitor.ident is not None:
-                monitor.join()
+            if primary_failure is not None:
+                _cleanup_attempt("watchdog_join", finish_monitor)
+            else:
+                finish_monitor()
 
 
 def _build_runtime(
