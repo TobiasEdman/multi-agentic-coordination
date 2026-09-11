@@ -9,14 +9,14 @@
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",
       "repository": "https://github.com/TobiasEdman/multi-agentic.git",
-      "uv_lock_sha256": "6fad53db1ab5b27c95f7ef2593225e51d5c297562d100f49c25d463141c74ea9"
+      "uv_lock_sha256": "904f8c4a2da8c1083c481543def79ed3ca6a9c1a4825d2278163e723e4c54b59"
     },
     "version": "0.7.1",
     "wheel": {
       "embedded_lock_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "filename": "multi_agentic-0.7.1-py3-none-any.whl",
       "metadata_sha256": {
-        "METADATA": "d7df4a8d3b490c2eb5eeb92ba07dcac576f0faca96b3c73275e54aee2bfe8344",
+        "METADATA": "5ab97384f0eb07959170490b7757e43731d73753c3a37c6964eee0e747a499bf",
         "WHEEL": "61532836a2b3111b7ec23519c09df7c41180c27165fb872a6d8913b566b88ad1",
         "entry_points.txt": "ede627430ee0934b4169fc40cc5efc573e833871ed2031cdc0647f9c4a5bdfce",
         "top_level.txt": "6409d146d1f6ce742b0338d1be33f8da344a0cadfef1c24467cc71d706cbe332"
@@ -24,8 +24,8 @@
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
-  "package_file_count": 86,
-  "package_tree_sha256": "36a9466994638c28476d0c33ce9f5097a1197426addf500041ca63a52c68d6c1",
+  "package_file_count": 88,
+  "package_tree_sha256": "7f322780a5302435d713a1c71d61a2c3b8df265f391d26dafac45b15d78d22e6",
   "runtime_profiles": {
     "Darwin-arm64-cpython-314": {
       "authentication": {
@@ -353,7 +353,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "version": "0.7.1",
-          "tree_sha256": "5ab67b48b20220d1b65cc193f20173ec56223c7e17289707e2c748742e1bbf04"
+          "tree_sha256": "cddc96453443f334942d8348dd00994c19aee4eebf721143764e00d964a18002"
         },
         "pygments": {
           "artifact": {
