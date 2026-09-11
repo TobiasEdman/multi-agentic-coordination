@@ -3288,7 +3288,17 @@ def test_launchd_readme_validates_the_principal_identifier() -> None:
 
     readme = (ROOT / "deploy/launchd/README.md").read_text(encoding="utf-8")
 
-    assert "^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" in readme
+    assert "^[a-z0-9]+(-[a-z0-9]+)*$" in readme
+    assert '[ "${#INSTANCE}" -le 32 ]' in readme
+
+    # Validation must precede every derivation and probe that uses the value.
+    # Presence alone is not enough: the first version of this recipe validated
+    # after deriving ENV_FILE and STATE and after probing ENV_FILE.
+    validate = min(readme.index("case $RUNTIME in claude|codex"),
+                   readme.index("printf '%s' \"$INSTANCE\""))
+    for derived in ("ENV_FILE=$HOME/.config", "STATE=$HOME/Library",
+                    '[ -r "$ENV_FILE" ]'):
+        assert validate < readme.index(derived), f"{derived} precedes validation"
     # INSTANCE participates in all four derived install locations.
     assert "watchers/$RUNTIME/$INSTANCE/watcher.env" in readme
     assert "watcher-$RUNTIME-$INSTANCE" in readme
@@ -3297,3 +3307,48 @@ def test_launchd_readme_validates_the_principal_identifier() -> None:
     # launchctl targets the same instance-qualified label.
     assert "runtime-watcher.$RUNTIME.$INSTANCE" in readme
     assert re.search(r"runtime-watcher\.\$RUNTIME(?![.$])", readme) is None
+
+
+@pytest.mark.parametrize(
+    ("instance", "accepted"),
+    (
+        ("reviewer-01", True),
+        ("a", True),
+        ("a" * 32, True),
+        ("a" * 33, False),          # length is bounded separately from the regex
+        ("a--b", False),            # repeated hyphen: prose and check must agree
+        ("-lead", False),
+        ("trail-", False),
+        ("Upper", False),
+        ("has_underscore", False),
+        ("has.dot", False),         # would split the reverse-DNS label
+        ("has space", False),
+        ("", False),
+    ),
+)
+def test_launchd_instance_validation_boundaries(instance: str, accepted: bool) -> None:
+    """Execute the documented check rather than only asserting it is present."""
+
+    readme = (ROOT / "deploy/launchd/README.md").read_text(encoding="utf-8")
+    pattern = re.search(r"grep -Eq '(\^\[a-z0-9\][^']*)'", readme)
+    assert pattern is not None, "the INSTANCE regex is no longer in the recipe"
+
+    ok = re.fullmatch(pattern.group(1).strip("^$"), instance) is not None
+    ok = ok and len(instance) <= 32
+    assert ok is accepted, f"{instance!r}: expected accepted={accepted}"
+
+
+def test_launchd_readme_does_not_overclaim_credential_isolation() -> None:
+    """Per-principal paths stop collisions; they are not process isolation.
+
+    Two LaunchAgents loaded by one macOS account run with that account's full
+    ambient authority, so mode 0600 separates accounts, not processes. The
+    example must not promise more than the dedicated-account requirement gives.
+    """
+
+    plist = (ROOT / "deploy/launchd/com.multi-agentic.runtime-watcher.plist.example").read_text(
+        encoding="utf-8"
+    )
+    assert "NOT process isolation" in plist
+    assert "separates accounts, not processes" in plist
+    assert "no principal can read another" not in plist

@@ -147,9 +147,31 @@ RUNTIME=claude                        # claude | codex
 INSTANCE=reviewer-01                  # the watcher principal; see below
 PREFIX=/usr/local/multi-agentic       # install root you control
 WATCHER_BIN=/usr/local/multi-agentic/bin/agentic-pilot-watcher   # MUST be absolute
+AGENTS=$HOME/Library/LaunchAgents
+
+# --- validate the two interpolated inputs BEFORE deriving anything from them --
+# RUNTIME and INSTANCE are interpolated into the plist Label and into four paths.
+# Both are constrained here, above the derivations, so no unvalidated value ever
+# reaches a path, a filesystem probe or the Label. RUNTIME is one of two known
+# values. INSTANCE identifies the *principal*: one watcher per principal, not per
+# runtime, because two principals may share a runtime and deploy/README.md gives
+# each its own credential files. Keying only by runtime would give the second
+# principal the first's Label, plist, env file and state directory, silently
+# overwriting the install and pointing both at one governance bearer.
+case $RUNTIME in claude|codex) ;; *) echo "RUNTIME must be claude or codex" >&2; exit 2;; esac
+# Lowercase alphanumeric in hyphen-separated groups: no leading, trailing or
+# repeated hyphen. That is the intersection of what is safe in a launchd Label,
+# a filename and a reverse-DNS component, so one check covers every position
+# INSTANCE appears in. Length is bounded separately; combining both into one
+# regex is what previously let "a--b" through.
+printf '%s' "$INSTANCE" | grep -Eq '^[a-z0-9]+(-[a-z0-9]+)*$' || {
+  echo "INSTANCE must be lowercase alphanumeric groups separated by single hyphens" >&2
+  exit 2; }
+[ "${#INSTANCE}" -le 32 ] || { echo "INSTANCE must be at most 32 characters" >&2; exit 2; }
+
+# --- derived paths, safe now that both components are validated --------------
 ENV_FILE=$HOME/.config/multi-agentic/watchers/$RUNTIME/$INSTANCE/watcher.env
 STATE=$HOME/Library/Application\ Support/multi-agentic/watcher-$RUNTIME-$INSTANCE
-AGENTS=$HOME/Library/LaunchAgents
 
 # Fail before writing anything if an input is wrong. launchd reports a missing
 # executable only as exit 127 in a log, which is why this is checked here.
@@ -157,20 +179,6 @@ AGENTS=$HOME/Library/LaunchAgents
 [ -r "$ENV_FILE" ]    || { echo "not readable: $ENV_FILE" >&2; exit 2; }
 case $WATCHER_BIN in /*) ;; *) echo "WATCHER_BIN must be absolute" >&2; exit 2;; esac
 case $ENV_FILE    in /*) ;; *) echo "ENV_FILE must be absolute" >&2; exit 2;; esac
-# RUNTIME and INSTANCE are interpolated into the plist Label and into four
-# paths, so both are constrained before any of them is constructed. RUNTIME is
-# one of two known values. INSTANCE identifies the *principal*: one watcher per
-# principal, not per runtime, because two principals may share a runtime and
-# deploy/README.md requires each to hold its own 0600 credential files. Keying
-# only by runtime would give the second principal the first's Label, plist,
-# env file and state directory -- silently overwriting the install and sharing
-# one governance bearer.
-case $RUNTIME in claude|codex) ;; *) echo "RUNTIME must be claude or codex" >&2; exit 2;; esac
-# Lowercase alphanumeric and single interior hyphens, 1-32 chars. This is the
-# intersection of what is safe in a launchd Label, a filename and a reverse-DNS
-# component, so one check covers every position INSTANCE appears in.
-printf '%s' "$INSTANCE" | grep -Eq '^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$' || {
-  echo "INSTANCE must match ^[a-z0-9]([a-z0-9-]{0,30}[a-z0-9])?$" >&2; exit 2; }
 
 install -m 0700 -d "$PREFIX/libexec" "$STATE" "$AGENTS"
 
