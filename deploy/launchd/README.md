@@ -89,26 +89,34 @@ user is logged in, and stops when the Mac sleeps. A `LaunchDaemon` in
 receiver reachable while the laptop is closed" — that is a host-availability
 question, not a supervision one, and both participants run laptops.
 
-## Restarting is not free: the predecessor session is not de-authorized
+## Predecessor overlap: only for an authorized replacement session
 
-Every restart starts a new session. `coordination.start_session` registers the new
-one and touches nothing else — `status = "stopped"` is set only by an explicit
-`stop_session` — so the session the restart replaced stays `active` until its lease
-lapses.
+A restart with the *same* credential does **not** start a new session, so it does
+not create a predecessor at all. It hits `session_id_conflict` at
+`coordination.py:512-513` and exits during bootstrap (see above). The ordinary
+supervised restart therefore leaves exactly one registered session — the one that
+already exists — not two.
 
-Today that is bounded at one `session_ttl_seconds` (default 300 s), because nothing
-renews a session that no process is driving. It is worth knowing anyway, because
-this supervisor's whole purpose is to restart aggressively: after a laptop wake you
-can briefly have two sessions for one receiver, and deliveries are indexed by
-`session_id` while the autonomy gate matches only on principal and runtime.
+Overlap arises only in the other recovery path: an operator provisions an
+explicitly authorized **replacement** session or credential for the restarted
+receiver. `coordination.start_session` then registers the new session and touches
+nothing else — `status = "stopped"` is set only by an explicit `stop_session` — so
+the session the replacement supersedes stays `active` until its lease lapses.
+
+Today that overlap is bounded at one `session_ttl_seconds` (default 300 s), because
+nothing renews a session that no process is driving. It is worth knowing anyway:
+after a laptop wake with a replacement credential you can briefly have two sessions
+for one receiver, and deliveries are indexed by `session_id` while the autonomy gate
+matches only on principal and runtime.
 
 **This becomes unbounded once session renewal lands.** A still-running predecessor
-that renews itself survives as long as its bearer does, not as long as its lease —
-see the H2 blocker on
+that renews itself would survive as long as its bearer does, not as long as its
+lease — see the H2 blocker on
 [PR #57](https://github.com/TobiasEdman/multi-agentic/pull/57#issuecomment-5622313534).
-Until `start_session` supersedes the session it replaces, do not pair renewal with
-a short `ThrottleInterval` here, and treat credential revocation as part of
-replacing a receiver rather than as an afterthought.
+Safe adoption/supersession — where `start_session` supersedes the session it
+replaces — is a dependency this PR does not provide. Until it lands, do not pair
+renewal with a short `ThrottleInterval` here, and treat credential revocation as
+part of replacing a receiver rather than as an afterthought.
 
 ## Open interface question
 
@@ -147,32 +155,70 @@ AGENTS=$HOME/Library/LaunchAgents
 [ -x "$WATCHER_BIN" ] || { echo "not executable: $WATCHER_BIN" >&2; exit 2; }
 [ -r "$ENV_FILE" ]    || { echo "not readable: $ENV_FILE" >&2; exit 2; }
 case $WATCHER_BIN in /*) ;; *) echo "WATCHER_BIN must be absolute" >&2; exit 2;; esac
+case $ENV_FILE    in /*) ;; *) echo "ENV_FILE must be absolute" >&2; exit 2;; esac
+# RUNTIME is interpolated into the plist Label and path; constrain it to the two
+# known values so label/path construction cannot accept anything else.
+case $RUNTIME in claude|codex) ;; *) echo "RUNTIME must be claude or codex" >&2; exit 2;; esac
 
 install -m 0700 -d "$PREFIX/libexec" "$STATE" "$AGENTS"
 
-# --- wrapper: sources the same watcher.env the systemd unit loads ------------
-# It execs an absolute path. A bare command name exits 127 under launchd's
-# minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin).
-cat > "$PREFIX/libexec/agentic-watcher-launchd.sh" <<SH
+# --- wrapper: runtime-neutral; both runtimes share one immutable file --------
+# Nothing is interpolated into the wrapper's shell source. The env file and the
+# watcher binary arrive as two absolute-path arguments ($1, $2), are quoted at
+# runtime, and are never re-evaluated as shell — so a legal path containing $,
+# quotes or backticks is carried as data, not code. It execs an absolute path; a
+# bare command name exits 127 under launchd's minimal PATH
+# (/usr/bin:/bin:/usr/sbin:/sbin). The single-quoted heredoc guarantees no
+# expansion happens at write time.
+wrapper=$PREFIX/libexec/agentic-watcher-launchd.sh
+tmp=$(mktemp "$PREFIX/libexec/.agentic-watcher-launchd.XXXXXX")
+cat > "$tmp" <<'SH'
 #!/bin/sh
 set -eu
-env_file="$ENV_FILE"
-[ -r "\$env_file" ] || { echo "missing \$env_file" >&2; exit 2; }
-set -a; . "\$env_file"; set +a
-exec "$WATCHER_BIN"
+[ "$#" -eq 2 ] || { echo "usage: $0 ENV_FILE WATCHER_BIN (two absolute paths)" >&2; exit 2; }
+env_file=$1
+watcher_bin=$2
+case $env_file    in /*) ;; *) echo "env file must be absolute: $env_file" >&2; exit 2;; esac
+case $watcher_bin in /*) ;; *) echo "watcher binary must be absolute: $watcher_bin" >&2; exit 2;; esac
+[ -r "$env_file" ] || { echo "missing $env_file" >&2; exit 2; }
+set -a; . "$env_file"; set +a
+exec "$watcher_bin"
 SH
-chmod 0500 "$PREFIX/libexec/agentic-watcher-launchd.sh"
+chmod 0500 "$tmp"
+
+# Idempotent install: reuse an identical wrapper, fail closed on a differing one.
+# The wrapper carries no per-runtime data, so repeat installs and a second
+# runtime's install converge on one immutable mode-0500 file rather than racing
+# to overwrite it.
+if [ -e "$wrapper" ]; then
+  cmp -s "$tmp" "$wrapper" || {
+    rm -f "$tmp"
+    echo "refusing to overwrite differing wrapper: $wrapper" >&2; exit 3
+  }
+  rm -f "$tmp"; chmod 0500 "$wrapper"        # identical content: reuse, keep 0500
+else
+  mv "$tmp" "$wrapper"; chmod 0500 "$wrapper"
+fi
 
 # --- plist: generated with plistlib, not sed --------------------------------
 # A literal text substitution corrupts the XML for any legal path containing
 # & < or >. plistlib escapes them; plutil then proves the result parses.
 PLIST=$AGENTS/com.multi-agentic.runtime-watcher.$RUNTIME.plist
-RUNTIME=$RUNTIME PREFIX=$PREFIX STATE=$STATE PLIST=$PLIST python3 - <<'PY'
+RUNTIME=$RUNTIME PREFIX=$PREFIX STATE=$STATE PLIST=$PLIST \
+ENV_FILE=$ENV_FILE WATCHER_BIN=$WATCHER_BIN python3 - <<'PY'
 import os, plistlib
-runtime, prefix, state, out = (os.environ[k] for k in ("RUNTIME","PREFIX","STATE","PLIST"))
+runtime, prefix, state, out, env_file, watcher_bin = (
+    os.environ[k]
+    for k in ("RUNTIME","PREFIX","STATE","PLIST","ENV_FILE","WATCHER_BIN"))
 plistlib.dump({
     "Label": f"com.multi-agentic.runtime-watcher.{runtime}",
-    "ProgramArguments": ["/bin/sh", f"{prefix}/libexec/agentic-watcher-launchd.sh"],
+    # The generic wrapper is immutable and shared; per-runtime configuration
+    # (env file) and the target binary ride here in ProgramArguments, XML-escaped
+    # by plistlib, so Claude and Codex plists differ only in these values.
+    "ProgramArguments": [
+        "/bin/sh", f"{prefix}/libexec/agentic-watcher-launchd.sh",
+        env_file, watcher_bin,
+    ],
     "RunAtLoad": True,
     "KeepAlive": {"SuccessfulExit": False},
     "ThrottleInterval": 10,
@@ -198,11 +244,15 @@ Verify it is actually supervising rather than merely loaded:
 
 ```sh
 launchctl print gui/"$(id -u)"/com.multi-agentic.runtime-watcher.$RUNTIME \
-  | grep -E 'state|last exit'
+  | grep -E 'state|runs|last exit'
 ```
 
-A restart loop shows up as a climbing exit count in that output and as repeated
-`watcher.started` events in `watcher.out.log`.
+A restart loop shows up as a climbing launch count — the `runs`/`last exit code`
+fields in that `launchctl print` output — together with repeated startup failures
+in `watcher.err.log`. It does **not** show up as repeated `watcher.started` events:
+with the same credential a restarted watcher is rejected with `session_id_conflict`
+during bootstrap and exits *before* it emits `watcher.started`, so the JSON event
+stream in `watcher.out.log` stays empty on each failed attempt.
 
 **Diagnostics actually emitted on this base** — `pilot_watcher.py` emits
 `watcher.started`, `watcher.acknowledged`, `watcher.poll_failed`,
