@@ -35,6 +35,8 @@ CAPABILITIES_PATH = "/v1/capabilities"
 OPERATION_PATHS: Mapping[str, str] = {
     "start_session": "/v1/start_session",
     "heartbeat": "/v1/heartbeat",
+    "record_host_evidence": "/v1/evidence/host",
+    "acceptance_snapshot": "/v1/acceptance/snapshot",
     "stop_session": "/v1/stop_session",
     "claim": "/v1/claim",
     "authorize_write": "/v1/authorize_write",
@@ -69,6 +71,7 @@ READ_ONLY_OPERATIONS = frozenset(
         "read_messages",
         "read_deliveries",
         "audit_query",
+        "acceptance_snapshot",
         "assignment_next",
         "approval_status",
     }
@@ -673,6 +676,12 @@ class RemoteCoordinationBackend:
 
     def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._invoke("heartbeat", request)
+
+    def record_host_evidence(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("record_host_evidence", request)
+
+    def acceptance_snapshot(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        return self._invoke("acceptance_snapshot", request)
 
     def stop_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._invoke("stop_session", request)

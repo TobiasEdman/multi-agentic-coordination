@@ -535,10 +535,24 @@ boundary are in
 [`docs/specs/two-host-acceptance.md`](../docs/specs/two-host-acceptance.md).
 
 A simulation can validate the schema but never sets `physical_acceptance`.
-Unsigned physical evidence also remains pending provenance review. The current
-placeholder release lock, missing trusted capture anchor and absence of a
-Tobias/Colleague B run therefore remain explicit blockers; this command is not pilot
-activation.
+Each physical host uses `record-provenance` with its live base-session bearer to
+store the redacted observation digest as an immutable PostgreSQL-backed service
+audit event. The service derives the device, clone, worktree, runtime, model and
+session binding; neither agent receives a signing key. The command reopens the
+reviewed installed release and accepts only its exact pinned project and HTTPS
+origin together with the verified credential root and owner-only token path.
+Environment variables, JSON configuration and the external origin-lock file only
+repeat the release pin; a local agent can rewrite them, so they are not a trust
+anchor. The command rejects a changed origin before reading the bearer and rejects
+a wrong live principal before the immutable mutation. Offline
+verification still remains non-physical. Only `verify-online`, after one fresh
+authenticated `acceptance_snapshot` binds the complete audit and terminal status
+inside the PostgreSQL project transaction, can set `physical_acceptance: true`.
+The source currently pins the reserved, non-routable
+`https://governance.tailnet.example` origin. A separate reviewed activation
+change must pin the provisioned service origin and build the installed release.
+That release step and the absence of a Tobias/Colleague B run remain explicit blockers;
+these commands do not activate the pilot.
 
 Handled receipts are written to a private temporary file, fsynced, and published
 with an exclusive hard link before syncing the directory. A process exit during

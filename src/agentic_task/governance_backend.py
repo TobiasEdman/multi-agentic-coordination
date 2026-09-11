@@ -124,6 +124,7 @@ _PHASE_2_OPERATIONS = (
     "create_handoff",
 )
 _GOVERNANCE_OPERATIONS = (
+    "record_host_evidence",
     "register_active_binding",
     "revoke_active_binding",
     "submit_change",
@@ -140,6 +141,7 @@ _GOVERNANCE_OPERATIONS = (
     "retry_delivery",
 )
 _EXTENSION_OPERATIONS = (
+    "acceptance_snapshot",
     "assignment_next",
     "assignment_accept",
     "approval_status",
@@ -202,6 +204,7 @@ _UNTRUSTED_IDENTITY_KEYS = frozenset(
 )
 _SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
+_EVIDENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _ACTIVE_BINDING_READ_TOOLS = frozenset({"Read", "Glob", "Grep", "view_image", "update_plan"})
 _FORBIDDEN_RECORD_KEYS = SECRET_IDENTITY_KEYS
 _COMMON_REQUEST_FIELDS = frozenset(
@@ -226,6 +229,10 @@ _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
     "heartbeat": frozenset({
         "clone_id", "worktree_id", "runtime", "model", "roles", "require_session_binding",
     }),
+    "record_host_evidence": frozenset({
+        "run_id", "host_id", "observation_sha256", "captured_at",
+    }),
+    "acceptance_snapshot": frozenset({"submission_id", "limit"}),
     "register_active_binding": frozenset({"binding"}),
     "revoke_active_binding": frozenset({"active_binding_id", "active_binding_sha256"}),
     "request_delivery": frozenset({"delivery_kind", "receiver", "payload"}),
@@ -913,6 +920,125 @@ class GovernanceCoordinationBackend:
         view._coordination = coordination
         view._assignment_credentials = copy.deepcopy(dict(assignment_credentials))
         return view
+
+    def record_host_evidence(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Bind one redacted host-observation digest to a live base session."""
+
+        return self._mutate("record_host_evidence", request, self._record_host_evidence)
+
+    def _record_host_evidence(
+        self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
+    ) -> JsonObject:
+        claims = self._actor_claims(request)
+        self._require_actor_role(claims, set(_CANONICAL_ROLES))
+        _, session = self._trusted_actor_session(request)
+        if actor.credential_id != session.get("credential_id") or any(
+            field in request for field in ("credential_submission_id", "credential_assignment_id")
+        ):
+            raise ApprovalError(
+                "base_session_credential_required",
+                "host evidence requires the live base-session credential",
+            )
+
+        project_id = _required_string(request, "project_id")
+        run_id = _required_string(request, "run_id")
+        host_id = _required_string(request, "host_id")
+        if _EVIDENCE_ID_RE.fullmatch(run_id) is None or _EVIDENCE_ID_RE.fullmatch(host_id) is None:
+            raise ApprovalError(
+                "invalid_request", "run_id and host_id must be bounded canonical identifiers"
+            )
+        observation_sha256 = _required_string(request, "observation_sha256")
+        if (
+            not observation_sha256.startswith("sha256:")
+            or _HASH_RE.fullmatch(observation_sha256.removeprefix("sha256:")) is None
+        ):
+            raise ApprovalError(
+                "invalid_request", "observation_sha256 must be a lowercase SHA-256 digest"
+            )
+        captured_at_text = _required_string(request, "captured_at")
+        try:
+            if not captured_at_text.endswith("Z"):
+                raise ValueError("UTC required")
+            captured_at = _parse_timestamp(captured_at_text)
+            session_started_at = _parse_timestamp(str(session.get("started_at", "")))
+        except (ValueError, OverflowError) as exc:
+            raise ApprovalError(
+                "invalid_request", "captured_at and the session start must be UTC timestamps"
+            ) from exc
+        if captured_at < session_started_at or captured_at > now:
+            raise ApprovalError(
+                "invalid_host_evidence_time",
+                "host evidence must be captured during the authenticated session",
+            )
+
+        details = {
+            "run_id": run_id,
+            "host_id": host_id,
+            "observation_sha256": observation_sha256,
+            "captured_at": _timestamp(captured_at),
+            "delegation_root_id": actor.delegation_root_id,
+            "device_id": actor.device_id,
+            "clone_id": session.get("clone_id"),
+            "worktree_id": session.get("worktree_id"),
+            "runtime": actor.runtime,
+            "model": actor.model,
+            "roles": sorted(str(role) for role in session.get("roles", ())),
+            "credential_id": actor.credential_id,
+        }
+        if any(
+            not isinstance(details[field], str) or not details[field]
+            for field in ("clone_id", "worktree_id")
+        ):
+            raise ApprovalError(
+                "session_identity_mismatch", "session lacks clone/worktree provenance"
+            )
+        matching = [
+            event
+            for event in self._governance_audit
+            if event.get("event_type") == "host_evidence.recorded"
+            and event.get("project_id") == project_id
+            and isinstance(event.get("details"), Mapping)
+            and event["details"].get("run_id") == run_id
+            and event["details"].get("host_id") == host_id
+        ]
+        if len(matching) > 1:
+            raise ApprovalError(
+                "invalid_state", "multiple host-evidence records exist for one run and host"
+            )
+        if matching:
+            event = matching[0]
+            actor_binding = {
+                "human_principal_id": claims.get("human_principal_id"),
+                "agent_principal_id": actor.principal_id,
+                "session_id": actor.session_id,
+            }
+            if event.get("details") != details or any(
+                event.get(field) != value for field, value in actor_binding.items()
+            ):
+                raise ApprovalError(
+                    "host_evidence_conflict",
+                    "another authenticated record already owns this run and host",
+                )
+            return {"host_evidence": self._host_evidence_receipt(event)}
+
+        self._audit("host_evidence.recorded", now, project_id, claims, details)
+        return {"host_evidence": self._host_evidence_receipt(self._governance_audit[-1])}
+
+    @staticmethod
+    def _host_evidence_receipt(event: Mapping[str, Any]) -> JsonObject:
+        details = event.get("details")
+        if not isinstance(details, Mapping):  # pragma: no cover - constructed above
+            raise ApprovalError("invalid_state", "host-evidence audit details are malformed")
+        return {
+            "schema_version": "1",
+            "audit_id": event.get("audit_id"),
+            "recorded_at": event.get("at"),
+            "project_id": event.get("project_id"),
+            "human_principal_id": event.get("human_principal_id"),
+            "agent_principal_id": event.get("agent_principal_id"),
+            "session_id": event.get("session_id"),
+            **copy.deepcopy(dict(details)),
+        }
 
     def stop_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._coordination.stop_session(request)
@@ -4570,6 +4696,62 @@ class GovernanceCoordinationBackend:
                             if assignment.assignment_id in self._accepted_assignments
                         ),
                     }
+                )
+            except ApprovalError as exc:
+                return self._response(_error(exc.code, str(exc)))
+
+    def acceptance_snapshot(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Return audit and terminal status from one locked service snapshot."""
+
+        with self._lock:
+            try:
+                self._validate_request_fields("acceptance_snapshot", request)
+                self._trusted_actor(request)
+                project_id = _required_string(request, "project_id")
+                submission_id = _required_string(request, "submission_id")
+                limit = request.get("limit")
+                if (
+                    isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                    or not 1 <= limit <= 999
+                ):
+                    raise ApprovalError("invalid_request", "snapshot limit must be 1..999")
+                common = {
+                    key: value
+                    for key, value in request.items()
+                    if key in _COMMON_REQUEST_FIELDS
+                }
+                status = self.approval_status(
+                    {**common, "project_id": project_id, "submission_id": submission_id}
+                )
+                if status.get("ok") is not True:
+                    return status
+                audit = self.audit_query(
+                    {**common, "project_id": project_id, "limit": limit}
+                )
+                if audit.get("ok") is not True:
+                    return audit
+                canonical_status = copy.deepcopy(dict(status))
+                for field in ("protocol_version", "request_id", "server_time"):
+                    canonical_status.pop(field, None)
+                snapshot = {
+                    "schema_version": "1",
+                    "project_id": project_id,
+                    "submission_id": submission_id,
+                    "events": copy.deepcopy(audit.get("events", [])),
+                    "approval_status": canonical_status,
+                }
+                encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+                snapshot["snapshot_sha256"] = "sha256:" + hashlib.sha256(
+                    encoded.encode()
+                ).hexdigest()
+                return self._response(
+                    {"ok": True, "acceptance_snapshot": snapshot},
+                    request_id=(
+                        str(request["request_id"])
+                        if isinstance(request.get("request_id"), str)
+                        else None
+                    ),
                 )
             except ApprovalError as exc:
                 return self._response(_error(exc.code, str(exc)))

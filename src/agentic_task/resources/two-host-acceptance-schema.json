@@ -262,6 +262,7 @@
       "required": [
         "source",
         "history_complete",
+        "snapshot_sha256",
         "audit_export_sha256",
         "status_export_sha256",
         "events",
@@ -269,8 +270,9 @@
         "evidence_sha256"
       ],
       "properties": {
-        "source": {"const": "authenticated-audit-query-and-approval-status"},
+        "source": {"const": "authenticated-acceptance-snapshot"},
         "history_complete": {"const": true},
+        "snapshot_sha256": {"$ref": "#/$defs/digest"},
         "audit_export_sha256": {"$ref": "#/$defs/digest"},
         "status_export_sha256": {"$ref": "#/$defs/digest"},
         "events": {

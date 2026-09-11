@@ -1,6 +1,6 @@
 # Two-host acceptance evidence
 
-Status: verifier implemented for task 0034; no physical run has passed.
+Status: authenticated provenance implemented for task 0035; no physical run has passed.
 
 This contract turns task 0019's physical Tobias/Colleague B acceptance requirement
 into work that host and coordinator agents can execute. It does not deploy the
@@ -9,15 +9,18 @@ or authenticate facts by itself. PostgreSQL-backed service records, existing
 delivery signatures, repository protection and the reviewed release remain the
 authority.
 
-The verifier has two separate consistency outcomes:
+The verifier has three separate outcomes:
 
 - `simulation_consistent` says the schema and cross-record invariants hold. It
   is useful before installation and is never physical evidence.
 - `physical_evidence_consistent` applies the same checks to two captures whose
-  `evidence_mode` is `physical`, but keeps `physical_acceptance: false` and
-  reports `physical_provenance_review_required`. The current service does not
-  sign a public, non-secret host-capture receipt, so a user-edited mode string
-  or resealed synthetic bundle can never issue its own physical acceptance.
+  `evidence_mode` is `physical`, including one service-owned provenance event
+  per host, but offline verification keeps `physical_acceptance: false` and
+  reports `physical_provenance_review_required`.
+- `physical_acceptance_verified` is available only from `verify-online`. It
+  authenticates to the service, re-reads the exact complete history and terminal
+  status, and sets `physical_acceptance: true` only while those live records are
+  identical to the consistent physical bundle.
 
 Every Swedish issue, handoff or run report about a model or agent follows
 [`conventions-base.md`](../conventions-base.md#pronouns-for-models-and-agents):
@@ -37,11 +40,24 @@ observation contains only:
 - labels, sizes and SHA-256 digests of the watcher log, worker log, handled
   journal and source receipts. Local paths and file contents are omitted.
 
-The coordinator section embeds one authenticated `audit_query` result and one
-authenticated `approval_status` result. These existing query operations create
-no new approval or merge authority. Their source files must be retained in
-the owner-controlled evidence directory. The bundle digests detect later byte
-drift; they are not signatures and cannot replace the authoritative source.
+After local capture, each host agent sends only its canonical observation digest,
+run ID, host ID and capture time through `record_host_evidence`. The service
+derives the human, persistent agent, device, clone, worktree, runtime, model,
+roles, current recovery session and base credential ID from authenticated live
+state. It stores one immutable `host_evidence.recorded` audit event per run and
+host. The returned receipt contains IDs and digests but no credential. An exact
+retry is idempotent; another digest, principal or session conflicts and fails.
+Assignment-scoped credentials and stopped, revoked or expired sessions fail.
+
+The coordinator obtains audit history and terminal status through one
+authenticated `acceptance_snapshot` operation. The service executes that
+operation under one project lock and, in production, one PostgreSQL transaction.
+The returned `snapshot_sha256` binds the exact event sequence and status before
+the coordinator writes them as two source files. The read creates no new
+approval or merge authority. Those files must be retained in the
+owner-controlled evidence directory. Bundle digests detect later byte drift;
+they are not signatures and cannot replace the authoritative PostgreSQL-backed
+service state. No new database or host/device signing key is introduced.
 
 The loader accepts only bounded regular files, follows no final symlink, rejects
 duplicate JSON keys and refuses secret-bearing keys and common token/private-key
@@ -170,15 +186,58 @@ completed, rebound assignment.
   colleague_b-host-config.json colleague_b-host-observation.json
 ```
 
+While the recovery session is still active, each host agent writes a provenance
+configuration that names its own persistent principal and local owner-only base
+credential file:
+
+```json
+{
+  "schema": "multi-agentic.two-host-provenance-capture",
+  "schema_version": 1,
+  "governance_url": "https://REPLACE_WITH_PILOT_ORIGIN",
+  "governance_token_file": "/absolute/private/path/governance.token",
+  "host_observation_file": "/absolute/evidence/colleague_b-host-observation.json",
+  "agent_principal_id": "REPLACE_WITH_AGENT_PRINCIPAL_ID"
+}
+```
+
+```bash
+"$ACCEPTANCE_PYTHON" -I -m agentic_task.two_host_acceptance record-provenance \
+  colleague_b-provenance-config.json colleague_b-provenance-receipt.json
+```
+
+The command checks the observation digest locally and asks the authenticated
+service to record it under the current base session. It writes only the safe
+receipt. The two service fields in the JSON file are repetitions for transparent
+review; they must exactly match the launcher-provided
+`AGENTIC_VERIFIED_GOVERNANCE_ORIGIN` and
+`AGENTIC_VERIFIED_GOVERNANCE_TOKEN_PATH` bindings. The exact project and HTTPS
+origin are also pinned in the reviewed installed release. Environment variables,
+the JSON configuration and an external origin-lock file can repeat that value,
+but none of them establishes trust because a local agent can rewrite all three.
+The command rejects a different release-bound origin before it opens the
+owner-only token file or constructs a network client. It sends the observation's
+expected human, principal, recovery session and credential IDs as match-only
+hints, so a bearer for another live agent fails at the HTTP boundary before the
+immutable record is written. A changed JSON origin, a complete paired environment
+and lock-file override, or a wrong live principal therefore fails before
+mutation. Run it once on each host before the coordinator exports service state.
+
+The task-0035 source pins `example-consumer-pilot` to
+`https://governance.tailnet.example`. The reserved `.example` origin is
+deliberately non-routable. A separate reviewed activation change must replace
+that exact pin with the provisioned service origin and build the installed
+release before either physical command can use a bearer. Editing a config file
+or environment variable does not activate the pilot.
 Transfer only the two redacted observation files to the coordinator evidence
-directory. The original logs, receipts and credential files stay on their
-respective hosts.
+directory. The original logs, session receipts, provenance receipts and
+credential files stay on their respective hosts.
 
 ## Service export, assembly and verification
 
 A coordinator agent with a live read-capable pilot identity captures the entire
-fresh project history and the terminal submission status through existing
-service query APIs:
+fresh project history and the terminal submission status through the
+`acceptance_snapshot` service query:
 
 ```json
 {
@@ -215,18 +274,23 @@ example assembly manifest is
   two-host-acceptance-manifest.json two-host-acceptance.json
 "$ACCEPTANCE_PYTHON" -I -m agentic_task.two_host_acceptance verify \
   two-host-acceptance.json
+"$ACCEPTANCE_PYTHON" -I -m agentic_task.two_host_acceptance verify-online \
+  two-host-acceptance.json service-config.json
 ```
 
 `assemble` resolves relative source paths against the manifest directory,
 checks the incoming host digests, computes service/bundle digests and runs the
-verifier before publishing. A consistent bundle deliberately exits nonzero in
-ordinary mode. During rehearsal or evidence review only, use `verify
---schema-only` to make a consistent outcome exit zero. The JSON result always
-retains `physical_acceptance: false` until a later trusted provenance mechanism
-can bind the capture to the service without exposing credentials.
+verifier before publishing. `assemble` and offline `verify` deliberately exit
+nonzero even for a consistent physical bundle. During rehearsal or evidence
+review only, use `verify --schema-only` to make a consistent outcome exit zero.
+Only `verify-online` can exit zero with `physical_acceptance: true`. It uses the
+same launcher-verified origin and credential binding and obtains the live audit
+and status through one `acceptance_snapshot`. Service unavailability, a changed
+snapshot, a simulation bundle or any inconsistent provenance fails closed.
 
 The physical bundle must show exactly two distinct human principals and device
-IDs, every host's initial and replacement session, every host's rebound
+IDs, exactly one matching service-owned provenance event per host, every host's
+initial and replacement session, every host's rebound
 assignment, the service's resolved per-stage assignment-to-delivery obligation,
 no blocker retained on a resolved obligation, submission before the first review,
 each session start before work observed in that session, ordered observation /
@@ -235,7 +299,7 @@ stale review, an explicit revision before the current review, exactly one merge
 event, and a later healthy monitor ending in `closed`.
 
 No existing test or generated example is evidence that this run happened. The
-first consistent physical bundle from Tobias's and Colleague B's machines must be
-reviewed as its own immutable artifact. That review still cannot set the
-machine-readable acceptance bit until trusted capture provenance is implemented;
-task 0019 therefore remains operationally incomplete.
+first consistent physical bundle from Tobias's and Colleague B's machines, together
+with its successful online verification report, must be retained and reviewed
+as immutable run evidence. Task 0019 remains operationally incomplete until
+that run has occurred against the reviewed release and deployed service.

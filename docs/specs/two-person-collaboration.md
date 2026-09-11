@@ -1602,9 +1602,55 @@ checked before assembly. Secret-bearing fields and common token/key values are
 rejected.
 
 Simulation has a separate `simulation_consistent` result and can never set
-`physical_acceptance`. An unsigned physical bundle reports
-`physical_evidence_consistent` but also cannot set that bit: a trusted,
-non-secret host-capture provenance anchor is still missing. The contract is documented in
+`physical_acceptance`. Offline physical verification also retains a false bit.
+The contract is documented in
 [`two-host-acceptance.md`](two-host-acceptance.md). No 0.7 release was published,
 no service was activated and neither participant's computer was exercised by
 this task; the actual two-host run remains required before task 0019 is complete.
+
+### Authenticated host provenance — task 0035
+
+The remaining task-0034 provenance gap is now represented by the
+`record_host_evidence` service mutation. A host agent submits only the canonical
+digest, run ID, host ID and capture time. The service derives the human, agent,
+device, clone, worktree, runtime, model, roles, recovery session and base
+credential ID from its live authenticated state. It records one immutable audit
+event per run and host; exact retries are idempotent, while conflicting digests,
+another principal, assignment-scoped authority and inactive sessions fail
+closed. The event uses the existing durable governance audit and PostgreSQL
+snapshot path, so the PostgreSQL architecture remains current and no parallel
+database or signing-key system is added.
+
+The offline verifier checks both exact provenance events but never grants
+physical acceptance. `verify-online` separately authenticates to the service,
+re-reads the complete project history and terminal submission status in one
+`acceptance_snapshot` under the PostgreSQL project transaction and grants
+`physical_acceptance` only when that digest and its live records exactly match
+the consistent physical bundle. Both provenance capture and online verification
+require the JSON service fields to match the reviewed release's exact project and
+HTTPS origin plus the launcher-verified owner-only bearer path and credential
+root before any request is sent. Environment variables and a writable external
+origin-lock file cannot replace that release pin. The task-0035 source uses the
+reserved, non-routable `https://governance.tailnet.example` value, so a separate
+reviewed activation change and release build remain necessary. Provenance capture
+also sends the observation's expected principal and recovery IDs as match-only
+values, so a bearer from another live agent is rejected before the immutable
+event is committed. Local tests establish this code behavior, including restore,
+missing/duplicate/cross-agent events, changed digests and fabricated service
+history. They do not establish installation, deployment or the Tobias/Colleague B
+physical run.
+
+Task 0035 was verified on Python 3.11 and 3.12 with the remote, service,
+governance, acceptance and backend-protocol regressions: 247 passed and 2
+PostgreSQL-dependent tests skipped in each interpreter. The JUnit SHA-256
+digests are
+`bb7f9605d3dda7b041c84056fd009e2de35bc74565a68e8625bbdf058e891a4f`
+for Python 3.11 and
+`0133b7f7995171e7d6ddf7b2af901f3d5f71df1b37475a22a8be679f9afde520`
+for Python 3.12. The real PostgreSQL 16 ASGI test then passed both indexed and
+non-indexed snapshot modes (2 passed); its JUnit digest is
+`e0f3b61e75322143db7bc9924fc64a7edfb976e84cebb43a80f6b59a43797a9a`.
+Ruff, isolated import and `git diff --check` passed. An independent security
+review returned LGTM with no material findings after the full origin-lock
+forgery test was added. These are code and integration results; physical
+operation on Tobias's and Colleague B's computers remains unverified.

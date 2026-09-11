@@ -32,7 +32,11 @@ from agentic_task.assignment_delivery import (
     canonical_intent,
     obligation_id,
 )
-from agentic_task.governance_client import CredentialFileProvider
+from agentic_task.governance_client import (
+    CredentialFileProvider,
+    GovernanceClientError,
+    _verified_service_configuration,
+)
 from agentic_task.remote import RemoteCoordinationBackend
 
 
@@ -43,6 +47,8 @@ CAPTURE_SCHEMA_VERSION = 1
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ARTIFACT_BYTES = 128 * 1024 * 1024
 MAX_EVENTS = 999
+_RELEASE_BOUND_PROJECT = "example-consumer-pilot"
+_RELEASE_BOUND_GOVERNANCE_ORIGIN = "https://governance.tailnet.example"
 
 _SHA40 = re.compile(r"[0-9a-f]{40}\Z")
 _SHA256 = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -385,6 +391,37 @@ def _https_endpoint(value: Any, label: str) -> str:
     return value
 
 
+def _verified_service_backend(
+    config: Mapping[str, Any],
+    label: str,
+    project_id: str,
+    backend_factory: Any,
+    environ: Mapping[str, str] | None,
+) -> Any:
+    """Open only the reviewed-release origin and launcher-bound credential."""
+
+    environment = os.environ if environ is None else environ
+    configured_endpoint = _https_endpoint(config.get("governance_url"), label)
+    if (
+        project_id != _RELEASE_BOUND_PROJECT
+        or configured_endpoint != _RELEASE_BOUND_GOVERNANCE_ORIGIN
+    ):
+        raise AcceptanceError("governance origin differs from the reviewed release binding")
+    configured_token = config.get("governance_token_file")
+    try:
+        endpoint, token_path = _verified_service_configuration(environment)
+    except GovernanceClientError as exc:
+        raise AcceptanceError("verified governance service binding is unavailable") from exc
+    if configured_endpoint != endpoint or configured_token != os.fspath(token_path):
+        raise AcceptanceError("capture config differs from the verified governance service binding")
+    provider = CredentialFileProvider(token_path, environment=environment)
+    try:
+        provider.get_credential()
+    except Exception as exc:
+        raise AcceptanceError("governance credential is unavailable") from exc
+    return backend_factory(endpoint, provider.get_credential)
+
+
 def _session_binding(path: Path, label: str) -> tuple[dict[str, Any], dict[str, Any]]:
     raw, evidence = _json_with_evidence(Path(path), label)
     binding = _session_binding_value(raw, label)
@@ -395,6 +432,7 @@ def capture_session(
     config: Mapping[str, Any],
     *,
     backend_factory: Any = RemoteCoordinationBackend,
+    environ: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Renew one exact session and return only its safe service binding receipt."""
 
@@ -419,13 +457,6 @@ def capture_session(
         or config.get("schema_version") != 1
     ):
         raise AcceptanceError("session capture schema/version is unsupported")
-    endpoint = _https_endpoint(config.get("governance_url"), "session capture")
-    token_path = Path(str(config.get("governance_token_file")))
-    provider = CredentialFileProvider(token_path)
-    try:
-        provider.get_credential()
-    except Exception as exc:
-        raise AcceptanceError("governance credential is unavailable") from exc
     binding: dict[str, Any] = {}
     for field in ("project_id", "clone_id", "worktree_id", "runtime", "session_id"):
         binding[field] = _identifier(config.get(field), field)
@@ -448,7 +479,13 @@ def capture_session(
         raise AcceptanceError("roles are invalid")
     binding["roles"] = roles
     request_id = "two-host-session-receipt-" + uuid4().hex
-    backend = backend_factory(endpoint, provider.get_credential)
+    backend = _verified_service_backend(
+        config,
+        "session capture",
+        binding["project_id"],
+        backend_factory,
+        environ,
+    )
     try:
         response = backend.heartbeat(
             {
@@ -477,8 +514,9 @@ def capture_service(
     config: Mapping[str, Any],
     *,
     backend_factory: Any = RemoteCoordinationBackend,
+    environ: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Read the bounded full pilot history and final status with one live identity."""
+    """Read history and final status from one authenticated service snapshot."""
 
     _reject_secrets(config)
     expected = {
@@ -496,21 +534,34 @@ def capture_service(
         or config.get("schema_version") != 1
     ):
         raise AcceptanceError("service capture schema/version is unsupported")
-    endpoint = _https_endpoint(config.get("governance_url"), "service capture")
     project_id = _identifier(config.get("project_id"), "project_id")
     submission_id = _identifier(config.get("submission_id"), "submission_id")
-    provider = CredentialFileProvider(Path(str(config.get("governance_token_file"))))
+    backend = _verified_service_backend(
+        config, "service capture", project_id, backend_factory, environ
+    )
     try:
-        provider.get_credential()
-    except Exception as exc:
-        raise AcceptanceError("governance credential is unavailable") from exc
-    backend = backend_factory(endpoint, provider.get_credential)
-    try:
-        audit = backend.audit_query({"project_id": project_id, "limit": MAX_EVENTS})
-        status = backend.approval_status({"project_id": project_id, "submission_id": submission_id})
-        if not isinstance(audit, Mapping) or audit.get("ok") is not True:
-            raise AcceptanceError("authenticated audit query failed")
-        events = audit.get("events")
+        response = backend.acceptance_snapshot(
+            {
+                "project_id": project_id,
+                "submission_id": submission_id,
+                "limit": MAX_EVENTS,
+            }
+        )
+        snapshot = response.get("acceptance_snapshot") if isinstance(response, Mapping) else None
+        if (
+            not isinstance(response, Mapping)
+            or response.get("ok") is not True
+            or not isinstance(snapshot, Mapping)
+            or snapshot.get("schema_version") != "1"
+            or snapshot.get("project_id") != project_id
+            or snapshot.get("submission_id") != submission_id
+        ):
+            raise AcceptanceError("authenticated acceptance snapshot failed")
+        unsigned_snapshot = deepcopy(dict(snapshot))
+        snapshot_sha256 = unsigned_snapshot.pop("snapshot_sha256", None)
+        if snapshot_sha256 != _digest(unsigned_snapshot):
+            raise AcceptanceError("acceptance snapshot digest differs from its content")
+        events = snapshot.get("events")
         if not isinstance(events, list) or len(events) >= MAX_EVENTS:
             raise AcceptanceError("audit history is missing or may be truncated")
         if any(
@@ -518,12 +569,21 @@ def capture_service(
             for event in events
         ):
             raise AcceptanceError("audit history contains another project")
+        status = snapshot.get("approval_status")
         if (
             not isinstance(status, Mapping)
             or status.get("ok") is not True
             or status.get("submission_id") != submission_id
         ):
             raise AcceptanceError("authenticated approval status query failed")
+        audit = {
+            "ok": True,
+            "schema_version": "1",
+            "project_id": project_id,
+            "submission_id": submission_id,
+            "snapshot_sha256": snapshot_sha256,
+            "events": deepcopy(events),
+        }
         _reject_secrets(audit)
         _reject_secrets(status)
         return deepcopy(dict(audit)), deepcopy(dict(status))
@@ -806,6 +866,113 @@ def capture_host(config: Mapping[str, Any], *, now: datetime | None = None) -> d
     return result
 
 
+def record_host_provenance(
+    config: Mapping[str, Any],
+    *,
+    backend_factory: Any = RemoteCoordinationBackend,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Record one redacted observation digest under its live recovery session."""
+
+    _reject_secrets(config)
+    expected = {
+        "schema",
+        "schema_version",
+        "governance_url",
+        "governance_token_file",
+        "host_observation_file",
+        "agent_principal_id",
+    }
+    if set(config) != expected:
+        raise AcceptanceError("host provenance config fields differ from the v1 contract")
+    if (
+        config.get("schema") != "multi-agentic.two-host-provenance-capture"
+        or config.get("schema_version") != 1
+    ):
+        raise AcceptanceError("host provenance config schema/version is unsupported")
+    principal = _identifier(config.get("agent_principal_id"), "agent_principal_id")
+    observation = load_json(Path(str(config.get("host_observation_file"))))
+    project_id = _identifier(observation.get("project_id"), "host.project_id")
+    unsigned = deepcopy(observation)
+    supplied_digest = unsigned.pop("observation_sha256", None)
+    if not isinstance(supplied_digest, str) or supplied_digest != _digest(unsigned):
+        raise AcceptanceError("host observation digest does not match its canonical content")
+    agents = observation.get("agents")
+    matches = (
+        [
+            item
+            for item in agents
+            if isinstance(agents, list)
+            and isinstance(item, Mapping)
+            and item.get("agent_principal_id") == principal
+        ]
+        if isinstance(agents, list)
+        else []
+    )
+    if len(matches) != 1:
+        raise AcceptanceError("host observation does not contain the exact provenance agent")
+    agent = matches[0]
+    request_id = "two-host-provenance-" + uuid4().hex
+    backend = _verified_service_backend(
+        config, "host provenance capture", project_id, backend_factory, environ
+    )
+    try:
+        response = backend.record_host_evidence(
+            {
+                "request_id": request_id,
+                "idempotency_key": request_id,
+                "project_id": project_id,
+                "human_principal_id": observation.get("human_principal_id"),
+                "agent_principal_id": principal,
+                "delegation_root_id": agent.get("delegation_root_id"),
+                "session_id": agent.get("recovery_session_id"),
+                "credential_id": agent.get("recovery_credential_id"),
+                "run_id": observation.get("run_id"),
+                "host_id": observation.get("host_id"),
+                "observation_sha256": supplied_digest,
+                "captured_at": observation.get("captured_at"),
+            }
+        )
+        if not isinstance(response, Mapping) or response.get("ok") is not True:
+            raise AcceptanceError("service refused the host evidence record")
+        _reject_secrets(response)
+        receipt = response.get("host_evidence")
+        if not isinstance(receipt, Mapping) or receipt.get("schema_version") != "1":
+            raise AcceptanceError("service returned an invalid host evidence receipt")
+        expected_receipt = {
+            "project_id": project_id,
+            "run_id": observation.get("run_id"),
+            "host_id": observation.get("host_id"),
+            "observation_sha256": supplied_digest,
+            "human_principal_id": observation.get("human_principal_id"),
+            "agent_principal_id": principal,
+            "delegation_root_id": agent.get("delegation_root_id"),
+            "device_id": observation.get("device_id"),
+            "clone_id": agent.get("clone_id"),
+            "worktree_id": agent.get("worktree_id"),
+            "runtime": agent.get("runtime"),
+            "model": agent.get("model"),
+            "session_id": agent.get("recovery_session_id"),
+            "credential_id": agent.get("recovery_credential_id"),
+            "roles": sorted(agent.get("roles", [])),
+        }
+        if any(receipt.get(field) != value for field, value in expected_receipt.items()):
+            raise AcceptanceError("service host evidence differs from the captured host binding")
+        if _timestamp(receipt.get("captured_at"), "receipt.captured_at") != _timestamp(
+            observation.get("captured_at"), "host.captured_at"
+        ):
+            raise AcceptanceError("service host evidence has another capture time")
+        _identifier(receipt.get("audit_id"), "host evidence audit_id")
+        recorded_at = _timestamp(receipt.get("recorded_at"), "receipt.recorded_at")
+        if recorded_at < _timestamp(observation.get("captured_at"), "host.captured_at"):
+            raise AcceptanceError("service recorded host evidence before the host capture")
+        return {"ok": True, "host_evidence": deepcopy(dict(receipt))}
+    finally:
+        close = getattr(backend, "close", None)
+        if callable(close):
+            close()
+
+
 def _schema() -> dict[str, Any]:
     path = resources.files("agentic_task.resources").joinpath("two-host-acceptance-schema.json")
     return json.loads(path.read_text(encoding="utf-8"))
@@ -832,6 +999,18 @@ def seal_bundle(bundle: Mapping[str, Any]) -> dict[str, Any]:
             host["observation_sha256"] = _digest(host)
     service = result.get("service")
     if isinstance(service, dict):
+        lifecycle = result.get("lifecycle")
+        service["snapshot_sha256"] = _digest(
+            {
+                "schema_version": "1",
+                "project_id": result.get("project_id"),
+                "submission_id": (
+                    lifecycle.get("submission_id") if isinstance(lifecycle, Mapping) else None
+                ),
+                "events": service.get("events"),
+                "approval_status": service.get("approval_status"),
+            }
+        )
         service.pop("evidence_sha256", None)
         service["evidence_sha256"] = _digest(service)
     result.pop("bundle_sha256", None)
@@ -895,6 +1074,15 @@ def assemble_bundle(
         raise AcceptanceError("assembly requires an explicitly complete service history")
     if len(audit["events"]) >= 1000:
         raise AcceptanceError("audit export may be truncated; use a narrower fresh pilot project")
+    snapshot_content = {
+        "schema_version": "1",
+        "project_id": manifest.get("project_id"),
+        "submission_id": lifecycle.get("submission_id"),
+        "events": audit["events"],
+        "approval_status": status,
+    }
+    if audit.get("snapshot_sha256") != _digest(snapshot_content):
+        raise AcceptanceError("service audit and status do not share one acceptance snapshot")
     bundle = {
         "$schema": "https://github.com/TobiasEdman/multi-agentic/blob/main/"
         "src/agentic_task/resources/two-host-acceptance-schema.json",
@@ -907,8 +1095,9 @@ def assemble_bundle(
         "window": deepcopy(manifest.get("window")),
         "hosts": hosts,
         "service": {
-            "source": "authenticated-audit-query-and-approval-status",
+            "source": "authenticated-acceptance-snapshot",
             "history_complete": True,
+            "snapshot_sha256": audit["snapshot_sha256"],
             "audit_export_sha256": audit_evidence["sha256"],
             "status_export_sha256": status_evidence["sha256"],
             "events": audit["events"],
@@ -1029,6 +1218,15 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
     expected_service_digest = service_unsigned.pop("evidence_sha256", None)
     if expected_service_digest != _digest(service_unsigned):
         blockers.append("service_evidence_digest_mismatch")
+    snapshot_content = {
+        "schema_version": "1",
+        "project_id": bundle.get("project_id"),
+        "submission_id": lifecycle.get("submission_id"),
+        "events": service.get("events"),
+        "approval_status": service.get("approval_status"),
+    }
+    if service.get("snapshot_sha256") != _digest(snapshot_content):
+        blockers.append("service_snapshot_digest_mismatch")
 
     host_by_id: dict[str, Mapping[str, Any]] = {}
     agent_by_id: dict[str, tuple[Mapping[str, Any], Mapping[str, Any]]] = {}
@@ -1140,8 +1338,79 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
                 event_time = _timestamp(event.get("at"), "event.at")
             except AcceptanceError:
                 continue
-            if not started <= event_time <= completed:
+            if (
+                event.get("event_type") != "host_evidence.recorded"
+                and not started <= event_time <= completed
+            ):
                 blockers.append(f"event_outside_run_window:{event.get('audit_id')}")
+
+    provenance_actor_by_host: dict[str, str] = {}
+    if mode == "physical":
+        run_provenance = [
+            event
+            for event in events.values()
+            if event.get("event_type") == "host_evidence.recorded"
+            and isinstance(event.get("details"), Mapping)
+            and event["details"].get("run_id") == bundle.get("run_id")
+        ]
+        for host_id, host in host_by_id.items():
+            matching = [
+                event
+                for event in run_provenance
+                if event.get("details", {}).get("host_id") == host_id
+            ]
+            if len(matching) != 1:
+                blockers.append(f"host_provenance_event_count:{host_id}:{len(matching)}")
+                continue
+            event = matching[0]
+            if event.get("audit_source") != "governance":
+                blockers.append(f"host_provenance_audit_source:{event.get('audit_id')}")
+            principal = str(event.get("agent_principal_id"))
+            pair = agent_by_id.get(principal)
+            if pair is None or pair[0].get("host_id") != host_id:
+                blockers.append(f"host_provenance_agent_mismatch:{host_id}")
+                continue
+            _, agent = pair
+            details = event.get("details")
+            assert isinstance(details, Mapping)
+            expected_details = {
+                "run_id": bundle.get("run_id"),
+                "host_id": host_id,
+                "observation_sha256": host.get("observation_sha256"),
+                "delegation_root_id": agent.get("delegation_root_id"),
+                "device_id": host.get("device_id"),
+                "clone_id": agent.get("clone_id"),
+                "worktree_id": agent.get("worktree_id"),
+                "runtime": agent.get("runtime"),
+                "model": agent.get("model"),
+                "roles": sorted(agent.get("roles", [])),
+                "credential_id": agent.get("recovery_credential_id"),
+            }
+            if set(details) != {*expected_details, "captured_at"} or any(
+                details.get(field) != value for field, value in expected_details.items()
+            ):
+                blockers.append(f"host_provenance_details_mismatch:{host_id}")
+            if any(
+                event.get(field) != value
+                for field, value in {
+                    "project_id": bundle.get("project_id"),
+                    "human_principal_id": host.get("human_principal_id"),
+                    "agent_principal_id": principal,
+                    "session_id": agent.get("recovery_session_id"),
+                }.items()
+            ):
+                blockers.append(f"host_provenance_actor_mismatch:{host_id}")
+            try:
+                captured_at = _timestamp(host.get("captured_at"), "host.captured_at")
+                if _timestamp(details.get("captured_at"), "provenance.captured_at") != captured_at:
+                    blockers.append(f"host_provenance_capture_time_mismatch:{host_id}")
+                if _timestamp(event.get("at"), "provenance.at") < captured_at:
+                    blockers.append(f"host_provenance_precedes_capture:{host_id}")
+            except AcceptanceError:
+                blockers.append(f"invalid_host_provenance_timestamp:{host_id}")
+            provenance_actor_by_host[host_id] = principal
+        if len(run_provenance) != len(host_by_id):
+            blockers.append("exactly_one_provenance_event_per_host_required")
 
     status = service.get("approval_status")
     if not isinstance(status, Mapping) or status.get("ok") is not True:
@@ -1333,6 +1602,7 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
     purposes: set[str] = set()
     assignment_hosts: set[str] = set()
     rebound_acceptance_hosts: set[str] = set()
+    rebound_acceptance_agents: set[tuple[str, str]] = set()
     review_results: list[Mapping[str, Any]] = []
     result_event_ids_by_purpose: dict[str, set[str]] = {}
     stage_by_purpose: dict[str, tuple[Mapping[str, Any], Mapping[str, Any] | None]] = {}
@@ -1420,6 +1690,7 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
             blockers.append(f"assignment_input_bundle_mismatch:{assignment_id}")
         if item.get("acceptance_kind") == "session_rebound":
             rebound_acceptance_hosts.add(host_id)
+            rebound_acceptance_agents.add((host_id, principal))
             if item.get("session_stage") != "recovery":
                 blockers.append(f"rebound_assignment_not_in_recovery:{assignment_id}")
             if rebound_delivery_by_host.get(host_id) != delivery_id:
@@ -1668,6 +1939,11 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
         blockers.append("each_host_requires_completed_assignment")
     if rebound_acceptance_hosts != set(host_by_id):
         blockers.append("each_host_requires_rebound_assignment")
+    if mode == "physical" and any(
+        (host_id, principal) not in rebound_acceptance_agents
+        for host_id, principal in provenance_actor_by_host.items()
+    ):
+        blockers.append("host_provenance_actor_did_not_complete_rebound_work")
 
     status_reviews = status.get("reviews", [])
     for review_event in review_results:
@@ -1991,6 +2267,85 @@ def verify_bundle(bundle: Mapping[str, Any]) -> AcceptanceReport:
     )
 
 
+def verify_online_bundle(
+    bundle: Mapping[str, Any],
+    service_config: Mapping[str, Any],
+    *,
+    backend_factory: Any = RemoteCoordinationBackend,
+    environ: Mapping[str, str] | None = None,
+) -> AcceptanceReport:
+    """Grant physical acceptance only after a fresh authenticated service read."""
+
+    offline = verify_bundle(bundle)
+    if not offline.evidence_consistent:
+        return offline
+
+    def blocked(*reasons: str) -> AcceptanceReport:
+        return AcceptanceReport(
+            schema_valid=offline.schema_valid,
+            evidence_consistent=False,
+            physical_acceptance=False,
+            verdict="blocked",
+            blockers=tuple(sorted(set(reasons))),
+            bundle_sha256=offline.bundle_sha256,
+            evidence_mode=offline.evidence_mode,
+        )
+
+    if bundle.get("evidence_mode") != "physical":
+        return blocked("online_physical_evidence_required")
+    lifecycle = bundle.get("lifecycle")
+    if not isinstance(lifecycle, Mapping):  # pragma: no cover - schema checked above
+        return blocked("bundle_structure_unavailable")
+    if service_config.get("project_id") != bundle.get("project_id") or service_config.get(
+        "submission_id"
+    ) != lifecycle.get("submission_id"):
+        return blocked("online_service_config_binding_mismatch")
+
+    live_audit, live_status = capture_service(
+        service_config,
+        backend_factory=backend_factory,
+        environ=environ,
+    )
+    service = bundle.get("service")
+    if not isinstance(service, Mapping):  # pragma: no cover - schema checked above
+        return blocked("bundle_structure_unavailable")
+    if service.get("events") != live_audit.get("events"):
+        return blocked("live_service_history_mismatch")
+    if service.get("snapshot_sha256") != live_audit.get("snapshot_sha256"):
+        return blocked("live_service_snapshot_mismatch")
+
+    def stable_status(value: Mapping[str, Any]) -> dict[str, Any]:
+        result = deepcopy(dict(value))
+        for field in ("protocol_version", "request_id", "server_time"):
+            result.pop(field, None)
+        return result
+
+    embedded_status = service.get("approval_status")
+    if not isinstance(embedded_status, Mapping) or stable_status(embedded_status) != stable_status(
+        live_status
+    ):
+        return blocked("live_approval_status_mismatch")
+
+    live_bundle = deepcopy(dict(bundle))
+    live_bundle["service"]["events"] = deepcopy(live_audit["events"])
+    live_bundle["service"]["approval_status"] = deepcopy(live_status)
+    live_bundle["service"]["snapshot_sha256"] = live_audit["snapshot_sha256"]
+    live_bundle["service"]["audit_export_sha256"] = _digest(live_audit)
+    live_bundle["service"]["status_export_sha256"] = _digest(live_status)
+    live_report = verify_bundle(seal_bundle(live_bundle))
+    if not live_report.evidence_consistent:
+        return blocked(*live_report.blockers)
+    return AcceptanceReport(
+        schema_valid=True,
+        evidence_consistent=True,
+        physical_acceptance=True,
+        verdict="physical_acceptance_verified",
+        blockers=(),
+        bundle_sha256=offline.bundle_sha256,
+        evidence_mode="physical",
+    )
+
+
 def write_new_json(path: Path, value: Mapping[str, Any]) -> None:
     """Publish one owner-only JSON artifact without overwriting prior evidence."""
 
@@ -2028,6 +2383,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
     service_parser.add_argument("config", type=Path)
     service_parser.add_argument("audit_output", type=Path)
     service_parser.add_argument("status_output", type=Path)
+    provenance_parser = sub.add_parser("record-provenance")
+    provenance_parser.add_argument("config", type=Path)
+    provenance_parser.add_argument("output", type=Path)
     assemble_parser = sub.add_parser("assemble")
     assemble_parser.add_argument("manifest", type=Path)
     assemble_parser.add_argument("output", type=Path)
@@ -2038,6 +2396,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
         action="store_true",
         help="return success for a consistent simulation while retaining a non-physical verdict",
     )
+    online_parser = sub.add_parser("verify-online")
+    online_parser.add_argument("bundle", type=Path)
+    online_parser.add_argument("service_config", type=Path)
     args = parser.parse_args(list(arguments) if arguments is not None else None)
     try:
         if args.command == "capture-host":
@@ -2073,6 +2434,11 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 )
             )
             return 0
+        if args.command == "record-provenance":
+            config = load_json(args.config)
+            write_new_json(args.output, record_host_provenance(config))
+            print(json.dumps({"ok": True, "output": str(args.output)}, sort_keys=True))
+            return 0
         if args.command == "assemble":
             manifest = load_json(args.manifest)
             bundle = assemble_bundle(manifest, base_directory=args.manifest.parent)
@@ -2081,6 +2447,12 @@ def main(arguments: Sequence[str] | None = None) -> int:
                 print(json.dumps(report.as_dict(), sort_keys=True))
                 return 1
             write_new_json(args.output, bundle)
+            print(json.dumps(report.as_dict(), sort_keys=True))
+            return 0 if report.physical_acceptance else 1
+        if args.command == "verify-online":
+            bundle = load_json(args.bundle)
+            config = load_json(args.service_config)
+            report = verify_online_bundle(bundle, config)
             print(json.dumps(report.as_dict(), sort_keys=True))
             return 0 if report.physical_acceptance else 1
         bundle = load_json(args.bundle)
@@ -2106,7 +2478,9 @@ __all__ = [
     "load_json",
     "main",
     "seal_bundle",
+    "record_host_provenance",
     "verify_bundle",
+    "verify_online_bundle",
     "write_new_json",
 ]
 

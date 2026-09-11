@@ -20,8 +20,10 @@ from agentic_task.two_host_acceptance import (
     capture_session,
     load_json,
     main,
+    record_host_provenance,
     seal_bundle,
     verify_bundle,
+    verify_online_bundle,
     write_new_json,
 )
 
@@ -803,7 +805,7 @@ def valid_bundle(*, mode: str = "simulation") -> dict:
             "next_action": "none_terminal_closed",
         },
     }
-    return seal_bundle(
+    bundle = seal_bundle(
         {
             "$schema": "two-host-acceptance-schema.json",
             "schema": "multi-agentic.two-host-acceptance",
@@ -826,7 +828,7 @@ def valid_bundle(*, mode: str = "simulation") -> dict:
             },
             "hosts": [a, b],
             "service": {
-                "source": "authenticated-audit-query-and-approval-status",
+                "source": "authenticated-acceptance-snapshot",
                 "history_complete": True,
                 "audit_export_sha256": "sha256:" + "d" * 64,
                 "status_export_sha256": "sha256:" + "e" * 64,
@@ -836,10 +838,104 @@ def valid_bundle(*, mode: str = "simulation") -> dict:
             "lifecycle": lifecycle,
         }
     )
+    if mode == "physical":
+        for event_sequence, host in enumerate(bundle["hosts"], start=46):
+            agent = host["agents"][0]
+            bundle["service"]["events"].append(
+                _event(
+                    event_sequence,
+                    "host_evidence.recorded",
+                    human=host["human_principal_id"],
+                    agent=agent["agent_principal_id"],
+                    session=agent["recovery_session_id"],
+                    details={
+                        "run_id": bundle["run_id"],
+                        "host_id": host["host_id"],
+                        "observation_sha256": host["observation_sha256"],
+                        "captured_at": host["captured_at"],
+                        "delegation_root_id": agent["delegation_root_id"],
+                        "device_id": host["device_id"],
+                        "clone_id": agent["clone_id"],
+                        "worktree_id": agent["worktree_id"],
+                        "runtime": agent["runtime"],
+                        "model": agent["model"],
+                        "roles": sorted(agent["roles"]),
+                        "credential_id": agent["recovery_credential_id"],
+                    },
+                )
+            )
+        bundle = seal_bundle(bundle)
+    return bundle
 
 
 def _write(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _verified_service_environment(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    credential_root = tmp_path / "governance-credentials"
+    credential_root.mkdir(mode=0o700)
+    endpoint = "https://governance.tailnet.example"
+    origin = credential_root / "origin.txt"
+    origin.write_text(endpoint + "\n", encoding="utf-8")
+    origin.chmod(0o600)
+    payload = base64.urlsafe_b64encode(b'{"exp":4102444800}').decode().rstrip("=")
+    token = credential_root / "governance.token"
+    token.write_text(f"agv1.{payload}.signature\n", encoding="utf-8")
+    token.chmod(0o600)
+    marker = credential_root.stat()
+    identity = ":".join(
+        str(value)
+        for value in (
+            marker.st_dev,
+            marker.st_ino,
+            marker.st_mode & 0o7777,
+            marker.st_uid,
+        )
+    )
+    origin_marker = origin.stat()
+    origin_identity = ":".join(
+        str(value)
+        for value in (
+            origin_marker.st_dev,
+            origin_marker.st_ino,
+            origin_marker.st_mode & 0o7777,
+            origin_marker.st_uid,
+            origin_marker.st_nlink,
+            origin_marker.st_size,
+            origin_marker.st_mtime_ns,
+            origin_marker.st_ctime_ns,
+        )
+    )
+    return token, {
+        "AGENTIC_GOVERNANCE_URL": endpoint,
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN": endpoint,
+        "AGENTIC_GOVERNANCE_TOKEN_FILE": str(token),
+        "AGENTIC_VERIFIED_GOVERNANCE_TOKEN_PATH": str(token),
+        "AGENTIC_GOVERNANCE_CREDENTIAL_ROOT": str(credential_root),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT": str(credential_root),
+        "AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT_IDENTITY": identity,
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_PATH": str(origin),
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_STATE": "present",
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_MARKER": origin_identity,
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_SHA256": hashlib.sha256(
+            (endpoint + "\n").encode()
+        ).hexdigest(),
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_MAX_BYTES": "4096",
+    }
+
+
+def _acceptance_snapshot(events: list[dict], status: dict) -> dict:
+    snapshot = {
+        "schema_version": "1",
+        "project_id": PROJECT,
+        "submission_id": SUBMISSION,
+        "events": deepcopy(events),
+        "approval_status": deepcopy(status),
+    }
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    snapshot["snapshot_sha256"] = "sha256:" + hashlib.sha256(encoded).hexdigest()
+    return {"ok": True, "acceptance_snapshot": snapshot}
 
 
 def _service_event(bundle: dict, event_type: str, occurrence: int = 0) -> dict:
@@ -862,6 +958,40 @@ def test_unsigned_physical_evidence_requires_provenance_review() -> None:
     assert not report.physical_acceptance
     assert report.verdict == "physical_evidence_consistent"
     assert report.blockers == ("physical_provenance_review_required",)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "blocker"),
+    [
+        (
+            lambda value: value["service"]["events"].pop(),
+            "host_provenance_event_count:colleague_b-mac:0",
+        ),
+        (
+            lambda value: value["service"]["events"].append(
+                {
+                    **deepcopy(value["service"]["events"][-1]),
+                    "audit_id": "audit-provenance-duplicate",
+                    "at": "2026-09-11T10:48:00Z",
+                }
+            ),
+            "host_provenance_event_count:colleague_b-mac:2",
+        ),
+        (
+            lambda value: value["service"]["events"][-1].__setitem__(
+                "agent_principal_id", "agent:tobias"
+            ),
+            "host_provenance_agent_mismatch:colleague_b-mac",
+        ),
+    ],
+)
+def test_physical_host_provenance_requires_one_exact_agent_event(mutate, blocker: str) -> None:
+    bundle = valid_bundle(mode="physical")
+    mutate(bundle)
+    report = verify_bundle(seal_bundle(bundle))
+    assert not report.evidence_consistent
+    assert not report.physical_acceptance
+    assert blocker in report.blockers
 
 
 @pytest.mark.parametrize(
@@ -1476,10 +1606,7 @@ def test_capture_rejects_secret_bearing_config() -> None:
 
 
 def test_capture_session_renews_exact_binding_without_emitting_bearer(tmp_path: Path) -> None:
-    payload = base64.urlsafe_b64encode(b'{"exp":4102444800}').decode().rstrip("=")
-    token = tmp_path / "governance.token"
-    token.write_text(f"agv1.{payload}.signature\n", encoding="utf-8")
-    token.chmod(0o600)
+    token, environment = _verified_service_environment(tmp_path)
     seen: list[dict] = []
 
     class Backend:
@@ -1523,7 +1650,7 @@ def test_capture_session_renews_exact_binding_without_emitting_bearer(tmp_path: 
     config = {
         "schema": "multi-agentic.two-host-session-capture",
         "schema_version": 1,
-        "governance_url": "https://pilot.example.invalid",
+        "governance_url": "https://governance.tailnet.example",
         "governance_token_file": str(token),
         "project_id": PROJECT,
         "clone_id": "clone-local",
@@ -1533,17 +1660,14 @@ def test_capture_session_renews_exact_binding_without_emitting_bearer(tmp_path: 
         "roles": ["integration"],
         "session_id": "session:current",
     }
-    result = capture_session(config, backend_factory=Backend)
+    result = capture_session(config, backend_factory=Backend, environ=environment)
     assert result["session_binding"]["agent_principal_id"] == "agent:tobias"
     assert seen[0]["require_session_binding"] is True
     assert "token" not in json.dumps(result).lower()
 
 
 def test_capture_service_reads_only_one_project_and_submission(tmp_path: Path) -> None:
-    payload = base64.urlsafe_b64encode(b'{"exp":4102444800}').decode().rstrip("=")
-    token = tmp_path / "governance.token"
-    token.write_text(f"agv1.{payload}.signature\n", encoding="utf-8")
-    token.chmod(0o600)
+    token, environment = _verified_service_environment(tmp_path)
     source = valid_bundle()
     requests: list[tuple[str, dict]] = []
 
@@ -1551,13 +1675,11 @@ def test_capture_service_reads_only_one_project_and_submission(tmp_path: Path) -
         def __init__(self, _endpoint, _provider) -> None:
             pass
 
-        def audit_query(self, request):
-            requests.append(("audit", dict(request)))
-            return {"ok": True, "events": source["service"]["events"]}
-
-        def approval_status(self, request):
-            requests.append(("status", dict(request)))
-            return source["service"]["approval_status"]
+        def acceptance_snapshot(self, request):
+            requests.append(("snapshot", dict(request)))
+            return _acceptance_snapshot(
+                source["service"]["events"], source["service"]["approval_status"]
+            )
 
         def close(self) -> None:
             pass
@@ -1565,18 +1687,539 @@ def test_capture_service_reads_only_one_project_and_submission(tmp_path: Path) -
     config = {
         "schema": "multi-agentic.two-host-service-capture",
         "schema_version": 1,
-        "governance_url": "https://pilot.example.invalid",
+        "governance_url": "https://governance.tailnet.example",
         "governance_token_file": str(token),
         "project_id": PROJECT,
         "submission_id": SUBMISSION,
     }
-    audit, status = capture_service(config, backend_factory=Backend)
+    audit, status = capture_service(
+        config, backend_factory=Backend, environ=environment
+    )
     assert len(audit["events"]) == 43
     assert status["state"] == "closed"
     assert requests == [
-        ("audit", {"project_id": PROJECT, "limit": 999}),
-        ("status", {"project_id": PROJECT, "submission_id": SUBMISSION}),
+        (
+            "snapshot",
+            {"project_id": PROJECT, "submission_id": SUBMISSION, "limit": 999},
+        )
     ]
+
+
+def test_record_host_provenance_binds_redacted_digest_to_recovery_session(
+    tmp_path: Path,
+) -> None:
+    token, environment = _verified_service_environment(tmp_path)
+    observation = valid_bundle(mode="physical")["hosts"][0]
+    observation_path = tmp_path / "host-observation.json"
+    _write(observation_path, observation)
+    agent = observation["agents"][0]
+    requests: list[dict] = []
+
+    class Backend:
+        def __init__(self, _endpoint, _provider) -> None:
+            pass
+
+        def record_host_evidence(self, request):
+            requests.append(dict(request))
+            return {
+                "ok": True,
+                "host_evidence": {
+                    "schema_version": "1",
+                    "audit_id": "audit-provenance-tobias",
+                    "recorded_at": "2026-09-11T10:46:00Z",
+                    "captured_at": observation["captured_at"],
+                    "project_id": observation["project_id"],
+                    "run_id": observation["run_id"],
+                    "host_id": observation["host_id"],
+                    "observation_sha256": observation["observation_sha256"],
+                    "human_principal_id": observation["human_principal_id"],
+                    "agent_principal_id": agent["agent_principal_id"],
+                    "delegation_root_id": agent["delegation_root_id"],
+                    "device_id": observation["device_id"],
+                    "clone_id": agent["clone_id"],
+                    "worktree_id": agent["worktree_id"],
+                    "runtime": agent["runtime"],
+                    "model": agent["model"],
+                    "session_id": agent["recovery_session_id"],
+                    "credential_id": agent["recovery_credential_id"],
+                    "roles": sorted(agent["roles"]),
+                },
+            }
+
+        def close(self) -> None:
+            pass
+
+    config = {
+        "schema": "multi-agentic.two-host-provenance-capture",
+        "schema_version": 1,
+        "governance_url": "https://governance.tailnet.example",
+        "governance_token_file": str(token),
+        "host_observation_file": str(observation_path),
+        "agent_principal_id": agent["agent_principal_id"],
+    }
+    result = record_host_provenance(
+        config, backend_factory=Backend, environ=environment
+    )
+    assert result["host_evidence"]["audit_id"] == "audit-provenance-tobias"
+    assert requests[0]["observation_sha256"] == observation["observation_sha256"]
+    assert requests[0]["host_id"] == "tobias-mac"
+    assert requests[0]["human_principal_id"] == observation["human_principal_id"]
+    assert requests[0]["agent_principal_id"] == agent["agent_principal_id"]
+    assert requests[0]["session_id"] == agent["recovery_session_id"]
+    assert requests[0]["credential_id"] == agent["recovery_credential_id"]
+    assert requests[0]["request_id"] == requests[0]["idempotency_key"]
+    assert "signature" not in json.dumps(result)
+
+    class WrongSessionBackend(Backend):
+        def record_host_evidence(self, request):
+            response = super().record_host_evidence(request)
+            response["host_evidence"]["session_id"] = "session:another"
+            return response
+
+    with pytest.raises(AcceptanceError, match="captured host binding"):
+        record_host_provenance(
+            config, backend_factory=WrongSessionBackend, environ=environment
+        )
+    changed_origin = {**config, "governance_url": "https://attacker.example.invalid"}
+    with pytest.raises(AcceptanceError, match="reviewed release binding"):
+        record_host_provenance(
+            changed_origin, backend_factory=Backend, environ=environment
+        )
+    credential_root = Path(environment["AGENTIC_GOVERNANCE_CREDENTIAL_ROOT"])
+    attacker_origin = credential_root / "attacker-origin.txt"
+    attacker_origin.write_text("https://attacker.example.invalid\n", encoding="utf-8")
+    attacker_origin.chmod(0o600)
+    attacker_marker = attacker_origin.stat()
+    attacker_identity = ":".join(
+        str(value)
+        for value in (
+            attacker_marker.st_dev,
+            attacker_marker.st_ino,
+            attacker_marker.st_mode & 0o7777,
+            attacker_marker.st_uid,
+            attacker_marker.st_nlink,
+            attacker_marker.st_size,
+            attacker_marker.st_mtime_ns,
+            attacker_marker.st_ctime_ns,
+        )
+    )
+    redirected_environment = {
+        **environment,
+        "AGENTIC_GOVERNANCE_URL": "https://attacker.example.invalid",
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN": "https://attacker.example.invalid",
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_PATH": str(attacker_origin),
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_STATE": "present",
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_MARKER": attacker_identity,
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_SHA256": hashlib.sha256(
+            b"https://attacker.example.invalid\n"
+        ).hexdigest(),
+        "AGENTIC_VERIFIED_GOVERNANCE_ORIGIN_LOCK_MAX_BYTES": "4096",
+    }
+
+    def unexpected_backend(*_args, **_kwargs):  # pragma: no cover - failure sentinel
+        raise AssertionError("a changed release origin must fail before token use")
+
+    with pytest.raises(AcceptanceError, match="reviewed release binding"):
+        record_host_provenance(
+            changed_origin,
+            backend_factory=unexpected_backend,
+            environ=redirected_environment,
+        )
+
+
+def test_verify_online_requires_exact_fresh_service_history(tmp_path: Path) -> None:
+    token, environment = _verified_service_environment(tmp_path)
+    bundle = valid_bundle(mode="physical")
+    live_events = deepcopy(bundle["service"]["events"])
+    live_status = deepcopy(bundle["service"]["approval_status"])
+
+    class Backend:
+        def __init__(self, _endpoint, _provider) -> None:
+            pass
+
+        def acceptance_snapshot(self, _request):
+            return _acceptance_snapshot(live_events, live_status)
+
+        def close(self) -> None:
+            pass
+
+    config = {
+        "schema": "multi-agentic.two-host-service-capture",
+        "schema_version": 1,
+        "governance_url": "https://governance.tailnet.example",
+        "governance_token_file": str(token),
+        "project_id": PROJECT,
+        "submission_id": SUBMISSION,
+    }
+    report = verify_online_bundle(
+        bundle, config, backend_factory=Backend, environ=environment
+    )
+    assert report.evidence_consistent
+    assert report.physical_acceptance
+    assert report.verdict == "physical_acceptance_verified"
+
+    live_events.pop()
+    mismatch = verify_online_bundle(
+        bundle, config, backend_factory=Backend, environ=environment
+    )
+    assert not mismatch.evidence_consistent
+    assert not mismatch.physical_acceptance
+    assert mismatch.blockers == ("live_service_history_mismatch",)
+
+
+def test_verify_online_never_upgrades_simulation_without_a_service_read() -> None:
+    def unexpected_backend(*_args, **_kwargs):  # pragma: no cover - failure sentinel
+        raise AssertionError("simulation verification must not read the service")
+
+    report = verify_online_bundle(
+        valid_bundle(),
+        {"project_id": PROJECT, "submission_id": SUBMISSION},
+        backend_factory=unexpected_backend,
+    )
+    assert not report.evidence_consistent
+    assert not report.physical_acceptance
+    assert report.blockers == ("online_physical_evidence_required",)
+
+
+def test_real_backend_two_host_provenance_passes_physical_chain() -> None:
+    from agentic_task.approval import AgentIdentity, ApprovalEngine
+    from agentic_task.coordination import InMemoryCoordinationBackend
+    from agentic_task.governance_backend import GovernanceCoordinationBackend
+    from tests.test_governance_backend import Clock, Nonces
+
+    bundle = valid_bundle(mode="physical")
+    bundle["service"]["events"] = [
+        event
+        for event in bundle["service"]["events"]
+        if event["event_type"] != "host_evidence.recorded"
+    ]
+    clock = Clock()
+    clock.value = datetime(2026, 9, 11, 10, 40, tzinfo=timezone.utc)
+    nonces = Nonces()
+    coordination = InMemoryCoordinationBackend(clock=clock, session_ttl_seconds=3600)
+    assert coordination.register_repository(
+        {
+            "request_id": "register-provenance-repository",
+            "project_id": PROJECT,
+            "canonical_remote": REMOTE,
+            "git_host_repository_id": "1000000001",
+        }
+    )["ok"]
+    identities: dict[str, AgentIdentity] = {}
+    actors: dict[str, dict] = {}
+    for host in bundle["hosts"]:
+        agent = host["agents"][0]
+        identity = AgentIdentity(
+            principal_id=agent["agent_principal_id"],
+            delegation_root_id=agent["delegation_root_id"],
+            delegation_lineage=(),
+            device_id=host["device_id"],
+            runtime=agent["runtime"],
+            model=agent["model"],
+            model_family=f"family-{host['host_id']}",
+            session_id=agent["recovery_session_id"],
+            credential_id=agent["recovery_credential_id"],
+            vendor="anthropic" if agent["runtime"] == "claude" else "openai",
+        )
+        identities[identity.principal_id] = identity
+        assert coordination.register_clone(
+            {
+                "request_id": f"register-clone-{host['host_id']}",
+                "project_id": PROJECT,
+                "clone_id": agent["clone_id"],
+                "worktree_id": agent["worktree_id"],
+                "device_id": host["device_id"],
+                "canonical_remote": REMOTE,
+            }
+        )["ok"]
+        assert coordination.register_identity(
+            {
+                "request_id": f"register-identity-{host['host_id']}",
+                "agent_principal_id": identity.principal_id,
+                "human_principal_id": host["human_principal_id"],
+                "delegation_root_id": identity.delegation_root_id,
+                "device_id": identity.device_id,
+                "credential_id": identity.credential_id,
+                "roles": agent["roles"],
+                "project_ids": [PROJECT],
+            }
+        )["ok"]
+        assert coordination.start_session(
+            {
+                "request_id": f"start-session-{host['host_id']}",
+                "session_id": identity.session_id,
+                "project_id": PROJECT,
+                "agent_principal_id": identity.principal_id,
+                "credential_id": identity.credential_id,
+                "clone_id": agent["clone_id"],
+                "worktree_id": agent["worktree_id"],
+                "roles": agent["roles"],
+                "runtime": identity.runtime,
+                "model": identity.model,
+            }
+        )["ok"]
+        authenticated_actor = {
+            "agent_principal_id": identity.principal_id,
+            "human_principal_id": host["human_principal_id"],
+            "delegation_root_id": identity.delegation_root_id,
+            "session_id": identity.session_id,
+            "credential_id": identity.credential_id,
+            "roles": agent["roles"],
+        }
+        actors[host["host_id"]] = {
+            "project_id": PROJECT,
+            "agent_principal_id": identity.principal_id,
+            "human_principal_id": host["human_principal_id"],
+            "delegation_root_id": identity.delegation_root_id,
+            "session_id": identity.session_id,
+            "credential_id": identity.credential_id,
+            "_authenticated_actor": authenticated_actor,
+        }
+
+    backend = GovernanceCoordinationBackend(
+        coordination,
+        ApprovalEngine((), clock=clock, nonce_source=nonces),
+        principal_catalog=identities,
+        clock=clock,
+    )
+    clock.advance(6 * 60)
+    for index, host in enumerate(bundle["hosts"]):
+        if index:
+            clock.advance(60)
+        response = backend.record_host_evidence(
+            {
+                **actors[host["host_id"]],
+                "request_id": f"record-provenance-{host['host_id']}",
+                "run_id": RUN,
+                "host_id": host["host_id"],
+                "observation_sha256": host["observation_sha256"],
+                "captured_at": host["captured_at"],
+            }
+        )
+        assert response["ok"], response
+
+    live_audit = backend.audit_query(
+        {**actors["tobias-mac"], "project_id": PROJECT, "limit": 999}
+    )
+    provenance = [
+        event
+        for event in live_audit["events"]
+        if event["event_type"] == "host_evidence.recorded"
+    ]
+    assert len(provenance) == 2
+    bundle["service"]["events"].extend(provenance)
+    bundle["service"]["events"].sort(key=lambda event: event["at"])
+    report = verify_bundle(seal_bundle(bundle))
+    assert report.evidence_consistent, report.blockers
+    assert not report.physical_acceptance
+    assert report.verdict == "physical_evidence_consistent"
+
+
+@pytest.mark.parametrize("indexed_sessions", [False, True])
+def test_host_provenance_crosses_asgi_postgres_and_restart(
+    monkeypatch: pytest.MonkeyPatch, indexed_sessions: bool
+) -> None:
+    admin_dsn = os.environ.get("AGENTIC_TEST_POSTGRES_DSN")
+    if not admin_dsn:
+        pytest.skip("AGENTIC_TEST_POSTGRES_DSN not configured")
+
+    from urllib.parse import urlsplit
+    from uuid import uuid4
+
+    import psycopg
+    from psycopg import sql
+
+    from agentic_task import coordination, governance_backend, pilot_service as pilot
+    from agentic_task.auth import CredentialIssuer, CredentialVerifier
+    from agentic_task.backend import PROTOCOL_VERSION
+    from agentic_task.postgres import PostgresStore
+    from agentic_task.service import CoordinationASGIApp, POLICY_BINDING_FIELDS
+    from tests.test_governance_backend import Fixture, PROJECT as BACKEND_PROJECT
+    from tests.test_service import asgi_request
+
+    fixture = Fixture()
+    _, submitted = fixture.submit(request_id="asgi-provenance-submission")
+    submission_id = submitted["submission"]["submission_id"]
+    monkeypatch.setattr(governance_backend, "_utc_now", fixture.clock)
+    monkeypatch.setattr(coordination, "_utc_now", fixture.clock)
+    catalog = pilot.PilotCatalog(
+        raw_hash="host-provenance-asgi-postgres-test",
+        clones=(),
+        coordination_identities=(),
+        human_principals={
+            identity.principal_id: "human-" + name
+            for name, identity in fixture.identities.items()
+        },
+        principals=fixture.backend._principal_catalog,
+        workers=(),
+        allowed_model_families=frozenset(),
+    )
+
+    def factory() -> pilot.GovernanceBackendFactory:
+        return pilot.GovernanceBackendFactory(
+            catalog,
+            b"approval-selection-secret-0000000",
+            assignment_credential_issuer=pilot.assignment_credential_issuer(
+                b"host-provenance-postgres-signing-key", catalog
+            ),
+            git_host_gateway=fixture.gateway,
+            worker_attestation_verifier=fixture.worker_attestor,
+            active_binding_signing_key=fixture.active_binding_key,
+            autonomous_watcher_principals=("agent-proposer", "agent-correct"),
+            canonical_remote=pilot.BOOTSTRAP_CANONICAL_REMOTE,
+        )
+
+    database = "agentic_host_provenance_" + uuid4().hex
+    with psycopg.connect(admin_dsn, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(database)))
+    dsn = urlsplit(admin_dsn)._replace(path="/" + database).geturl()
+    try:
+        store = PostgresStore(dsn)
+        store.apply_migrations(Path(__file__).parents[1] / "migrations")
+        with store.transaction() as cursor:
+            cursor.execute(
+                "INSERT INTO organizations(id,name) VALUES ('pilot-org','Pilot org')"
+            )
+            cursor.execute(
+                "INSERT INTO repositories(project_id,organization_id,canonical_remote,"
+                "service_identity,target_branch,enabled) "
+                "VALUES (%s,'pilot-org',%s,'fixture','main',true)",
+                (BACKEND_PROJECT, pilot.BOOTSTRAP_CANONICAL_REMOTE),
+            )
+        initial_factory = factory()
+        state = {
+            "state_version": "2",
+            "worker_catalog_hash": catalog.raw_hash,
+            "repository_binding_hash": initial_factory.repository_binding_hash,
+            "backend": fixture.backend.export_state(),
+        }
+        store.mutate_snapshot(BACKEND_PROJECT, lambda _: (state, None))
+
+        signing_key = b"host-provenance-asgi-bearer-key-32-bytes"
+        identity = fixture.identities["correct"]
+        now_epoch = fixture.clock().timestamp()
+        token = CredentialIssuer(signing_key, clock=lambda: now_epoch).issue(
+            organization_id="pilot-org",
+            project_id=BACKEND_PROJECT,
+            human_principal_id="human-correct",
+            agent_principal_id=identity.principal_id,
+            delegation_root_id=identity.delegation_root_id,
+            session_id=identity.session_id,
+            roles=["correctness"],
+            credential_id=identity.credential_id,
+            ttl_seconds=3600,
+        )
+        wrong_identity = fixture.identities["security"]
+        wrong_token = CredentialIssuer(signing_key, clock=lambda: now_epoch).issue(
+            organization_id="pilot-org",
+            project_id=BACKEND_PROJECT,
+            human_principal_id="human-security",
+            agent_principal_id=wrong_identity.principal_id,
+            delegation_root_id=wrong_identity.delegation_root_id,
+            session_id=wrong_identity.session_id,
+            roles=["security"],
+            credential_id=wrong_identity.credential_id,
+            ttl_seconds=3600,
+        )
+        policy = fixture.policy()
+        binding = {key: policy[key] for key in POLICY_BINDING_FIELDS}
+
+        def make_app() -> CoordinationASGIApp:
+            backend = pilot.PostgresSnapshotBackend(
+                PostgresStore(dsn),
+                BACKEND_PROJECT,
+                factory(),
+                indexed_sessions=indexed_sessions,
+            )
+            return CoordinationASGIApp(
+                backend,
+                CredentialVerifier(signing_key, clock=lambda: now_epoch),
+                organization_id="pilot-org",
+                project_id=BACKEND_PROJECT,
+                policy_binding=binding,
+                policy_evidence_resolver=lambda: {
+                    **policy,
+                    "verified_at": int(now_epoch),
+                    "expires_at": int(now_epoch) + 300,
+                },
+                clock=lambda: now_epoch,
+            )
+
+        captured_at = fixture.clock().isoformat().replace("+00:00", "Z")
+        request_id = "asgi-record-host-provenance"
+        body = {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": request_id,
+            "idempotency_key": request_id,
+            "human_principal_id": "human-correct",
+            "agent_principal_id": identity.principal_id,
+            "delegation_root_id": identity.delegation_root_id,
+            "session_id": identity.session_id,
+            "credential_id": identity.credential_id,
+            "run_id": "two-host-asgi-postgres",
+            "host_id": "colleague_b-mac",
+            "observation_sha256": "sha256:" + "a" * 64,
+            "captured_at": captured_at,
+        }
+        wrong = asgi_request(
+            make_app(),
+            "POST",
+            "/v1/evidence/host",
+            token=wrong_token,
+            request_id=request_id,
+            idempotency_key=request_id,
+            body=body,
+        )
+        assert wrong.status == 403
+        assert wrong.body["error"]["code"] == "identity_binding_mismatch"
+        recorded = asgi_request(
+            make_app(),
+            "POST",
+            "/v1/evidence/host",
+            token=token,
+            request_id=request_id,
+            idempotency_key=request_id,
+            body=body,
+        )
+        assert recorded.status == 200, recorded.body
+        receipt = recorded.body["data"]["host_evidence"]
+        assert receipt["human_principal_id"] == "human-correct"
+        assert receipt["agent_principal_id"] == identity.principal_id
+        assert receipt["device_id"] == identity.device_id
+        assert receipt["session_id"] == identity.session_id
+        assert receipt["credential_id"] == identity.credential_id
+
+        def snapshot(app: CoordinationASGIApp, request_id: str) -> dict:
+            response = asgi_request(
+                app,
+                "POST",
+                "/v1/acceptance/snapshot",
+                token=token,
+                request_id=request_id,
+                body={
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    "submission_id": submission_id,
+                    "limit": 999,
+                },
+            )
+            assert response.status == 200, response.body
+            return response.body["data"]["acceptance_snapshot"]
+
+        first_snapshot = snapshot(make_app(), "asgi-acceptance-snapshot-first")
+        fixture.clock.advance(1)
+        after_restart = snapshot(make_app(), "asgi-acceptance-snapshot-after-restart")
+        assert after_restart["snapshot_sha256"] == first_snapshot["snapshot_sha256"]
+        provenance = [
+            event
+            for event in after_restart["events"]
+            if event["event_type"] == "host_evidence.recorded"
+        ]
+        assert len(provenance) == 1
+        assert provenance[0]["details"]["observation_sha256"] == "sha256:" + "a" * 64
+    finally:
+        with psycopg.connect(admin_dsn, autocommit=True) as admin:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))
 
 
 def test_real_target_move_audit_and_closed_status_round_trip(tmp_path: Path) -> None:
@@ -2198,7 +2841,7 @@ def test_real_backend_delivery_recovery_chain_passes_full_verifier() -> None:
             },
             "hosts": [colleague_b, tobias],
             "service": {
-                "source": "authenticated-audit-query-and-approval-status",
+                "source": "authenticated-acceptance-snapshot",
                 "history_complete": True,
                 "audit_export_sha256": "sha256:" + "d" * 64,
                 "status_export_sha256": "sha256:" + "e" * 64,
@@ -2226,7 +2869,17 @@ def test_assemble_uses_source_file_hashes_and_cli_keeps_simulation_nonphysical(
     audit = tmp_path / "audit.json"
     status = tmp_path / "status.json"
     lifecycle = tmp_path / "lifecycle.json"
-    _write(audit, {"ok": True, "events": source["service"]["events"]})
+    _write(
+        audit,
+        {
+            "ok": True,
+            "schema_version": "1",
+            "project_id": PROJECT,
+            "submission_id": SUBMISSION,
+            "snapshot_sha256": source["service"]["snapshot_sha256"],
+            "events": source["service"]["events"],
+        },
+    )
     _write(status, source["service"]["approval_status"])
     _write(lifecycle, source["lifecycle"])
     manifest = {

@@ -490,6 +490,8 @@ def test_policy_evidence_is_resolved_exactly_once_per_relevant_request() -> None
     [
         ("start_session", "proposer"),
         ("heartbeat", "correctness"),
+        ("record_host_evidence", "correctness"),
+        ("acceptance_snapshot", "correctness"),
         ("stop_session", "security"),
         ("claim", "proposer"),
         ("authorize_write", "rollback"),

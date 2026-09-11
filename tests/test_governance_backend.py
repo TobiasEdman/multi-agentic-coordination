@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -701,6 +702,199 @@ def finalize_prepared(
         **(updates or {}),
     }
     return dict(fixture.backend.submit_change(final))
+
+
+def test_host_evidence_is_session_bound_idempotent_and_restart_safe() -> None:
+    fixture = Fixture()
+    captured_at = fixture.clock().isoformat().replace("+00:00", "Z")
+    request = {
+        **fixture.actor("correct"),
+        "request_id": "host-evidence-first",
+        "run_id": "two-host-run-1",
+        "host_id": "colleague_b-mac",
+        "observation_sha256": "sha256:" + "a" * 64,
+        "captured_at": captured_at,
+    }
+    first = fixture.backend.record_host_evidence(request)
+    assert first["ok"], first
+    receipt = first["host_evidence"]
+    assert receipt["human_principal_id"] == "human-correct"
+    assert receipt["agent_principal_id"] == "agent-correct"
+    assert receipt["device_id"] == fixture.identities["correct"].device_id
+    assert receipt["clone_id"] == "clone-correct"
+    assert receipt["worktree_id"] == "main"
+    assert receipt["session_id"] == fixture.identities["correct"].session_id
+    assert receipt["credential_id"] == fixture.identities["correct"].credential_id
+
+    replay = fixture.backend.record_host_evidence(
+        {**request, "request_id": "host-evidence-lost-response-retry"}
+    )
+    assert replay["ok"]
+    assert replay["host_evidence"] == receipt
+    events = fixture.backend.audit_query(
+        {**fixture.actor("proposer"), "project_id": PROJECT, "limit": 999}
+    )["events"]
+    assert sum(event["event_type"] == "host_evidence.recorded" for event in events) == 1
+
+    restored = GovernanceCoordinationBackend.from_state(
+        fixture.backend.export_state(),
+        selection_secret=b"approval-selection-secret-0000000",
+        principal_catalog={item.principal_id: item for item in fixture.identities.values()},
+        coordination_clock=fixture.clock,
+        approval_clock=fixture.clock,
+        nonce_source=fixture.nonces,
+        assignment_credential_issuer=fixture.issuer,
+        submission_verification_gateway=fixture.submission_verifier,
+        merge_gateway=fixture.gateway,
+        monitor_signal_gateway=fixture.gateway,
+        worker_attestation_verifier=fixture.worker_attestor,
+    )
+    after_restart = restored.record_host_evidence(
+        {**request, "request_id": "host-evidence-after-restart"}
+    )
+    assert after_restart["ok"]
+    assert after_restart["host_evidence"] == receipt
+    conflict = restored.record_host_evidence(
+        {
+            **request,
+            "request_id": "host-evidence-conflict",
+            "observation_sha256": "sha256:" + "b" * 64,
+        }
+    )
+    assert_error(conflict, "host_evidence_conflict")
+    another_principal = restored.record_host_evidence(
+        {
+            **fixture.actor("security"),
+            "request_id": "host-evidence-another-principal",
+            "run_id": "two-host-run-1",
+            "host_id": "colleague_b-mac",
+            "observation_sha256": "sha256:" + "a" * 64,
+            "captured_at": captured_at,
+        }
+    )
+    assert_error(another_principal, "host_evidence_conflict")
+
+
+def test_host_evidence_rejects_scoped_or_inactive_session_credentials() -> None:
+    fixture = Fixture()
+    _, submitted = fixture.submit()
+    assignment = submitted["assignments"][0]
+    scoped = fixture.accept(assignment, request_id="host-evidence-accept")
+    scoped_result = fixture.backend.record_host_evidence(
+        {
+            **fixture.actor("correct", scoped_assignment=scoped),
+            "request_id": "host-evidence-scoped",
+            "run_id": "two-host-run-1",
+            "host_id": "colleague_b-mac",
+            "observation_sha256": "sha256:" + "a" * 64,
+            "captured_at": fixture.clock().isoformat().replace("+00:00", "Z"),
+        }
+    )
+    assert_error(scoped_result, "base_session_credential_required")
+
+    identity = fixture.identities["correct"]
+    assert fixture.backend.stop_session(
+        {
+            "request_id": "stop-host-evidence-session",
+            "session_id": identity.session_id,
+            "credential_id": identity.credential_id,
+        }
+    )["ok"]
+    inactive = fixture.backend.record_host_evidence(
+        {
+            **fixture.actor("correct"),
+            "request_id": "host-evidence-inactive",
+            "run_id": "two-host-run-2",
+            "host_id": "colleague_b-mac",
+            "observation_sha256": "sha256:" + "b" * 64,
+            "captured_at": fixture.clock().isoformat().replace("+00:00", "Z"),
+        }
+    )
+    assert_error(inactive, "session_inactive")
+
+    unknown_fixture = Fixture()
+    unknown = unknown_fixture.backend.record_host_evidence(
+        {
+            **unknown_fixture.actor("correct"),
+            "request_id": "host-evidence-unknown-field",
+            "run_id": "two-host-run-3",
+            "host_id": "colleague_b-mac",
+            "observation_sha256": "sha256:" + "c" * 64,
+            "captured_at": unknown_fixture.clock().isoformat().replace("+00:00", "Z"),
+            "claimed_device_id": "device-forged",
+        }
+    )
+    assert_error(unknown, "unknown_request_field")
+
+    revoked_fixture = Fixture()
+    revoked_identity = revoked_fixture.identities["correct"]
+    assert revoked_fixture.backend.revoke_credential(
+        {
+            "request_id": "revoke-host-evidence-credential",
+            "credential_id": revoked_identity.credential_id,
+        }
+    )["ok"]
+    revoked = revoked_fixture.backend.record_host_evidence(
+        {
+            **revoked_fixture.actor("correct"),
+            "request_id": "host-evidence-revoked",
+            "run_id": "two-host-run-4",
+            "host_id": "colleague_b-mac",
+            "observation_sha256": "sha256:" + "d" * 64,
+            "captured_at": revoked_fixture.clock().isoformat().replace("+00:00", "Z"),
+        }
+    )
+    assert_error(revoked, "credential_revoked")
+
+    expired_fixture = Fixture()
+    expired_fixture.clock.advance(3601)
+    expired = expired_fixture.backend.record_host_evidence(
+        {
+            **expired_fixture.actor("correct"),
+            "request_id": "host-evidence-expired",
+            "run_id": "two-host-run-5",
+            "host_id": "colleague_b-mac",
+            "observation_sha256": "sha256:" + "e" * 64,
+            "captured_at": expired_fixture.clock().isoformat().replace("+00:00", "Z"),
+        }
+    )
+    assert_error(expired, "session_expired")
+
+
+def test_acceptance_snapshot_binds_audit_and_status_in_one_receipt() -> None:
+    fixture = Fixture()
+    _, submitted = fixture.submit()
+    submission_id = submitted["submission"]["submission_id"]
+    response = fixture.backend.acceptance_snapshot(
+        {
+            **fixture.actor("proposer"),
+            "request_id": "acceptance-snapshot",
+            "submission_id": submission_id,
+            "limit": 999,
+        }
+    )
+    assert response["ok"], response
+    snapshot = response["acceptance_snapshot"]
+    supplied = snapshot.pop("snapshot_sha256")
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+    assert supplied == "sha256:" + hashlib.sha256(encoded).hexdigest()
+    assert snapshot["project_id"] == PROJECT
+    assert snapshot["submission_id"] == submission_id
+    assert snapshot["approval_status"]["submission_id"] == submission_id
+    assert "server_time" not in snapshot["approval_status"]
+    assert any(event["event_type"] == "submission.created" for event in snapshot["events"])
+
+    fixture.clock.advance(1)
+    repeated = fixture.backend.acceptance_snapshot(
+        {
+            **fixture.actor("proposer"),
+            "request_id": "acceptance-snapshot-repeated",
+            "submission_id": submission_id,
+            "limit": 999,
+        }
+    )
+    assert repeated["ok"]
+    assert repeated["acceptance_snapshot"] == {**snapshot, "snapshot_sha256": supplied}
 
 
 def test_goal_challenge_is_explicit_single_use_and_persisted() -> None:

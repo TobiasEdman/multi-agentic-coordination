@@ -91,6 +91,8 @@ ROLE_SCOPES: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "start_session": CANONICAL_ROLES,
         "heartbeat": CANONICAL_ROLES,
+        "record_host_evidence": CANONICAL_ROLES,
+        "acceptance_snapshot": CANONICAL_ROLES,
         "stop_session": CANONICAL_ROLES,
         "claim": frozenset({"proposer", "rollback"}),
         "authorize_write": frozenset({"proposer", "rollback"}),
