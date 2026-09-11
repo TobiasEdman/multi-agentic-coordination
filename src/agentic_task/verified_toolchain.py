@@ -41,6 +41,13 @@ from typing import Any
 
 
 EMBEDDED_LOCK = "agentic_task/resources/toolchain-lock.json"
+# The installer-v4 template predates the rule that a release template may leave
+# only detached provenance blank: it also blanks ``tools.docker.sha256`` in every
+# runtime profile, so ``_require_release_template`` rejects it. Repositories
+# bootstrapped by that installer therefore carry a lock no current release can
+# migrate. Bootstrap accepts this one historical byte string exactly, read from
+# the authenticated operator package rather than from the repository.
+LEGACY_INSTALLER_V4_LOCK = "agentic_task/resources/toolchain-lock-installer-v4.json"
 BUILD_CONSTRAINTS = "build-constraints.txt"
 _RELEASE_REQUIREMENT_INPUTS = (
     "deploy/release-runtime/requirements/coordination.txt",
@@ -1855,6 +1862,7 @@ def _detached_release_lock(
     release_lock: Path,
     *,
     bootstrap: bool,
+    legacy_bootstrap_lock: bytes,
 ) -> tuple[
     bytes,
     dict[str, Any],
@@ -1878,10 +1886,20 @@ def _detached_release_lock(
             raise VerificationError(
                 "repository lock differs from the detached operator release lock"
             )
-        existing = _load_lock(repository_snapshot[0])
-        if repository_snapshot[0] != _canonical_lock_bytes(existing):
-            raise VerificationError("repository placeholder lock is not canonical")
-        _require_release_template(existing)
+        # One historical exception, byte-exact and bootstrap-only. The installer-v4
+        # template fails two independent checks below: its runtime profiles predate
+        # platform.compatibility_tag, so _load_lock rejects it, and it blanks
+        # tools.docker.sha256, so _require_release_template rejects it. Comparing
+        # the raw bytes first is what lets a repository bootstrapped by that
+        # installer migrate at all. The comparand comes from the authenticated
+        # operator package, never from the repository, so a single altered byte
+        # falls through to the full contract below and is rejected. These bytes are
+        # only ever hashed as the migration context lock, never parsed as a lock.
+        if repository_snapshot[0] != legacy_bootstrap_lock:
+            existing = _load_lock(repository_snapshot[0])
+            if repository_snapshot[0] != _canonical_lock_bytes(existing):
+                raise VerificationError("repository placeholder lock is not canonical")
+            _require_release_template(existing)
     return (
         release_bytes,
         lock,
@@ -3745,6 +3763,9 @@ def verify(
     if embedded is None:
         raise VerificationError("operator package is missing its embedded lock")
     embedded_value = _load_lock(embedded)
+    legacy_bootstrap_lock = files.get(LEGACY_INSTALLER_V4_LOCK)
+    if legacy_bootstrap_lock is None:
+        raise VerificationError("operator package is missing its legacy installer-v4 lock")
     # Provenance that cannot be embedded in the artifact it identifies (the
     # final wheel digest, embedded-lock digest, and source commit) lives in an
     # operator-held detached receipt.  A repository copy is data, not a trust
@@ -3755,7 +3776,13 @@ def verify(
         repository_snapshot,
         release_snapshot,
         trust_root_identity,
-    ) = _detached_release_lock(repo, trust_root, release_lock, bootstrap=bootstrap)
+    ) = _detached_release_lock(
+        repo,
+        trust_root,
+        release_lock,
+        bootstrap=bootstrap,
+        legacy_bootstrap_lock=legacy_bootstrap_lock,
+    )
     if _lock_contract(lock) != _lock_contract(embedded_value):
         raise VerificationError("detached release lock differs from the operator wheel contract")
     _require_published_lock(lock)
