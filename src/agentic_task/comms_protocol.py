@@ -23,6 +23,20 @@ Storage is an append-only JSONL ledger per repository key under the shared
 continuity root, next to the session inbox. State is derived by replay;
 nothing is ever rewritten in place.
 
+What this module's hook can and cannot do (stated plainly, because
+overclaiming is worse than a narrow guarantee): the PreToolUse consumer is
+a CONVENIENCE GUARD against an accidental direct CLI merge. It is NOT a
+security boundary, for two reasons that no amount of parsing removes.
+First, command-string interpretation cannot be made complete — an
+arbitrary interpreter (``python -c``, ``perl -e``, ssh, a wrapper script)
+reaches the same API without the phrase ever appearing. Second, and
+decisively, gate evaluation and the merge have no shared linearization
+point: the hook reads state, exits, and only then does the shell run the
+merge, so a gate arriving in that window is missed. Enforcing last-moment
+gates would require evaluation and merge to occur inside one
+repository-locked executor. The deployed outer authority for these
+repositories is the principal plus GitHub's own checks and reviews.
+
 Trust model (round 4, explicit): every record and every gate input is a
 CLAIM by the party that wrote it. A local library cannot stop a party from
 lying to itself — validation here guarantees well-formedness, reference
@@ -82,6 +96,18 @@ ESCALATION_REQUIRED_KEYS = (
 # Rule 3a: the named pre-merge checks — the doc's six points plus the
 # round-3 additions (durable-verdict provenance, JIT freshness).
 # evaluate_gate_readings reports failures by these names.
+# Interpreters that execute a command string handed to them as an argument.
+# The merge phrase inside one of their arguments is an invocation in
+# disguise; inside any other command's argument it is data — prose, a grep
+# pattern, or a coordination message.
+# Operators that end one command and begin another. Flags after one of
+# these belong to a different command.
+SEGMENT_SEPARATORS = frozenset({";", "&&", "||", "|", "&", "\n"})
+
+SHELL_INDIRECTION = frozenset(
+    {"bash", "sh", "zsh", "dash", "ksh", "fish", "env", "eval", "nohup", "xargs", "script"}
+)
+
 MERGE_GATE_CHECKS = (
     "tuple-unchanged",
     "mergeable",
@@ -321,10 +347,144 @@ _VALIDATORS = {
 }
 
 
+def _replay_gate_transitions(
+    transitions: list[tuple[int, str, str, str]], work_object: str
+) -> list[str]:
+    """Replay ordered (key, event, gate_id, runtime) transitions.
+
+    Ordering is by an immutable key — the numeric comment id for the
+    primary source — never by a timestamp, which has second resolution
+    and is writer-controlled.
+    """
+    state: dict[str, bool] = {}
+    declarer: dict[str, str] = {}
+    for key, event, gate_id, runtime in sorted(transitions, key=lambda item: item[0]):
+        if event == "declared":
+            # Gate generations are single-use: a second declaration cannot
+            # re-own a live or already-cleared id and then clear it.
+            _require(
+                gate_id not in declarer,
+                f"gate {gate_id!r} redeclared at {key} — gate generations are "
+                "single-use and immutably owned by their first declarer",
+            )
+            state[gate_id] = True
+            declarer[gate_id] = runtime
+        else:
+            _require(gate_id in declarer, f"clearing undeclared gate {gate_id!r} at {key}")
+            _require(
+                runtime == declarer[gate_id],
+                f"gate {gate_id!r} cleared by {runtime!r} at {key}, but only its "
+                f"declarer {declarer[gate_id]!r} may clear it",
+            )
+            state[gate_id] = False
+    return [gate_id for gate_id, is_open in state.items() if is_open]
+
+
+def authenticated_gates(work_object: str) -> list[str]:
+    """Open gates for one work object, derived from the PRIMARY SOURCE.
+
+    Gate declarations are published as canonical GATE lines on the work
+    object's own issue by the declaring runtime's authenticated GitHub
+    identity. Deriving from those comments rather than from a local file
+    narrows the deletion hole a local ledger has — a local ledger can be
+    erased by whoever runs the gate, and since both runtimes share one
+    continuity root that erasure would hide gates from both at once, whereas
+    a GitHub comment is not editable by a purely local actor.
+
+    Limits, stated plainly because overclaiming is worse than a narrow
+    guarantee (round-9 finding 7): this does NOT make every GATE edit
+    detectable, and it does NOT close the erasure/text-removal/TOCTOU holes.
+    Detection here relies on ``updated_at != created_at``; a comment that is
+    DELETED (not edited) simply leaves the list and reads as a primary-source
+    zero — no ``update`` signal exists for a removed comment, and this read
+    path cannot tell "never declared" from "declared then deleted". Branch
+    protection does NOT help: it governs branches and refs, not issue-comment
+    deletion, which is a separate permission surface (see
+    ``docs/governance/comms-protocol-rules.md``). Any stronger guarantee is a
+    separately designed and verified authority — at minimum an append-only
+    declaration history that captures the INITIAL declaration, plus
+    missing-event/failure handling, because a deletion webhook alone is not
+    sufficient (GitHub does not automatically retry failed deliveries, so a
+    dropped event silently loses a deletion) and captures nothing that predates
+    the subscription. That is a principal-policy and App-permission change,
+    recorded as the unmet prerequisite in the governance doc (gate deletion
+    resistance) and NOT implemented here — and NOT worked around with a local
+    mutable marker: a marker lives under the same continuity root the erasing
+    actor controls, so it would protect nothing.
+
+    Zero authenticated matching transitions is a primary-source zero: on the
+    evidence available here the work object has no declared gates. The local
+    ledger is a cache and is never consulted here.
+    """
+    repo, number = _split_work_object(work_object)
+    transitions: list[tuple[int, str, str, str]] = []
+    for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
+        body = str(comment.get("body", ""))
+        lines = GATE_LINE_RE.findall(body)
+        if not lines:
+            continue
+        # Only lines naming THIS work object can move its gate state; an
+        # unrelated comment is skipped whether or not it was edited.
+        matching = [line for line in lines if line[2] == work_object]
+        if not matching:
+            continue
+        author = comment.get("user", {}).get("login")
+        # A comment that names this work object with a GATE line is a matching
+        # carrier, so a malformed identity or ordering field is corruption of a
+        # matching carrier — fail closed, do not skip past it.
+        _require(
+            isinstance(author, str) and bool(author),
+            "gate carrier has no usable author identity; refusing to authenticate gates",
+        )
+        try:
+            comment_id = int(comment["id"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ProtocolError(
+                f"gate carrier has no usable comment id ({error}); refusing to order gates"
+            ) from error
+        # Round-9 finding 6: authenticate the claimed runtime BEFORE the edit
+        # fail-closed. "by <runtime>" means nothing unless that runtime's own
+        # authenticated identity (or the principal, for a human line) published
+        # the comment. A spoof — a "by codex" line from an untrusted
+        # contributor — is not codex's gate, so it never enters replay and can
+        # never fail the gate closed, edited or not. Otherwise anyone could
+        # edit a comment carrying a fake GATE line and DoS every merge.
+        authenticated = [
+            (event, gate_id, runtime)
+            for event, gate_id, line_object, runtime in matching
+            if author
+            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
+        ]
+        if not authenticated:
+            # Every matching line claims an identity this author does not hold.
+            # Ignore the spoof exactly as its unedited counterpart is ignored.
+            continue
+        if comment.get("updated_at") is not None and comment.get("created_at") is not None:
+            if parse_ts(comment["updated_at"]) != parse_ts(comment["created_at"]):
+                # An authenticated carrier for this work object cannot be
+                # trusted to still say what it said when it was authenticated.
+                # Round 8: skipping it silently produced a primary-source ZERO —
+                # "no gates declared" — byte-identical to the answer for a clean
+                # object, so editing a carrier opened the gate. A TRUSTED
+                # matching carrier now fails closed; untrusted spoofs (edited or
+                # not) were already dropped above.
+                raise ProtocolError(
+                    "an authenticated GATE carrier for this work object has been "
+                    "edited; gate state is unprovable — refusing"
+                )
+        for event, gate_id, runtime in authenticated:
+            transitions.append((comment_id, event, gate_id, runtime))
+    return _replay_gate_transitions(transitions, work_object)
+
+
 def open_gates(records: list[dict], work_object: str) -> list[str]:
-    """Round-6 finding 1: declared gates are derived from the ledger, not
-    supplied by the caller. A gate is open once declared and until a
-    ``cleared`` record with the same gate_id lands."""
+    """Open gates according to the local CACHE.
+
+    Retained for inspection and for replaying a ledger's own consistency.
+    It is NOT the enforcement path: ``authenticated_gates`` derives the
+    same state from the primary source, because a local file can be
+    deleted by whoever runs the gate.
+    """
     validate_work_object(work_object)
     state: dict[str, bool] = {}
     declarer: dict[str, str] = {}
@@ -1198,12 +1358,21 @@ def _gh_json_all(path: str) -> list:
     wraps pages in an outer array; flatten one level."""
     joiner = "&" if "?" in path else "?"
     pages = _gh_json(["api", "--paginate", "--slurp", f"{path}{joiner}per_page=100"])
+    # The paginated list endpoints return a list of pages, each a list of
+    # objects. Any other shape means the response is not what we think it
+    # is, and silently coercing it to [] would report "no gates" from an
+    # unreadable primary source.
+    _require(
+        isinstance(pages, list),
+        f"primary source {path!r} returned {type(pages).__name__}, expected a list of pages",
+    )
     flat: list = []
-    for page in pages if isinstance(pages, list) else []:
-        if isinstance(page, list):
-            flat.extend(page)
-        else:
-            flat.append(page)
+    for page in pages:
+        _require(
+            isinstance(page, list),
+            f"primary source {path!r} returned a non-list page; refusing to guess",
+        )
+        flat.extend(page)
     return flat
 
 
@@ -1513,8 +1682,23 @@ def canonical_ledger_records(work_object: str) -> list[dict]:
     # records themselves carry the full identity, so ownership is proven
     # from content: every work object in the ledger must belong to this
     # exact owner/repo.
+    candidates = sorted((root / "comms-protocol").glob(f"{name}--*.jsonl"))
+    if not candidates:
+        # The cache simply has nothing for this repository yet. Absence
+        # here is not security-relevant: enforcement derives gates from
+        # GitHub, so a deleted or missing cache cannot hide a gate.
+        # No ledger exists for this repository at all. That is the ordinary
+        # state of a repository which has never declared a gate, and "no
+        # gates are declared" is a TRUE statement about it rather than an
+        # unprovable one. Treating absence as fatal made the installed gate
+        # deny every merge in every repository, because absence is the
+        # common case rather than the suspicious one. Concealing a gate by
+        # A repository that has never had a ledger genuinely has no
+        # declared gates, which is a true statement rather than an
+        # unprovable one.
+        return []
     owned: list[list[dict]] = []
-    for path in sorted((root / "comms-protocol").glob(f"{name}--*.jsonl")):
+    for path in candidates:
         records = load_ledger(path)
         repos = {
             str(record["work_object"]).rsplit("#", 1)[0]
@@ -1528,9 +1712,8 @@ def canonical_ledger_records(work_object: str) -> list[dict]:
                 f"ledger {path.name} mixes {repo!r} with {sorted(repos - {repo})!r} — "
                 "ambiguous ownership, refusing"
             )
-    # Round-8 durable criterion: a missing ledger is fail-closed, not
-    # empty — an absent (or unprovable) ledger must never read as "no
-    # gates declared".
+    # A ledger that EXISTS must still be provably owned and unambiguous;
+    # that rule is unchanged. Only true absence is benign.
     _require(
         len(owned) == 1,
         f"canonical ledger for {repo!r}: expected exactly one provably owned, found {len(owned)}",
@@ -1566,10 +1749,1228 @@ def run_merge_gate(
     if runtime_credential["runtime"] != verdict["reviewer_runtime"]:
         return False, ["runtime-identity: the executing runtime is not the carrier-bound reviewer"]
     merger_runtime = verdict["reviewer_runtime"]
-    records = canonical_ledger_records(verdict["work_object"])
-    declared = open_gates(records, verdict["work_object"])
+    declared = authenticated_gates(verdict["work_object"])
     jit = gh_jit_snapshot(verdict, merger_runtime, declared)
     return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))
+
+
+# A merge-bearing command must be ONE plain simple command. shlex is a
+# tokeniser, not a shell: it has no notion of comment words, newlines as
+# command terminators, or command substitution. Rather than re-implement a
+# shell grammar, refuse any merge-bearing command that carries the
+# constructs whose meaning shlex cannot represent. Each entry below is a
+# construct that changes which command actually runs.
+SHELL_COMPLEXITY = (
+    ("#", "shell comment"),
+    ("\n", "newline command terminator"),
+    ("\r", "newline command terminator"),
+    ("$(", "command substitution"),
+    ("`", "command substitution"),
+    ("${", "parameter expansion"),
+    (";", "command separator"),
+    ("&&", "command separator"),
+    ("||", "command separator"),
+    ("|", "pipeline"),
+    ("&", "background/control operator"),
+    (">", "redirection"),
+    ("<", "redirection"),
+)
+
+
+# Round 4, finding 1: constructs that splice an executable or verb name out
+# of fragments. The shell resolves g''h, g""h, g${UNSET}h and g\h all to the
+# name gh, so a precondition that looks for the literal bytes "gh" is testing
+# something the caller controls and can trivially avoid.
+# Order matters: ANSI-C quoting must match as one unit, otherwise the inner
+# '...' matches and the character before it is the '$' rather than the name
+# character it is glued to, and g$'h' reads as non-splicing.
+_NAME_SPLICE = re.compile(
+    r"\$'(?:\\.|[^'])*'"  # ANSI-C quoting: g$'h' is gh
+    r"|'[^']*'"  # single quotes, empty or not: g'h' is gh
+    r'|"[^"]*"'  # double quotes, empty or not
+    r"|\$\{[^}]*\}"  # parameter expansion
+    r"|\$\([^)]*\)"  # command substitution
+    r"|`[^`]*`"  # backticks
+    r"|\\.",  # escape
+    re.S,
+)
+# Substitution bodies are themselves shell text. Round 5: treating $(...) as
+# one opaque unit let an inner splice hide inside it — the outer match
+# swallowed g'h' and only the quotes around the whole substitution were
+# examined for adjacency.
+_SUBSTITUTION_BODY = re.compile(r"\$\(([^()]*)\)|`([^`]*)`", re.S)
+# A character that can be part of a command name, so a construct touching one
+# is splicing rather than standing alone as its own word.
+_NAME_CHAR = re.compile(r"[\w./-]")
+
+
+def _scan_paren_body(command: str, start: int) -> tuple[str, int]:
+    """From just past an opening ``(``, return ``(body, index-past-close)``.
+
+    Parens are balanced with QUOTE awareness: a ``(`` or ``)`` inside single or
+    double quotes is literal shell data, not a delimiter — so
+    ``$(gh --body '(')`` closes at the real unquoted ``)`` and not the quoted
+    one. A nested ``$(…)`` inside double quotes is itself balanced within that
+    quoted span, so skipping quoted parens leaves the outer depth correct and
+    ``$(echo "$(gh …)")`` still yields the whole inner text. Nested unquoted
+    parens — ``$(cat <(gh …))`` — are counted normally. An unclosed group
+    returns the remainder; the caller re-lexes and a malformed body simply
+    yields no merge site.
+    """
+    depth = 1
+    index = start
+    quote: str | None = None
+    length = len(command)
+    while index < length:
+        char = command[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return command[start:index], index + 1
+        index += 1
+    return command[start:], index
+
+
+def _scan_substitutions(command: str) -> tuple[list[str], list[str]]:
+    """One level of substitution splitting — see ``_substitution_bodies``.
+
+    - Command substitution ``$(…)`` / `` `…` `` executes when it is UNQUOTED or
+      inside DOUBLE quotes, and is inert only inside single quotes. The body is
+      returned verbatim — inner quotes preserved — so ``$(gh pr 'merge' 49)``
+      re-lexes to the real ``gh pr merge 49``.
+    - Process substitution ``<(…)`` / ``>(…)`` executes ONLY when unquoted; a
+      ``<(…)`` inside double quotes is literal text (``echo "<(…)"``).
+
+    Apostrophes inside double quotes are literal bytes, never a single-quote
+    delimiter — that was the primary defect.
+    """
+    command_subs: list[str] = []
+    process_subs: list[str] = []
+    quote: str | None = None
+    index = 0
+    length = len(command)
+    while index < length:
+        char = command[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if char == "\\" and index + 1 < length:
+                index += 2
+                continue
+            if char == '"':
+                quote = None
+                index += 1
+                continue
+            if char == "$" and index + 1 < length and command[index + 1] == "(":
+                body, index = _scan_paren_body(command, index + 2)
+                command_subs.append(body)
+                continue
+            if char == "`":
+                end = command.find("`", index + 1)
+                if end == -1:
+                    break
+                command_subs.append(command[index + 1 : end])
+                index = end + 1
+                continue
+            index += 1
+            continue
+        # Unquoted context.
+        if char == "\\" and index + 1 < length:
+            index += 2
+            continue
+        if char in "'\"":
+            quote = char
+            index += 1
+            continue
+        if char == "$" and index + 1 < length and command[index + 1] == "(":
+            body, index = _scan_paren_body(command, index + 2)
+            command_subs.append(body)
+            continue
+        if char == "`":
+            end = command.find("`", index + 1)
+            if end == -1:
+                break
+            command_subs.append(command[index + 1 : end])
+            index = end + 1
+            continue
+        if char in "<>" and index + 1 < length and command[index + 1] == "(":
+            body, index = _scan_paren_body(command, index + 2)
+            process_subs.append(body)
+            continue
+        index += 1
+    return command_subs, process_subs
+
+
+def _substitution_bodies(command: str) -> tuple[list[str], list[str]]:
+    """Command- and process-substitution bodies that EXECUTE, RECURSIVELY.
+
+    Round-9 finding (nesting): a substitution body is itself shell text that may
+    contain further substitutions — ``$(echo "$(gh …)")`` (nested command sub)
+    and ``$(cat <(gh …))`` (a process sub inside a command sub) both really
+    invoke the inner merge. Each captured body is re-scanned in its own fresh
+    context and the nested bodies are flattened in. Bodies strictly shrink at
+    each level, so the recursion terminates.
+
+    Returns ``(command_substitution_bodies, process_substitution_bodies)``.
+    """
+    command_subs, process_subs = _scan_substitutions(command)
+    nested_command: list[str] = []
+    nested_process: list[str] = []
+    for body in command_subs + process_subs:
+        deeper_command, deeper_process = _substitution_bodies(body)
+        nested_command.extend(deeper_command)
+        nested_process.extend(deeper_process)
+    return command_subs + nested_command, process_subs + nested_process
+
+
+def _unreadable(word: str) -> bool:
+    """True when a word's value cannot be known statically.
+
+    Expansions and substitutions hide the value; a brace expansion hides the
+    word COUNT as well. Either way the shell may run something we did not
+    read, so in a name-bearing position both must refuse.
+    """
+    return bool(_UNRESOLVED_WORD.search(word) or _BRACE_EXPANSION.search(word))
+
+
+def _decomposed(command: str) -> str:
+    """The command with name-splicing constructs collapsed away.
+
+    Used only to decide whether the strict rule applies. Refusal itself
+    always inspects the original text, so this view can never authorise
+    anything — it can only cause more commands to be examined.
+    """
+    probe = re.sub(r"\\\r?\n", "", command)
+    probe = re.sub(r"\$\{[^}]*\}", "", probe)
+    probe = probe.replace("''", "").replace('""', "")
+    return re.sub(r"\\(.)", r"\1", probe, flags=re.S)
+
+
+def _splices_a_name(command: str) -> bool:
+    """True when a quoting or expansion construct abuts a name character.
+
+    ``echo "merged at $(date)"`` does not splice: the substitution stands as
+    its own word. ``g$(printf h) pr merge`` does, and no static rule can know
+    what name it produces — which is precisely why it must not be waved
+    through.
+    """
+    for match in _NAME_SPLICE.finditer(command):
+        before = command[match.start() - 1] if match.start() else ""
+        after = command[match.end()] if match.end() < len(command) else ""
+        if (before and _NAME_CHAR.fullmatch(before)) or (after and _NAME_CHAR.fullmatch(after)):
+            return True
+    # A substitution body is shell text in its own right; splices inside it
+    # are invisible to the scan above because the outer match consumed them.
+    for match in _SUBSTITUTION_BODY.finditer(command):
+        body = match.group(1) or match.group(2) or ""
+        if body and _splices_a_name(body):
+            return True
+    return False
+
+
+# Round 6: one bounded grammar for the supported form
+#
+#     gh [flags] pr [flags] merge [flags] <target>
+#
+# instead of another spelling regex. Five rounds of pattern patches produced a
+# detector that missed ordinary usage and, worse, mis-bound the target. Arity
+# is the load-bearing part: without knowing whether a flag consumes the next
+# word, `--body 48 49` reads 48 as the PR number while gh merges 49, so the
+# gate validates one work object and admits another.
+_GH_REPO_FLAGS = frozenset({"--repo", "-R"})
+_GH_FLAGS_WITH_VALUE = _GH_REPO_FLAGS | frozenset(
+    {"--match-head-commit", "--body", "-b", "--body-file", "-F", "--subject", "-t",
+     "--author-email", "-A"}
+)
+_GH_FLAGS_BOOLEAN = frozenset(
+    {"--auto", "--disable-auto", "--admin", "--merge", "-m", "--squash", "-s",
+     "--rebase", "-r", "--delete-branch", "-d", "--help", "-h", "--version"}
+)
+# Attached boolean value truthiness, as pflag's ParseBool reads it. Round-9
+# finding 1: `--help=false` and `--disable-auto=false` are NOT help/cancel —
+# the last occurrence wins, so `--disable-auto --disable-auto=false` is a real
+# merge. Only a definite true exempts a merge; an unparseable value would make
+# gh error rather than merge, so treating it as not-exempt is the safe side.
+_BOOL_TRUE = frozenset({"true", "1", "t"})
+
+
+def _attached_bool_true(value: str) -> bool:
+    return value.strip().lower() in _BOOL_TRUE
+# A word still carrying an expansion or substitution after shlex has done the
+# quoting is one whose value we do not know. Position decides the danger, not
+# adjacency: round 5 allowed whole-word expansions like ${CMD} precisely
+# because they splice nothing, and ${CMD} is exactly how you spell gh.
+_UNRESOLVED_WORD = re.compile(r"[$`]")
+# Round 6, external review: the selector must be ASCII decimal, because that
+# is the only thing gh reads as a number. gh calls Go's strconv.Atoi, which is
+# ASCII-only, and ON FAILURE FALLS THROUGH TO TREATING THE SELECTOR AS A
+# BRANCH NAME. Python's str.isdecimal() accepts 360 further codepoints, so
+# "４９" was a number here and a branch name there: the gate scored o/r#49
+# while gh merged a pull request whose head branch is literally named "４９".
+# Same class as reading a flag value as the target, entered through the
+# selector's lexical form instead of its argv position.
+_ASCII_PR_NUMBER = re.compile(r"[1-9][0-9]*")
+# Round 8, finding 2: brace expansion produces MORE WORDS than shlex reports,
+# so `--body {subject,--repo=other/repo}` handed gh a repository override the
+# parser never saw. It does not apply inside quotes, and shlex has already
+# discarded the quotes by the time we see tokens — so this must be judged on
+# the raw text, tracking quote state. Retaining that lexical information is
+# the whole point.
+_BRACE_EXPANSION = re.compile(r"\{[^{}]*(?:,|\.\.)[^{}]*\}")
+
+
+# Unquoted pathname expansion (globbing): `*`, `?`, and `[...]` character
+# classes all let the shell substitute filenames the parser never saw, exactly
+# like brace expansion. `g[h]` can resolve to `gh`; `--body **/*(.On)` can
+# expand into a later `--repo=other/repo`. Judged on the same quote-tracked
+# view as braces, so a quoted literal glob stays harmless data.
+_GLOB_EXPANSION = re.compile(r"[*?]|\[[^\]]*\]")
+
+
+def _unquoted_text(command: str) -> str:
+    """The command's characters that lie OUTSIDE quotes, escapes removed.
+
+    Backslash escapes the next character everywhere except inside single
+    quotes — including inside double quotes, where ``\\"`` is a literal quote
+    that does NOT end the string. Round-9 finding 2: the previous walk only
+    honoured escapes while unquoted, so an escaped quote inside ``"…"`` flipped
+    the quote state and a later unquoted brace/glob expansion was scored as if
+    it were quoted data. Retaining that lexical information is the whole point.
+    """
+    exposed: list[str] = []
+    quote: str | None = None
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if char == "\\" and quote != "'":
+            index += 2
+            continue
+        if quote is None and char in "'\"":
+            quote = char
+        elif quote is not None and char == quote:
+            quote = None
+        elif quote is None:
+            exposed.append(char)
+        index += 1
+    return "".join(exposed)
+
+
+def _unquoted_brace_expansion(command: str) -> bool:
+    """True when an argv-changing brace expansion appears outside quotes."""
+    return _BRACE_EXPANSION.search(_unquoted_text(command)) is not None
+
+
+def _unquoted_glob(command: str) -> bool:
+    """True when an argv-changing pathname (glob) expansion appears unquoted."""
+    return _GLOB_EXPANSION.search(_unquoted_text(command)) is not None
+
+
+def _unquoted_glob_tokens(command: str, words: list[str]) -> frozenset[int]:
+    """Indices, ALIGNED to ``words`` (the posix split), of tokens whose value
+    is produced by an UNQUOTED glob.
+
+    A second non-posix split keeps the quote characters, so ``"g[h]"`` (quoted,
+    harmless) is distinguished from bare ``g[h]`` (an expansion). This is the
+    only place the two are told apart at the token level; a bare-token scan
+    cannot. If the two splits disagree in length the mapping is unreliable, so
+    the empty set is returned — the coarse raw-text checks remain as backstop
+    and nothing is authorised on the strength of a bad alignment.
+    """
+    try:
+        raw = shlex.split(command, posix=False)
+    except ValueError:
+        return frozenset()
+    if len(raw) != len(words):
+        return frozenset()
+    return frozenset(
+        index for index, token in enumerate(raw) if _GLOB_EXPANSION.search(_unquoted_text(token))
+    )
+
+
+def _literal_separator_tokens(command: str, words: list[str]) -> frozenset[int]:
+    """Indices, ALIGNED to ``words`` (the posix split), of separator tokens that
+    were QUOTED and are therefore argument DATA at this parse level.
+
+    Same idiom as ``_unquoted_glob_tokens``: a second non-posix split keeps the
+    quote characters, so ``echo ';' gh …`` (the ``;`` is one of echo's literal
+    arguments) is told apart from ``echo ; gh …`` (a real command boundary). The
+    posix split erases that difference, and erasing it is the single defect
+    behind both pinned round-9 failures — once as an over-refusal (a quoted ``;``
+    put ``gh`` in command position, so an inert ``echo`` was denied) and once as
+    a bypass (``eval``'s operand collection stopped at a quoted ``;``, so the
+    operands ``eval`` really joins and re-parses were never inspected).
+
+    Only a token that is EXACTLY a separator is reported; a word that merely
+    contains one is left alone. If the two splits disagree in length the mapping
+    is unreliable and the empty set is returned, which treats every separator as
+    real at the CURRENT parse level. That is the over-refusing direction there,
+    but it is NOT over-refusing everywhere: inside ``eval`` the same empty mask
+    means quote alignment is unknown, so a quoted ``;`` is taken for a real
+    boundary and can stop operand collection before the operands ``eval``
+    actually joins are inspected. Adjacent quoted/unquoted fragments (``"x"y``)
+    are one way the two splits diverge in length. This is a documented
+    out-of-corpus fail-open residual, not a closed case.
+    """
+    try:
+        raw = shlex.split(command, posix=False)
+    except ValueError:
+        return frozenset()
+    if len(raw) != len(words):
+        return frozenset()
+    return frozenset(
+        index
+        for index, token in enumerate(words)
+        if token in SEGMENT_SEPARATORS and raw[index] != token
+    )
+
+
+# Words that run another command, so the word after them is also a command
+# name. `env` additionally accepts NAME=value assignments first.
+_COMMAND_WRAPPERS = frozenset(
+    {"command", "builtin", "exec", "env", "nohup", "sudo", "time", "nice", "stdbuf"}
+)
+# Round-9 finding 3: several wrappers carry options that take an OPERAND
+# (`env -u NAME`, `sudo -u root`, `nice -n 10`, `stdbuf -o L`, `exec -a name`).
+# Skipping the option but not its operand left the operand standing where the
+# real executable should be, so the `gh` that followed was never in command
+# position and the whole invocation was invisible. Each wrapper's operand-
+# bearing options are listed — BOTH short and long aliases, since the grammar
+# must compose across several options and nested wrappers — so the operand is
+# consumed with the option and the loop lands exactly on the executable.
+# Long-option long aliases per the installed `sudo(8)` manpage and the GNU
+# coreutils/util-linux docs for env/nice/stdbuf/timeout.
+_WRAPPER_OPTARG = {
+    # env's -S/--split-string is deliberately NOT listed here. Its argument is
+    # not a discardable operand like `-u NAME`: it is a command STRING the shell
+    # splits and runs, with any trailing argv appended. Treating it as an operand
+    # both HID a real merge (its `gh` payload was skipped with the option, so gh
+    # never stood in command position) and mis-scored an inert `env -S echo
+    # '<data>'` as indirection (skipping `echo` pushed the quoted data word into
+    # command position). It is command-producing indirection, resolved by
+    # `_split_string_commands` and refused per the shell-command-string boundary.
+    "env": frozenset({"-u", "--unset", "-C", "--chdir", "-P"}),
+    "sudo": frozenset(
+        {
+            "-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir",
+            "-h", "--host", "-p", "--prompt", "-R", "--chroot", "-r", "--role",
+            "-t", "--type", "-T", "--command-timeout", "-U", "--other-user",
+        }
+    ),
+    "nice": frozenset({"-n", "--adjustment"}),
+    "stdbuf": frozenset({"-i", "--input", "-o", "--output", "-e", "--error"}),
+    "exec": frozenset({"-a"}),
+    "time": frozenset({"-o", "--output", "-f", "--format"}),
+}
+# env's command-producing option: `-S PAYLOAD`, `-SPAYLOAD`, `--split-string
+# PAYLOAD`, `--split-string=PAYLOAD`. The separate-word spellings are matched by
+# membership here; the attached spellings are matched by prefix in
+# `_split_string_commands`.
+_ENV_SPLIT_STRING = frozenset({"-S", "--split-string"})
+# Documented BOOLEAN (no-operand) options per wrapper. Used ONLY to tell a
+# genuinely unknown-arity option from a recognised boolean, so the fail-closed
+# for ambiguous merge-bearing wrapper forms does not fire on a legitimate
+# boolean spelling (`sudo -H gh pr merge`). Completeness here is not
+# safety-critical: a boolean option skips one word and never displaces the
+# executable, so a merge behind it still forms a site and returns its target;
+# the set only refines the ambiguity signal.
+_WRAPPER_BOOLEAN = {
+    "sudo": frozenset(
+        {
+            "-A", "--askpass", "-b", "--background", "-E", "--preserve-env", "-e",
+            "--edit", "-H", "--set-home", "-i", "--login", "-K", "--remove-timestamp",
+            "-k", "--reset-timestamp", "-l", "--list", "-n", "--non-interactive",
+            "-N", "--no-update", "-P", "--preserve-groups", "-S", "--stdin", "-s",
+            "--shell", "-V", "--version", "-v", "--validate", "--help",
+        }
+    ),
+    "env": frozenset({"-i", "--ignore-environment", "-0", "--null", "-v", "--debug",
+                      "--version", "--help"}),
+    "nice": frozenset({"--help", "--version"}),
+    "stdbuf": frozenset({"--help", "--version"}),
+    "exec": frozenset({"-c", "-l"}),
+    "time": frozenset({"-p", "--portability", "-v", "--verbose", "--version", "--help"}),
+    "command": frozenset({"-p", "-v", "-V"}),
+    "nohup": frozenset({"--help", "--version"}),
+    "builtin": frozenset(),
+}
+# Round-9 finding 3: `FOO+=1 gh …` is a real assignment prefix — the shell
+# appends and runs gh — so `+=` must be recognised alongside `=`, or the
+# prefix stands where the executable should and gh is never seen.
+_ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
+# Round-9 finding 5: shell reserved words and grouping tokens are not commands;
+# the command is what FOLLOWS them. Without this, `! gh …`, `if gh …`,
+# `while gh …` left gh out of command position and the invocation returned no
+# decision at all. A reserved word keeps us in command position for the next
+# word; any real merge that then appears is recognised and judged (a `;` in
+# `if …; then …` is refused as shell complexity once the site is found).
+_SHELL_RESERVED = frozenset(
+    {
+        "!", "if", "then", "elif", "else", "fi", "while", "until", "for",
+        "in", "do", "done", "case", "esac", "select", "function", "{", "}",
+        "[[", "]]", "((", "coproc",
+    }
+)
+
+
+def _command_positions(
+    words: list[str], literal_separators: frozenset[int] = frozenset()
+) -> set[int]:
+    """Indices that are in COMMAND position, not argument position.
+
+    Round 6, finding 1: without this, any argument could stand for `pr` and
+    the next for `merge`, so `git diff "$BASE" "$HEAD"` and `rg "$PATTERN"
+    "$FILE"` were read as merge sites and then denied for not being gh. A
+    globally installed hook must not deny ordinary read-only work; argument
+    data is not a subcommand.
+
+    Round-9 finding (quote context): ``literal_separators`` names the indices of
+    separator tokens that were QUOTED (see ``_literal_separator_tokens``). A
+    quoted ``;`` is one of the current command's arguments, not a boundary, so it
+    must NOT re-enter command position — otherwise ``echo ';' gh pr merge 49``
+    puts ``gh`` in command position and an inert echo is refused. The default is
+    the empty set, which is the pre-existing behaviour: treat every separator as
+    real.
+    """
+    positions: set[int] = set()
+    index = 0
+    expect_command = True
+    while index < len(words):
+        word = words[index]
+        if expect_command:
+            # Round 8, finding 1: `FOO=1 gh …` and `command -p gh …` are real
+            # merge commands. Treating the assignment or the wrapper's own
+            # option as the executable meant the gh that follows was never in
+            # command position, so the invocation was never seen at all.
+            if _ENV_ASSIGNMENT.match(word):
+                index += 1
+                continue
+            # Round-9 finding 5: a reserved word is not a command; the command
+            # is what follows it. Stay in command position for the next word.
+            if word in _SHELL_RESERVED:
+                index += 1
+                continue
+            positions.add(index)
+            wrapper = Path(word).name
+            if wrapper in _COMMAND_WRAPPERS:
+                optarg = _WRAPPER_OPTARG.get(wrapper, frozenset())
+                index += 1
+                # Round-9 finding 3 (composition): consume the WHOLE option run —
+                # any number of options, each either operand-taking (skip its
+                # operand too) or boolean (skip alone) — and land on the wrapped
+                # executable. That executable may itself be a wrapper, which the
+                # outer loop then re-enters, so nested wrappers compose
+                # (`sudo --user root env -u X gh …`). No fixed lookahead.
+                while index < len(words):
+                    nxt = words[index]
+                    if _ENV_ASSIGNMENT.match(nxt):
+                        index += 1
+                        continue
+                    if nxt == "--":
+                        index += 1
+                        break  # end of wrapper options; next word is the command
+                    if nxt.startswith("-"):
+                        # An attached value (`--x=y`, `-n10`) is self-contained.
+                        # A known operand option (short or long alias) consumes
+                        # the next word too, so the real executable after
+                        # `env -u FOO` / `sudo --user root` is not mistaken for
+                        # the operand. Every documented operand option of these
+                        # wrappers is enumerated in _WRAPPER_OPTARG, so any other
+                        # option is treated as boolean (skip alone). That is the
+                        # safe default: a missed OPERAND option would only hide
+                        # gh (a conservative None), whereas failing closed on any
+                        # unenumerated option would over-refuse legitimate
+                        # boolean-option merges (`sudo -H gh pr merge`) — which
+                        # the review forbids. Composition and nested wrappers are
+                        # handled by consuming the whole option run and letting
+                        # the outer loop re-enter on the wrapped executable.
+                        if "=" in nxt:
+                            index += 1
+                            continue
+                        if nxt in optarg:
+                            index += 2
+                            continue
+                        index += 1
+                        continue
+                    break  # the wrapped executable (possibly another wrapper)
+                continue
+            expect_command = False
+            index += 1
+            continue
+        if index not in literal_separators and (
+            word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS)
+        ):
+            expect_command = True
+        index += 1
+    return positions
+
+
+def _wrapper_grammar_ambiguous(words: list[str]) -> bool:
+    """True when a wrapper's option run carries an option of UNKNOWN arity.
+
+    An option is resolvable when it is a documented operand option
+    (``_WRAPPER_OPTARG``), a documented boolean (``_WRAPPER_BOOLEAN``), or an
+    attached ``--opt=value`` form. Anything else after a wrapper leaves us
+    unable to tell whether the next word is its operand or the executable — the
+    caller fails closed for a merge-bearing form rather than guess. Mirrors the
+    wrapper walk in ``_command_positions`` but reports resolvability instead of
+    positions; it never authorises anything.
+    """
+    index = 0
+    expect_command = True
+    while index < len(words):
+        word = words[index]
+        if expect_command:
+            if _ENV_ASSIGNMENT.match(word) or word in _SHELL_RESERVED:
+                index += 1
+                continue
+            wrapper = Path(word).name
+            if wrapper in _COMMAND_WRAPPERS:
+                optarg = _WRAPPER_OPTARG.get(wrapper, frozenset())
+                boolean = _WRAPPER_BOOLEAN.get(wrapper, frozenset())
+                index += 1
+                while index < len(words):
+                    nxt = words[index]
+                    if _ENV_ASSIGNMENT.match(nxt):
+                        index += 1
+                        continue
+                    if nxt == "--":
+                        index += 1
+                        break
+                    if nxt.startswith("-"):
+                        if "=" in nxt:
+                            index += 1
+                            continue
+                        if nxt in optarg:
+                            index += 2
+                            continue
+                        if nxt in boolean:
+                            index += 1
+                            continue
+                        # An attached short-operand cluster (`-uroot` == `-u
+                        # root`) is self-contained and resolvable, not ambiguous.
+                        if len(nxt) > 2 and not nxt.startswith("--") and nxt[:2] in optarg:
+                            index += 1
+                            continue
+                        return True  # unknown arity — unresolvable
+                    break
+                continue
+            expect_command = False
+            index += 1
+            continue
+        if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
+            expect_command = True
+        index += 1
+    return False
+
+
+# GNU `env --split-string` backslash escapes that map to a literal character
+# INSIDE the current argument (they do not split). `\_` is handled separately
+# because env treats it as an argument SEPARATOR, not a literal.
+_ENV_S_ESCAPES = {
+    "t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v",
+    "#": "#", "$": "$", '"': '"', "'": "'", "\\": "\\", "c": "",
+}
+# env's -S splitter treats ALL ASCII whitespace as an (unquoted) argument
+# separator — space, tab, newline, carriage-return, form-feed, vertical-tab —
+# not only space/tab. `gh\npr\nmerge` (literal control chars) is a real
+# `gh pr merge`; scanning only " \t" folded it into one inert token (fail-open).
+_ENV_S_WHITESPACE = " \t\n\r\f\v"
+
+
+def _env_split_string(payload: str) -> list[str]:
+    """Split an env ``--split-string`` payload the way GNU env does, not shlex.
+
+    The difference that matters for recognition: env treats ``\\_`` as an ARGUMENT
+    SEPARATOR (a word boundary), so ``gh\\_pr\\_merge`` is three words ``gh pr
+    merge`` — while ``shlex.split`` folds it into the single token ``gh_pr_merge``
+    and hides the merge (a fail-open). env otherwise splits on unquoted blanks,
+    honours single/double quotes, and applies its own backslash escapes. Values
+    whose static form is unknown (``$``/``${…}`` expansion) are kept verbatim in
+    the token, so a name-bearing slot stays unreadable and the caller refuses
+    rather than guesses. This models splitting only; it never executes anything
+    and never expands a variable.
+    """
+    args: list[str] = []
+    current: list[str] = []
+    started = False  # whether the current argument has begun (may be empty)
+    quote: str | None = None
+    index = 0
+    length = len(payload)
+    while index < length:
+        char = payload[index]
+        if quote == "'":
+            if char == "'":
+                quote = None
+            else:
+                current.append(char)
+            index += 1
+            continue
+        if quote == '"':
+            if char == '"':
+                quote = None
+                index += 1
+                continue
+            if char == "\\" and index + 1 < length:
+                # env decodes its backslash escapes INSIDE double quotes too, so
+                # `"gh\_pr\_merge"` becomes the single arg "gh pr merge" (the `\_`
+                # is a literal space, not a separator — double quotes group), and
+                # a downstream `bash -c` then splits it into a real merge. `\c`
+                # stops; other escapes map to their character; an unknown escape
+                # keeps the backslash literal.
+                nxt = payload[index + 1]
+                if nxt == "_":
+                    current.append(" ")
+                elif nxt == "c":
+                    break
+                elif nxt in _ENV_S_ESCAPES:
+                    current.append(_ENV_S_ESCAPES[nxt])
+                else:
+                    current.append("\\")
+                    current.append(nxt)
+                started = True
+                index += 2
+                continue
+            current.append(char)
+            started = True
+            index += 1
+            continue
+        # Unquoted context.
+        if char in _ENV_S_WHITESPACE:
+            if started:
+                args.append("".join(current))
+                current = []
+                started = False
+            index += 1
+            continue
+        if char == "#" and not started:
+            # env treats an unquoted `#` that begins a word as a comment to the
+            # end of the string, so `env -S 'gh # ignored' pr merge` runs
+            # `gh pr merge` — the comment is discarded, not fed to gh as an arg.
+            break
+        if char in "'\"":
+            quote = char
+            started = True
+            index += 1
+            continue
+        if char == "\\" and index + 1 < length:
+            nxt = payload[index + 1]
+            if nxt == "_":
+                # env's argument separator — a word boundary, not a literal.
+                if started:
+                    args.append("".join(current))
+                    current = []
+                    started = False
+                index += 2
+                continue
+            if nxt == "c":
+                # env's `\c` STOPS processing and discards the rest of the
+                # string, so `env -S 'gh\c ignored' pr merge` runs `gh pr merge`.
+                break
+            current.append(_ENV_S_ESCAPES.get(nxt, nxt))
+            started = True
+            index += 2
+            continue
+        current.append(char)
+        started = True
+        index += 1
+    if started:
+        args.append("".join(current))
+    return args
+
+
+def _split_string_commands(words: list[str]) -> list[list[str]]:
+    """Effective command word-lists produced by env's ``--split-string``.
+
+    ``env -S PAYLOAD`` (and ``-SPAYLOAD`` / ``--split-string=PAYLOAD``) does not
+    treat PAYLOAD as a discardable operand the way ``-u NAME`` is treated: env
+    splits PAYLOAD into words with its OWN rules (``_env_split_string``, not
+    shlex) and runs them, with any argv that trails the env invocation appended.
+    So the command that actually executes is ``env_split(PAYLOAD) + TRAILING``.
+    The payload may carry only the executable (``env -S gh pr merge`` →
+    ``env_split("gh") == ["gh"]``, with ``pr merge`` trailing), the whole
+    invocation (``env -S 'gh pr merge 49'``), or an escape-fused form env splits
+    but shlex would fold (``env -S gh\\_pr\\_merge`` → ``["gh", "pr", "merge"]``).
+
+    Command-producing wrappers compose, so the leading wrapper options (``sudo
+    -u root``, env's own assignments, other operand/boolean options) are resolved
+    exactly as ``_command_positions`` resolves them, and only env's split-string
+    is treated as command-producing rather than as an operand.
+
+    Each reconstruction is returned as ``["env", *env_split(PAYLOAD), *TRAILING]``
+    — a fresh ``env`` invocation — because env RE-PROCESSES the split words as its
+    OWN argv: option first, then command. So ``env -S '-u X gh' pr merge`` runs
+    ``gh pr merge`` (the ``-u X`` is env's option, not the command), and the
+    caller must resolve it as env would, not treat ``-u`` as the executable. The
+    reconstruction is a FLAT argv env execs directly; judge it with
+    ``_argv_merges`` (no ``;`` operators, no substitutions), never by re-parsing
+    it as a shell string.
+    """
+    results: list[list[str]] = []
+    index = 0
+    expect_command = True
+    while index < len(words):
+        word = words[index]
+        if not expect_command:
+            if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
+                expect_command = True
+            index += 1
+            continue
+        if _ENV_ASSIGNMENT.match(word) or word in _SHELL_RESERVED:
+            index += 1
+            continue
+        wrapper = Path(word).name
+        if wrapper not in _COMMAND_WRAPPERS:
+            expect_command = False
+            index += 1
+            continue
+        optarg = _WRAPPER_OPTARG.get(wrapper, frozenset())
+        is_env = wrapper == "env"
+        index += 1
+        while index < len(words):
+            nxt = words[index]
+            if _ENV_ASSIGNMENT.match(nxt):
+                index += 1
+                continue
+            if nxt == "--":
+                index += 1
+                break
+            if nxt.startswith("-"):
+                if is_env:
+                    # Command-producing split-string, not an ordinary operand.
+                    payload = None
+                    trailing_start = index + 1
+                    if nxt in _ENV_SPLIT_STRING:
+                        if index + 1 < len(words):
+                            payload = words[index + 1]
+                            trailing_start = index + 2
+                    elif nxt.startswith("-S") and len(nxt) > 2:
+                        payload = nxt[2:]
+                    elif nxt.startswith("--split-string="):
+                        payload = nxt[len("--split-string=") :]
+                    if payload is not None:
+                        # env splits the payload with ITS OWN rules, not shlex —
+                        # `\_` is a separator, so `gh\_pr\_merge` is three words.
+                        # Prepend `env`: the split words are env's continued argv,
+                        # re-processed as option-then-command (`-S '-u X gh'`).
+                        effective = ["env", *_env_split_string(payload), *words[trailing_start:]]
+                        if len(effective) > 1:
+                            results.append(effective)
+                        # The split-string consumes the remainder of this
+                        # segment; nothing more to resolve here.
+                        return results
+                if "=" in nxt:
+                    index += 1
+                    continue
+                if nxt in optarg:
+                    index += 2
+                    continue
+                index += 1
+                continue
+            break  # the wrapped executable (possibly another wrapper) — re-enter
+    return results
+
+
+def _scan_flags(words: list[str], cursor: int) -> tuple[int, list[str], bool]:
+    """Consume a run of flags, honouring each flag's arity.
+
+    Returns the new cursor, the words consumed, and whether any flag of
+    unknown arity was seen. Unknown arity is fatal for the caller: we cannot
+    tell that flag's value from the positional target.
+    """
+    consumed: list[str] = []
+    unknown = False
+    while cursor < len(words) and words[cursor].startswith("-") and words[cursor] != "--":
+        flag = words[cursor]
+        consumed.append(flag)
+        cursor += 1
+        if "=" in flag:
+            continue
+        if flag in _GH_FLAGS_WITH_VALUE:
+            if cursor < len(words):
+                consumed.append(words[cursor])
+                cursor += 1
+        elif flag not in _GH_FLAGS_BOOLEAN:
+            unknown = True
+    return cursor, consumed, unknown
+
+
+def _merge_sites(
+    words: list[str],
+    glob_tokens: frozenset[int] = frozenset(),
+    literal_separators: frozenset[int] = frozenset(),
+) -> list[dict]:
+    """Every position in argv that is shaped like a ``pr merge`` invocation.
+
+    Scanning forward from each candidate executable handles both inherited
+    flag positions — ``gh --repo o/r pr merge`` and ``gh pr --repo o/r
+    merge`` — which are equally valid CLI and were both invisible before.
+    A site is recorded whenever the verb resolves to ``merge`` OR cannot be
+    resolved at all; the caller decides what to do about an executable or
+    verb it cannot read.
+
+    Round-9 finding 3 (continued): ``glob_tokens`` names the token indices
+    carrying an UNQUOTED pathname (glob) expansion — ``g[h]``, ``p[r]``,
+    ``m[e]rge`` — which the shell can expand into a real executable/subcommand/
+    verb. Those slots are treated as unresolved so the site is recorded and the
+    caller refuses it, exactly as it does for ``$()``-spliced slots. The set is
+    quote-aware (see ``_unquoted_glob_tokens``), so a quoted ``"g[h]"`` is not a
+    glob and stays a harmless literal.
+
+    ``literal_separators`` carries the same kind of quote context for separator
+    tokens (see ``_literal_separator_tokens``) and is forwarded to
+    ``_command_positions``, so a quoted ``;`` does not open a new command slot.
+    """
+    # Keyed by the verb's position: one verb is one invocation, however many
+    # candidate executables happen to precede it. Scanning forward from every
+    # word means a flag VALUE sitting just before `pr` — the o/r in
+    # `gh --repo o/r pr merge` — also looks like an executable, and counting
+    # those separately made one ordinary command look like two.
+    by_verb: dict[int, dict] = {}
+    positions = _command_positions(words, literal_separators)
+    for start in range(len(words)):
+        if start not in positions:
+            continue
+        # A LITERAL executable that is not gh is definitively not a gh
+        # invocation, whatever follows it. Only gh itself, or a name we
+        # cannot read, can begin one. This is what keeps `rg "$A" "$B"` from
+        # being interpreted as `rg <pr> <merge>`.
+        executable = words[start]
+        exec_unresolved = _unreadable(executable) or start in glob_tokens
+        if not exec_unresolved and Path(executable).name != "gh":
+            continue
+        cursor, pre, unknown_pre = _scan_flags(words, start + 1)
+        if cursor >= len(words):
+            continue
+        # The `pr` slot gets the same treatment as the executable and the
+        # verb. It was the only word required LITERALLY, and the only one
+        # never probed: `gh $SUB merge` and `gh ${SUB} merge` produce
+        # identical argv, yet the braced form refused and the bare one
+        # returned None — caught by accident, because `${` happens to be in
+        # SHELL_COMPLEXITY, rather than by this grammar.
+        subcommand = words[cursor]
+        sub_unresolved = _unreadable(subcommand) or cursor in glob_tokens
+        if _decomposed(subcommand) != "pr" and not sub_unresolved:
+            continue
+        cursor, mid, unknown_mid = _scan_flags(words, cursor + 1)
+        if cursor >= len(words):
+            continue
+        verb = words[cursor]
+        unresolved = _unreadable(verb) or cursor in glob_tokens
+        if _decomposed(verb) != "merge" and not unresolved:
+            continue
+        candidate = {
+            "executable": words[start],
+            "start": start,
+            "verb_unresolved": unresolved or sub_unresolved,
+            "tail_start": cursor + 1,
+            "flags": pre + mid,
+            "unknown_flag": unknown_pre or unknown_mid,
+        }
+        existing = by_verb.get(cursor)
+        if existing is None:
+            by_verb[cursor] = candidate
+            continue
+        # Keep the OUTERMOST reading — the earliest start index. Preferring
+        # "whose executable happens to be named gh" let a flag VALUE win the
+        # slot: in `gh --repo x/gh … pr merge`, the value x/gh has basename
+        # gh, so the real invocation's flag set was discarded. Position is the
+        # thing that identifies the command; the name is attacker-adjacent.
+        if candidate["start"] < existing["start"]:
+            by_verb[cursor] = candidate
+    return [by_verb[key] for key in sorted(by_verb)]
+
+
+# Interpreters whose ``-c`` operand is a shell command STRING (bash -c "…").
+_DASH_C_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh", "fish"})
+
+_MAX_RECURSION_DEPTH = 8
+
+
+# A short-option cluster CONTAINING ``-c`` (``-c``, ``-xc``, ``-ce``, ``-ec`` …).
+# bash's ``-c`` is a flag, so ``c`` need NOT be last in the cluster; the command
+# string is the NEXT operand regardless of the other letters around it.
+_DASH_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
+
+
+def _interpreter_string_merges(
+    words: list[str], depth: int, literal_separators: frozenset[int] = frozenset()
+) -> bool:
+    """True when a ``bash``/``sh`` interpreter with ``-c STRING`` carries a STRING
+    that itself invokes a merge.
+
+    The command string is a shell command in its own right, so it is recursed
+    into with SHELL semantics. This recognises ``env -S 'bash -c "gh pr merge"'``
+    once env's reconstruction lands ``bash -c …`` at the executable, a short
+    cluster containing ``-c`` (``-xc``, ``-ce`` — next-word operand), and an
+    attached ``-c'STRING'`` (special/space chars after ``-c``). The top-level
+    bash -c boundary is also handled in ``merge_target_from_hook``.
+
+    ``literal_separators`` is the quote context for separator tokens: an
+    interpreter sitting after a QUOTED ``;`` is echo's argument data, not a
+    command, so it must not gain command position. The operand scan still stops
+    at any separator, quoted or not — a quoted ``;`` reaching the interpreter is
+    its first non-flag operand, which ends the option run either way.
+    """
+    for start in sorted(_command_positions(words, literal_separators)):
+        if Path(words[start]).name not in _DASH_C_INTERPRETERS:
+            continue
+        index = start + 1
+        while index < len(words):
+            word = words[index]
+            if word in SEGMENT_SEPARATORS:
+                break
+            if _DASH_C_FLAG.fullmatch(word):  # a short cluster containing -c
+                if index + 1 < len(words) and _shell_command_merges(
+                    words[index + 1], depth + 1
+                ):
+                    return True
+                break
+            if word.startswith("-c") and len(word) > 2 and "=" not in word:
+                if _shell_command_merges(word[2:], depth + 1):  # attached -c'STR'
+                    return True
+                break
+            if word.startswith("-"):
+                index += 1
+                continue
+            break  # first non-flag operand of a non -c interpreter run
+    return False
+
+
+def _eval_operand_merges(
+    words: list[str], depth: int, literal_separators: frozenset[int] = frozenset()
+) -> bool:
+    """True when an ``eval`` in command position runs a merge.
+
+    ``eval a b c`` joins its operands with spaces and executes the result as a
+    shell command, so ``eval gh pr merge 49`` runs ``gh pr merge 49``. This
+    preserves the established eval refusal boundary in a RECURSIVE shell context
+    (``bash -c 'eval gh pr merge …'``): only when ``eval`` is genuinely the
+    command (command position, not an argument to ``echo``) are its operands
+    joined and inspected under the same recogniser. No payload is executed.
+
+    Round-9 finding (eval re-parse): a QUOTED separator among the operands is
+    data at THIS parse level but becomes syntax one level down, because ``eval``
+    joins every operand and re-parses the result. ``eval echo ';' 'gh pr merge
+    49'`` really runs ``echo ; gh pr merge 49``. Stopping operand collection at
+    that quoted ``;`` inspected only ``echo`` and returned no decision while the
+    merge executed — a fail-open. ``literal_separators`` therefore keeps quoted
+    separators IN the operand run; the join hands them to
+    ``_shell_command_merges``, where — now genuinely unquoted — they are read as
+    the boundaries eval's re-parse makes them. An UNQUOTED separator still ends
+    the operand run: it terminates the eval command itself.
+    """
+    for start in sorted(_command_positions(words, literal_separators)):
+        if Path(words[start]).name != "eval":
+            continue
+        operand: list[str] = []
+        index = start + 1
+        while index < len(words):
+            word = words[index]
+            if word in SEGMENT_SEPARATORS and index not in literal_separators:
+                break
+            operand.append(word)
+            index += 1
+        if operand and _shell_command_merges(" ".join(operand), depth + 1):
+            return True
+    return False
+
+
+def _skip_wrapper_run_flat(words: list[str], index: int, wrapper: str) -> int:
+    """From a command wrapper at ``index`` in a FLAT argv, skip its option run
+    (operands and booleans) and return the index of the wrapped executable.
+
+    Mirrors the option-consuming inner loop of ``_command_positions`` but for a
+    single flat command — there is no ``;`` to re-enter command position. env's
+    split-string is resolved separately by ``_split_string_commands`` before this
+    is reached, so here an unrecognised ``-flag`` is skipped alone.
+    """
+    optarg = _WRAPPER_OPTARG.get(wrapper, frozenset())
+    index += 1
+    while index < len(words):
+        nxt = words[index]
+        if _ENV_ASSIGNMENT.match(nxt):
+            index += 1
+            continue
+        if nxt == "--":
+            return index + 1
+        if nxt.startswith("-"):
+            if "=" in nxt:
+                index += 1
+                continue
+            if nxt in optarg:
+                index += 2
+                continue
+            index += 1
+            continue
+        return index
+    return index
+
+
+def _argv_merges(words: list[str], depth: int = 0) -> bool:
+    """True if a program exec'd with this FLAT argv invokes ``gh pr merge``.
+
+    A flat argv (what env execs after ``-S`` reconstruction) runs ONE program
+    with NO shell: no ``;`` operators, no ``$()``/``<()`` substitutions, no
+    globbing — every word after the executable is a literal argument. So a
+    literal ``;`` handed to ``echo`` is an argument, never a separator. This:
+
+    * resolves a nested ``env -S`` (``_split_string_commands`` → recurse), so
+      ``env -S 'env -S "gh pr merge"'`` and the ``-u X`` reinsertion are seen;
+    * resolves leading assignments and command wrappers to the real executable;
+    * for a ``bash``/``sh`` ``-c`` interpreter, recurses the command string with
+      SHELL semantics (``_interpreter_string_merges``);
+    * otherwise reports a merge only when the resolved executable itself begins
+      the ``gh pr merge`` site (start-of-argv), so a ``;``/``gh`` sitting in
+      ``echo``'s arguments never counts.
+    """
+    if depth > _MAX_RECURSION_DEPTH:
+        return True
+    if not words:
+        return False
+    # A nested env split-string inside this argv (env re-exec'ing env).
+    for effective in _split_string_commands(words):
+        if _argv_merges(effective, depth + 1):
+            return True
+    # Resolve leading assignments and wrappers to the executable.
+    index = 0
+    while index < len(words):
+        word = words[index]
+        if _ENV_ASSIGNMENT.match(word):
+            index += 1
+            continue
+        name = Path(word).name
+        if name not in _COMMAND_WRAPPERS:
+            break
+        index = _skip_wrapper_run_flat(words, index, name)
+    else:
+        return False
+    if index >= len(words):
+        return False
+    if Path(words[index]).name in _DASH_C_INTERPRETERS:
+        return _interpreter_string_merges(words[index:], depth)
+    # A flat single command: it merges only if the resolved executable itself
+    # begins the site. Spurious sites after a literal separator (``echo ; gh``)
+    # start past position 0 in the slice and are rejected.
+    return any(site["start"] == 0 for site in _merge_sites(words[index:]))
+
+
+def _shell_command_merges(command: str, depth: int = 0) -> bool:
+    """True if a SHELL executing ``command`` would invoke ``gh pr merge``.
+
+    One recursive recogniser shared by the reconstruction and substitution
+    paths, so a merge cannot hide by NESTING one command-producing form inside
+    another. As a shell command string it accounts for:
+
+    * a direct or wrapper-nested merge site, in any ``;``-separated segment
+      (``_merge_sites``);
+    * ``env --split-string`` reconstructed with env's OWN splitter, judged as the
+      FLAT argv env execs (``_argv_merges`` — never re-parsed for ``;``/``$()``);
+    * an interpreter command string (``bash -c "gh pr merge …"``, incl. a short
+      cluster ``-ce``/``-xc``);
+    * an ``eval`` in command position whose joined operands run a merge
+      (``bash -c 'eval gh pr merge …'``); and
+    * an EXECUTING ``$(…)``/``<(…)`` whose body itself merges — including a body
+      that is itself an ``env -S`` form (``$(env -S 'gh pr merge' …)``).
+
+    Inert data — single-quoted substitutions, an ``echo`` payload — is not a
+    merge. Recursion is bounded and fails closed on pathological depth. This
+    inspects only; it never executes a command or expands a variable.
+    """
+    if depth > _MAX_RECURSION_DEPTH:
+        return True  # pathological nesting — refuse rather than guess
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if not words:
+        return False
+    # Quote context is recovered ONCE per parse level and threaded, exactly as
+    # the glob mask already is: which separators were quoted is a property of
+    # this command STRING, and it is lost the moment `words` alone is passed on.
+    literal_separators = _literal_separator_tokens(command, words)
+    if _merge_sites(words, _unquoted_glob_tokens(command, words), literal_separators):
+        return True
+    for effective in _split_string_commands(words):
+        if _argv_merges(effective, depth + 1):
+            return True
+    if _interpreter_string_merges(words, depth, literal_separators):
+        return True
+    if _eval_operand_merges(words, depth, literal_separators):
+        return True
+    command_subs, process_subs = _substitution_bodies(command)
+    for body in command_subs + process_subs:
+        if body.strip() and _shell_command_merges(body, depth + 1):
+            return True
+    return False
+
+
+def _refuse_shell_complexity(command: str) -> None:
+    """Refuse a merge-bearing command that is not a single simple command.
+
+    A shell comment or a bare newline can strand ``--match-head-commit``
+    outside the segment that actually merges, and command substitution
+    executes a merge while looking like an argument. Both were live
+    bypasses. Conservative refusal is correct here: the legitimate call is
+    one plain invocation, so nothing useful is lost.
+    """
+    for token, description in SHELL_COMPLEXITY:
+        if token in command:
+            raise ProtocolError(
+                f"merge command contains a {description} ({token!r}); "
+                "invoke the merge as a single plain command"
+            )
+
+
+def _refuse_executing_substitution_merges(command: str) -> None:
+    """Refuse when an EXECUTING command/process substitution itself merges.
+
+    The outer shell evaluates ``$(…)``/`` `…` `` (unquoted or double-quoted) and
+    ``<(…)``/``>(…)`` (unquoted only) BEFORE running the surrounding command, so
+    the merge inside one really runs even when the visible command is inert —
+    ``env -S echo "$(gh pr merge …)"`` and ``env -S cat <(gh pr merge …)`` both
+    merge. ``_substitution_bodies`` tracks lexical context exactly, so a
+    single-quoted ``'$(gh pr merge …)'`` yields no executing body and is left
+    alone, and each body is re-lexed in its own fresh context (round-9 findings
+    on nesting and inner quoting). The body is judged by the full recursive
+    recogniser, not a flat site scan, so a body that is itself an ``env -S`` form
+    — ``$(env -S 'gh pr merge' …)`` — is still caught. This inspects only.
+    """
+    command_subs, process_subs = _substitution_bodies(command)
+    for bodies, why in (
+        (command_subs, "command substitution that itself invokes a merge"),
+        (process_subs, "process substitution that itself invokes a merge"),
+    ):
+        for body in bodies:
+            if body.strip() and _shell_command_merges(body):
+                raise ProtocolError(
+                    f"merge command contains a {why}; invoke the merge as a "
+                    "single plain command"
+                )
 
 
 def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
@@ -1583,49 +2984,387 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     if not isinstance(tool_input, dict):
         return None
     command = tool_input.get("command")
-    if not isinstance(command, str) or re.search(r"\bgh\s+pr\s+merge\b", command) is None:
+    if not isinstance(command, str) or not command.strip():
         return None
+    # Round 4, finding 1: the precondition is evaluated on a DECOMPOSED view,
+    # never on the raw string. Round 3 gated the strict rule behind a literal
+    # \bgh\b, so g''h and g${UNSET}h — which the shell resolves to gh — never
+    # reached the refusal and the hook returned no decision at all. That is a
+    # fail-open in the one place the gate exists to close.
+    # Round 8, finding 3: merge-only rules run ONLY once a real merge site is
+    # established. Applying them to raw text denied `echo gh pr merge`,
+    # coordination prose containing the phrase and a `#`, and `echo "$gh" pr
+    # "$merge"` — none of which merge anything. Establish the command first,
+    # then judge it.
+    probe = _decomposed(command)
+    looks_merge = re.search(r"\bmerge\b", probe) is not None
     try:
         words = shlex.split(command)
     except ValueError as error:
-        raise ProtocolError(f"cannot parse merge command: {error}") from error
-    starts = [
-        index
-        for index in range(len(words) - 2)
-        if words[index : index + 3] == ["gh", "pr", "merge"]
-    ]
-    _require(len(starts) == 1, "merge hook requires exactly one explicit gh pr merge command")
-    tail = words[starts[0] + 3 :]
+        if re.search(r"\bgh\s+pr\s+merge\b", command):
+            raise ProtocolError(f"cannot parse merge command: {error}") from error
+        return None
+    # An absolute or relative path still invokes the same executable:
+    # /usr/local/bin/gh is gh. Compare on the basename. Glob-bearing structural
+    # slots (executable/subcommand/verb) are marked so a site still forms and is
+    # refused; the mapping is quote-aware so quoted literals are untouched.
+    glob_tokens = _unquoted_glob_tokens(command, words)
+    # Same quote recovery for separators: a `;` that was quoted is one command's
+    # argument, not a boundary, so it must not put the next word in command
+    # position. Without this, `env -S echo ';' gh pr merge 49` — which echo
+    # prints and never executes — was refused, and so was any diagnostic or
+    # message that merely quoted the phrase after a separator.
+    literal_separators = _literal_separator_tokens(command, words)
+    starts = _merge_sites(words, glob_tokens, literal_separators)
+    # env --split-string (-S) is command-producing indirection: its operand is a
+    # command string ENV ITSELF splits (not shlex — see `_env_split_string`) and
+    # runs, with any trailing argv appended, so `env -S 'gh pr merge …'`,
+    # `env -S gh pr merge …`, `env -S gh\_pr\_merge …`, a nested `env -S`/`bash -c`
+    # payload, or a reinserted `-u` option all execute a merge the flat argv scan
+    # cannot see. When a split-string form is present, decide over the WHOLE
+    # command with the recursive recogniser rather than short-circuiting: an
+    # executing `$(…)`/`<(…)` around the (possibly inert) env command is refused
+    # with its own message first; then any merge anywhere in the command — the
+    # env reconstruction, a `bash -c`, or a plain `gh pr merge` in another
+    # `;`-segment — is refused. Only a genuinely inert whole command (no merge in
+    # any segment) yields no decision, so a real merge before/after the env part
+    # is never swallowed (the earlier blanket early-return regressed exactly that).
+    if _split_string_commands(words):
+        _refuse_executing_substitution_merges(command)
+        if _shell_command_merges(command):
+            raise ProtocolError(
+                "merge through a shell command string is not JIT-safe; "
+                "invoke the merge directly"
+            )
+        return None
+    if len(starts) != 1:
+        # The phrase matched the raw string but is not an argv sequence, so
+        # this is not an invocation. Denying here blocked prose, grep
+        # patterns and coordination messages that merely mention the
+        # command — including an outage report about this gate, and the
+        # command that authored this fix. Indirection through a shell is
+        # still refused: there the phrase really is a command being run.
+        within_one_word = any(re.search("\\bgh\\s+pr\\s+merge\\b", word) for word in words)
+        spans_words = re.search("\\bgh\\s+pr\\s+merge\\b", " ".join(words)) is not None
+        command_slots = _command_positions(words, literal_separators)
+        # Indirection through an interpreter that runs a command STRING
+        # (`bash -c "…"`, `eval "…"`) hides the merge inside one argument the
+        # argv scan cannot read. (`env --split-string`/`-S` is the same hazard
+        # but is resolved earlier, above, by reconstructing its payload+trailing
+        # argv — it never reaches here.) Round-9 finding: key this on the
+        # RESOLVED executable (the last command-position word, after wrapper
+        # resolution), NOT on the raw first word. `env -u X … echo '$(gh pr
+        # merge)' pr` has env in command position too, but env there is a plain
+        # WRAPPER around an inert echo — the resolved executable is echo, so it
+        # is not indirection. It is refused only if the resolved command is an
+        # interpreter, or is itself a single word that carries the whole phrase.
+        resolved = max(command_slots) if command_slots else None
+        resolved_word = words[resolved] if resolved is not None else ""
+        resolved_indirects = Path(resolved_word).name in SHELL_INDIRECTION or bool(
+            re.search(r"\bgh\s+pr\s+merge\b", resolved_word)
+        )
+        if within_one_word and resolved_indirects:
+            raise ProtocolError(
+                "merge through a shell command string is not JIT-safe; invoke the merge directly"
+            )
+        # Only when a gh actually stands in COMMAND position. Without that,
+        # `echo gh pr merge` matched the joined phrase and was denied, though
+        # it merges nothing — the phrase appearing in argument data is prose.
+        gh_in_command_position = any(
+            Path(words[index]).name == "gh" for index in command_slots
+        )
+        if spans_words and not within_one_word and gh_in_command_position:
+            # Quote composition: the invocation was split across argument
+            # boundaries so the argv sequence check would miss it, e.g.
+            # gh "pr" merge. Refuse rather than guess.
+            raise ProtocolError(
+                "merge invocation appears composed across quoted fragments; "
+                "invoke it as a plain command"
+            )
+        # Backstop: the grammar found no site, but the command is
+        # merge-bearing, names the `pr` subcommand, and contains a word we
+        # cannot resolve. We cannot prove it is not a merge, and on this
+        # command "cannot tell" must not resolve to "allow".
+        # `pr` as its own word covers the flat forms. A whole invocation
+        # nested inside one substitution is a single argv word, so `pr` never
+        # appears on its own — the splice scan recurses into substitution
+        # bodies and catches that shape instead.
+        # `--match-head-commit` exists only on `gh pr merge`, so its presence
+        # makes a command merge-bearing even when neither name survives
+        # literally — `$(printf 'g%s pr me%sge' h r)` leaves no readable gh or
+        # merge at all, and the substitution entry in SHELL_COMPLEXITY never
+        # fired because that check is itself gated on seeing both names. A
+        # guard gated on the thing it guards is not a guard.
+        head_flag = any(
+            word == "--match-head-commit" or word.startswith("--match-head-commit=")
+            for word in words
+        )
+        # …and only when the COMMAND-position word is itself gh or unreadable.
+        # Without that, `echo "$gh" pr "$merge"` tripped the backstop: it has a
+        # `pr` word and unresolved words, but `echo` is a literal non-gh
+        # executable, so it definitively merges nothing.
+        # A substitution body is a command in its own right, so run the same
+        # grammar over it. `echo "$(gh pr merge …)"` really merges; recursing
+        # proves it rather than inferring it from raw-text patterns, which is
+        # what the earlier round did before the checks moved behind site
+        # detection.
+        # Round-9 finding 5: lexical context decides what actually executes.
+        # Command substitution `$(…)`/`` `…` `` executes when unquoted or inside
+        # double quotes, but NOT inside single quotes — so `echo '$(gh pr merge
+        # 49)'` is inert while `echo "$(gh pr merge 49)"` runs. Process
+        # substitution `<(…)`/`>(…)` executes only when UNQUOTED — so
+        # `echo "<(gh pr merge …)"` is literal text. `_substitution_bodies`
+        # tracks that context exactly and returns each body verbatim, so the
+        # inner command re-lexes correctly (`$(gh pr 'merge' 49)` → real merge).
+        _refuse_executing_substitution_merges(command)
+        # Round-9 finding 4: an unquoted pathname (glob) expansion in an
+        # executable/subcommand/verb slot can resolve to `gh`/`pr`/`merge`, so
+        # no site was found yet the command can still execute a merge. The
+        # primary handling marks those slots in `_merge_sites` (via
+        # `glob_tokens`) so a site forms and is refused; this is the fallback
+        # for when the quote-aware token mapping could not align. Refuse only
+        # when the command is shaped like a pr-merge AND either the glob is in a
+        # command-position word, or a literal `gh` stands in command position
+        # (so a glob elsewhere is in the sub/verb slot that hid the site). That
+        # keeps `g[h] --version` and `echo pr merge *.txt` from being refused,
+        # and quoted globs (preserved by `_unquoted_glob`) stay harmless.
+        merge_shaped = head_flag or (
+            "pr" in words and any(_decomposed(word) == "merge" for word in words)
+        )
+        glob_in_command_position = any(
+            _GLOB_EXPANSION.search(words[position]) for position in command_slots
+        )
+        gh_literal_in_command = any(
+            Path(words[position]).name == "gh" for position in command_slots
+        )
+        structural_glob = _unquoted_glob(command) and (
+            glob_in_command_position or gh_literal_in_command
+        )
+        _require(
+            not (structural_glob and merge_shaped),
+            "merge command contains an unquoted pathname expansion (glob) in a "
+            "command/subcommand/verb slot that can resolve to a gh invocation; "
+            "invoke the merge as a single plain command",
+        )
+        # Round-9 finding 3 (fail-closed, per review): a wrapper option run whose
+        # arity we genuinely cannot resolve — an option in NEITHER the documented
+        # operand set NOR the documented boolean set — leaves us unable to tell
+        # whether the next word is its operand or the executable. When that
+        # ambiguity coincides with a merge-bearing command that names `gh` yet no
+        # site formed, fail closed rather than return None. A known operand run
+        # (`sudo -u root echo …`) is NOT ambiguous, so an inert wrapped echo is
+        # not refused; and a merge whose gh DID resolve to command position never
+        # reaches here (it formed a site).
+        gh_word_present = any(Path(word).name == "gh" for word in words)
+        _require(
+            not (
+                _wrapper_grammar_ambiguous(words)
+                and merge_shaped
+                and gh_word_present
+                and not gh_literal_in_command
+            ),
+            "merge-bearing command routes gh through a wrapper option whose arity "
+            "cannot be resolved; invoke the merge as a single plain command",
+        )
+        # A command substitution runs a command of its own, whatever the outer
+        # word is. So a substitution anywhere also counts as suspect for the
+        # backstop below, even when the outer executable is a literal non-gh
+        # name. Round-9 finding (fallback lexical context): this must use the
+        # QUOTE-AWARE result, not a literal `"$("`/backtick byte scan — else
+        # `echo '$(gh pr merge 49)' pr` (single-quoted, INERT data, with a
+        # trailing `pr` word) was refused as an unresolvable word. A substitution
+        # only counts when it actually executes (unquoted or double-quoted).
+        command_subs, process_subs = _substitution_bodies(command)
+        has_executing_substitution = bool(command_subs or process_subs)
+        command_word_suspect = (
+            any(
+                _unreadable(words[index]) or Path(words[index]).name == "gh"
+                for index in command_slots
+            )
+            or has_executing_substitution
+        )
+        _require(
+            not (
+                (looks_merge or head_flag)
+                and command_word_suspect
+                and any(_unreadable(word) for word in words)
+                and ("pr" in words or head_flag or _splices_a_name(command))
+            ),
+            "merge-bearing command contains a word that cannot be resolved "
+            "statically; invoke the merge as a single plain command",
+        )
+        _require(not starts, "merge hook requires exactly one explicit merge invocation")
+        return None
+    site = starts[0]
+    # A real merge site exists. Merge-only rules apply from here and not
+    # before, so prose and unrelated commands never reach them.
+    _refuse_shell_complexity(command)
+    _require(
+        not _unquoted_brace_expansion(command),
+        "merge command contains an unquoted brace expansion, which changes the "
+        "argv gh receives; invoke the merge as a single plain command",
+    )
+    # Round-9 finding 4: an unquoted glob in an argument (`--body **/*(.On)`)
+    # can expand into a later `--repo=other/repo`, so shlex's argv is not the
+    # one gh receives — same hazard as brace expansion. Quoted globs are data.
+    _require(
+        not _unquoted_glob(command),
+        "merge command contains an unquoted pathname expansion (glob), which can "
+        "change the argv gh receives; invoke the merge as a single plain command",
+    )
+    # The executable must be the literal name, fully resolved. ${CMD}, $(printf
+    # %s g h) and $'g'$'h' all spell gh to the shell and none of them can be
+    # read here, so none of them may pass.
+    _require(
+        not _unreadable(site["executable"]) and Path(site["executable"]).name == "gh",
+        "the executable in a merge invocation must be the literal name gh, "
+        "not a value produced by expansion or substitution",
+    )
+    _require(
+        not site["verb_unresolved"],
+        "the pr subcommand and merge verb must be literal, not values "
+        "produced by expansion or substitution",
+    )
+    _require(
+        not site["unknown_flag"],
+        "merge invocation carries a flag of unknown arity; its value cannot "
+        "be told from the pull-request target",
+    )
+    # Flags belong to the invocation only if they are in ITS command
+    # segment. Reading to the end of the line let a later segment supply
+    # --match-head-commit for an earlier invocation that lacked it.
+    tail: list[str] = list(site["flags"])
+    for word in words[site["tail_start"] :]:
+        if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
+            break
+        tail.append(word)
     repo = None
     number = None
+    positionals: list[str] = []
     matched_head = None
+    # Round-9 finding 1: classification is arity-aware and last-write-wins, in
+    # ONE pass, so a `--help`/`--disable-auto`/`--auto` that is really the VALUE
+    # of `--body`/`--subject` never exempts or blocks the merge, and the
+    # attached `=false` form of a boolean is honoured. The naive "is this word
+    # anywhere in the tail" scans this replaces read flag values as flags.
+    help_effective = False
+    disable_effective = False
+    auto_seen = False
     index = 0
+    # Arity-aware: a flag's value is consumed AS a value and can never be
+    # mistaken for the positional target. `--body 48 49` binds 49, which is
+    # what gh merges; reading 48 let the gate check one work object while a
+    # different one was sent to merge.
+    end_of_options = False
     while index < len(tail):
         word = tail[index]
-        if word == "--repo":
-            _require(index + 1 < len(tail), "--repo requires owner/repo")
-            repo = tail[index + 1]
-            index += 2
+        if word == "--" and not end_of_options:
+            # Bare `--` ends option parsing. Treating it as a positional bound
+            # it AS the PR number, and continuing to read flags after it let a
+            # later `--repo` be attributed to an invocation gh does not give
+            # it — the parser and gh disagreeing about the same argv.
+            end_of_options = True
+            index += 1
             continue
-        if word == "--match-head-commit":
-            _require(index + 1 < len(tail), "--match-head-commit requires a full SHA")
-            matched_head = tail[index + 1]
-            index += 2
+        if not end_of_options and word.startswith("-") and word != "--":
+            key, sep, value = word.partition("=")
+            if sep:
+                # Round 6, finding 2: the key was never validated, so the
+                # short cluster -sR=x/y was silently ignored while pflag
+                # reads it as --squash --repo=x/y. The gate bound o/r#49 and
+                # gh targeted x/y#49. An unrecognised key is not a flag we
+                # may skip; it is a flag we cannot interpret.
+                _require(
+                    key in _GH_FLAGS_WITH_VALUE or key in _GH_FLAGS_BOOLEAN,
+                    f"merge invocation carries flag {key!r} in attached form; "
+                    "spell supported flags separately",
+                )
+                _require(
+                    not _UNRESOLVED_WORD.search(value),
+                    f"flag {key!r} has a value that cannot be resolved statically",
+                )
+                if key in _GH_REPO_FLAGS:
+                    repo = value
+                elif key == "--match-head-commit":
+                    matched_head = value
+                elif key in ("--help", "-h"):
+                    help_effective = _attached_bool_true(value)
+                elif key == "--disable-auto":
+                    disable_effective = _attached_bool_true(value)
+                elif key == "--auto":
+                    auto_seen = True
+                index += 1
+                continue
+            if word in _GH_FLAGS_WITH_VALUE:
+                _require(index + 1 < len(tail), f"{word} requires a value")
+                # Round 6, finding 3: an unquoted expansion is ONE shlex token
+                # but any number of shell words. `--body $BODY` with
+                # BODY='subject --repo other/repo' hands gh a repository
+                # override the parser never sees, and an empty BODY swallows
+                # the positional target instead. shlex's token count is not
+                # the shell's argv count.
+                _require(
+                    not _UNRESOLVED_WORD.search(tail[index + 1]),
+                    f"{word} has a value that cannot be resolved statically; its "
+                    "expansion can add or remove words the gate cannot see",
+                )
+                if word in _GH_REPO_FLAGS:
+                    repo = tail[index + 1]
+                elif word == "--match-head-commit":
+                    matched_head = tail[index + 1]
+                index += 2
+                continue
+            _require(
+                word in _GH_FLAGS_BOOLEAN,
+                f"merge invocation carries flag {word!r} of unknown arity",
+            )
+            # Bare boolean flag; the last occurrence wins for the classifiers.
+            if word in ("--help", "-h"):
+                help_effective = True
+            elif word == "--disable-auto":
+                disable_effective = True
+            elif word == "--auto":
+                auto_seen = True
+            index += 1
             continue
-        if word.startswith("--repo="):
-            repo = word.partition("=")[2]
-        elif word.startswith("--match-head-commit="):
-            matched_head = word.partition("=")[2]
-        elif not word.startswith("-") and number is None:
+        positionals.append(word)
+        if number is None:
             number = word
         index += 1
-    _require(repo is not None and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) is not None,
-             "merge hook requires --repo owner/repo")
-    _require(number is not None and number.isdecimal() and int(number) > 0,
-             "merge hook requires an explicit positive PR number")
-    _require("--auto" not in tail, "scheduled --auto merges are not JIT-safe")
-    _require(matched_head is not None and COMMIT_SHA_RE.fullmatch(matched_head) is not None,
-             "merge hook requires --match-head-commit with a full SHA")
+    # Round 8, finding 4: classify before applying merge prerequisites.
+    # `gh pr merge --help` prints help and merges nothing. `--disable-auto`
+    # CANCELS a scheduled auto-merge — refusing it for lack of a PASS blocks a
+    # safety-reducing operation, which makes the gate the hazard. Both are read
+    # arity-aware above, so only a real (not value-positioned) flag exempts.
+    if help_effective:
+        return None
+    if disable_effective:
+        return None
+    # Round 5, finding 3 / Round 9 finding 1: `--auto` in any spelling
+    # (`--auto`, `--auto=true`, `--auto=false`) is refused as not-JIT-safe when
+    # it is a real flag, but an `--auto` that is the VALUE of another flag is
+    # consumed above and never reaches here.
+    _require(not auto_seen, "scheduled --auto merges are not JIT-safe")
+    # gh declares MaximumNArgs(1): a second positional makes it reject the
+    # command outright. Reporting a target for something gh will not run means
+    # the gate scores a work object no merge corresponds to.
+    _require(
+        len(positionals) <= 1,
+        f"merge invocation carries {len(positionals)} positional arguments; "
+        "gh accepts at most one pull-request target",
+    )
+    _require(
+        repo is not None and re.fullmatch(r"[\w.-]+/[\w.-]+", repo) is not None,
+        "merge hook requires --repo owner/repo",
+    )
+    _require(
+        number is not None and _ASCII_PR_NUMBER.fullmatch(number) is not None,
+        "merge hook requires an explicit positive PR number",
+    )
+    _require(
+        matched_head is not None and COMMIT_SHA_RE.fullmatch(matched_head) is not None,
+        "merge hook requires --match-head-commit with a full SHA",
+    )
     return repo, int(number), matched_head
 
 
@@ -1713,8 +3452,8 @@ def hook_merge_gate(payload: dict, runtime: str, home: Path | None = None) -> di
     }
     if not allowed:
         output["permissionDecision"] = "deny"
-        output["permissionDecisionReason"] = (
-            "comms merge gate failed closed: " + "; ".join(failures)
+        output["permissionDecisionReason"] = "comms merge gate failed closed: " + "; ".join(
+            failures
         )
     else:
         output["additionalContext"] = (
