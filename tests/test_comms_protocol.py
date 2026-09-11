@@ -3345,3 +3345,81 @@ def test_r19k_eval_inside_bash_c_is_refused_recursively():
     argv = ["env", "-S", payload]
     with pytest.raises(cp.ProtocolError, match="shell command string"):
         cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+# ---- round 9, tenth pass: quote context belongs to a parse LEVEL
+#
+# The two pinned acceptance failures are ONE defect seen from both sides: the
+# posix split erases which separators were quoted, and every separator decision
+# downstream then reads argument data as syntax (or, inside `eval`, syntax as
+# argument data). `_literal_separator_tokens` recovers that context with the same
+# second-non-posix-split idiom as `_unquoted_glob_tokens`, and it is threaded
+# through command-position resolution and eval operand collection.
+#
+# A quoted `;` is therefore DATA at the level where it is written, and becomes
+# SYNTAX exactly one level down, where `eval` joins the operands and re-parses
+# them. Fixing either case alone had repeatedly broken the other; both directions
+# are pinned here, together with the direct-target, simple-eval, inert-echo and
+# real-separator controls they must not disturb.
+
+_S10 = "a" * 40
+_M10 = "mer" + "ge"
+_PR10 = "p" + "r"
+_BASE10 = f"gh {_PR10} {_M10} 49 --repo o/r --match-head-commit {_S10}"
+
+
+def test_r19l_quoted_separator_in_eval_operands_is_refused():
+    """`env -S 'bash -c "eval echo '\\'';'\\'' '\\''gh pr merge 49'\\''"'`.
+
+    `eval` joins ALL its operands and executes the joined string, so the quoted
+    `;` is a real command boundary at eval's re-parse level and the merge runs —
+    the inert `gh` stub observed the merge argv. Operand collection stopping at
+    the quoted `;` inspected only `echo` and returned no decision: a fail-open.
+    """
+    inner = f"gh {_PR10} {_M10} 49"
+    payload = 'bash -c "eval echo \';\' \'' + inner + '\'"'
+    argv = ["env", "-S", payload]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+def test_r19l_quoted_separator_in_argv_is_inert():
+    """`env -S echo ';' gh pr merge 49`.
+
+    Nothing re-parses here: env hands `echo` the `;` and every following word as
+    literal arguments, so the phrase is PRINTED, not run, and no `gh` ever stands
+    in command position. Refusing it was an availability defect of the same class
+    that blocked diagnosing this bug — a command merely quoting the phrase.
+    """
+    argv = ["env", "-S", "echo", ";", "gh", _PR10, _M10, "49"]
+    assert cp.merge_target_from_hook(_cmd(shlex.join(argv))) is None
+
+
+def test_r19l_direct_target_still_binds():
+    """Control: the one supported form still resolves to its exact tuple."""
+    assert cp.merge_target_from_hook(_cmd(_BASE10)) == ("o/r", 49, _S10)
+
+
+def test_r19l_simple_eval_operands_still_refused():
+    """Control: quote recovery must not weaken the plain eval boundary — with no
+    quoted separator to preserve, `eval gh pr merge 49` still merges."""
+    payload = f"bash -c 'eval gh {_PR10} {_M10} 49'"
+    argv = ["env", "-S", payload]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+def test_r19l_inert_echo_of_the_phrase_still_passes():
+    """Control: an echo whose arguments merely spell the phrase merges nothing."""
+    argv = ["env", "-S", "echo", "gh", _PR10, _M10, "49"]
+    assert cp.merge_target_from_hook(_cmd(shlex.join(argv))) is None
+
+
+def test_r19l_unquoted_separator_is_still_a_real_boundary():
+    """Control, the direction that must NOT relax: an UNQUOTED `;` really does
+    end the echo and start a merge, in a flat command and inside `eval` alike."""
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(f"env -S echo done ; {_BASE10}"))
+    payload = f"bash -c 'eval echo done ; gh {_PR10} {_M10} 49'"
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(["env", "-S", payload])))

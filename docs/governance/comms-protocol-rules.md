@@ -355,6 +355,62 @@ Två skäl, och inget av dem går att parsa bort:
    garantin, och den mest användbara lärdomen är att ett svep som bara
    prövar förra fyndets axel bekräftar sig självt.
 
+5. **Varv 9: citatkontext hör till en parsningsNIVÅ, inte till ett tecken.**
+   De två sista ratificerade felen var *ett* fel sett från två håll. Den
+   posix-baserade `shlex`-splitten kastar bort vilka separatorer som var
+   citerade, och alla efterföljande gränsbeslut läser sedan argumentdata som
+   syntax — eller, inuti `eval`, syntax som argumentdata:
+
+   - `env -S echo ';' gh pr merge 49` avvisades fastän `echo` bara *skriver
+     ut* frasen. Den citerade `;` återöppnade kommandoposition, så `gh` såg
+     ut att stå som körbar. Det är samma tillgänglighetsdefekt som blockerade
+     diagnosen av felet: ett kommando som enbart *nämner* en merge.
+   - `env -S "bash -c \"eval echo ';' 'gh pr merge 49'\""` returnerade
+     *inget beslut* fastän mergen kördes — den inerta gh-stubben såg argv:n.
+     `eval` fogar ihop **alla** sina operander och parsar om resultatet, så
+     den citerade `;` blir en riktig gräns en nivå ner. Operandinsamlingen
+     stannade vid den och granskade bara `echo`.
+
+   Åtgärden är den kvarvarande halvan av `_unquoted_glob_tokens`-idiomet:
+   `_literal_separator_tokens` återvinner citatkontexten med en andra,
+   icke-posix split, och kontexten **trådas** genom kommandoposition och
+   `eval`-operander i stället för att gå förlorad när bara ordlistan skickas
+   vidare. En citerad separator är alltså **data där den står** och blir
+   **syntax exakt en nivå ner**, där `eval` parsar om. Vid
+   längdmissmatch returneras tomma mängden — varje separator behandlas som
+   äkta *på den aktuella parsningsnivån*. Det är den överavvisande
+   riktningen där, men inte överallt: inuti `eval` betyder samma tomma mask
+   att citatinriktningen är okänd, och då kan en citerad `;` tas för en
+   äkta gräns och avbryta operandinsamlingen.
+
+   **Metodfyndet:** att laga endera fallet isolerat hade upprepade gånger
+   brutit det andra, eftersom de drar åt motsatt håll. Det var signalen om
+   *en gemensam* orsak, inte två buggar. Ordningen var därför diagnos först
+   — med två uttryckligen falsifierade hypoteser nedskrivna så de inte
+   provas om — och kod först därefter.
+
+   **Kvarvarande gräns, uttalad:** endast ett token som är *exakt* en
+   separator bär citatkontext. Ett ord som bara *innehåller* en separator
+   (`'a;b'`) behandlas alltjämt som gräns, och flaggor efter en citerad `;`
+   i en merge-svans räknas fortfarande inte till anropet. Båda är
+   överavvisande och dokumenterade residualer, inte ett nytt parservarv.
+
+   **Residualer utanför korpusen, uttalade.** En extern granskning fann
+   ytterligare stavningar utanför den ratificerade korpusen. De uppträder
+   **identiskt** på återställningsbasen och på den nuvarande kandidaten och
+   är alltså **inga regressioner** som denna rättelse inför — de är
+   residualer under den slutna, ratificerade korpusen, inte underlag för
+   ännu ett implementationsvarv:
+
+   - **Fail-open.** Intilliggande citerade och ociterade fragment, som
+     `"x"y`, kan få posix-splitten och den icke-posix-baserade splitten att
+     ge olika antal token. Då faller citatmasken tillbaka på tomma mängden,
+     och inuti `eval` kan den okända inriktningen göra att en citerad
+     separator tappas och granskningen öppnar sig.
+   - **Överavvisning.** Citatmasken trådas inte genom *varje* vandrare för
+     flat-argv- och wrapper-tvetydighet. Stavningar där en citerad
+     separator i praktiken är inert kan därför fortfarande avvisas.
+
 **Den utrullade yttre auktoriteten för dessa repon är principalen plus
 GitHubs egna checks och reviews** — inte en App-only-policy, eftersom
 repona är personliga. Hooken fångar slarv; den stoppar inte en motiverad

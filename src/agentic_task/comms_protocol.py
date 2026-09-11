@@ -2112,6 +2112,43 @@ def _unquoted_glob_tokens(command: str, words: list[str]) -> frozenset[int]:
     )
 
 
+def _literal_separator_tokens(command: str, words: list[str]) -> frozenset[int]:
+    """Indices, ALIGNED to ``words`` (the posix split), of separator tokens that
+    were QUOTED and are therefore argument DATA at this parse level.
+
+    Same idiom as ``_unquoted_glob_tokens``: a second non-posix split keeps the
+    quote characters, so ``echo ';' gh …`` (the ``;`` is one of echo's literal
+    arguments) is told apart from ``echo ; gh …`` (a real command boundary). The
+    posix split erases that difference, and erasing it is the single defect
+    behind both pinned round-9 failures — once as an over-refusal (a quoted ``;``
+    put ``gh`` in command position, so an inert ``echo`` was denied) and once as
+    a bypass (``eval``'s operand collection stopped at a quoted ``;``, so the
+    operands ``eval`` really joins and re-parses were never inspected).
+
+    Only a token that is EXACTLY a separator is reported; a word that merely
+    contains one is left alone. If the two splits disagree in length the mapping
+    is unreliable and the empty set is returned, which treats every separator as
+    real at the CURRENT parse level. That is the over-refusing direction there,
+    but it is NOT over-refusing everywhere: inside ``eval`` the same empty mask
+    means quote alignment is unknown, so a quoted ``;`` is taken for a real
+    boundary and can stop operand collection before the operands ``eval``
+    actually joins are inspected. Adjacent quoted/unquoted fragments (``"x"y``)
+    are one way the two splits diverge in length. This is a documented
+    out-of-corpus fail-open residual, not a closed case.
+    """
+    try:
+        raw = shlex.split(command, posix=False)
+    except ValueError:
+        return frozenset()
+    if len(raw) != len(words):
+        return frozenset()
+    return frozenset(
+        index
+        for index, token in enumerate(words)
+        if token in SEGMENT_SEPARATORS and raw[index] != token
+    )
+
+
 # Words that run another command, so the word after them is also a command
 # name. `env` additionally accepts NAME=value assignments first.
 _COMMAND_WRAPPERS = frozenset(
@@ -2200,7 +2237,9 @@ _SHELL_RESERVED = frozenset(
 )
 
 
-def _command_positions(words: list[str]) -> set[int]:
+def _command_positions(
+    words: list[str], literal_separators: frozenset[int] = frozenset()
+) -> set[int]:
     """Indices that are in COMMAND position, not argument position.
 
     Round 6, finding 1: without this, any argument could stand for `pr` and
@@ -2208,6 +2247,14 @@ def _command_positions(words: list[str]) -> set[int]:
     "$FILE"` were read as merge sites and then denied for not being gh. A
     globally installed hook must not deny ordinary read-only work; argument
     data is not a subcommand.
+
+    Round-9 finding (quote context): ``literal_separators`` names the indices of
+    separator tokens that were QUOTED (see ``_literal_separator_tokens``). A
+    quoted ``;`` is one of the current command's arguments, not a boundary, so it
+    must NOT re-enter command position — otherwise ``echo ';' gh pr merge 49``
+    puts ``gh`` in command position and an inert echo is refused. The default is
+    the empty set, which is the pre-existing behaviour: treat every separator as
+    real.
     """
     positions: set[int] = set()
     index = 0
@@ -2274,7 +2321,9 @@ def _command_positions(words: list[str]) -> set[int]:
             expect_command = False
             index += 1
             continue
-        if word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS):
+        if index not in literal_separators and (
+            word in SEGMENT_SEPARATORS or any(sep in word for sep in SEGMENT_SEPARATORS)
+        ):
             expect_command = True
         index += 1
     return positions
@@ -2570,7 +2619,11 @@ def _scan_flags(words: list[str], cursor: int) -> tuple[int, list[str], bool]:
     return cursor, consumed, unknown
 
 
-def _merge_sites(words: list[str], glob_tokens: frozenset[int] = frozenset()) -> list[dict]:
+def _merge_sites(
+    words: list[str],
+    glob_tokens: frozenset[int] = frozenset(),
+    literal_separators: frozenset[int] = frozenset(),
+) -> list[dict]:
     """Every position in argv that is shaped like a ``pr merge`` invocation.
 
     Scanning forward from each candidate executable handles both inherited
@@ -2587,6 +2640,10 @@ def _merge_sites(words: list[str], glob_tokens: frozenset[int] = frozenset()) ->
     caller refuses it, exactly as it does for ``$()``-spliced slots. The set is
     quote-aware (see ``_unquoted_glob_tokens``), so a quoted ``"g[h]"`` is not a
     glob and stays a harmless literal.
+
+    ``literal_separators`` carries the same kind of quote context for separator
+    tokens (see ``_literal_separator_tokens``) and is forwarded to
+    ``_command_positions``, so a quoted ``;`` does not open a new command slot.
     """
     # Keyed by the verb's position: one verb is one invocation, however many
     # candidate executables happen to precede it. Scanning forward from every
@@ -2594,7 +2651,7 @@ def _merge_sites(words: list[str], glob_tokens: frozenset[int] = frozenset()) ->
     # `gh --repo o/r pr merge` — also looks like an executable, and counting
     # those separately made one ordinary command look like two.
     by_verb: dict[int, dict] = {}
-    positions = _command_positions(words)
+    positions = _command_positions(words, literal_separators)
     for start in range(len(words)):
         if start not in positions:
             continue
@@ -2660,7 +2717,9 @@ _MAX_RECURSION_DEPTH = 8
 _DASH_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
 
 
-def _interpreter_string_merges(words: list[str], depth: int) -> bool:
+def _interpreter_string_merges(
+    words: list[str], depth: int, literal_separators: frozenset[int] = frozenset()
+) -> bool:
     """True when a ``bash``/``sh`` interpreter with ``-c STRING`` carries a STRING
     that itself invokes a merge.
 
@@ -2670,8 +2729,14 @@ def _interpreter_string_merges(words: list[str], depth: int) -> bool:
     cluster containing ``-c`` (``-xc``, ``-ce`` — next-word operand), and an
     attached ``-c'STRING'`` (special/space chars after ``-c``). The top-level
     bash -c boundary is also handled in ``merge_target_from_hook``.
+
+    ``literal_separators`` is the quote context for separator tokens: an
+    interpreter sitting after a QUOTED ``;`` is echo's argument data, not a
+    command, so it must not gain command position. The operand scan still stops
+    at any separator, quoted or not — a quoted ``;`` reaching the interpreter is
+    its first non-flag operand, which ends the option run either way.
     """
-    for start in sorted(_command_positions(words)):
+    for start in sorted(_command_positions(words, literal_separators)):
         if Path(words[start]).name not in _DASH_C_INTERPRETERS:
             continue
         index = start + 1
@@ -2696,7 +2761,9 @@ def _interpreter_string_merges(words: list[str], depth: int) -> bool:
     return False
 
 
-def _eval_operand_merges(words: list[str], depth: int) -> bool:
+def _eval_operand_merges(
+    words: list[str], depth: int, literal_separators: frozenset[int] = frozenset()
+) -> bool:
     """True when an ``eval`` in command position runs a merge.
 
     ``eval a b c`` joins its operands with spaces and executes the result as a
@@ -2705,14 +2772,28 @@ def _eval_operand_merges(words: list[str], depth: int) -> bool:
     (``bash -c 'eval gh pr merge …'``): only when ``eval`` is genuinely the
     command (command position, not an argument to ``echo``) are its operands
     joined and inspected under the same recogniser. No payload is executed.
+
+    Round-9 finding (eval re-parse): a QUOTED separator among the operands is
+    data at THIS parse level but becomes syntax one level down, because ``eval``
+    joins every operand and re-parses the result. ``eval echo ';' 'gh pr merge
+    49'`` really runs ``echo ; gh pr merge 49``. Stopping operand collection at
+    that quoted ``;`` inspected only ``echo`` and returned no decision while the
+    merge executed — a fail-open. ``literal_separators`` therefore keeps quoted
+    separators IN the operand run; the join hands them to
+    ``_shell_command_merges``, where — now genuinely unquoted — they are read as
+    the boundaries eval's re-parse makes them. An UNQUOTED separator still ends
+    the operand run: it terminates the eval command itself.
     """
-    for start in sorted(_command_positions(words)):
+    for start in sorted(_command_positions(words, literal_separators)):
         if Path(words[start]).name != "eval":
             continue
         operand: list[str] = []
         index = start + 1
-        while index < len(words) and words[index] not in SEGMENT_SEPARATORS:
-            operand.append(words[index])
+        while index < len(words):
+            word = words[index]
+            if word in SEGMENT_SEPARATORS and index not in literal_separators:
+                break
+            operand.append(word)
             index += 1
         if operand and _shell_command_merges(" ".join(operand), depth + 1):
             return True
@@ -2828,14 +2909,18 @@ def _shell_command_merges(command: str, depth: int = 0) -> bool:
         return False
     if not words:
         return False
-    if _merge_sites(words, _unquoted_glob_tokens(command, words)):
+    # Quote context is recovered ONCE per parse level and threaded, exactly as
+    # the glob mask already is: which separators were quoted is a property of
+    # this command STRING, and it is lost the moment `words` alone is passed on.
+    literal_separators = _literal_separator_tokens(command, words)
+    if _merge_sites(words, _unquoted_glob_tokens(command, words), literal_separators):
         return True
     for effective in _split_string_commands(words):
         if _argv_merges(effective, depth + 1):
             return True
-    if _interpreter_string_merges(words, depth):
+    if _interpreter_string_merges(words, depth, literal_separators):
         return True
-    if _eval_operand_merges(words, depth):
+    if _eval_operand_merges(words, depth, literal_separators):
         return True
     command_subs, process_subs = _substitution_bodies(command)
     for body in command_subs + process_subs:
@@ -2924,7 +3009,13 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     # slots (executable/subcommand/verb) are marked so a site still forms and is
     # refused; the mapping is quote-aware so quoted literals are untouched.
     glob_tokens = _unquoted_glob_tokens(command, words)
-    starts = _merge_sites(words, glob_tokens)
+    # Same quote recovery for separators: a `;` that was quoted is one command's
+    # argument, not a boundary, so it must not put the next word in command
+    # position. Without this, `env -S echo ';' gh pr merge 49` — which echo
+    # prints and never executes — was refused, and so was any diagnostic or
+    # message that merely quoted the phrase after a separator.
+    literal_separators = _literal_separator_tokens(command, words)
+    starts = _merge_sites(words, glob_tokens, literal_separators)
     # env --split-string (-S) is command-producing indirection: its operand is a
     # command string ENV ITSELF splits (not shlex — see `_env_split_string`) and
     # runs, with any trailing argv appended, so `env -S 'gh pr merge …'`,
@@ -2955,7 +3046,7 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         # still refused: there the phrase really is a command being run.
         within_one_word = any(re.search("\\bgh\\s+pr\\s+merge\\b", word) for word in words)
         spans_words = re.search("\\bgh\\s+pr\\s+merge\\b", " ".join(words)) is not None
-        command_slots = _command_positions(words)
+        command_slots = _command_positions(words, literal_separators)
         # Indirection through an interpreter that runs a command STRING
         # (`bash -c "…"`, `eval "…"`) hides the merge inside one argument the
         # argv scan cannot read. (`env --split-string`/`-S` is the same hazard
