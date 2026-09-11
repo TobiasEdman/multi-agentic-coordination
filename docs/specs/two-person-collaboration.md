@@ -1095,3 +1095,104 @@ checks passed. This is same-vendor local verification, not Claude approval.
   }
 }
 ```
+
+## Actionable assignment recovery (task 0029)
+
+Completed decisions remain in the audit history, but no longer compete with
+pending work in `assignment_next`. Previously, polling with `include_accepted`
+returned the oldest completed review again; replaying its original acceptance
+also returned the old credential. This prevented the same reviewer from moving
+on to its integration assignment. Discovery and every acceptance path, including
+cached token replay, now check the assignment's current remaining work.
+
+The service derives an explicit `work.operation`: `evaluate` for an unfinished
+decision, or `record_merge` for a sealed integration with a current, unused,
+unexpired merge authorization. The second stage requires the current assignment,
+review quorum and integration attestation to remain valid. Original expiry times
+are unchanged. Credential recovery or session rebind preserves the sealed
+attestation and immutable input bundle. The previous session must be inactive
+before rebind; its old scoped credential is revoked. Lost token responses retain
+the existing single-recovery limit.
+
+Both discovery and acceptance require `resume_merge: true` to offer the merge
+stage. Legacy callers cannot discover or accept this sealed work. The updated
+worker requires an explicit acceptance stage and rejects missing, malformed or
+mismatched stage data. For `record_merge` it calls the existing governed merge
+operation without fetching source, constructing a candidate, running isolated
+verification, signing a new result or evaluating the model. That operation still
+checks the current policy, goal, service claim, watcher readiness and exact Git
+subject. Merge execution also checks the sealed integration's expiry, even when
+the authorization itself would remain live longer.
+
+The worker uses an `assignment_accept_v2` request-ID namespace. Upgrading a worker
+that has already accepted work under the legacy namespace requires a new
+authenticated session after stopping the old session. Restarting only the worker
+process may reuse its existing session and is insufficient. No automatic session
+rotation or approval renewal is introduced here. The shared worker test fixture
+now includes the explicit evaluation stage; the new regressions are in
+`tests/test_assignment_resume.py`.
+
+Recovery is limited to existing live authorizations. A sealed integration without
+authorization remains blocked. This state can occur when external candidate
+verification outlasts the review quorum: integration is sealed, but authorization
+then fails. Expired assignments, attestations or authorizations, a changed target,
+superseded work and terminal human escalation do not regain authority through
+acceptance. Recovery of an external effect after its authority window has expired
+still needs the separate durable effect-reconciliation work.
+
+The regression tests use the real governance engine, authenticated fixture
+identities, credential transitions and a JSON snapshot round trip. Git-host
+effects are simulated, including a response lost after a simulated merge. The
+resumed worker is tested with fetch, runner, signing and model callbacks that
+raise if invoked. Tests also cover stale credentials, exact expiry boundaries,
+legacy refusal, session upgrade, terminal monitor work and malformed responses.
+This establishes local code behavior; Claude approval, PostgreSQL integration
+verification for this change and physical two-host acceptance remain outstanding.
+
+Verification: 426 tests passed on Python 3.14; 53 PostgreSQL cases were
+skipped because `AGENTIC_TEST_POSTGRES_DSN` was not configured. Python 3.11
+passed 255 cases without skips. Independent Codex review returned scoped LGTM
+and passed all 38 new cases on Python 3.12. Ruff, import smoke and diff checks
+passed. This is same-vendor verification, not Claude approval.
+
+```json
+{
+  "task_id": "0029",
+  "parent_task_id": "0019",
+  "baseline_commit": "5c503b6c83ad536b861dc33dd9b9fdf9a799e3b5",
+  "claim_ref": "ccde59eb5feccfe3b2d027e51d00e5110dbb7376",
+  "source_commit": "86cdc4c63467a78cee9195f980eb4b3a3215d02e",
+  "verification": {
+    "python_3_14": {
+      "artifact": "assignment-resume-0029-final-py314.xml",
+      "result": {
+        "tests": 479,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 53
+      },
+      "junit_sha256": "6653ea388d20db262baf1ad7bfd0b96fe24b3c7878dd8fa9808203dbedaa01c6"
+    },
+    "python_3_11": {
+      "artifact": "assignment-resume-0029-final-py311.xml",
+      "result": {
+        "tests": 255,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "c5f0a589037470d4042e5b4d085cef770512a0f5a7ffad9757c75671467e4a8c"
+    },
+    "independent_python_3_12": {
+      "artifact": "reviewer-assignment-resume-0029-final-py312.xml",
+      "result": {
+        "tests": 38,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "00e23efa6e9a55f1a959d51fca04b0069256f2d9d3e7fc1b9145262d0561d49d"
+    }
+  }
+}
+```
