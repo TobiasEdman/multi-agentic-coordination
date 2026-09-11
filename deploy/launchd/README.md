@@ -4,23 +4,58 @@
 
 The watcher binds its identity once, in `build_watcher`, before the poll loop
 starts. There is no in-process path that re-authenticates. So when a session
-ends — expiry, revocation, a service restart that drops it — the only recovery
-is to restart the process.
+ends — expiry, revocation, a service restart that drops it — the process must be
+restarted.
 
-On Linux `deploy/systemd/multi-agentic-runtime-watcher@.service` does that with
-`Restart=on-failure` / `RestartSec=5s`. Until now nothing did it on macOS, and
-`.plist`/`launchctl` appeared nowhere in the repository. A watcher started by
-hand on macOS therefore stopped at its first session expiry and stayed stopped.
-Because the governance backend refuses autonomous merge unless every required
-runtime holds a live watcher lease, that failure is silent: autonomy simply
-stops being available, with no error at the point of use.
+On Linux `deploy/systemd/multi-agentic-runtime-watcher@.service` restarts it with
+`Restart=on-failure` / `RestartSec=5s`. Nothing did so on macOS: `.plist` and
+`launchctl` appeared nowhere in the repository, so a watcher started by hand
+stopped at its first lost session and stayed stopped. Because the governance
+backend refuses autonomous merge unless every required runtime holds a live
+watcher lease, that failure is silent — autonomy stops being available with no
+error at the point of use.
 
-Session renewal — added separately, under task 0019 — makes ordinary expiry much
-rarer by heartbeating on the lease the service reports. It does not remove the
-need for a supervisor: renewal can still fail, credentials still get revoked, a
-service restart still drops sessions, and the supervisor still exits non-zero by
-design so that something restarts it. Renewal and supervision solve different
-halves of the same problem, and only one of them was ever present on macOS.
+### Restarting is necessary but, on this base, not sufficient
+
+**A restart does not currently obtain a working session, on either platform.**
+This was reported against an earlier draft of this file, which claimed otherwise;
+verified on the base of this branch:
+
+- `service.py:609` injects `"session_id": claims.session_id`, so the session id is
+  **derived from the bearer credential** and is identical on every restart with
+  the same credential. `_session_bootstrap` varies only `request_id` and
+  `idempotency_key`.
+- `coordination.py:512-513` rejects a `session_id` already present in
+  `self._sessions` with `session_id_conflict`.
+- `self._sessions` is **never pruned** — assignment at `coordination.py:239`/`:528`
+  and reads at `:512`, `:873`, `:1136`, `:1170`, `:1248`; no `del`, no `pop`, no
+  expiry sweep. `stop_session` only sets `status = "stopped"` (`:558`).
+
+So `start_session` succeeds exactly once per credential, and a restarted watcher
+receives `session_id_conflict` and exits at startup — before expiry and after it
+alike. Under this supervisor that is a throttled restart loop, not recovery. The
+same is true of the systemd unit; this is not a macOS-specific gap.
+
+Recovery therefore depends on work outside this PR, either:
+
+- an authorized **replacement** session or credential provisioned for the restarted
+  receiver, which is an operator action and must not widen credential scope; or
+- the `session_id_conflict` → adopt-and-renew path in the task 0019 lineage
+  ([#57](https://github.com/TobiasEdman/multi-agentic/pull/57)), which is not
+  merged, and whose H2 blocker is that the same adoption fallback lets a
+  *superseded* session re-adopt itself.
+
+Until one of those lands, treat this directory as the supervisor half of a
+two-part fix whose other half is missing, and expect a restart to fail loudly at
+startup rather than resume. That is still better than the previous state, where
+nothing restarted at all and the failure was silent — but it is not recovery, and
+this file previously said it was.
+
+Session renewal (task 0019, also unmerged) reduces how often a session is lost in
+the first place. It does not remove the need for a supervisor: renewal can fail,
+credentials get revoked, and the supervisor exits non-zero by design so something
+restarts it. Renewal and supervision solve different halves; neither is present on
+macOS today.
 
 ## This is not equivalent to the systemd unit
 
@@ -93,33 +128,71 @@ interface is settled rather than letting the two diverge silently.
 
 ## Install (development)
 
-```sh
-RUNTIME=claude                       # or codex; one plist per receiver runtime
-STATE=~/Library/Application\ Support/multi-agentic/watcher-$RUNTIME
-mkdir -p "$STATE"
+Every input below is an explicit absolute path. Nothing is inherited from an
+interactive shell, because launchd does not provide one.
 
-install -m 0700 -d "$(dirname "$PREFIX/libexec")"
-# wrapper: sources the same watcher.env the systemd unit uses, then execs
-cat > "$PREFIX/libexec/agentic-watcher-launchd.sh" <<'SH'
+```sh
+set -eu
+
+# --- required inputs, no defaults -------------------------------------------
+RUNTIME=claude                        # claude | codex; one plist per runtime
+PREFIX=/usr/local/multi-agentic       # install root you control
+WATCHER_BIN=/usr/local/multi-agentic/bin/agentic-pilot-watcher   # MUST be absolute
+ENV_FILE=$HOME/.config/multi-agentic/watchers/$RUNTIME/watcher.env
+STATE=$HOME/Library/Application\ Support/multi-agentic/watcher-$RUNTIME
+AGENTS=$HOME/Library/LaunchAgents
+
+# Fail before writing anything if an input is wrong. launchd reports a missing
+# executable only as exit 127 in a log, which is why this is checked here.
+[ -x "$WATCHER_BIN" ] || { echo "not executable: $WATCHER_BIN" >&2; exit 2; }
+[ -r "$ENV_FILE" ]    || { echo "not readable: $ENV_FILE" >&2; exit 2; }
+case $WATCHER_BIN in /*) ;; *) echo "WATCHER_BIN must be absolute" >&2; exit 2;; esac
+
+install -m 0700 -d "$PREFIX/libexec" "$STATE" "$AGENTS"
+
+# --- wrapper: sources the same watcher.env the systemd unit loads ------------
+# It execs an absolute path. A bare command name exits 127 under launchd's
+# minimal PATH (/usr/bin:/bin:/usr/sbin:/sbin).
+cat > "$PREFIX/libexec/agentic-watcher-launchd.sh" <<SH
 #!/bin/sh
 set -eu
-runtime="$1"
-env_file="${AGENTIC_WATCHER_ENV_DIR:-$HOME/.config/multi-agentic/watchers}/$runtime/watcher.env"
-[ -r "$env_file" ] || { echo "missing $env_file" >&2; exit 2; }
-set -a; . "$env_file"; set +a
-exec agentic-pilot-watcher
+env_file="$ENV_FILE"
+[ -r "\$env_file" ] || { echo "missing \$env_file" >&2; exit 2; }
+set -a; . "\$env_file"; set +a
+exec "$WATCHER_BIN"
 SH
 chmod 0500 "$PREFIX/libexec/agentic-watcher-launchd.sh"
 
-sed -e "s#REPLACE-RUNTIME#$RUNTIME#g" \
-    -e "s#REPLACE-PREFIX#$PREFIX#g" \
-    -e "s#REPLACE-STATE-DIR#$STATE#g" \
-    com.multi-agentic.runtime-watcher.plist.example \
-    > ~/Library/LaunchAgents/com.multi-agentic.runtime-watcher.$RUNTIME.plist
+# --- plist: generated with plistlib, not sed --------------------------------
+# A literal text substitution corrupts the XML for any legal path containing
+# & < or >. plistlib escapes them; plutil then proves the result parses.
+PLIST=$AGENTS/com.multi-agentic.runtime-watcher.$RUNTIME.plist
+RUNTIME=$RUNTIME PREFIX=$PREFIX STATE=$STATE PLIST=$PLIST python3 - <<'PY'
+import os, plistlib
+runtime, prefix, state, out = (os.environ[k] for k in ("RUNTIME","PREFIX","STATE","PLIST"))
+plistlib.dump({
+    "Label": f"com.multi-agentic.runtime-watcher.{runtime}",
+    "ProgramArguments": ["/bin/sh", f"{prefix}/libexec/agentic-watcher-launchd.sh"],
+    "RunAtLoad": True,
+    "KeepAlive": {"SuccessfulExit": False},
+    "ThrottleInterval": 10,
+    "ExitTimeOut": 30,
+    "Umask": 0o077,
+    "WorkingDirectory": state,
+    "StandardOutPath": f"{state}/watcher.out.log",
+    "StandardErrorPath": f"{state}/watcher.err.log",
+    "ProcessType": "Background",
+    "SoftResourceLimits": {"NumberOfProcesses": 64},
+}, open(out, "wb"))
+PY
+plutil -lint "$PLIST"
 
-launchctl bootstrap gui/"$(id -u)" \
-    ~/Library/LaunchAgents/com.multi-agentic.runtime-watcher.$RUNTIME.plist
+launchctl bootstrap gui/"$(id -u)" "$PLIST"
 ```
+
+The `.plist.example` in this directory is the reference shape and carries the
+rationale in comments. The generator above is what you should actually run; keep
+them in step if you change either.
 
 Verify it is actually supervising rather than merely loaded:
 
@@ -129,9 +202,23 @@ launchctl print gui/"$(id -u)"/com.multi-agentic.runtime-watcher.$RUNTIME \
 ```
 
 A restart loop shows up as a climbing exit count in that output and as repeated
-`watcher.started` events in `watcher.out.log`. `watcher.giving_up` with
-`reason=session_expired` or `reason=heartbeat_failed` is the supervisor
-deliberately exiting for a clean restart, not a crash.
+`watcher.started` events in `watcher.out.log`.
+
+**Diagnostics actually emitted on this base** — `pilot_watcher.py` emits
+`watcher.started`, `watcher.acknowledged`, `watcher.poll_failed`,
+`watcher.giving_up` (with a `failures` count only) and `watcher.stopped`. An
+earlier draft of this file described `watcher.giving_up` carrying
+`reason=session_expired` or `reason=heartbeat_failed`; **those do not exist
+here.** They belonged to a renewal implementation drafted under task 0021 and
+withdrawn in favour of task 0019, and documenting them was my error.
+
+What that means in practice: the most likely failure — a lost session — is
+currently **not** reported as a structured event at all. `session_expired` arrives
+as `RemoteAPIError`, which is absent from the `except` tuples at
+`pilot_watcher.py:242` and `:272`, so it surfaces as an unhandled traceback on
+stderr and lands in `watcher.err.log` rather than the JSON event stream. Expect to
+diagnose a lost session from `watcher.err.log`, not from `watcher.out.log`, until
+the task 0019 renewal and error handling merge.
 
 ## Unload
 
