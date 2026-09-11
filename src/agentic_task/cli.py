@@ -40,6 +40,7 @@ from jsonschema import ValidationError
 
 from agentic_task.authorship import authorship_app
 from agentic_task.coordination import paths_overlap
+from agentic_task.channels import load_inventory, render_inventory
 from agentic_task.doctor import findings_as_json, run_doctor
 from agentic_task.dryrun import dry_run
 from agentic_task.governance_cli import register_governance_cli
@@ -315,15 +316,22 @@ def doctor(
     """Verify agent-collaboration posture mechanically (task 0012).
 
     Checks workflow action pinning, declared reviewer profile versus granted
-    workflow permissions, toolchain-lock provenance, agent branch naming, and
-    Verified-by / Co-Authored-By trailers on agent-branch commits. Errors exit
+    workflow permissions, toolchain-lock provenance, agent branch naming,
+    Verified-by / Co-Authored-By trailers on agent-branch commits, and the
+    declared channel topology against the task ledger. Errors exit
     1; warnings report without failing so remediable fleet drift remains
     visible without turning every repository red during a staged rollout.
+
+    Human output opens with the channel inventory — who participates and how
+    each one is reachable — because that is the orientation a fresh session
+    needs before it coordinates. ``--json`` stays a findings array so existing
+    consumers keep working.
     """
     findings = run_doctor(repo)
     if json_output:
         typer.echo(findings_as_json(findings))
     else:
+        typer.echo(render_inventory(load_inventory(repo)))
         for finding in findings:
             typer.echo(f"{finding.severity.upper():7} {finding.code}: {finding.message}")
         errors = sum(1 for f in findings if f.severity == "error")

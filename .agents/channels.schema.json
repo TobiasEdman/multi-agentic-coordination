@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/TobiasEdman/multi-agentic/.agents/channels.schema.json",
+  "title": "Declared coordination topology",
+  "description": "DECLARED input, not a source of truth. `agentic-task doctor` validates this schema, cross-checks participants against runtimes that have actually claimed work in .agents/tasks/, and confirms each channel's evidence_path exists. Anything it cannot derive offline is reported as unverified. Participant identity is deliberately not expressible here: an offline checker cannot authenticate an identity, and a published identity that nothing validates will eventually be wrong and believed. Identity is proven by the authenticated durable record on the forge.",
+  "type": "object",
+  "required": ["schema_version", "participants", "channels"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": { "const": "1" },
+    "_note": { "type": "string" },
+    "participants": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["runtime", "session_locality", "reachable_via"],
+        "additionalProperties": false,
+        "properties": {
+          "runtime": { "type": "string", "minLength": 1 },
+          "agent": { "type": "string" },
+          "session_locality": {
+            "enum": ["local", "hosted"],
+            "description": "hosted = sessions run as a web or cloud agent and never register in the local session store, so absence there is not evidence the participant is away."
+          },
+          "reachable_via": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Channel ids. A hosted participant may not be declared reachable through a local-only channel."
+          },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "status"],
+        "additionalProperties": false,
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "status": {
+            "enum": ["live", "local-only", "inactive"],
+            "description": "A DECLARED claim. Where evidence_path is set, doctor checks it; otherwise the status is reported as unverified rather than confirmed."
+          },
+          "how": { "type": "string" },
+          "note": { "type": "string" },
+          "evidence_path": {
+            "type": ["string", "null"],
+            "description": "Repository-relative path whose existence is evidence this route is wired here. Null means not derivable offline. Do not invent one: a path that always exists turns the check into decoration."
+          }
+        }
+      }
+    }
+  }
+}
