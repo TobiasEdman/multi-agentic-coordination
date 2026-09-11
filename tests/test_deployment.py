@@ -3294,11 +3294,23 @@ def test_launchd_readme_validates_the_principal_identifier() -> None:
     # Validation must precede every derivation and probe that uses the value.
     # Presence alone is not enough: the first version of this recipe validated
     # after deriving ENV_FILE and STATE and after probing ENV_FILE.
-    validate = min(readme.index("case $RUNTIME in claude|codex"),
-                   readme.index("printf '%s' \"$INSTANCE\""))
-    for derived in ("ENV_FILE=$HOME/.config", "STATE=$HOME/Library",
-                    '[ -r "$ENV_FILE" ]'):
-        assert validate < readme.index(derived), f"{derived} precedes validation"
+    # Assert each check against each derivation. Taking min() of the two checks
+    # would only require the earlier one to come first, so moving INSTANCE
+    # validation below the derivations would still pass while reintroducing the
+    # defect this test exists to catch.
+    checks = {
+        "RUNTIME": readme.index("case $RUNTIME in claude|codex"),
+        "INSTANCE": readme.index("printf '%s' \"$INSTANCE\""),
+    }
+    derivations = {
+        name: readme.index(name)
+        for name in ("ENV_FILE=$HOME/.config", "STATE=$HOME/Library", '[ -r "$ENV_FILE" ]')
+    }
+    for check_name, check_at in checks.items():
+        for derived_name, derived_at in derivations.items():
+            assert check_at < derived_at, (
+                f"{check_name} is validated after {derived_name!r} is built from it"
+            )
     # INSTANCE participates in all four derived install locations.
     assert "watchers/$RUNTIME/$INSTANCE/watcher.env" in readme
     assert "watcher-$RUNTIME-$INSTANCE" in readme
