@@ -51,6 +51,9 @@ COORDINATION_AUTHOR_PERMISSIONS: Mapping[str, str] = {
 EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
     "issues": "write", "pull_requests": "read", "metadata": "read",
 }
+MERGE_OBSERVER_PERMISSIONS: Mapping[str, str] = {
+    "contents": "read", "metadata": "read", "pull_requests": "read",
+}
 
 
 _MAX_JWT_LIFETIME_SECONDS = 10 * 60
@@ -170,7 +173,13 @@ class GitHubAppTransport:
             raise ValueError("timeout is outside the safe range")
         if not 1024 <= max_response_bytes <= _DEFAULT_MAX_RESPONSE_BYTES:
             raise ValueError("max_response_bytes is outside the safe range")
-        if access_profile not in {"integration", "policy-verifier", "coordination-author", "effect-comment"}:
+        if access_profile not in {
+            "integration",
+            "policy-verifier",
+            "coordination-author",
+            "effect-comment",
+            "merge-observer",
+        }:
             raise ValueError("GitHub App access profile is unsupported")
 
         parsed_api = urlsplit(api_url)
@@ -203,7 +212,8 @@ class GitHubAppTransport:
         self._isolated_verification_check = isolated_verification_check
         self._sender = sender or (
             BoundedGitHubSender(max_response_bytes=max_response_bytes)
-            if access_profile == "effect-comment" else _default_https_sender
+            if access_profile in {"effect-comment", "merge-observer"}
+            else _default_https_sender
         )
         self._jwt_encoder = jwt_encoder or _default_jwt_encoder
         self._clock = clock
@@ -425,7 +435,7 @@ class GitHubAppTransport:
     ) -> Mapping[str, Any]:
         """Resolve one exact merged PR for post-CAS response reconciliation."""
 
-        self._require_integration_profile()
+        self._require_merge_subject_reader_profile()
         if (
             not isinstance(head_sha, str)
             or re.fullmatch(_SHA_PATTERN, head_sha) is None
@@ -447,8 +457,8 @@ class GitHubAppTransport:
             body={
                 "query": (
                     "query AgenticMergedPullRequest($owner:String!,$name:String!,$number:Int!){"
-                    "repository(owner:$owner,name:$name){databaseId pullRequest(number:$number){"
-                    "number id state headRefOid baseRefName mergeCommit{oid}}}}"
+                    "repository(owner:$owner,name:$name){id databaseId pullRequest(number:$number){"
+                    "number id state headRefOid baseRefName mergedAt mergeCommit{oid}}}}"
                 ),
                 "variables": {
                     "owner": self._owner,
@@ -463,9 +473,15 @@ class GitHubAppTransport:
         repository = data.get("repository") if isinstance(data, Mapping) else None
         pull = repository.get("pullRequest") if isinstance(repository, Mapping) else None
         merge_commit = pull.get("mergeCommit") if isinstance(pull, Mapping) else None
+        merged_at = pull.get("mergedAt") if isinstance(pull, Mapping) else None
+        try:
+            parsed_merged_at = datetime.fromisoformat(merged_at.replace("Z", "+00:00"))
+        except (AttributeError, TypeError, ValueError):
+            parsed_merged_at = None
         if (
             not isinstance(repository, Mapping)
             or repository.get("databaseId") != self._repository_id
+            or repository.get("id") != credential.repository_node_id
             or not isinstance(pull, Mapping)
             or pull.get("number") != pull_request_number
             or pull.get("id") != pull_request_node_id
@@ -474,6 +490,11 @@ class GitHubAppTransport:
             or pull.get("baseRefName") != target_branch
             or not isinstance(merge_commit, Mapping)
             or merge_commit.get("oid") != merge_commit_sha
+            or not isinstance(merged_at, str)
+            or not merged_at.endswith("Z")
+            or parsed_merged_at is None
+            or parsed_merged_at.utcoffset() is None
+            or parsed_merged_at.utcoffset().total_seconds() != 0
         ):
             raise GitHubError("invalid_pull_request_subject")
         return {
@@ -483,6 +504,9 @@ class GitHubAppTransport:
             "head_sha": head_sha,
             "target_branch": target_branch,
             "merge_commit_sha": merge_commit_sha,
+            "repository_id": repository["databaseId"],
+            "repository_node_id": repository["id"],
+            "merged_at": merged_at,
         }
 
     def _installation_token(self) -> str:
@@ -618,6 +642,11 @@ class GitHubAppTransport:
                 raise GitHubError("github_request_not_allowed")
             self._validate_request_body(method, path, body)
             return
+        if self._access_profile == "merge-observer":
+            rule = re.compile(rf"{re.escape(repo_prefix)}/git/commits/{_SHA_PATTERN}")
+            if method != "GET" or body is not None or rule.fullmatch(path) is None:
+                raise GitHubError("github_request_not_allowed")
+            return
         if self._access_profile == "coordination-author":
             author_rules: tuple[tuple[str, re.Pattern[str]], ...] = (
                 ("POST", re.compile(rf"{re.escape(repo_prefix)}/pulls")),
@@ -672,6 +701,8 @@ class GitHubAppTransport:
     def _installation_permissions(self) -> Mapping[str, str]:
         if self._access_profile == "effect-comment":
             return EFFECT_COMMENT_PERMISSIONS
+        if self._access_profile == "merge-observer":
+            return MERGE_OBSERVER_PERMISSIONS
         if self._access_profile == "policy-verifier":
             return POLICY_VERIFIER_PERMISSIONS
         if self._access_profile == "coordination-author":
@@ -680,6 +711,10 @@ class GitHubAppTransport:
 
     def _require_integration_profile(self) -> None:
         if self._access_profile != "integration":
+            raise GitHubError("github_request_not_allowed")
+
+    def _require_merge_subject_reader_profile(self) -> None:
+        if self._access_profile not in {"integration", "merge-observer"}:
             raise GitHubError("github_request_not_allowed")
 
     def _validate_request_body(

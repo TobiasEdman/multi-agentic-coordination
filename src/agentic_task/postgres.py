@@ -182,8 +182,8 @@ class PostgresStore:
                     )
                 else:
                     cursor.execute(
-                        "INSERT INTO coordination_snapshots(project_id,state,state_hash,publication_writer) "
-                        "VALUES (%s,%s::json,%s,1)",
+                        "INSERT INTO coordination_snapshots(project_id,state,state_hash,"
+                        "publication_writer,merge_recovery_writer) VALUES (%s,%s::json,%s,1,1)",
                         (project_id, encoded, state_hash),
                     )
             return result

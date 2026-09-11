@@ -206,7 +206,7 @@ def database_dsn(environment: Mapping[str, str]) -> str:
         f"postgresql://{quote(user, safe='')}:{quote(decoded_password, safe='')}"
         f"@{encoded_host}:{port}/{quote(name, safe='')}?sslmode={sslmode}"
     )
-    if environment.get("AGENTIC_PROCESS_MODE") == "dispatch-comments":
+    if environment.get("AGENTIC_PROCESS_MODE") in {"dispatch-comments", "dispatch-merges"}:
         dsn += "&connect_timeout=5&options=" + quote("-c statement_timeout=10000 -c lock_timeout=3000", safe="")
     return dsn
 
@@ -928,6 +928,7 @@ class GovernanceBackendFactory:
         git_host_gateway: Any | None = None,
         monitor_signal_gateway: Any | None = None,
         worker_attestation_verifier: Any | None = None,
+        delivery_gateway: Any | None = None,
         active_binding_signing_key: bytes | None = None,
         autonomous_watcher_principals: tuple[str, ...] | None = None,
         watcher_credential_revoked: Callable[[str], bool] | None = None,
@@ -941,6 +942,7 @@ class GovernanceBackendFactory:
         self.git_host_gateway = git_host_gateway
         self.monitor_signal_gateway = monitor_signal_gateway
         self.worker_attestation_verifier = worker_attestation_verifier
+        self.delivery_gateway = delivery_gateway
         self.active_binding_signing_key = active_binding_signing_key
         self.autonomous_watcher_principals = autonomous_watcher_principals
         self.watcher_credential_revoked = watcher_credential_revoked
@@ -1001,6 +1003,7 @@ class GovernanceBackendFactory:
             merge_gateway=self.git_host_gateway,
             monitor_signal_gateway=self.monitor_signal_gateway,
             worker_attestation_verifier=self.worker_attestation_verifier,
+            delivery_gateway=self.delivery_gateway,
             active_binding_signing_key=self.active_binding_signing_key,
             watcher_boot_id=self._watcher_boot_id,
             autonomous_watcher_principals=self.autonomous_watcher_principals,
@@ -1020,6 +1023,7 @@ class GovernanceBackendFactory:
             merge_gateway=self.git_host_gateway,
             monitor_signal_gateway=self.monitor_signal_gateway,
             worker_attestation_verifier=self.worker_attestation_verifier,
+            delivery_gateway=self.delivery_gateway,
             active_binding_signing_key=self.active_binding_signing_key,
             watcher_boot_id=self._watcher_boot_id,
             autonomous_watcher_principals=self.autonomous_watcher_principals,
@@ -1045,6 +1049,7 @@ class PilotGitHubMergeGateway:
         policy_hash: str,
         integration_app_id: int,
         isolated_verification_check: str,
+        merge_recovery: Any | None = None,
     ) -> None:
         try:
             _, repository_owner, repository_name = pilot_remote_identity(
@@ -1076,6 +1081,7 @@ class PilotGitHubMergeGateway:
         self._policy_binding = (policy_version, policy_commit, policy_hash)
         self._integration_app_id = integration_app_id
         self._isolated_verification_check = isolated_verification_check
+        self._merge_recovery = merge_recovery
 
     def _require_scope(self, repository_id: str, target_branch: str) -> None:
         if repository_id != self._project_id or target_branch != self._target_branch:
@@ -1354,6 +1360,28 @@ class PilotGitHubMergeGateway:
             evidence=tuple(verified.evidence),
         )
 
+    def observe_merge(
+        self, *, project_id: str, subject: Any, guard: Callable[[], None],
+    ) -> Any:
+        """Read historical evidence under separately checked current authority."""
+
+        from agentic_task.github_integration import (
+            HistoricalMergeObservation, HistoricalMergeSubject,
+        )
+
+        if not isinstance(subject, HistoricalMergeSubject):
+            raise ConfigurationError("historical merge subject is invalid")
+        self._require_scope(project_id, subject.target_branch)
+        if (
+            subject.repository != self._repository
+            or str(subject.repository_id) != self._git_host_repository_id
+        ):
+            raise ConfigurationError("historical merge repository is outside the pilot scope")
+        observed = self._integration.observe_merge(subject, guard=guard)
+        if not isinstance(observed, HistoricalMergeObservation) or observed.subject != subject:
+            raise ConfigurationError("historical merge observation changed the service subject")
+        return observed
+
     def merge(self, request: Any) -> Any:
         from agentic_task.github_integration import GitHubTargetMoved
         from agentic_task.governance_backend import MergeExecutionResult, TargetMovedError
@@ -1424,6 +1452,28 @@ class PilotGitHubMergeGateway:
                     "GitHub task coordination metadata changed before merge"
                 )
         candidate = self._staged_candidate(request)
+        armed_attempts: list[Any] = []
+
+        def arm_effect() -> None:
+            if self._merge_recovery is None:
+                attempt = None
+            else:
+                attempt = self._merge_recovery.arm(request)
+                if not attempt.may_execute:
+                    raise ConfigurationError(
+                        "GitHub merge attempt already exists and requires observation"
+                    )
+                armed_attempts.append(attempt)
+                self._merge_recovery.require_execution_authority(attempt)
+            guard = request.pre_cas_guard
+            if not callable(guard):
+                if attempt is not None:
+                    raise ConfigurationError(
+                        "merge recovery requires a current pre-CAS authority guard"
+                    )
+                return
+            guard()
+
         try:
             observed_target = self._integration.observe_target(
                 repository=self._repository,
@@ -1453,15 +1503,24 @@ class PilotGitHubMergeGateway:
             # This call is the atomic revalidation boundary. It rechecks the
             # candidate identity, app-bound checks and protected ref around the
             # compare-and-swap, and safely recognizes a previously applied SHA.
-            merge_commit = self._integration.merge(
-                candidate,
-                pull_request_number=request.pull_request_number,
-                pull_request_node_id=request.pull_request_node_id,
-            )
+            merge_options = {
+                "pull_request_number": request.pull_request_number,
+                "pull_request_node_id": request.pull_request_node_id,
+            }
+            if self._merge_recovery is not None or callable(request.pre_cas_guard):
+                merge_options["before_cas"] = arm_effect
+            merge_commit = self._integration.merge(candidate, **merge_options)
         except GitHubTargetMoved as exc:
             raise TargetMovedError(exc.observed_target_sha) from exc
         if merge_commit != request.prospective_merge_sha:
             raise ConfigurationError("GitHub returned a merge outside the authorized SHA")
+        if self._merge_recovery is not None:
+            attempt = (
+                armed_attempts[0]
+                if armed_attempts
+                else self._merge_recovery.existing(request.authorization_id)
+            )
+            self._merge_recovery.mark_returned(attempt)
         return MergeExecutionResult(
             observed_head_sha=request.head_sha,
             observed_target_sha=request.target_sha,
@@ -1494,7 +1553,8 @@ def _positive_integer(environment: Mapping[str, str], name: str) -> int:
 
 
 def build_github_merge_gateway(
-    environment: Mapping[str, str], policy_evidence: Mapping[str, Any]
+    environment: Mapping[str, str], policy_evidence: Mapping[str, Any],
+    *, merge_recovery: Any | None = None,
 ) -> PilotGitHubMergeGateway:
     """Construct Git-host authority only from the active pilot's explicit config."""
 
@@ -1547,6 +1607,7 @@ def build_github_merge_gateway(
         policy_hash=str(policy_evidence.get("policy_hash", "")),
         integration_app_id=integration_app_id,
         isolated_verification_check=ISOLATED_VERIFICATION_CHECK,
+        merge_recovery=merge_recovery,
     )
 
 
@@ -1771,6 +1832,8 @@ class PostgresSnapshotBackend:
         *,
         credential_authority: PostgresCredentialAuthority | None = None,
         indexed_sessions: bool = False,
+        merge_recovery: Any | None = None,
+        policy_evidence_resolver: Callable[[], Mapping[str, Any]] | None = None,
     ) -> None:
         self._store = store
         self._project_id = project_id
@@ -1779,6 +1842,8 @@ class PostgresSnapshotBackend:
         from agentic_task.publication import PublicationJobs
 
         self._publications = PublicationJobs(store, project_id)
+        self._merge_recovery = merge_recovery
+        self._policy_evidence_resolver = policy_evidence_resolver
         self._indexed_sessions = None
         if indexed_sessions:
             from agentic_task.session_persistence import IndexedSessionPersistence
@@ -1833,11 +1898,78 @@ class PostgresSnapshotBackend:
     def backfill_publications(self) -> None:
         self.read_publication_context(self._publications.materialize)
 
+    def settle_merge_recovery(
+        self,
+        source: Mapping[str, Any],
+        observation: Any,
+        *,
+        service_identity: str,
+        settled_at: datetime,
+        policy_evidence: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Persist an observed outcome through the normal project lock domain."""
+
+        if self._indexed_sessions is not None:
+            return self._indexed_sessions.settle_merge_recovery(
+                source,
+                observation,
+                service_identity=service_identity,
+                settled_at=settled_at,
+                policy_evidence=policy_evidence,
+            )
+
+        if self._merge_recovery is None:
+            raise RuntimeError("merge_recovery_disabled")
+
+        def authorize(cursor: Any, snapshot: Mapping[str, Any] | None) -> None:
+            current = self._load(snapshot)
+            checked = self._merge_recovery.authorize_current(
+                cursor,
+                current,
+                str(source.get("authorization_id", "")),
+                policy_evidence,
+            )
+            config, committed, _, recorded = checked
+            if (
+                config.service_identity != service_identity
+                or committed != source
+                or recorded != observation
+            ):
+                raise RuntimeError("merge_recovery_settlement_authority_changed")
+
+        def mutation(snapshot: Mapping[str, Any] | None) -> tuple[Mapping[str, Any], Any]:
+            backend = self._load(snapshot)
+            result = backend.reconcile_observed_merge(
+                source,
+                observation,
+                service_identity=service_identity,
+                settled_at=settled_at,
+            )
+            return self._dump(backend), result
+
+        def projection(cursor: Any, snapshot: Mapping[str, Any], result: Any) -> None:
+            self._project_publications(
+                cursor, self._load(snapshot), "merge_recovery", {}, result
+            )
+
+        return self._store.mutate_snapshot(
+            self._project_id,
+            mutation,
+            authorize=authorize,
+            project_result=projection,
+        )
+
     def _project_publications(self, cursor: Any, backend: Any, operation: str,
                               request: Mapping[str, Any], result: Any) -> None:
         self._publications.materialize(cursor, backend)
+        if self._merge_recovery is not None:
+            self._merge_recovery.materialize(cursor, backend)
         if operation == "approval_status" and result.get("ok") is True:
             result["publications"] = self._publications.status(cursor, request["submission_id"])
+            if self._merge_recovery is not None:
+                result["merge_recovery"] = self._merge_recovery.status(
+                    cursor, request["submission_id"]
+                )
 
     def invoke_authenticated(
         self, operation: str, request: Mapping[str, Any], claims: CredentialClaims,
@@ -1855,21 +1987,65 @@ class PostgresSnapshotBackend:
             raise CredentialError("authenticated credentials required")
         if self._indexed_sessions is not None:
             return self._indexed_sessions.invoke(operation, request, claims)
+        pre_cas: dict[str, Callable[[], Any]] = {}
+
+        def authorize(
+            cursor: Any, snapshot: Mapping[str, Any] | None
+        ) -> None:
+            if self._credential_authority is not None:
+                assert claims is not None
+                self._credential_authority.require_current(
+                    cursor, snapshot, claims
+                )
+
+            def current() -> Mapping[str, Any]:
+                if self._credential_authority is not None:
+                    assert claims is not None
+                    self._credential_authority.require_current(
+                        cursor, snapshot, claims
+                    )
+                if self._policy_evidence_resolver is not None:
+                    evidence: Mapping[str, Any] = self._policy_evidence_resolver()
+                else:
+                    candidate = request.get("_service_policy_evidence")
+                    evidence = candidate if isinstance(candidate, Mapping) else {}
+                if self._credential_authority is not None:
+                    assert claims is not None
+                    self._credential_authority.require_current(
+                        cursor, snapshot, claims
+                    )
+                return evidence
+
+            pre_cas["guard"] = current
+
+            def final() -> None:
+                if self._credential_authority is not None:
+                    assert claims is not None
+                    self._credential_authority.require_current(
+                        cursor, snapshot, claims
+                    )
+
+            pre_cas["final_guard"] = final
+
         def mutation(snapshot: Mapping[str, Any] | None) -> tuple[Mapping[str, Any], Any]:
             backend = self._load(snapshot)
+            if "guard" in pre_cas:
+                backend._service_pre_cas_guard = pre_cas["guard"]
+                backend._service_final_cas_guard = pre_cas["final_guard"]
             result = getattr(backend, operation)(request)
             return self._dump(backend), result
 
         def projection(cursor: Any, snapshot: Mapping[str, Any], result: Any) -> None:
             self._project_publications(cursor, self._load(snapshot), operation, request, result)
 
-        if self._credential_authority is not None:
-            assert claims is not None
+        if (
+            self._credential_authority is not None
+            or self._policy_evidence_resolver is not None
+        ):
             return self._store.mutate_snapshot(
-                self._project_id, mutation,
-                authorize=lambda cursor, snapshot: self._credential_authority.require_current(
-                    cursor, snapshot, claims,
-                ),
+                self._project_id,
+                mutation,
+                authorize=authorize,
                 project_result=projection,
             )
         return self._store.mutate_snapshot(self._project_id, mutation, project_result=projection)
@@ -1993,7 +2169,10 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
     )
     if evidence.get("active") is True:
         catalog = require_provisioned_catalog(
-            store, catalog, historical_only=environment.get("AGENTIC_PROCESS_MODE") == "dispatch-comments",
+            store,
+            catalog,
+            historical_only=environment.get("AGENTIC_PROCESS_MODE")
+            in {"dispatch-comments", "dispatch-merges"},
         )
     signing_key = _read_secret(environment, "AGENTIC_SIGNING_KEY_FILE", minimum_bytes=32)
     selection_secret = _read_secret(environment, "AGENTIC_SELECTION_SECRET_FILE", minimum_bytes=32)
@@ -2014,9 +2193,15 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
             high_risk = risk_tiers.get("security_governance", {})
             if isinstance(high_risk, Mapping) and isinstance(high_risk.get("paths"), list):
                 high_risk_patterns = tuple(str(path) for path in high_risk["paths"])
+    from agentic_task.merge_recovery import MergeRecoveryRegistry
+
+    merge_recovery = MergeRecoveryRegistry(store, EXPECTED_PROJECT_ID)
     git_host_gateway = (
-        build_github_merge_gateway(environment, evidence)
+        build_github_merge_gateway(
+            environment, evidence, merge_recovery=merge_recovery,
+        )
         if evidence.get("active") is True
+        and environment.get("AGENTIC_PROCESS_MODE") != "dispatch-merges"
         else None
     )
     worker_attestation_verifier = (
@@ -2044,6 +2229,8 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         ),
         credential_authority=credential_authority,
         indexed_sessions=True,
+        merge_recovery=merge_recovery,
+        policy_evidence_resolver=resolve_policy_evidence,
     )
     verifier = CredentialVerifier(
         signing_key,
@@ -2062,6 +2249,12 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         from agentic_task.pilot_publication import build_dispatcher
 
         result.publication_dispatcher = build_dispatcher(environment, store, backend, resolve_policy_evidence)
+    if environment.get("AGENTIC_PROCESS_MODE") == "dispatch-merges":
+        from agentic_task.pilot_merge_recovery import build_dispatcher
+
+        result.merge_recovery_dispatcher = build_dispatcher(
+            environment, store, backend, resolve_policy_evidence
+        )
     return result
 
 
@@ -2132,6 +2325,33 @@ def migrate_database(environment: Mapping[str, str] = os.environ) -> None:
                 or config.target_branch != EXPECTED_TARGET_BRANCH):
             raise ConfigurationError("comment publication differs from registered pilot")
         provision_publication(store, config)
+    if environment.get("AGENTIC_MERGE_RECOVERY_FILE"):
+        from agentic_task.merge_recovery import (
+            MergeRecoveryConfig,
+            provision_merge_recovery,
+        )
+
+        config = MergeRecoveryConfig(
+            **_load_json_object(
+                _required_path(environment, "AGENTIC_MERGE_RECOVERY_FILE"),
+                "merge recovery",
+            )
+        )
+        registered = store.registered_repository(EXPECTED_PROJECT_ID)
+        assert registered is not None
+        configured_remote, _, _ = pilot_remote_identity(
+            f"https://github.com/{config.owner}/{config.repository}.git"
+        )
+        registered_remote, _, _ = pilot_remote_identity(registered["canonical_remote"])
+        if (
+            config.project_id != EXPECTED_PROJECT_ID
+            or config.service_identity != EXPECTED_SERVICE_IDENTITY
+            or configured_remote != registered_remote
+            or str(config.repository_id) != EXPECTED_GIT_HOST_REPOSITORY_ID
+            or config.target_branch != EXPECTED_TARGET_BRANCH
+        ):
+            raise ConfigurationError("merge recovery differs from registered pilot")
+        provision_merge_recovery(store, config)
 
 
 def require_runtime_database_privileges(store: PostgresStore) -> None:
@@ -2149,14 +2369,27 @@ def require_runtime_database_privileges(store: PostgresStore) -> None:
             "audit_events",
             "coordination_snapshots",
             "publication_projects",
+            "merge_recovery_projects",
         )
     } | {("coordination_snapshots", "INSERT")} | {
         (table, privilege)
-        for table in ("coordination_heads", "coordination_records", "external_effect_attempts", "publication_jobs")
+        for table in (
+            "coordination_heads",
+            "coordination_records",
+            "external_effect_attempts",
+            "publication_jobs",
+            "merge_effect_attempts",
+        )
         for privilege in ("SELECT", "INSERT", "UPDATE")
     } | {
         (table, privilege)
-        for table in ("coordination_replay", "coordination_audit", "external_effect_deliveries", "publication_exclusions")
+        for table in (
+            "coordination_replay",
+            "coordination_audit",
+            "external_effect_deliveries",
+            "publication_exclusions",
+            "merge_effect_subjects",
+        )
         for privilege in ("SELECT", "INSERT")
     }
     with store.transaction() as cursor:
@@ -2207,8 +2440,14 @@ def main() -> int:
             from agentic_task.pilot_publication import run
 
             return run(build_application(os.environ).publication_dispatcher)
+        if process_mode == "dispatch-merges":
+            from agentic_task.pilot_merge_recovery import run
+
+            return run(build_application(os.environ).merge_recovery_dispatcher)
         if process_mode != "service":
-            raise ConfigurationError("AGENTIC_PROCESS_MODE must be service, migrate or dispatch-comments")
+            raise ConfigurationError(
+                "AGENTIC_PROCESS_MODE must be service, migrate, dispatch-comments or dispatch-merges"
+            )
         host, port, log_level = _listen_configuration(os.environ)
         app = build_application(os.environ)
         import uvicorn

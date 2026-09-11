@@ -217,8 +217,9 @@ class IndexedSessionPersistence:
         if head.get("hash") == digest:
             return
         cursor.execute(
-            "INSERT INTO coordination_snapshots(project_id,state,state_hash,storage_version,publication_writer) "
-            "VALUES (%s,%s::json,%s,3,1) RETURNING sequence",
+            "INSERT INTO coordination_snapshots(project_id,state,state_hash,storage_version,"
+            "publication_writer,merge_recovery_writer) VALUES (%s,%s::json,%s,3,1,1) "
+            "RETURNING sequence",
             (self.project, body, digest),
         )
         head.update(sequence=cursor.fetchone()[0], hash=digest)
@@ -354,6 +355,30 @@ class IndexedSessionPersistence:
                 state = self._hydrate(snapshot["backend"], context, head)
                 backend = self.owner._factory.restore(state)
                 coordination = backend._coordination
+
+            resolver = self.owner._policy_evidence_resolver
+
+            def current_pre_cas_authority() -> Mapping[str, Any]:
+                if authority is not None:
+                    authority.require_current(cursor, None, claims)
+                if resolver is not None:
+                    evidence: Mapping[str, Any] = resolver()
+                else:
+                    candidate = request.get("_service_policy_evidence")
+                    evidence = candidate if isinstance(candidate, Mapping) else {}
+                if authority is not None:
+                    authority.require_current(cursor, None, claims)
+                return evidence
+
+            def final_pre_cas_authority() -> None:
+                if authority is not None:
+                    authority.require_current(cursor, None, claims)
+
+            if operation != "capabilities" and (
+                authority is not None or resolver is not None
+            ):
+                backend._service_pre_cas_guard = current_pre_cas_authority
+                backend._service_final_cas_guard = final_pre_cas_authority
             coordination.attach_history(ledger)
             result = (
                 backend.capabilities()
@@ -409,3 +434,80 @@ class IndexedSessionPersistence:
         if snapshot.get("state_version") != "3":
             raise RuntimeError("indexed authority requires v3 checkpoint")
         return self.owner._factory.restore(self._hydrate(snapshot["backend"], context, head))
+
+    def settle_merge_recovery(
+        self,
+        source: Mapping[str, Any],
+        observation: Any,
+        *,
+        service_identity: str,
+        settled_at: Any,
+        policy_evidence: Mapping[str, Any],
+    ) -> Mapping[str, Any]:
+        """Apply one service-owned historical settlement without worker claims."""
+
+        with self.store.transaction() as cursor:
+            lock_project(cursor, self.project)
+            cursor.execute(
+                "SELECT enabled,emergency_stopped_at FROM repositories WHERE project_id=%s",
+                (self.project,),
+            )
+            registration = cursor.fetchone()
+            if registration is None or not registration[0] or registration[1] is not None:
+                raise RuntimeError("repository_authority_inactive")
+            head = read_head(cursor, self.project)
+            if head is None:
+                head = self._migrate(cursor)
+            self._check_head(cursor, head)
+            context = {name: records(cursor, self.project, name) for name in COLLECTIONS}
+            cursor.execute(
+                "SELECT state FROM coordination_snapshots WHERE project_id=%s AND sequence=%s",
+                (self.project, head["sequence"]),
+            )
+            snapshot = decoded(cursor.fetchone()[0])
+            if snapshot.get("state_version") != "3":
+                raise RuntimeError("indexed authority requires v3 checkpoint")
+            state = self._hydrate(snapshot["backend"], context, head)
+            backend = self.owner._factory.restore(state)
+            if self.owner._merge_recovery is None:
+                raise RuntimeError("merge_recovery_disabled")
+            checked = self.owner._merge_recovery.authorize_current(
+                cursor,
+                backend,
+                str(source.get("authorization_id", "")),
+                policy_evidence,
+            )
+            config, committed, _, recorded = checked
+            if (
+                config.service_identity != service_identity
+                or committed != source
+                or recorded != observation
+            ):
+                raise RuntimeError("merge_recovery_settlement_authority_changed")
+            coordination = backend._coordination
+            ledger = CoreLedger(cursor, self.project)
+            coordination.attach_history(ledger)
+            result = backend.reconcile_observed_merge(
+                source,
+                observation,
+                service_identity=service_identity,
+                settled_at=settled_at,
+            )
+            self.owner._project_publications(
+                cursor, backend, "merge_recovery", {}, result
+            )
+            state = backend.export_state()
+            self._flush_records(cursor, context, self._collections(state))
+            ledger.append(state["coordination"])
+            self._write_snapshot(cursor, state, head)
+            cursor.execute(
+                "UPDATE coordination_heads SET snapshot_sequence=%s,snapshot_hash=%s,"
+                "audit_counter=%s WHERE project_id=%s",
+                (
+                    head["sequence"],
+                    head["hash"],
+                    state["coordination"]["counters"]["audit"],
+                    self.project,
+                ),
+            )
+            return result

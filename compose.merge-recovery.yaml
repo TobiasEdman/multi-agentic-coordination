@@ -1,0 +1,22 @@
+# Optional overlay; requires Docker Compose >=2.24.0 for !reset.
+# Reviewed configuration only; adding this file is NOT activation approval.
+services:
+  migrate:
+    environment:
+      AGENTIC_MERGE_RECOVERY_FILE: /run/config/merge-recovery.json
+    volumes:
+      - type: bind
+        source: ${AGENTIC_MERGE_RECOVERY_FILE:?Set the protected merge recovery configuration}
+        target: /run/config/merge-recovery.json
+        read_only: true
+  merge-observer:
+    extends:
+      file: compose.yaml
+      service: governance
+    profiles: ["merge-recovery"]
+    environment:
+      AGENTIC_PROCESS_MODE: dispatch-merges
+    ports: !reset []
+    healthcheck:
+      disable: true
+    stop_grace_period: 30s

@@ -1002,3 +1002,80 @@ configuration exists. It locks the affected tables before checking emptiness.
 Never delete publication or effect history to make a downgrade or retry work.
 Production activation, real GitHub posting and acceptance on Tobias's and
 Colleague B's physical machines remain separate from the simulated integration tests.
+
+## Optional durable merge observer
+
+Task 0033 closes the lost-merge-result gap described in
+[`docs/specs/merge-effect-recovery.md`](../docs/specs/merge-effect-recovery.md).
+The normal governance service remains the sole process that can advance the
+protected branch. Immediately before its exact CAS, it commits an immutable
+attempt on a separate database connection. A repeated or concurrent call with
+that attempt can only enter recovery; it receives no second CAS permission.
+
+The default deployment does not run recovery. Before a reviewed activation,
+create this file in the owner-controlled external configuration directory:
+
+```json
+{
+  "project_id": "example-consumer-pilot",
+  "service_identity": "github-app:example-consumer-governance",
+  "owner": "TobiasEdman",
+  "repository": "example-consumer",
+  "repository_id": 1000000001,
+  "repository_node_id": "REPLACE_WITH_VERIFIED_REPOSITORY_NODE_ID",
+  "target_branch": "main",
+  "integration_app_id": 0,
+  "authorized_after": "2026-09-11T00:00:00Z",
+  "enabled": false
+}
+```
+
+Replace the repository GraphQL node ID and integration App ID, set an explicit
+UTC `authorized_after` cutover, and review `enabled`. The JSON contains no
+private key. The migrator validates it through
+`AGENTIC_MERGE_RECOVERY_FILE` and stores it in PostgreSQL. First provisioning
+is refused if any merge authorization already exists. Repository, service,
+App and cutover fields are immutable afterwards; only `enabled` may change.
+
+Stop old governance processes before provisioning. Once a recovery project
+exists, migration 0008 rejects snapshot writes from binaries that do not set
+the new writer-generation marker. The current writer materializes every
+authorization subject before it inserts the marked snapshot in the same
+transaction. A disabled configuration keeps this compatibility fence while
+denying CAS admission and observation.
+
+After the release owner has included and verified the optional overlay, the
+operator sequence is:
+
+```sh
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" \
+  -f compose.yaml -f compose.merge-recovery.yaml run --rm migrate
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" \
+  -f compose.yaml -f compose.merge-recovery.yaml \
+  --profile merge-recovery up -d governance merge-observer
+```
+
+The `merge-observer` process publishes no port and launches no model. Although
+it uses the configured integration App installation, its installation token is
+requested with only `contents:read`, `metadata:read` and
+`pull_requests:read`. Its transport accepts only the exact merged-PR GraphQL
+query and exact commit GET. The CAS API remains unavailable in this process.
+
+The dispatcher checks current signed policy and repository registration before
+and during observation. GitHub I/O occurs outside the project transaction.
+It verifies the immutable PR plus commit SHA, tree and ordered parents; current
+branch state, current CI and staging refs cannot substitute. It then settles
+the result under the project lock. Expired worker credentials are irrelevant
+to this historical read and are never impersonated.
+
+Inspect authenticated `approval_status.merge_recovery`. `armed` or `returned`
+means the outcome is still uncertain and the next action is
+`observe_exact_merge`. `observed` waits for local settlement. `settled` creates
+the ordinary monitor responsibility. `historical` preserves exact evidence
+but reports that newer workflow state prevented settlement. Errors and retry
+times remain visible; never delete journal rows to force another merge attempt.
+
+Migration 0008 can be reversed only before any recovery configuration or
+history exists. The downgrade locks recovery and snapshot tables and refuses
+destructive removal. Production activation, real GitHub observation and
+two-computer acceptance remain separate from the local tests.

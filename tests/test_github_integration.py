@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+from datetime import datetime, timezone
 import json
 from typing import Any, Callable, Mapping
 
@@ -11,6 +12,7 @@ from agentic_task.github_integration import (
     GitHubError,
     GitHubIntegration,
     GitHubTargetMoved,
+    HistoricalMergeSubject,
     MergeCandidateSpec,
     PostMergeSignalSpec,
     StagedMergeCandidate,
@@ -34,6 +36,8 @@ CHECK_APPS = {
     "project-check": GITHUB_ACTIONS_APP_ID,
 }
 REPOSITORY = "TobiasEdman/example-consumer"
+REPOSITORY_ID = 1_000_000_001
+REPOSITORY_NODE_ID = "R_kgDOExampleConsumer"
 _DERIVE_BASE_TASK = object()
 
 
@@ -79,6 +83,7 @@ class FakeGitHub:
             "target_branch": "main",
             "state": "OPEN",
         }
+        self.merged_pull_overrides: dict[str, Any] = {}
 
     def request(
         self, method: str, path: str, *, body: Mapping[str, Any] | None = None
@@ -203,6 +208,10 @@ class FakeGitHub:
             "head_sha": head_sha,
             "target_branch": target_branch,
             "merge_commit_sha": merge_commit_sha,
+            "repository_id": REPOSITORY_ID,
+            "repository_node_id": REPOSITORY_NODE_ID,
+            "merged_at": "2026-08-21T12:00:00Z",
+            **self.merged_pull_overrides,
         }
 
     def compare_and_swap_protected_ref(self, *, before_sha: str, after_sha: str) -> str:
@@ -339,6 +348,110 @@ def successful_candidate(transport: FakeGitHub) -> StagedMergeCandidate:
     candidate = integration(transport).construct_candidate(spec())
     transport.check_runs[MERGE] = [completed_check(name) for name in CHECK_APPS]
     return candidate
+
+
+def historical_subject() -> HistoricalMergeSubject:
+    return HistoricalMergeSubject(
+        repository=REPOSITORY,
+        repository_id=REPOSITORY_ID,
+        repository_node_id=REPOSITORY_NODE_ID,
+        target_branch="main",
+        head_sha=HEAD,
+        target_sha=BASE,
+        merge_commit_sha=MERGE,
+        merge_tree_sha=TREE,
+        pull_request_number=42,
+        pull_request_node_id="PR_node_42",
+    )
+
+
+def test_historical_merge_observation_ignores_live_branch_staging_and_checks() -> None:
+    transport = FakeGitHub()
+    transport.target = ARBITRARY
+    transport.refs.clear()
+    transport.check_runs[MERGE] = [completed_check("lint", conclusion="failure")]
+    transport.commits[MERGE] = {
+        "sha": MERGE,
+        "tree": {"sha": TREE},
+        "parents": [{"sha": BASE}, {"sha": HEAD}],
+    }
+    guards: list[str] = []
+    github = GitHubIntegration(
+        transport,
+        required_check_apps=CHECK_APPS,
+        integration_app_id=INTEGRATION_APP_ID,
+        clock=lambda: datetime(2026, 8, 21, 12, 5, tzinfo=timezone.utc),
+    )
+
+    observed = github.observe_merge(
+        historical_subject(), guard=lambda: guards.append("checked")
+    )
+
+    assert observed.subject == historical_subject()
+    assert observed.merged_at == "2026-08-21T12:00:00Z"
+    assert observed.observed_at == "2026-08-21T12:05:00Z"
+    assert observed.subject_sha256 == historical_subject().sha256
+    assert guards == ["checked", "checked", "checked"]
+    assert transport.cas_calls == []
+    assert all(call[0] == "GET" for call in transport.calls)
+
+
+@pytest.mark.parametrize(
+    ("mutation", "code"),
+    [
+        ({"repository_id": REPOSITORY_ID + 1}, "historical_merge_repository_mismatch"),
+        ({"repository_node_id": "R_other_repo"}, "historical_merge_repository_mismatch"),
+        ({"state": "OPEN"}, "invalid_pull_request_subject"),
+        ({"number": 43}, "invalid_pull_request_subject"),
+        ({"node_id": "PR_other"}, "invalid_pull_request_subject"),
+        ({"head_sha": ARBITRARY}, "invalid_pull_request_subject"),
+        ({"target_branch": "release"}, "invalid_pull_request_subject"),
+        ({"merge_commit_sha": ARBITRARY}, "invalid_pull_request_subject"),
+        ({"merged_at": "not-a-time"}, "invalid_merge_observation_time"),
+    ],
+)
+def test_historical_merge_observation_rejects_substituted_pull_proof(
+    mutation: dict[str, Any], code: str
+) -> None:
+    transport = FakeGitHub()
+    transport.commits[MERGE] = {
+        "sha": MERGE,
+        "tree": {"sha": TREE},
+        "parents": [{"sha": BASE}, {"sha": HEAD}],
+    }
+    transport.merged_pull_overrides = mutation
+
+    with pytest.raises(GitHubError) as error:
+        integration(transport).observe_merge(historical_subject(), guard=lambda: None)
+
+    assert error.value.code == code
+    assert transport.cas_calls == []
+
+
+@pytest.mark.parametrize("mutation", ["sha", "tree", "first_parent", "second_parent"])
+def test_historical_merge_observation_rejects_substituted_commit_proof(
+    mutation: str,
+) -> None:
+    transport = FakeGitHub()
+    commit = {
+        "sha": MERGE,
+        "tree": {"sha": TREE},
+        "parents": [{"sha": BASE}, {"sha": HEAD}],
+    }
+    if mutation == "sha":
+        commit["sha"] = ARBITRARY
+    elif mutation == "tree":
+        commit["tree"] = {"sha": ARBITRARY_TREE}
+    elif mutation == "first_parent":
+        commit["parents"][0] = {"sha": ARBITRARY}
+    else:
+        commit["parents"][1] = {"sha": ARBITRARY}
+    transport.commits[MERGE] = commit
+
+    with pytest.raises(GitHubError):
+        integration(transport).observe_merge(historical_subject(), guard=lambda: None)
+
+    assert transport.cas_calls == []
 
 
 def test_protection_binds_every_context_to_expected_app() -> None:

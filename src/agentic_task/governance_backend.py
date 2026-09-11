@@ -24,7 +24,7 @@ import re
 import secrets
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field as dataclass_field, fields, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Protocol
@@ -147,6 +147,34 @@ _EXTENSION_OPERATIONS = (
 )
 _RETRIABLE_GOVERNANCE_ERRORS = frozenset({"verification_pending"})
 _RETRIABLE_RECORD_MERGE_ERRORS = frozenset({"git_host_unavailable"})
+_MERGE_EFFECT_AUTHORIZATION_FIELDS = (
+    "submission_id",
+    "assignment_id",
+    "head_sha",
+    "target_sha",
+    "prospective_merge_sha",
+    "candidate_id",
+    "prospective_tree_sha",
+    "staging_ref",
+    "goal_sha256",
+    "policy_version",
+    "policy_commit",
+    "policy_hash",
+    "required_ci_sha256",
+    "required_check_apps",
+    "successful_check_results",
+    "autonomous",
+    "pull_request_number",
+    "pull_request_node_id",
+    "reviewer_system_policy_version",
+    "reviewer_system_policy_sha256",
+    "task_id",
+    "submission_kind",
+    "coordination_metadata_paths",
+    "claim_authority_sha256",
+    "issued_at",
+    "expires_at",
+)
 _TOP_LEVEL_ACTOR_BINDINGS = frozenset(
     {
         "agent_principal_id",
@@ -419,6 +447,9 @@ class MergeExecutionRequest:
     claim_authority: Mapping[str, Any]
     claim_authority_sha256: str
     submission_kind: str = "implementation"
+    pre_cas_guard: Callable[[], None] | None = dataclass_field(
+        default=None, compare=False, repr=False
+    )
 
 
 @dataclass(frozen=True)
@@ -2176,6 +2207,219 @@ class GovernanceCoordinationBackend:
                 and dict(current.trusted_context).get("goal_contract_sha256") == review["goal_sha256"]
                 and dict(current.trusted_context).get("policy_commit") == review["policy_commit"])
 
+    @staticmethod
+    def _merge_effect_source_sha256(source: Mapping[str, Any]) -> str:
+        encoded = json.dumps(
+            source,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def _capture_merge_effect_source(
+        self,
+        authorization_id: str,
+        assignment: Assignment,
+        event: Mapping[str, Any],
+    ) -> JsonObject:
+        """Seal mutable assignment data at the authorization boundary."""
+
+        metadata = self._merge_authorizations[authorization_id]
+        bundle = self._approval.assignment_input_bundle(
+            assignment.submission_id, assignment.assignment_id
+        )
+        task = bundle.get("task", {})
+        checkout = bundle.get("checkout", {})
+        policy = bundle.get("policy", {})
+        pull_request = bundle.get("goal_contract", {}).get("pull_request", {})
+        if (
+            metadata.get("head_sha") != checkout.get("head_sha")
+            or metadata.get("target_sha") != assignment.target_sha
+            or metadata.get("assignment_id") != assignment.assignment_id
+            or metadata.get("submission_id") != assignment.submission_id
+            or metadata.get("target_sha") != checkout.get("target_sha")
+            or metadata.get("policy_version") != policy.get("version")
+            or metadata.get("policy_commit") != policy.get("commit")
+            or metadata.get("policy_hash") != policy.get("hash")
+            or str(metadata.get("pull_request_number")) != str(pull_request.get("number"))
+            or metadata.get("pull_request_node_id") != pull_request.get("node_id")
+            or event.get("project_id") != task.get("repository_id")
+            or event.get("agent_principal_id") != assignment.identity.principal_id
+            or event.get("session_id") != assignment.identity.session_id
+            or event.get("details", {}).get("submission_id") != assignment.submission_id
+            or event.get("details", {}).get("assignment_id") != assignment.assignment_id
+            or event.get("details", {}).get("head_sha") != metadata.get("head_sha")
+            or event.get("details", {}).get("target_sha") != metadata.get("target_sha")
+            or event.get("details", {}).get("prospective_merge_sha")
+            != metadata.get("prospective_merge_sha")
+        ):
+            raise RuntimeError("merge_effect_source_binding_mismatch")
+        return {
+            "schema_version": "1",
+            "authorization_id": authorization_id,
+            "submission_id": assignment.submission_id,
+            "assignment_id": assignment.assignment_id,
+            "authorization": {
+                field: copy.deepcopy(metadata.get(field))
+                for field in _MERGE_EFFECT_AUTHORIZATION_FIELDS
+            },
+            "submission": {
+                "organization_id": task.get("organization_id"),
+                "repository_id": task.get("repository_id"),
+                "task_id": task.get("task_id"),
+                "target_branch": checkout.get("target_branch"),
+                "base_sha": checkout.get("base_sha"),
+                "head_sha": checkout.get("head_sha"),
+                "review_round": bundle.get("assignment", {}).get("review_round"),
+                "policy_version": policy.get("version"),
+            },
+            "integrator": _jsonable(assignment.identity),
+            "assignment_input_bundle": bundle,
+            "assignment_input_bundle_sha256": assignment.input_bundle_hash,
+            "authorized_audit": copy.deepcopy(event),
+        }
+
+    def merge_effect_sources(
+        self,
+        *,
+        authorized_after: datetime | None = None,
+        authorization_id: str | None = None,
+    ) -> list[JsonObject]:
+        """Project committed merge subjects; never permission to execute one."""
+
+        sources: list[JsonObject] = []
+        for current_id, metadata in self._merge_authorizations.items():
+            if authorization_id is not None and current_id != authorization_id:
+                continue
+            issued_at = _parse_timestamp(str(metadata.get("issued_at", "")))
+            if authorized_after is not None and issued_at < authorized_after:
+                continue
+            source = metadata.get("effect_source")
+            source_sha256 = metadata.get("effect_source_sha256")
+            if (
+                not isinstance(source, Mapping)
+                or not isinstance(source_sha256, str)
+                or self._merge_effect_source_sha256(source) != source_sha256
+                or source.get("authorization_id") != current_id
+                or source.get("submission_id") != metadata.get("submission_id")
+                or source.get("assignment_id") != metadata.get("assignment_id")
+                or source.get("authorization")
+                != {
+                    field: metadata.get(field)
+                    for field in _MERGE_EFFECT_AUTHORIZATION_FIELDS
+                }
+                or source.get("authorized_audit") not in self._governance_audit
+            ):
+                raise RuntimeError("merge_effect_source_missing_or_ambiguous")
+            sources.append(copy.deepcopy(dict(source)))
+        return sources
+
+    def reconcile_observed_merge(
+        self,
+        source: Mapping[str, Any],
+        observation: Any,
+        *,
+        service_identity: str,
+        settled_at: datetime,
+    ) -> JsonObject:
+        """Internal service settlement of one immutable external outcome."""
+
+        from agentic_task.github_integration import HistoricalMergeObservation
+
+        with self._lock:
+            if (
+                not isinstance(observation, HistoricalMergeObservation)
+                or not isinstance(service_identity, str)
+                or not service_identity
+                or settled_at.tzinfo is None
+                or settled_at.utcoffset() is None
+            ):
+                raise ApprovalError("invalid_merge_recovery", "merge recovery input is invalid")
+            authorization_id = str(source.get("authorization_id", ""))
+            committed = self.merge_effect_sources(authorization_id=authorization_id)
+            if len(committed) != 1 or committed[0] != source:
+                raise ApprovalError(
+                    "merge_effect_source_conflict",
+                    "saved merge source differs from committed governance history",
+                )
+            authorization = source["authorization"]
+            submission = source["submission"]
+            subject = observation.subject
+            if (
+                source.get("submission_id") != authorization.get("submission_id")
+                or source.get("assignment_id") != authorization.get("assignment_id")
+                or subject.head_sha != authorization.get("head_sha")
+                or subject.target_sha != authorization.get("target_sha")
+                or subject.merge_commit_sha != authorization.get("prospective_merge_sha")
+                or subject.merge_tree_sha != authorization.get("prospective_tree_sha")
+                or subject.pull_request_number != authorization.get("pull_request_number")
+                or subject.pull_request_node_id != authorization.get("pull_request_node_id")
+                or subject.target_branch != submission.get("target_branch")
+            ):
+                raise ApprovalError(
+                    "merge_effect_subject_conflict",
+                    "historical observation differs from its committed merge subject",
+                )
+            try:
+                merge = self._approval.reconcile_observed_merge(
+                    str(source["submission_id"]),
+                    authorization_id,
+                    str(source["assignment_id"]),
+                    review_round=int(submission["review_round"]),
+                    observed_head_sha=subject.head_sha,
+                    observed_target_sha=subject.target_sha,
+                    merge_commit_sha=subject.merge_commit_sha,
+                    merged_at=_parse_timestamp(observation.merged_at),
+                )
+            except ApprovalError as exc:
+                if exc.code == "historical_merge_conflict":
+                    return {
+                        "disposition": "historical",
+                        "reason": exc.code,
+                        "authorization_id": authorization_id,
+                        "submission_id": source["submission_id"],
+                    }
+                raise
+            metadata = self._merge_authorizations[authorization_id]
+            metadata["used_at"] = observation.merged_at
+            self._recorded_merges[str(source["submission_id"])] = merge.merge_id
+            self._rebuild_latest_merges()
+            settled_at = settled_at.astimezone(timezone.utc)
+            self._sync_assignment_obligations(settled_at)
+            if not any(
+                event["event_type"] == "merge.recovered"
+                and event["details"].get("authorization_id") == authorization_id
+                for event in self._governance_audit
+            ):
+                self._audit(
+                    "merge.recovered",
+                    settled_at,
+                    str(submission["repository_id"]),
+                    {
+                        "human_principal_id": None,
+                        "agent_principal_id": service_identity,
+                        "session_id": f"merge-recovery:{authorization_id}",
+                    },
+                    {
+                        "submission_id": source["submission_id"],
+                        "merge_id": merge.merge_id,
+                        "merge_commit_sha": merge.merge_commit_sha,
+                        "authorization_id": authorization_id,
+                        "merged_at": observation.merged_at,
+                        "observed_at": observation.observed_at,
+                    },
+                )
+            return {
+                "disposition": "settled",
+                "reason": None,
+                "authorization_id": authorization_id,
+                "submission_id": source["submission_id"],
+                "merge_id": merge.merge_id,
+                "state": self._approval.state(str(source["submission_id"])).value,
+            }
+
     def record_review(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._mutate("record_review", request, self._record_review)
 
@@ -2806,13 +3050,30 @@ class GovernanceCoordinationBackend:
                 "worker_verification": _jsonable(worker_verification),
             },
         )
+        effect_source = self._capture_merge_effect_source(
+            authorization.authorization_id,
+            assignment,
+            self._governance_audit[-1],
+        )
+        self._merge_authorizations[authorization.authorization_id][
+            "effect_source"
+        ] = effect_source
+        self._merge_authorizations[authorization.authorization_id][
+            "effect_source_sha256"
+        ] = self._merge_effect_source_sha256(effect_source)
         return {
             "integration_attestation": _jsonable(integration),
             "authorization": _jsonable(authorization),
             "state": self._approval.state(submission_id).value,
         }
 
-    def _live_watcher_sessions(self, now: datetime) -> list[JsonObject]:
+    def _live_watcher_sessions(
+        self,
+        now: datetime,
+        *,
+        verify_credential_authority: bool = True,
+        authorized_witnesses: frozenset[tuple[str, str, str]] | None = None,
+    ) -> list[JsonObject]:
         """Revalidate the original authenticated session; never infer identity from runtime."""
 
         live = []
@@ -2821,6 +3082,12 @@ class GovernanceCoordinationBackend:
             if not 0 <= (now - seen).total_seconds() <= self._watcher_lease_seconds:
                 continue
             claims = proof["request"].get("_authenticated_actor", {})
+            credential_id = (
+                claims.get("credential_id") if isinstance(claims, Mapping) else None
+            )
+            witness = (session_id, str(proof["seen_at"]), str(credential_id))
+            if authorized_witnesses is not None and witness not in authorized_witnesses:
+                continue
             credential_expiry = (
                 claims.get("credential_expires_at") if isinstance(claims, Mapping) else None
             )
@@ -2836,13 +3103,13 @@ class GovernanceCoordinationBackend:
                 continue
             if actor.session_id != session_id:
                 continue
-            if self._watcher_credential_revoked is not None:
+            if verify_credential_authority and self._watcher_credential_revoked is not None:
                 try:
                     if self._watcher_credential_revoked(actor.credential_id):
                         continue
                 except Exception:
                     continue  # A failed authority lookup cannot establish availability.
-            if self._watcher_credential_current is not None:
+            if verify_credential_authority and self._watcher_credential_current is not None:
                 try:
                     if self._watcher_credential_current(claims) is not True:
                         continue
@@ -2858,8 +3125,13 @@ class GovernanceCoordinationBackend:
         return sorted(live, key=lambda item: (item["agent_principal_id"], item["session_id"]))
 
     def _require_deployed_autonomous_stack(
-        self, now: datetime, *, project_id: str | None = None,
-    ) -> None:
+        self,
+        now: datetime,
+        *,
+        project_id: str | None = None,
+        verify_credential_authority: bool = True,
+        authorized_witnesses: frozenset[tuple[str, str, str]] | None = None,
+    ) -> tuple[tuple[str, str, str], ...]:
         """Refuse autonomy until the production governance stack is live.
 
         Autonomous merge requires every deployed control at once: the Git-host
@@ -2885,7 +3157,12 @@ class GovernanceCoordinationBackend:
                 "autonomous merge requires the external-observation delivery gateway",
             )
         live = [
-            item for item in self._live_watcher_sessions(now)
+            item
+            for item in self._live_watcher_sessions(
+                now,
+                verify_credential_authority=verify_credential_authority,
+                authorized_witnesses=authorized_witnesses,
+            )
             if project_id is None or item["project_id"] == project_id
         ]
         if not self._autonomous_watcher_principals:
@@ -2904,6 +3181,18 @@ class GovernanceCoordinationBackend:
                     "autonomous_stack_unavailable",
                     f"autonomous merge requires a live {runtime} runtime watcher lease",
                 )
+        return tuple(
+            sorted(
+                (
+                    item["session_id"],
+                    item["seen_at"],
+                    self._watcher_polls[item["session_id"]]["request"][
+                        "_authenticated_actor"
+                    ]["credential_id"],
+                )
+                for item in live
+            )
+        )
 
     @staticmethod
     def _require_autonomous_merge_contract(
@@ -3211,6 +3500,110 @@ class GovernanceCoordinationBackend:
             observed_target_sha=str(metadata["target_sha"]),
             prospective_merge_sha=str(metadata["prospective_merge_sha"]),
         )
+
+        def require_live_execution_authority() -> None:
+            fresh_evidence: Mapping[str, Any] = request["_service_policy_evidence"]
+            service_guard = getattr(self, "_service_pre_cas_guard", None)
+            service_evidence_refreshed = callable(service_guard)
+            if callable(service_guard):
+                try:
+                    resolved = service_guard()
+                except Exception as exc:
+                    raise ApprovalError(
+                        "pre_cas_authority_changed",
+                        "current credential or policy authority changed before CAS",
+                    ) from exc
+                if not isinstance(resolved, Mapping):
+                    raise ApprovalError(
+                        "service_policy_evidence_required",
+                        "pre-CAS authority did not return current policy evidence",
+                    )
+                fresh_evidence = resolved
+            fresh_request = {**request, "_service_policy_evidence": fresh_evidence}
+            fresh_actor = self._trusted_actor(fresh_request)
+            if fresh_actor != actor:
+                raise ApprovalError(
+                    "assignment_identity_mismatch",
+                    "pre-CAS actor differs from the authenticated integrator",
+                )
+            _, fresh_assignment, fresh_submission = self._governed_assignment(
+                fresh_request, fresh_actor
+            )
+            fresh_policy = self._validate_policy_for_submission(
+                fresh_request, fresh_submission
+            )
+            checked_watcher_witnesses = self._require_deployed_autonomous_stack(
+                self._now(), project_id=fresh_submission.repository_id
+            )
+            fresh_claim_authority = self._require_current_claim_authority(
+                fresh_submission
+            )
+            try:
+                fresh_claim_sha256 = claim_authority_digest(fresh_claim_authority)
+            except ClaimAuthorityError as exc:
+                raise ApprovalError(
+                    "claim_authority_mismatch",
+                    "pre-CAS claim authority is malformed",
+                ) from exc
+            if fresh_claim_sha256 != context["claim_authority_sha256"]:
+                raise ApprovalError(
+                    "claim_authority_mismatch",
+                    "pre-CAS claim authority changed",
+                )
+            final_service_guard = getattr(self, "_service_final_cas_guard", None)
+            if service_evidence_refreshed and not callable(final_service_guard):
+                raise ApprovalError(
+                    "pre_cas_authority_changed",
+                    "final credential authority is unavailable before CAS",
+                )
+            if callable(final_service_guard):
+                try:
+                    final_service_guard()
+                except Exception as exc:
+                    raise ApprovalError(
+                        "pre_cas_authority_changed",
+                        "current credential authority changed before CAS",
+                    ) from exc
+
+            # No authority I/O may follow this point. Re-evaluate every local
+            # lease against one time sampled after the final credential query.
+            final_now = self._now()
+            verified_at = fresh_policy.get("verified_at")
+            expires_at = fresh_policy.get("expires_at")
+            epoch = final_now.timestamp()
+            if service_evidence_refreshed and (
+                type(verified_at) is not int
+                or type(expires_at) is not int
+                or not 0 <= epoch - verified_at <= 300
+                or not verified_at < expires_at <= verified_at + 300
+                or epoch >= expires_at
+            ):
+                raise ApprovalError(
+                    "invalid_policy_evidence",
+                    "pre-CAS policy evidence is stale or expired",
+                )
+            final_actor = self._trusted_actor(fresh_request)
+            if final_actor != actor:
+                raise ApprovalError(
+                    "assignment_identity_mismatch",
+                    "pre-CAS actor differs from the authenticated integrator",
+                )
+            self._require_deployed_autonomous_stack(
+                final_now,
+                project_id=fresh_submission.repository_id,
+                verify_credential_authority=False,
+                authorized_witnesses=frozenset(checked_watcher_witnesses),
+            )
+            self._approval.preflight_merge(
+                submission_id,
+                authorization_id,
+                fresh_assignment.assignment_id,
+                acting=final_actor,
+                observed_head_sha=str(metadata["head_sha"]),
+                observed_target_sha=str(metadata["target_sha"]),
+                prospective_merge_sha=str(metadata["prospective_merge_sha"]),
+            )
+
         execution_request = MergeExecutionRequest(
             candidate_id=str(metadata["candidate_id"]),
             repository_id=submission.repository_id,
@@ -3239,6 +3632,7 @@ class GovernanceCoordinationBackend:
             claim_authority=claim_authority,
             claim_authority_sha256=context["claim_authority_sha256"],
             submission_kind=context["submission_kind"],
+            pre_cas_guard=require_live_execution_authority,
         )
         try:
             observed = self._merge_gateway.merge(execution_request)
@@ -3252,6 +3646,8 @@ class GovernanceCoordinationBackend:
                 now=now,
                 authorization_id=authorization_id,
             )
+        except ApprovalError:
+            raise
         except Exception as exc:
             raise ApprovalError("git_host_unavailable", "Git-host merge failed closed") from exc
         if not isinstance(observed, MergeExecutionResult):

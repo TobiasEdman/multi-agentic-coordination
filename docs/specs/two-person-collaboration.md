@@ -1544,3 +1544,40 @@ Task 0032 verification identity:
   restart policy and stop grace period. This was configuration validation,
   not deployment. JUnit files and the source manifest are local artifacts
   under `/private/tmp/`; their recorded hashes do not imply remote availability.
+
+### Durable governed merge recovery — task 0033
+
+The service now records an immutable merge-effect subject in the same
+PostgreSQL transaction as each authorization and commits a separate one-shot
+attempt immediately before the existing protected-ref CAS. Only the first
+committed attempt can reach that CAS. Lost responses, rollback of the outer
+governance transaction, expiry and process restart cannot create another
+write permission.
+
+A separate `dispatch-merges` process has a read-only GitHub access profile. It
+verifies the exact merged pull request and exact commit SHA, tree and ordered
+parents without consulting current branch tip, CI or staging refs. It records
+the observation before attempting local settlement. Current signed service
+policy and repository registration are required throughout the read, while the
+expired integration worker is neither required nor impersonated.
+
+If the workflow still names the exact original authorization, settlement uses
+GitHub's historical merge time, creates ordinary monitor responsibility and is
+audited as the configured service identity with no human principal. If a new
+round, target move or another merge has intervened, the observation remains
+`historical`; it cannot retarget the newer workflow or revive old approval.
+Authenticated `approval_status.merge_recovery` exposes uncertainty, terminal
+disposition, retry error/time and a concrete next action.
+
+Migration 0008 makes subjects and attempts append-only, refuses destructive
+downgrade after activation/history, and fences older snapshot writers after an
+explicit clean cutover. `compose.merge-recovery.yaml` and the deliberately
+inactive configuration example define the optional process. No pilot, GitHub
+App, model or host is activated by this change. The detailed contract is in
+[`merge-effect-recovery.md`](merge-effect-recovery.md).
+
+Local tests cover the production factory/backend, the read-only transport and
+real PostgreSQL transactions with simulated GitHub. Final source-bound counts
+and reviewer artifacts are recorded after the implementation commit. Physical
+two-host verification on Tobias's and Colleague B's computers remains outstanding,
+so the parent goal stays active.

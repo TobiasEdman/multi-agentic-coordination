@@ -3049,6 +3049,89 @@ class ApprovalEngine:
                 self._record(original_id).state = SubmissionState.REVERTED
         return merge
 
+    def reconcile_observed_merge(
+        self,
+        submission_id: str,
+        authorization_id: str,
+        assignment_id: str,
+        *,
+        review_round: int,
+        observed_head_sha: str,
+        observed_target_sha: str,
+        merge_commit_sha: str,
+        merged_at: datetime,
+    ) -> MergeRecord:
+        """Record an already applied exact merge without reviving authority."""
+
+        record = self._record(submission_id)
+        head = _require_sha(observed_head_sha, "observed_head_sha")
+        target = _require_sha(observed_target_sha, "observed_target_sha")
+        merge_sha = _require_sha(merge_commit_sha, "merge_commit_sha")
+        if merged_at.tzinfo is None or merged_at.utcoffset() is None:
+            raise ApprovalError("invalid_clock", "observed merge time must be timezone-aware")
+        merged_at = merged_at.astimezone(timezone.utc)
+        existing = record.merge
+        if existing is not None:
+            if (
+                existing.authorization_id == authorization_id
+                and existing.head_sha == head
+                and existing.previous_target_sha == target
+                and existing.merge_commit_sha == merge_sha
+            ):
+                return existing
+            raise ApprovalError(
+                "historical_merge_conflict", "another governed merge is already recorded"
+            )
+        authorization = record.authorization
+        assignment = record.assignments.get(assignment_id)
+        if (
+            record.state is not SubmissionState.MERGE_AUTHORIZED
+            or record.authorization_used
+            or record.integration_assignment_id != assignment_id
+            or assignment is None
+            or assignment.purpose is not AssignmentPurpose.INTEGRATION
+            or record.submission.review_round != review_round
+            or record.submission.head_sha != head
+            or record.current_target_sha != target
+            or (
+                authorization is not None
+                and (
+                    authorization.authorization_id != authorization_id
+                    or authorization.integration_assignment_id != assignment_id
+                    or (
+                        authorization.head_sha,
+                        authorization.target_sha,
+                        authorization.prospective_merge_sha,
+                    )
+                    != (head, target, merge_sha)
+                )
+            )
+        ):
+            raise ApprovalError(
+                "historical_merge_conflict",
+                "workflow advanced beyond the observed merge subject",
+            )
+        merge = MergeRecord(
+            merge_id=self._next_id("merge"),
+            submission_id=submission_id,
+            head_sha=head,
+            previous_target_sha=target,
+            merge_commit_sha=merge_sha,
+            authorization_id=authorization_id,
+            merged_at=merged_at,
+        )
+        record.authorization_used = True
+        record.merge = merge
+        record.current_target_sha = merge_sha
+        record.state = SubmissionState.MERGED
+        self._merge_to_submission[merge.merge_id] = submission_id
+        self._assign_monitor(record)
+        if record.submission.reverts_merge_id:
+            original_id = self._merge_to_submission.get(record.submission.reverts_merge_id)
+            if original_id:
+                self._record(original_id).state = SubmissionState.REVERTED
+        return merge
+
     def _assign_monitor(self, record: _SubmissionRecord) -> None:
         worker = self._select_special_worker(
             record,
