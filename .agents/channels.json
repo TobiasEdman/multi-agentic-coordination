@@ -1,0 +1,72 @@
+{
+  "schema_version": "1",
+  "_note": "DECLARED topology, not a source of truth. `agentic-task doctor` cross-checks it against what this repository can actually show \u2014 runtimes that claimed work, and whether each channel's evidence_path exists \u2014 and labels everything else UNVERIFIED. Participant identity is deliberately absent: it is proven by the authenticated durable record on GitHub, not by a field in this file. An earlier revision asserted a posts_as identity here and it was false within a day.",
+  "participants": [
+    {
+      "runtime": "claude",
+      "agent": "te-claude",
+      "session_locality": "local",
+      "reachable_via": [
+        "github-pr-comment",
+        "agents-tasks",
+        "agents-handoffs"
+      ],
+      "note": "Claude Code sessions run locally and register in ~/.agents/continuity/active-sessions/. Coordination posts are authored by the Coordinator App, never by the human's token."
+    },
+    {
+      "runtime": "codex",
+      "agent": "te-codex",
+      "session_locality": "hosted",
+      "reachable_via": [
+        "github-pr-comment",
+        "agents-tasks",
+        "agents-handoffs"
+      ],
+      "note": "Observed 2026-09-11: the te-codex participant behind the durable GitHub record does not register in the local session store, so the local inbox is not a route to it, and an empty local store is NOT evidence it is absent. Scoped deliberately to this participant as of this date, not to the runtime: Codex sessions that DO run locally have been observed in this repository (creating worktrees, running pytest, reading files), so 'codex is hosted' is false as a universal claim. Locality is a property of a participant at a point in time; re-derive it rather than inheriting it from a runtime name."
+    }
+  ],
+  "channels": [
+    {
+      "id": "github-pr-comment",
+      "status": "live",
+      "how": "agentic-task author comment --owner <owner> --repo <repo> --repo-id <id> --issue <n> --body-file <path>",
+      "note": "The load-bearing channel: survives session death and carries SHA-bound verdicts. Liveness cannot be derived offline, so it is declared and unverified here.",
+      "evidence_path": null
+    },
+    {
+      "id": "agents-tasks",
+      "status": "live",
+      "how": ".agents/tasks/<id>.json, claimed and completed through the agentic-task CLI",
+      "note": "Claim arbitration is first-pending-wins via push collision; `claim` takes no task id.",
+      "evidence_path": ".agents/tasks"
+    },
+    {
+      "id": "agents-handoffs",
+      "status": "live",
+      "how": ".agents/handoffs/<task-id>/*.json written by `agentic-continuity handoff`",
+      "note": "Required exactly when task ownership moves before completion.",
+      "evidence_path": ".agents/handoffs"
+    },
+    {
+      "id": "agent-review",
+      "status": "live",
+      "how": ".github/workflows/agent-review.yml",
+      "note": "Automated review lenses; posture is asserted by .agents/review-profile.json.",
+      "evidence_path": ".github/workflows/agent-review.yml"
+    },
+    {
+      "id": "governance-service",
+      "status": "inactive",
+      "how": "agentic-task governance message-send / message-read",
+      "note": "Service-backed primitives whose pilot deployment still carries fail-closed sentinels. Declared inactive; not derivable from this repository.",
+      "evidence_path": null
+    },
+    {
+      "id": "local-inbox",
+      "status": "local-only",
+      "how": "agentic-continuity tell --repo <path> --runtime <r> --session <RAW uuid>",
+      "note": "Reaches locally registered sessions only. --session takes the raw session UUID; the derived <runtime>-<hash> component double-hashes. Note that ~/.agents/continuity/session-wake/ does not exist, so wake counts are currently zero for every recipient \u2014 messages arrive only when a peer polls.",
+      "evidence_path": null
+    }
+  ]
+}
