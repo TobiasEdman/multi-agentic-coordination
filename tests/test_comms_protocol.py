@@ -9,6 +9,7 @@ legality, counterparty/time-ordered acks, and decline supersession."""
 
 import hashlib
 import json
+import shlex
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -2656,3 +2657,691 @@ def test_r18_substitution_that_merges_is_still_refused():
     for wrapped in (f'echo "$({inner})"', f"echo `{inner}`"):
         with pytest.raises(cp.ProtocolError, match="substitution"):
             cp.merge_target_from_hook(_cmd(wrapped))
+
+
+# ---- round 9 of PR 49: arity, quote tracking, wrappers, globs, shell grammar,
+#      carrier authentication, and one explicit remaining limit
+#
+# Every command below is copied from the durable BLOCK's reproductions and
+# pinned to an EXACT outcome — a parsed target or a specific refusal, never
+# "raises something" — because accepting any error as success never proved the
+# invocation reached (or was correctly kept from) the authorization gate.
+
+_S9 = "a" * 40
+_M9 = "mer" + "ge"
+_PR9 = "p" + "r"
+_BASE9 = f"gh {_PR9} {_M9} 49 --repo o/r --match-head-commit {_S9}"
+
+
+@pytest.mark.parametrize("suffix", ["--body --help", "--subject -h", "--body --disable-auto"])
+def test_r19_boolean_flag_value_does_not_exempt_the_merge(suffix):
+    """`--help`/`-h`/`--disable-auto` as the VALUE of a string flag are data,
+    not flags, so the merge is still gated. The old naive "is the word anywhere
+    in the tail" scan read a flag value as a flag and waved the merge through."""
+    assert cp.merge_target_from_hook(_cmd(f"{_BASE9} {suffix}")) == ("o/r", 49, _S9)
+
+
+@pytest.mark.parametrize("suffix", ["--disable-auto --disable-auto=false", "--help --help=false"])
+def test_r19_attached_false_boolean_is_a_real_merge(suffix):
+    """Last occurrence wins: `--disable-auto=false` re-enables, `--help=false`
+    is not help, so both are real merges the gate must see."""
+    assert cp.merge_target_from_hook(_cmd(f"{_BASE9} {suffix}")) == ("o/r", 49, _S9)
+
+
+@pytest.mark.parametrize("suffix", ["--disable-auto=true", "--help=true"])
+def test_r19_attached_true_boolean_still_exempts(suffix):
+    """The attached true form is genuine cancellation/help and is not gated."""
+    assert cp.merge_target_from_hook(_cmd(f"{_BASE9} {suffix}")) is None
+
+
+def test_r19_escaped_quote_does_not_hide_brace_expansion():
+    """`\\"` inside `"…"` must not flip quote state, or a later UNQUOTED brace
+    expansion — a repo override — is scored as quoted data and authorized."""
+    command = _BASE9 + r' --body "\"" --subject {subject,--repo=other/repo}'
+    with pytest.raises(cp.ProtocolError, match="brace expansion"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+@pytest.mark.parametrize(
+    "prefix", ["env -u FOO", "sudo -u root", "nice -n 10", "stdbuf -o L", "exec -a name"]
+)
+def test_r19_wrapper_option_operands_do_not_hide_gh(prefix):
+    """A wrapper option's OPERAND is not the executable; the gh after it is."""
+    command = f"{prefix} gh --repo o/r {_PR9} {_M9} 49 --match-head-commit {_S9}"
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S9)
+
+
+def test_r19_append_assignment_prefix_reaches_the_gate():
+    """`FOO+=1 gh …` is a real assignment prefix; `+=` is recognised too."""
+    command = f"FOO+=1 gh --repo o/r {_PR9} {_M9} 49 --match-head-commit {_S9}"
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S9)
+
+
+def test_r19_wrapper_operands_do_not_over_refuse_readonly():
+    """Recognising wrapper operands must not deny ordinary wrapped reads."""
+    assert cp.merge_target_from_hook(_cmd("nice -n 10 rg pattern src/")) is None
+    assert cp.merge_target_from_hook(_cmd("sudo -u root systemctl status")) is None
+
+
+def test_r19_glob_executable_is_refused():
+    """`g[h]` can resolve to `gh`; an unquoted glob in command position that is
+    shaped like a pr-merge is refused rather than waved through as no-site."""
+    command = f"g[h] {_PR9} {_M9} 49 --repo o/r --match-head-commit {_S9}"
+    with pytest.raises(cp.ProtocolError, match="glob"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19_glob_in_flag_value_is_refused():
+    """`--body **/*(.On)` can expand into a later `--repo=other/repo`."""
+    with pytest.raises(cp.ProtocolError, match="glob"):
+        cp.merge_target_from_hook(_cmd(_BASE9 + " --body **/*(.On)"))
+
+
+def test_r19_quoted_glob_executable_is_harmless():
+    """Preserve quoting: `"g[h]"` is a literal command name, not gh."""
+    command = f'"g[h]" {_PR9} {_M9} 49 --repo o/r --match-head-commit {_S9}'
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+def test_r19_shell_reserved_word_does_not_hide_a_merge():
+    """`! gh …` really merges (negation only flips exit status); it must reach
+    a decision rather than return None."""
+    _must_not_fail_open(f"! {_BASE9}")
+
+
+@pytest.mark.parametrize(
+    "wrapped",
+    [
+        "if {base}; then true; fi",
+        "while {base}; do break; done",
+    ],
+)
+def test_r19_control_grammar_around_a_merge_is_refused(wrapped):
+    """A reserved word puts gh back in command position; the `;` it carries is
+    then refused as shell complexity."""
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(wrapped.format(base=_BASE9)))
+
+
+def test_r19_process_substitution_that_merges_is_refused():
+    """`cat <(gh pr merge …)` runs the merge inside a process substitution."""
+    with pytest.raises(cp.ProtocolError, match="process substitution"):
+        cp.merge_target_from_hook(_cmd(f"cat <({_BASE9})"))
+
+
+def test_r19_single_quoted_substitution_is_inert():
+    """Single-quoted text is data: `echo '$(gh pr merge 49)'` merges nothing.
+    Double-quoted `$(…)` still executes and stays refused (r18)."""
+    assert cp.merge_target_from_hook(_cmd(f"echo '$(gh {_PR9} {_M9} 49)'")) is None
+
+
+@pytest.mark.parametrize("edited", [False, True])
+def test_r19_edited_untrusted_gate_spoof_is_ignored(monkeypatch, edited):
+    """An untrusted author's "by codex" GATE line is not codex's gate, so it is
+    ignored — edited or not — and can never fail the merge closed. Authenticate
+    the claimed runtime BEFORE the edit fail-closed, or anyone can DoS merges by
+    editing a comment carrying a fake GATE line."""
+    _with_comments(
+        monkeypatch,
+        [_gate_comment_json(10, "declared", "g1", "codex", login="attacker", edited=edited)],
+    )
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_r19_trusted_edited_carrier_still_fails_closed(monkeypatch):
+    """The authenticated, matching, edited carrier is the one that fails
+    closed — its current text is unprovable."""
+    _with_comments(
+        monkeypatch,
+        [_gate_comment_json(10, "declared", "g1", "claude", edited=True)],
+    )
+    with pytest.raises(cp.ProtocolError, match="edited"):
+        cp.authenticated_gates(WO)
+
+
+# ---- round 9, second pass: lexical context, long wrapper options, glob slots
+#
+# Six defects the first candidate still had, found by an independent probe under
+# real bash+zsh (author Bash was sandbox-denied). Each is pinned to its exact
+# outcome. Quote context distinguishes OUTER shell quoting from quoting INSIDE
+# an executing substitution: command substitution runs inside double quotes but
+# not single; process substitution runs only unquoted.
+
+
+def test_r19b_apostrophes_in_double_quotes_do_not_hide_substitution():
+    """`'` inside `"…"` are literal bytes, not a single-quote delimiter, so the
+    `$(…)` between them is a real, executing command substitution."""
+    command = f"echo \"'$({_BASE9})'\""
+    with pytest.raises(cp.ProtocolError, match="command substitution"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19b_inner_quotes_of_a_substitution_are_preserved():
+    """The verb's own quotes belong to the INNER command; blanking them lost
+    the merge. `echo "$(gh pr 'merge' 49)"` really invokes gh."""
+    command = f"echo \"$(gh {_PR9} '{_M9}' 49)\""
+    with pytest.raises(cp.ProtocolError, match="command substitution"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19b_double_quoted_process_substitution_is_literal():
+    """Process substitution does NOT execute inside double quotes, so
+    `echo "<(gh pr merge …)"` is inert text and must pass through."""
+    command = f'echo "<({_BASE9})"'
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+def test_r19b_wrapper_long_option_operand_does_not_hide_gh():
+    """`sudo --user root gh …` — the long option's operand must not be taken
+    for the executable; gh still reaches the gate."""
+    command = f"sudo --user root gh {_PR9} {_M9} 49 --repo o/r --match-head-commit {_S9}"
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S9)
+
+
+def test_r19b_glob_in_subcommand_slot_is_refused():
+    """A glob in the SUBCOMMAND slot (`gh p[r] merge`) can expand to `pr`."""
+    command = f"gh p[r] {_M9} 49 --repo o/r --match-head-commit {_S9}"
+    with pytest.raises(cp.ProtocolError, match="glob"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19b_glob_in_verb_slot_is_refused():
+    """A glob in the VERB slot (`gh pr m[e]rge`) can expand to `merge`."""
+    command = f"gh {_PR9} m[e]rge 49 --repo o/r --match-head-commit {_S9}"
+    with pytest.raises(cp.ProtocolError, match="glob"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19b_quoted_glob_in_slots_stays_harmless():
+    """Preserve quoting: a quoted glob in a structural slot is a literal, not
+    an expansion, so `gh "p[r]" merge` (bogus subcommand) merges nothing."""
+    command = f'gh "p[r]" {_M9} 49 --repo o/r --match-head-commit {_S9}'
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+# ---- round 9, third pass: substitution delimiters and nesting
+#
+# `_scan_paren_body` must balance parens with QUOTE awareness (a quoted `(`/`)`
+# is data), and `_substitution_bodies` must recurse into nested substitutions.
+
+
+@pytest.mark.parametrize(
+    "arg",
+    ["'('", "')'"],
+)
+def test_r19c_quoted_paren_in_substitution_body_is_still_a_merge(arg):
+    """A quoted `(`/`)` inside `$(…)` is literal data, so the substitution's
+    real closing paren is the unquoted one — the inner merge still executes."""
+    command = f'echo "$(gh {_PR9} {_M9} 49 --body {arg})"'
+    with pytest.raises(cp.ProtocolError, match="command substitution"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19c_nested_command_substitution_is_refused():
+    """`echo "$(echo "$(gh pr merge 49)")"` — the inner command substitution
+    executes; recursion into the body finds it."""
+    command = f'echo "$(echo "$(gh {_PR9} {_M9} 49)")"'
+    with pytest.raises(cp.ProtocolError, match="command substitution"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19c_process_substitution_nested_in_command_substitution_is_refused():
+    """`echo "$(cat <(gh pr merge 49))"` — the process substitution inside the
+    (executing) command substitution runs the merge."""
+    command = f'echo "$(cat <(gh {_PR9} {_M9} 49))"'
+    with pytest.raises(cp.ProtocolError, match="substitution"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19c_escaped_dollar_paren_is_not_a_substitution():
+    """`echo "\\$(gh pr merge 49)"` — the escaped `$` is literal, so nothing
+    executes and the command passes through."""
+    command = f'echo "\\$(gh {_PR9} {_M9} 49)"'
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'echo ">(gh {_PR9} {_M9} 49)"',  # process sub inert in double quotes
+        f"echo '<(gh {_PR9} {_M9} 49)'",  # and inert in single quotes
+    ],
+)
+def test_r19c_quoted_process_substitution_stays_inert(command):
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+@pytest.mark.parametrize("prefix", ["sudo --user=root", "sudo --group staff"])
+def test_r19c_more_long_wrapper_option_forms_reach_the_gate(prefix):
+    """Attached (`--user=root`) and other separate long-option operands must
+    not hide the gh that follows."""
+    command = f"{prefix} gh {_PR9} {_M9} 49 --repo o/r --match-head-commit {_S9}"
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S9)
+
+
+# ---- round 9, fourth pass: composing wrapper grammar + lexical fallback
+#
+# The grammar must compose across MANY options and NESTED wrappers, the
+# shell-command-string fallback must key on the RESOLVED executable, and a
+# genuinely unknown-arity option must fail closed for a merge-bearing form.
+
+_WRAP_COMPOSE = [
+    "sudo --user root --group staff",
+    "sudo --group staff --user root",
+    "sudo --user=root --group staff",
+    "sudo -u root --group staff",
+    "sudo -uroot -gstaff",
+    "sudo --non-interactive --user root --group staff",
+    "sudo --user root --group staff --",
+    "sudo --user root env -u X",
+    "sudo --user=root env -u X -u Y",
+    "env -u X sudo --user root --group staff",
+    "env -u X -u Y nice -n 5",
+    "command -p env -u X nice -n 5",
+    "nice -n 5 env -u X -u Y",
+    "nohup env -u X nice -n 5",
+    "exec -a label env -u X nice -n 5",
+]
+
+
+@pytest.mark.parametrize("prefix", _WRAP_COMPOSE)
+def test_r19d_composed_wrapper_grammar_reaches_the_gate(prefix):
+    """Known operand/boolean options compose across several options and nested
+    wrappers; gh still reaches the gate as the exact target."""
+    command = f"{prefix} gh {_PR9} {_M9} 49 --repo o/r --match-head-commit {_S9}"
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S9)
+
+
+@pytest.mark.parametrize("prefix", _WRAP_COMPOSE)
+def test_r19d_inert_quoted_data_behind_wrappers_is_not_a_merge(prefix):
+    """The shell-command-string fallback keys on the RESOLVED executable, not
+    the raw first word, so a wrapper (incl. env/nohup) around an inert echo
+    carrying a single-quoted substitution is not refused."""
+    command = f"{prefix} echo '$(gh {_PR9} {_M9} 49)' {_PR9}"
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+@pytest.mark.parametrize("prefix", _WRAP_COMPOSE)
+def test_r19d_ordinary_variable_arguments_behind_wrappers_are_not_a_merge(prefix):
+    command = f'{prefix} printf "%s %s" "$BASE" "$HEAD"'
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+def test_r19d_single_quoted_substitution_with_trailing_word_is_inert():
+    """`echo '$(gh pr merge 49)' pr` — single-quoted data plus a trailing pr
+    word. The fallback uses the quote-aware substitution result, not a literal
+    `$(` byte scan."""
+    command = f"echo '$(gh {_PR9} {_M9} 49)' {_PR9}"
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+def test_r19d_executing_substitution_with_trailing_word_is_refused():
+    """A real (double-quoted) substitution still denies, trailing word or not."""
+    command = f'echo "$(gh {_PR9} {_M9} 49)" {_PR9}'
+    with pytest.raises(cp.ProtocolError, match="command substitution"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19d_unknown_arity_wrapper_option_fails_closed_for_a_merge():
+    """A genuinely unknown-arity wrapper option that hides gh in a merge-bearing
+    command fails closed rather than returning None."""
+    command = (
+        f"sudo --frobnicate operand gh {_PR9} {_M9} 49 --repo o/r --match-head-commit {_S9}"
+    )
+    with pytest.raises(cp.ProtocolError, match="arity cannot be resolved"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19d_unknown_arity_wrapper_option_on_inert_command_is_not_refused():
+    """The fail-closed is merge-shaped only: an unknown option before ordinary
+    read-only work is not refused."""
+    assert cp.merge_target_from_hook(_cmd("sudo --frobnicate operand rg pattern src/")) is None
+
+
+def test_r19d_known_boolean_before_inert_echo_is_not_over_refused():
+    """`sudo -H echo … --match-head-commit …` — `-H` is a documented boolean, so
+    the option run is not ambiguous and the inert echo is not refused."""
+    command = f"sudo -H echo gh {_PR9} {_M9} 49 --match-head-commit {_S9}"
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+def test_r19d_known_boolean_wrapper_option_before_real_merge_reaches_gate():
+    """`sudo -H gh pr merge …` — a boolean does not displace gh."""
+    command = f"sudo -H gh {_PR9} {_M9} 49 --repo o/r --match-head-commit {_S9}"
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S9)
+
+
+# ---- round 9, fifth pass: env --split-string (-S) is command-producing
+#
+# `env -S PAYLOAD [TRAILING…]` splits PAYLOAD into words and runs them with
+# TRAILING appended, so a gh merge can be spread across the payload and the
+# following words, or hidden whole inside one operand. Treating -S as an
+# ordinary operand consumed its `gh` payload with the option (gh never stood in
+# command position, so no site formed and the hook returned None — a fail-open),
+# and, for an inert `env -S echo '<data>'`, pushed the quoted data word into
+# command position where the indirection heuristic misread it. The whole
+# 38-case family from the durable probe is pinned here: five payload/trailing
+# split points, three -S spellings, plain and nested wrappers, plus the inert
+# echo cases. Assembled from fragments so this file never carries the literal
+# phrase, exactly like the surrounding rounds.
+_S5 = "a" * 40
+_M5 = "mer" + "ge"
+_PR5 = "p" + "r"
+_MERGE_WORDS = ["gh", _PR5, _M5, "49", "--repo", "o/r", "--match-head-commit", _S5]
+
+
+def _split_string_option(spelling, payload):
+    quoted = shlex.quote(payload)
+    return {
+        "short_separate": "-S " + quoted,
+        "short_attached": "-S" + quoted,
+        "long_attached": "--split-string=" + quoted,
+    }[spelling]
+
+
+@pytest.mark.parametrize("prefix", ["", "sudo --user root "])
+@pytest.mark.parametrize("spelling", ["short_separate", "short_attached", "long_attached"])
+@pytest.mark.parametrize("boundary", [1, 2, 3, 4, 8])
+def test_r19e_env_split_string_merge_is_refused(prefix, spelling, boundary):
+    """Every payload/trailing split of a gh merge behind env -S is refused as
+    command-string indirection — the merge really executes however it is split,
+    and a payload carrying ONLY the executable (boundary=1) is covered too."""
+    payload = " ".join(_MERGE_WORDS[:boundary])
+    rest = " ".join(shlex.quote(word) for word in _MERGE_WORDS[boundary:])
+    option = _split_string_option(spelling, payload)
+    command = prefix + "env " + option + ((" " + rest) if rest else "")
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+@pytest.mark.parametrize("prefix", ["", "sudo --user root "])
+@pytest.mark.parametrize("spelling", ["short_separate", "short_attached", "long_attached"])
+def test_r19e_env_split_string_inert_payload_is_allowed(prefix, spelling):
+    """A single-quoted `$(gh pr merge …)` handed to echo via env -S is data, not
+    an invocation; every -S spelling (incl. the glued-in `-Secho`) must pass it
+    through rather than misread the trailing data word as indirection."""
+    option = _split_string_option(spelling, "echo")
+    command = prefix + "env " + option + " '$(gh " + _PR5 + " " + _M5 + " 49)' " + _PR5
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+@pytest.mark.parametrize("prefix", ["", "sudo --user root "])
+def test_r19e_plain_env_operand_around_inert_data_is_not_a_merge(prefix):
+    """An ordinary operand option (`env -u X`) around the same inert data must
+    still pass through — the operand path is untouched by the -S fix."""
+    command = prefix + "env -u X echo '$(gh " + _PR5 + " " + _M5 + " 49)' " + _PR5
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+def test_r19e_plain_env_wrapper_without_split_string_still_parses():
+    """`env gh pr merge …` (env as a plain wrapper, no -S) is a real, readable
+    invocation and must still reach the gate as the exact target."""
+    command = f"env gh {_PR5} {_M5} 49 --repo o/r --match-head-commit {_S5}"
+    assert cp.merge_target_from_hook(_cmd(command)) == ("o/r", 49, _S5)
+
+
+# ---- round 9, sixth pass: env -S is env's own splitter, and the outer shell
+#      evaluates substitutions around it
+#
+# Two independently shell-proven classes the fifth pass still failed OPEN:
+#   1. The outer shell evaluates `$(…)`/`<(…)` BEFORE it runs env, so a merge
+#      inside an executing substitution runs even when the env split-string
+#      command (echo/cat) is itself inert.
+#   2. env's own -S splitter treats `\_` as an argument SEPARATOR, so
+#      `gh\_pr\_merge` is a real `gh pr merge` that shlex would fold into the
+#      single inert token `gh_pr_merge`.
+# Both are pinned to exact outcomes; single-quoted counterparts stay inert.
+_MERGE6 = f"gh {_PR5} {_M5} 49 --repo o/r --match-head-commit {_S5}"
+_LITERAL6 = f"$(gh {_PR5} {_M5} 49)"
+_TAIL6 = [_PR5, _M5, "49", "--repo", "o/r", "--match-head-commit", _S5]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'env -S echo "$({_MERGE6})"',  # outer command substitution executes
+        f"env -S cat <({_MERGE6})",  # outer process substitution executes
+        f'env -S "env -u X echo" "$({_MERGE6})"',  # nested inert env + executing sub
+    ],
+)
+def test_r19f_outer_shell_substitution_around_env_split_is_refused(command):
+    """The outer shell runs the substitution before env, so the merge inside a
+    double-quoted `$(…)` or an unquoted `<(…)` executes even though the env
+    split-string command is inert. Reconstructing env argv must not skip the
+    outer-shell substitution scan."""
+    with pytest.raises(cp.ProtocolError, match="substitution"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"env -S echo '$({_MERGE6})'",  # single-quoted: inert data
+        f"env -S echo '<({_MERGE6})'",  # single-quoted process sub: inert
+        f"env -S 'env -u X echo' '$({_MERGE6})'",  # nested env, inert literal
+    ],
+)
+def test_r19f_outer_shell_literal_substitution_around_env_split_is_inert(command):
+    """Single-quoted `$(…)`/`<(…)` is data echo prints — nothing merges — so
+    these pass through with no decision."""
+    assert cp.merge_target_from_hook(_cmd(command)) is None
+
+
+def test_r19f_env_split_escape_word_boundary_separate_is_refused():
+    """env's -S splitter turns `\\_` into a word boundary, so `gh\\_pr\\_merge`
+    is a real `gh pr merge`; shlex would fold it into the inert `gh_pr_merge`."""
+    argv = ["env", "-S", r"gh\_pr\_merge", "49", "--repo", "o/r",
+            "--match-head-commit", _S5]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+def test_r19f_env_split_escape_word_boundary_attached_is_refused():
+    """Same escape-fused merge in the attached `-S…` spelling."""
+    argv = ["env", r"-Sgh\_pr\_merge", "49", "--repo", "o/r",
+            "--match-head-commit", _S5]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "env -u X gh",  # wrapper inside the payload
+        "FOO=1 gh",  # assignment prefix inside the payload
+        "FOO=1 env -u X gh",  # both
+        "env -S gh",  # a nested split-string inside the payload
+    ],
+)
+def test_r19f_env_split_payload_composition_is_refused(payload):
+    """Wrappers, assignments and a nested split-string INSIDE the -S payload all
+    reconstruct to a real gh merge and are refused."""
+    argv = ["env", "-S", payload, *_TAIL6]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+def test_r19f_env_split_outer_operand_before_split_is_refused():
+    """`env -u X -S gh …` — an ordinary operand option ahead of -S is consumed,
+    then the split-string payload+trailing reconstructs the merge."""
+    argv = ["env", "-u", "X", "-S", "gh", *_TAIL6]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["env", "-S", "echo", _LITERAL6, "pr"],  # echo + single-quoted literal
+        ["env", "-S", "env -u X echo", _LITERAL6, "pr"],  # nested inert env
+        ["env", "-S", "echo", "gh", *_TAIL6],  # echo prints the gh words
+    ],
+)
+def test_r19f_env_split_payload_inert_is_allowed(argv):
+    """A -S payload whose executable is echo — words, or a single-quoted
+    substitution handed to it — merges nothing and passes through."""
+    assert cp.merge_target_from_hook(_cmd(shlex.join(argv))) is None
+
+
+# ---- round 9, seventh pass: env's native whitespace, and NESTED
+#      command-producing forms inside a -S payload or a substitution body
+#
+# Three more independently shell-proven classes on the same recogniser:
+#   3. env's -S splitter separates on ALL ASCII whitespace, not only space/tab.
+#   4. A -S payload can itself nest another `env -S` (full or `\_`-fused words)
+#      or a `bash -c "…"`; flat-scanning the reconstruction alone missed it.
+#   5. An executing `$(…)`/`<(…)` whose body is itself an `env -S` form was
+#      flat-scanned and missed.
+# All pinned to exact outcomes; single-quoted / echo counterparts stay inert.
+_ENV_SPLIT_MERGE = f"env -S 'gh {_PR5} {_M5}' 49 --repo o/r --match-head-commit {_S5}"
+
+
+@pytest.mark.parametrize("separator", [" ", "\t", "\n", "\r", "\f", "\v"])
+def test_r19g_env_split_native_whitespace_is_refused(separator):
+    """env's -S splitter separates on ALL ASCII whitespace (space, tab, newline,
+    CR, FF, VT), not only space/tab — so `gh<ws>pr<ws>merge` is a real merge that
+    shlex would otherwise fold into one inert token."""
+    payload = separator.join(["gh", _PR5, _M5])
+    argv = ["env", "-S", payload, "49", "--repo", "o/r", "--match-head-commit", _S5]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        # a nested env -S with the whole invocation quoted
+        ["env", "-S", f"env -S 'gh {_PR5} {_M5}'", "49", "--repo", "o/r",
+         "--match-head-commit", _S5],
+        # a nested env -S whose words are fused by the `\_` escape
+        ["env", "-S", r"env -S 'gh\_pr\_merge'", "49", "--repo", "o/r",
+         "--match-head-commit", _S5],
+        # a nested bash -c command string carrying the whole merge
+        ["env", "-S", f"bash -c 'gh {_PR5} {_M5} 49 --repo o/r --match-head-commit {_S5}'"],
+    ],
+)
+def test_r19h_env_split_payload_nested_command_producer_is_refused(argv):
+    """A -S payload that itself nests a command-producing form — another env -S,
+    or a `bash -c "…"` — reconstructs to a real merge and is refused; the
+    reconstruction is judged by the full recursive recogniser, not a flat scan."""
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+def test_r19h_env_split_payload_nested_echo_is_inert():
+    """A nested `env -S echo` around a single-quoted substitution still merges
+    nothing and passes through."""
+    argv = ["env", "-S", "env -S echo", _LITERAL6, "pr"]
+    assert cp.merge_target_from_hook(_cmd(shlex.join(argv))) is None
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f'echo "$({_ENV_SPLIT_MERGE})"',  # command-sub body is an env -S merge
+        f"cat <({_ENV_SPLIT_MERGE})",  # process-sub body is an env -S merge
+        f'env -S echo "$({_ENV_SPLIT_MERGE})"',  # outer env -S + executing sub
+    ],
+)
+def test_r19i_substitution_body_that_is_env_split_is_refused(command):
+    """An executing `$(…)`/`<(…)` whose body is itself an env -S merge is
+    refused — the substitution scan judges the body with the recursive
+    recogniser, so env -S nested inside a substitution is not missed."""
+    with pytest.raises(cp.ProtocolError, match="substitution"):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+def test_r19i_single_quoted_substitution_of_env_split_is_inert():
+    """The single-quoted counterpart is inert data echo prints; it passes
+    through with no decision."""
+    argv = ["echo", f"$({_ENV_SPLIT_MERGE})"]
+    assert cp.merge_target_from_hook(_cmd(shlex.join(argv))) is None
+
+
+# ---- round 9, eighth pass: whole-command context, env's own option/escape
+#      semantics, and interpreter -c clusters
+#
+# From the provisional recursive review of the recogniser:
+#   * a real merge in an EARLIER segment must not be swallowed by a later inert
+#     `env -S` (the blanket early-return regressed exactly that);
+#   * env RE-PROCESSES the reconstructed -S words as its own argv, so a
+#     reinserted `-u` option, a `#` comment, and the `\c` stop all still run
+#     `gh pr merge`;
+#   * env decodes its escapes INSIDE double quotes, so `bash -c "gh\_pr\_merge"`
+#     runs a real merge; and a `-c`/`-xc` cluster takes the next word as the
+#     command string.
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"gh {_PR5} {_M5} 49 --repo o/r --match-head-commit {_S5} ; env -S echo done",
+        f"bash -c 'gh {_PR5} {_M5} 49 --repo o/r --match-head-commit {_S5}' ; env -S echo done",
+    ],
+)
+def test_r19j_real_merge_before_inert_env_split_is_not_swallowed(command):
+    """A real merge (direct or via bash -c) in an earlier `;`-segment must be
+    refused even though a later inert `env -S echo` is present — split-string
+    handling must not short-circuit the whole command to None."""
+    with pytest.raises(cp.ProtocolError):
+        cp.merge_target_from_hook(_cmd(command))
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "-u X gh",  # env re-processes -u X as its own option; gh is the command
+        "gh # ignored",  # env discards the # comment, then runs gh pr merge
+        r"gh\c ignored",  # env's \c stops processing after gh
+    ],
+)
+def test_r19j_env_native_option_and_escape_semantics_are_refused(payload):
+    """env re-parses the reconstructed -S words as its own argv (option, comment,
+    \\c stop), so each still runs `gh pr merge` and must be refused."""
+    argv = ["env", "-S", payload, _PR5, _M5, "49", "--repo", "o/r",
+            "--match-head-commit", _S5]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+def test_r19j_bash_dash_c_cluster_in_env_split_is_refused():
+    """A `-xc` cluster (`-c` last) takes the next word as its command string, so
+    `env -S 'bash -xc "gh pr merge …"'` still merges."""
+    payload = f'bash -xc "gh {_PR5} {_M5} 49 --repo o/r --match-head-commit {_S5}"'
+    argv = ["env", "-S", payload]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+def test_r19j_env_double_quoted_escape_in_bash_c_is_refused():
+    """env decodes `\\_` inside double quotes to a space, so the bash -c operand
+    `"gh\\_pr\\_merge 49 …"` becomes `gh pr merge 49 …` that bash then runs."""
+    payload = r'bash -c "gh\_pr\_merge 49 --repo o/r --match-head-commit ' + _S5 + '"'
+    argv = ["env", "-S", payload]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+# ---- round 9, ninth pass: two exact HIGH findings from the consolidated review
+#
+# The `-c` cluster and the `eval` boundary, in the recursive shell context env's
+# reconstruction reaches. Both are the SAME already-supported boundaries applied
+# recursively; neither broadens the supported grammar.
+
+
+def test_r19k_bash_dash_ce_cluster_command_string_is_the_next_word():
+    """`bash -ce 'gh pr merge 49'` — `c` need not be last in the cluster; bash's
+    `-c` is a flag and the command string is the NEXT operand, so this merges."""
+    payload = f"bash -ce 'gh {_PR5} {_M5} 49'"
+    argv = ["env", "-S", payload]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
+
+
+def test_r19k_eval_inside_bash_c_is_refused_recursively():
+    """`bash -c 'eval gh pr merge 49'` — eval joins its operands and runs them,
+    so the merge executes; the eval refusal boundary must hold recursively."""
+    payload = f"bash -c 'eval gh {_PR5} {_M5} 49'"
+    argv = ["env", "-S", payload]
+    with pytest.raises(cp.ProtocolError, match="shell command string"):
+        cp.merge_target_from_hook(_cmd(shlex.join(argv)))
