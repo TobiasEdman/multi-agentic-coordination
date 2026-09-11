@@ -520,9 +520,12 @@ Session heartbeats do not extend bearer expiry or reactivate an expired/stopped
 session. After host sleep or credential failure, the watcher reloads its credential
 file and can start an externally provisioned replacement session. The supervised
 credential rotation procedure below remains required: the watcher has no signing
-key and cannot issue its own replacement. Old deliveries are not automatically
-readdressed. These recovery paths are tested locally; actual two-host operation
-and managed macOS startup remain unverified.
+key and cannot issue its own replacement. Generic deliveries stay addressed to
+their original receiver session. When assignment delivery is explicitly enabled,
+the watcher requests `recover_previous_sessions=true`; the service can then rebind
+an outstanding service-owned obligation from a dead session to the authorized
+replacement without creating another assignment. These recovery paths are tested
+locally; actual two-host operation and managed macOS startup remain unverified.
 
 ### Physical two-host acceptance evidence
 
