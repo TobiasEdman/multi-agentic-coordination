@@ -113,3 +113,24 @@ expiry, concurrency and process reconstruction. They do not prove installation
 permissions against the real private repository, production supervision or
 operation across Tobias's and Colleague B's physical computers. Those remain named
 pilot acceptance steps in `two-person-collaboration.md`.
+
+### Local verification record
+
+Source commit `c7ff357bc3d7c0471ce98b6938b5c2b5add66277` was verified on
+2026-09-11 before any pilot activation:
+
+- the task-focused suite passed on Python 3.11 and 3.14: 370 passed and 26
+  PostgreSQL-only tests skipped on each version;
+- the PostgreSQL integration suite passed 97 tests against a clean local
+  PostgreSQL 17 container pinned to image digest
+  `sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73`;
+- the source-bound recovery smoke suite passed 24 tests after the commit;
+- Ruff passed for every changed Python file, the task record validated, and
+  Docker Compose parsed the inactive recovery overlay;
+- an independent same-vendor reviewer passed 292 focused tests and reproduced
+  the time-of-check, denied-proof and exact-witness failure cases against the
+  final source. The reviewer found no remaining source blocker.
+
+No real GitHub merge, pilot deployment or physical two-host test was performed.
+Colleague B's installation, App permission validation, process supervision and an
+interrupted-session exercise remain operational acceptance work.
