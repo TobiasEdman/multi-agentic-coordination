@@ -931,3 +931,74 @@ protection, and protect a policy naming the new canonical remote. Until those
 external choices and checks exist, keep the pilot inactive. Never infer the
 owner from GitHub's redirect; immutable repository ID `1000000001` must match
 throughout.
+
+## Optional accepted-review comment publisher
+
+Task 0032 connects accepted goal-bound review records to a durable SQL queue.
+Both approval and rejection results are historical notices. They grant no
+native GitHub approval, quorum credit or merge authority. Legacy reviews
+without a goal are recorded as `excluded: legacy_review_without_goal` in
+authenticated `approval_status`; they do not block eligible publications.
+
+The default deployment does not run this process. After separate activation
+approval, an operator can include `compose.comments.yaml` from the reviewed
+release and enable its `comments` profile (Compose >=2.24.0). The release owner
+must include and verify this new overlay in the immutable release bundle;
+an existing release receipt does not cover it. Do not mount candidate source.
+
+Prepare an owner-controlled external copy of
+`deploy/comment-publication.example.json`. Its zero App/user IDs deliberately
+fail validation. Verify the numeric repository ID and GraphQL node ID, the
+separate publisher App and exact bot user ID/node/login, and the approved
+current repository owner. The App uses only `issues:write`,
+`pull_requests:read`, and `metadata:read`; it must use a different App and RSA
+key from the integration App. Configure the external file, key and installation
+ID paths in the private Compose env file. No token or private key belongs in
+the JSON configuration.
+
+Set `accepted_after` to an explicit UTC cutover and `ttl_seconds` to the
+maximum age at which a new notice may be posted (60–604800 seconds).
+The deadline is acceptance time plus that TTL, never restart time. Existing
+jobs retain their original target, publisher, content and deadline after
+configuration changes. `enabled:false` keeps publication paused while the
+producer records obligations. Migrator mode validates the optional
+`AGENTIC_COMMENT_PUBLICATION_FILE` and saves its protected configuration in
+`publication_projects`; the runtime role cannot change it. Migration without
+that file preserves existing configuration.
+
+Stop older service processes before this upgrade. Once a project publication
+configuration exists, the database rejects snapshot writes from older
+processes that cannot atomically create publication jobs. Both snapshot and
+indexed writers require the new code; a disabled publication configuration
+does not remove this fence. Start the reviewed governance service and, only
+after activation is approved, the separate `comment-publisher` service. It
+uses `AGENTIC_PROCESS_MODE=dispatch-comments`, publishes no TCP port, runs in
+the foreground, and has deployment-managed restart and SIGTERM handling.
+No model process is launched by this publisher.
+
+The dispatcher uses short database transactions, then releases locks before
+GitHub I/O. It configures libpq `connect_timeout=5`, `statement_timeout=10000`
+and `lock_timeout=3000` (the last two are milliseconds). HTTP is bounded and
+closed at process exit; stop is checked at publication request/page boundaries
+and before POST. An in-flight request can
+finish during shutdown, so any unknown outcome remains in the independent
+attempt journal. Restart performs GET reconciliation, never a second POST.
+After three consecutive cycle failures the process exits nonzero for the
+deployment restart/log surface. Per-job errors and retry dates remain visible
+in authenticated `approval_status.publications`; retries back off to one hour.
+
+Use the current registered policy for publication. Superseded rounds, changed
+policies and elapsed deadlines prevent new effects. Already armed historical
+attempts may be reconciled under current same-project read authority even
+after the worker credential or old policy expires. Disabled registration,
+emergency stop or a mismatched publisher prevents external calls. Such history
+stays visible and requires restoration of valid authority for reconciliation.
+Publisher startup verifies the immutable provisioning audit and exact catalog
+bytes, then restores committed source history without requiring active worker
+credentials. The normal API service retains its live-worker admission checks.
+
+Migration 0007 may be reversed only before any project publication
+configuration exists. It locks the affected tables before checking emptiness.
+Never delete publication or effect history to make a downgrade or retry work.
+Production activation, real GitHub posting and acceptance on Tobias's and
+Colleague B's physical machines remain separate from the simulated integration tests.

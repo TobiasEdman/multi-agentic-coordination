@@ -1444,3 +1444,63 @@ Task 0031 verification identity:
   `/private/tmp/reviewer-github-effects-0031-final-clean-py312.xml`,
   SHA-256 `171a1442a109fc25e3c22b38917688a4cbf860f53fa9fe17ff6bc8e72111c83e`. This reviewer did not run PostgreSQL;
   it is same-vendor review, not Claude approval or operational acceptance.
+
+### Automatic accepted-review publication — task 0032
+
+The production persistence layer now records publication responsibility in the
+same PostgreSQL transaction as an accepted goal-bound review. Both `approve`
+and `reject` produce historical notices. A producer failure rolls back the
+review, its idempotency response and the publication job in snapshot and
+indexed storage. The public status is exposed through authenticated
+`approval_status.publications`, with durable errors and retry dates.
+
+The source is the immutable accepted review plus its unique `review.recorded`
+audit event and exact assignment input bundle. It includes the actual human,
+principal, delegation, runtime, model, vendor, role and reviewed round. A
+later round with the same HEAD cannot retarget that notice or make it current
+again. Rendering excludes raw findings and escapes provenance text; the notice
+does not create a native GitHub approval or change merge/quorum semantics.
+
+`publication_projects` is migration-owner configuration; the runtime can only
+read it. An explicit cutover governs backfill and the original acceptance time
+sets the publication deadline. Existing jobs are never re-rendered or given a
+new deadline when configuration changes. Legitimate legacy reviews lacking a
+goal are recorded as immutable exclusions with a visible reason, so they do
+not stall eligible work. Once configured, the database fences older snapshot
+writers that cannot commit publication responsibility atomically.
+
+A dedicated `dispatch-comments` service process obtains current service/App
+authority independently of the reviewer's session. Startup verifies the exact
+constitutional provisioning audit and catalog; historical reconstruction does
+not require live worker credentials. Ordinary API startup retains its live
+credential checks. No worker or human is impersonated for publication.
+
+Queue scheduling, immutable first-attempt reservation and external observation
+are separate. Only the independently committed effect journal permits one
+POST. Permanent blocking and first reservation lock the same job row; a late
+dispatcher cannot revive a blocked job. Stop, original deadline and current
+policy are checked after relevant waits. Once an outcome is uncertain,
+restart can only reconcile it through GET, including after the old policy or
+worker session expires. Current registration, policy and matching publisher
+authority are still required; emergency stop denies external calls.
+
+GitHub I/O runs outside project transactions. The optional
+`compose.comments.yaml` descriptor runs a foreground process with restart and
+stop handling and no published TCP port. The inactive configuration example
+and exact operator procedure are in [the deployment guide](../../deploy/README.md#optional-accepted-review-comment-publisher).
+The release owner must incorporate the overlay in a reviewed immutable release;
+existing release receipts do not cover it automatically.
+
+Verification covers production factory/backend restoration, authenticated ASGI
+review acceptance, real PostgreSQL transactions and concurrent dispatcher
+instances/connections, with
+simulated GitHub effects. Startup tests exercise `build_application` with the
+real nonempty catalog and simulated expired/stopped credential rows; they do
+not claim a live deployment. Supporting existing test fixtures were updated for
+the new transactional callback and migration order; the task's claimed goal
+and authority remain unchanged.
+
+The full two-person goal remains active. This integration does not activate
+the pilot, launch paid models, merge a PR, or prove operation on Tobias's and
+Colleague B's physical machines. Comment-only delivery still does not satisfy the
+full external-delivery readiness gate for autonomous merging.

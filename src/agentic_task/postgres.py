@@ -144,6 +144,7 @@ class PostgresStore:
         mutation: Callable[[dict[str, Any] | None], tuple[Mapping[str, Any], Result]],
         *,
         authorize: Callable[[Cursor, dict[str, Any] | None], None] | None = None,
+        project_result: Callable[[Cursor, Mapping[str, Any], Result], None] | None = None,
     ) -> Result:
         """Serialize one project transition and append its immutable snapshot."""
         with self.transaction() as cursor:
@@ -167,14 +168,24 @@ class PostgresStore:
             if authorize is not None:
                 authorize(cursor, old_state)
             new_state, result = mutation(old_state)
+            if project_result is not None:
+                project_result(cursor, new_state, result)
             encoded = json.dumps(new_state, sort_keys=True, separators=(",", ":"))
             state_hash = hashlib.sha256(encoded.encode()).hexdigest()
             if previous is None or previous[1] != state_hash:
-                cursor.execute(
-                    "INSERT INTO coordination_snapshots(project_id, state, state_hash) "
-                    "VALUES (%s, %s::json, %s)",
-                    (project_id, encoded, state_hash),
-                )
+                if project_result is None:
+                    # Legacy/default generation; activation's DB trigger denies
+                    # this path. Also supports pre-activation schema migration.
+                    cursor.execute(
+                        "INSERT INTO coordination_snapshots(project_id,state,state_hash) VALUES (%s,%s::json,%s)",
+                        (project_id, encoded, state_hash),
+                    )
+                else:
+                    cursor.execute(
+                        "INSERT INTO coordination_snapshots(project_id,state,state_hash,publication_writer) "
+                        "VALUES (%s,%s::json,%s,1)",
+                        (project_id, encoded, state_hash),
+                    )
             return result
 
 

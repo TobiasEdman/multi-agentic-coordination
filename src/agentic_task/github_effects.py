@@ -1,9 +1,10 @@
 """Immutable comment effects and independently committed attempt accounting.
 
-This is a publisher component, not the production governance dispatcher.
-The resolver MUST select already committed service-owned intent and recheck
+The generic delivery resolver MUST select already committed service-owned intent and recheck
 current actor, policy and source authorization. Neither a client pointer nor
 uncommitted state in the calling transaction is an acceptable resolver source.
+The production dispatcher uses publish_committed with typed service authority
+instead; it does not authenticate as a historical worker.
 The attempt journal deliberately never takes the project advisory lock: the
 caller may already hold it. Only a confirmed first reservation permits POST.
 """
@@ -159,6 +160,25 @@ class AttemptJournal(Protocol):
     ) -> None: ...
 
 
+@dataclass(frozen=True)
+class PublicationAuthority:
+    """Service authority supplied by a committed source/policy resolver.
+
+    No worker credential, delegation or human identity is synthesized here.
+    This is an internal capability, never deserialized from an RPC request.
+    """
+
+    project_id: str
+    service_identity: str
+    intent_sha256: str
+    may_publish: bool
+
+    def require(self, intent: CommentIntent, *, publish: bool) -> None:
+        if (self.project_id != intent.project_id or not self.service_identity
+                or self.intent_sha256 != intent.sha256 or (publish and not self.may_publish)):
+            raise EffectError("publication_authority_denied")
+
+
 class PostgresEffectJournal:
     """Separate commits; no project locks, lease takeover or retry-to-POST path.
 
@@ -167,8 +187,9 @@ class PostgresEffectJournal:
     table must never be reconstructed from a potentially rolled-back snapshot.
     """
 
-    def __init__(self, store: PostgresStore) -> None:
+    def __init__(self, store: PostgresStore, *, reserve_guard: Callable[[Any, CommentIntent], None] | None = None) -> None:
         self.store = store
+        self.reserve_guard = reserve_guard
 
     @staticmethod
     def _row(row: tuple[Any, ...], *, may_post: bool = False) -> Attempt:
@@ -186,6 +207,8 @@ class PostgresEffectJournal:
     def reserve(self, intent: CommentIntent, delivery_id: str) -> Attempt:
         fence = uuid4().hex
         with self.store.transaction() as cur:
+            if self.reserve_guard is not None:
+                self.reserve_guard(cur, intent)
             cur.execute(
                 "INSERT INTO external_effect_attempts(project_id,effect_id,intent,intent_sha256,fence) "
                 "VALUES (%s,%s,%s::json,%s,%s) ON CONFLICT DO NOTHING RETURNING fence",
@@ -291,7 +314,9 @@ class GitHubCommentPublisher:
         self.transport, self.journal, self.resolver = transport, journal, resolver
         self._clock = clock or (lambda: datetime.now(timezone.utc))
 
-    def _target(self, intent: CommentIntent, *, fresh: bool) -> None:
+    def _target(self, intent: CommentIntent, *, fresh: bool, guard: Callable[[bool], None] | None = None) -> None:
+        if guard is not None:
+            guard(fresh)
         self.transport.require_effect_binding(
             owner=intent.owner,
             repository=intent.repository,
@@ -342,10 +367,12 @@ class GitHubCommentPublisher:
             raise EffectError("effect_observation_mismatch")
         return str(identifier), node
 
-    def _readback(self, attempt: Attempt) -> tuple[str, str] | None:
+    def _readback(self, attempt: Attempt, *, guard: Callable[[bool], None] | None = None) -> tuple[str, str] | None:
         intent = attempt.intent
-        self._target(intent, fresh=False)
+        self._target(intent, fresh=False, guard=guard)
         if attempt.artifact_id is not None:
+            if guard is not None:
+                guard(False)
             value = self.transport.request(
                 "GET",
                 f"/repos/{intent.owner}/{intent.repository}/issues/comments/{attempt.artifact_id}",
@@ -359,6 +386,8 @@ class GitHubCommentPublisher:
         matches = []
         marker = "<!-- agentic-effect:" + intent.effect_id + " -->"
         for page in range(1, 21):
+            if guard is not None:
+                guard(False)
             values = self.transport.effect_comment_page(intent.pull_request_number, page)
             for value in values:
                 if marker in str(value.get("body", "")):
@@ -368,6 +397,58 @@ class GitHubCommentPublisher:
                     raise EffectError("effect_observation_ambiguous")
                 return matches[0] if matches else None
         raise EffectError("effect_reconciliation_incomplete")
+
+    def publish_committed(
+        self, intent: CommentIntent,
+        authorize: Callable[[bool], PublicationAuthority],
+    ) -> ObservedDeliveryArtifact:
+        """Unattended publication; authority is re-resolved before each I/O.
+
+        The journal, never the scheduling lease, grants the single POST.
+        A caller losing its result can invoke this again only as a reader.
+        """
+        def guard(publish: bool) -> None:
+            authority = authorize(publish)
+            if not isinstance(authority, PublicationAuthority):
+                raise EffectError("publication_authority_denied")
+            authority.require(intent, publish=publish)
+
+        guard(False)
+        attempt = self.journal.find(intent)
+        if attempt is None:
+            guard(True)
+            self._require_unexpired(intent)
+            self._target(intent, fresh=True, guard=guard)
+            # Preflight I/O may have outlived a stop request or the deadline.
+            # Do not arm an effect we already know we cannot send.
+            guard(True)
+            self._require_unexpired(intent)
+            attempt = self.journal.reserve(intent, "publication:" + intent.effect_id)
+        if attempt.may_post:
+            guard(True)
+            self._require_unexpired(intent)
+            # Recheck the remote head after waiting for the durable reservation.
+            self._target(intent, fresh=True, guard=guard)
+            guard(True)
+            self._require_unexpired(intent)
+            value = self.transport.request(
+                "POST", f"/repos/{intent.owner}/{intent.repository}/issues/{intent.pull_request_number}/comments",
+                body={"body": intent.body},
+            )
+            artifact, node = self._artifact(intent, value)
+            self.journal.record(attempt, artifact, node, observed=False)
+            attempt = self.journal.find(intent)
+            if attempt is None:
+                raise EffectError("effect_history_disappeared")
+        identity = self._readback(attempt, guard=guard)
+        if identity is None:
+            raise EffectError("effect_outcome_uncertain")
+        self.journal.record(attempt, *identity, observed=True)
+        return ObservedDeliveryArtifact(identity[0], intent.sha256)
+
+    def _require_unexpired(self, intent: CommentIntent) -> None:
+        if self._clock() >= datetime.fromisoformat(intent.publish_before.replace("Z", "+00:00")):
+            raise EffectError("effect_publication_expired")
 
     def submit(self, request: DeliverySubmissionRequest) -> SubmittedDeliveryArtifact:
         if request.delivery_kind != "github_comment":

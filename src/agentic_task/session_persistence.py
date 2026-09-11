@@ -217,8 +217,8 @@ class IndexedSessionPersistence:
         if head.get("hash") == digest:
             return
         cursor.execute(
-            "INSERT INTO coordination_snapshots(project_id,state,state_hash,storage_version) "
-            "VALUES (%s,%s::json,%s,3) RETURNING sequence",
+            "INSERT INTO coordination_snapshots(project_id,state,state_hash,storage_version,publication_writer) "
+            "VALUES (%s,%s::json,%s,3,1) RETURNING sequence",
             (self.project, body, digest),
         )
         head.update(sequence=cursor.fetchone()[0], hash=digest)
@@ -360,6 +360,10 @@ class IndexedSessionPersistence:
                 if operation == "capabilities"
                 else getattr(backend, operation)(request)
             )
+            if not heartbeat:
+                # Outside governance._mutate's partial-error boundary: any
+                # producer failure rolls back review, records and snapshot.
+                self.owner._project_publications(cursor, backend, operation, request, result)
             # Heartbeat never exports governance/business state.
             state = (
                 {
@@ -384,3 +388,24 @@ class IndexedSessionPersistence:
                 ),
             )
             return result
+
+    def read_backend(self, cursor: Cursor) -> Any:
+        """Read full committed history under the caller's project transaction."""
+        head = read_head(cursor, self.project)
+        if head is None:
+            cursor.execute(
+                "SELECT state FROM coordination_snapshots WHERE project_id=%s "
+                "ORDER BY sequence DESC LIMIT 1", (self.project,),
+            )
+            row = cursor.fetchone()
+            return self.owner._load(decoded(row[0])) if row else None
+        self._check_head(cursor, head)
+        context = {name: records(cursor, self.project, name) for name in COLLECTIONS}
+        cursor.execute(
+            "SELECT state FROM coordination_snapshots WHERE project_id=%s AND sequence=%s",
+            (self.project, head["sequence"]),
+        )
+        snapshot = decoded(cursor.fetchone()[0])
+        if snapshot.get("state_version") != "3":
+            raise RuntimeError("indexed authority requires v3 checkpoint")
+        return self.owner._factory.restore(self._hydrate(snapshot["backend"], context, head))

@@ -22,9 +22,21 @@ class SnapshotStore:
         assert project_id == PROJECT
         return copy.deepcopy(self.snapshot)
 
-    def mutate_snapshot(self, project_id: str, mutation: Any) -> Any:
+    def mutate_snapshot(self, project_id: str, mutation: Any, *, project_result: Any = None) -> Any:
         assert project_id == PROJECT
         snapshot, result = mutation(copy.deepcopy(self.snapshot))
+        class Cursor:
+            def execute(self, query: str, params: Any = ()) -> None:
+                assert any(table in query for table in ("FROM publication_projects", "FROM publication_jobs", "FROM publication_exclusions"))
+
+            def fetchone(self) -> None:
+                return None
+
+            def fetchall(self) -> list[Any]:
+                return []
+
+        if project_result is not None:
+            project_result(Cursor(), snapshot, result)
         if self.fail_commit:
             raise RuntimeError("injected transaction rollback")
         self.snapshot = copy.deepcopy(snapshot)

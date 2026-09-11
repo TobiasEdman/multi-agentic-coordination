@@ -2933,14 +2933,15 @@ def test_runtime_database_grants_are_exactly_read_and_snapshot_append_only() -> 
             "sessions",
             "audit_events",
             "coordination_snapshots",
+            "publication_projects",
         )
     ] + [("coordination_snapshots", "INSERT")] + [
         (table, privilege)
-        for table in ("coordination_heads", "coordination_records")
+        for table in ("coordination_heads", "coordination_records", "external_effect_attempts", "publication_jobs")
         for privilege in ("SELECT", "INSERT", "UPDATE")
     ] + [
         (table, privilege)
-        for table in ("coordination_audit", "coordination_replay")
+        for table in ("coordination_audit", "coordination_replay", "external_effect_deliveries", "publication_exclusions")
         for privilege in ("SELECT", "INSERT")
     ]
     flags = (True, True, False, True, True, False, False, False, True)
@@ -3011,9 +3012,21 @@ class _SnapshotStore:
         assert project_id == pilot.EXPECTED_PROJECT_ID
         return self.snapshot
 
-    def mutate_snapshot(self, project_id: str, mutation: Any) -> Any:
+    def mutate_snapshot(self, project_id: str, mutation: Any, *, project_result: Any = None) -> Any:
         assert project_id == pilot.EXPECTED_PROJECT_ID
         self.snapshot, result = mutation(self.snapshot)
+        class Cursor:
+            def execute(self, query: str, params: Any = ()) -> None:
+                assert any(table in query for table in ("FROM publication_projects", "FROM publication_jobs", "FROM publication_exclusions"))
+
+            def fetchone(self) -> None:
+                return None
+
+            def fetchall(self) -> list[Any]:
+                return []
+
+        if project_result is not None:
+            project_result(Cursor(), self.snapshot, result)
         self.mutations += 1
         return result
 

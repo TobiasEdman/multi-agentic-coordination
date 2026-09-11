@@ -202,10 +202,13 @@ def database_dsn(environment: Mapping[str, str]) -> str:
     if sslmode not in {"disable", "prefer", "require", "verify-ca", "verify-full"}:
         raise ConfigurationError("AGENTIC_DB_SSLMODE is invalid")
     encoded_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    return (
+    dsn = (
         f"postgresql://{quote(user, safe='')}:{quote(decoded_password, safe='')}"
         f"@{encoded_host}:{port}/{quote(name, safe='')}?sslmode={sslmode}"
     )
+    if environment.get("AGENTIC_PROCESS_MODE") == "dispatch-comments":
+        dsn += "&connect_timeout=5&options=" + quote("-c statement_timeout=10000 -c lock_timeout=3000", safe="")
+    return dsn
 
 
 def load_registration(path: Path) -> dict[str, Any]:
@@ -742,7 +745,7 @@ def load_worker_catalog(
     )
 
 
-def require_provisioned_catalog(store: PostgresStore, catalog: PilotCatalog) -> PilotCatalog:
+def require_provisioned_catalog(store: PostgresStore, catalog: PilotCatalog, *, historical_only: bool = False) -> PilotCatalog:
     """Bind stable catalog identities to the unique current PostgreSQL credential."""
 
     coordination_identities: list[Mapping[str, Any]] = []
@@ -786,6 +789,12 @@ def require_provisioned_catalog(store: PostgresStore, catalog: PilotCatalog) -> 
                 clone["worktree_id"],
             ):
                 raise ConfigurationError("worker catalog clone differs from PostgreSQL")
+        if historical_only:
+            # The immutable provisioning audit binds every constitutional
+            # identity in these exact catalog bytes. Source restoration checks
+            # them against committed history. No live worker/session credential
+            # is admitted or synthesized for the publisher process.
+            return catalog
         for principal in catalog.principal_records:
             coordination_identities.append(_require_catalog_principal_row(cursor, principal))
     return PilotCatalog(
@@ -1767,6 +1776,9 @@ class PostgresSnapshotBackend:
         self._project_id = project_id
         self._factory = factory
         self._credential_authority = credential_authority
+        from agentic_task.publication import PublicationJobs
+
+        self._publications = PublicationJobs(store, project_id)
         self._indexed_sessions = None
         if indexed_sessions:
             from agentic_task.session_persistence import IndexedSessionPersistence
@@ -1800,6 +1812,33 @@ class PostgresSnapshotBackend:
         backend = self._load(self._store.latest_snapshot(self._project_id))
         return backend.capabilities()
 
+    def read_publication_context(self, reader: Callable[..., Any]) -> Any:
+        """Internal service-only committed read. Not an authenticated RPC op."""
+        from agentic_task.postgres import lock_project
+
+        with self._store.transaction() as cursor:
+            lock_project(cursor, self._project_id)
+            if self._indexed_sessions is not None:
+                backend = self._indexed_sessions.read_backend(cursor)
+            else:
+                cursor.execute(
+                    "SELECT state FROM coordination_snapshots WHERE project_id=%s "
+                    "ORDER BY sequence DESC LIMIT 1", (self._project_id,),
+                )
+                row = cursor.fetchone()
+                state = json.loads(row[0]) if row and isinstance(row[0], str) else row[0] if row else None
+                backend = self._load(state) if state is not None else None
+            return reader(cursor, backend)
+
+    def backfill_publications(self) -> None:
+        self.read_publication_context(self._publications.materialize)
+
+    def _project_publications(self, cursor: Any, backend: Any, operation: str,
+                              request: Mapping[str, Any], result: Any) -> None:
+        self._publications.materialize(cursor, backend)
+        if operation == "approval_status" and result.get("ok") is True:
+            result["publications"] = self._publications.status(cursor, request["submission_id"])
+
     def invoke_authenticated(
         self, operation: str, request: Mapping[str, Any], claims: CredentialClaims,
     ) -> Mapping[str, Any]:
@@ -1821,6 +1860,9 @@ class PostgresSnapshotBackend:
             result = getattr(backend, operation)(request)
             return self._dump(backend), result
 
+        def projection(cursor: Any, snapshot: Mapping[str, Any], result: Any) -> None:
+            self._project_publications(cursor, self._load(snapshot), operation, request, result)
+
         if self._credential_authority is not None:
             assert claims is not None
             return self._store.mutate_snapshot(
@@ -1828,8 +1870,9 @@ class PostgresSnapshotBackend:
                 authorize=lambda cursor, snapshot: self._credential_authority.require_current(
                     cursor, snapshot, claims,
                 ),
+                project_result=projection,
             )
-        return self._store.mutate_snapshot(self._project_id, mutation)
+        return self._store.mutate_snapshot(self._project_id, mutation, project_result=projection)
 
     def __getattr__(self, name: str) -> Callable[[Mapping[str, Any]], Mapping[str, Any]]:
         if name not in OPERATION_PATHS:
@@ -1949,7 +1992,9 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         canonical_remote=str(registration["canonical_remote"]),
     )
     if evidence.get("active") is True:
-        catalog = require_provisioned_catalog(store, catalog)
+        catalog = require_provisioned_catalog(
+            store, catalog, historical_only=environment.get("AGENTIC_PROCESS_MODE") == "dispatch-comments",
+        )
     signing_key = _read_secret(environment, "AGENTIC_SIGNING_KEY_FILE", minimum_bytes=32)
     selection_secret = _read_secret(environment, "AGENTIC_SELECTION_SECRET_FILE", minimum_bytes=32)
     worker_attestation_key = (
@@ -2012,7 +2057,12 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         policy_binding={field: evidence[field] for field in POLICY_BINDING_FIELDS},
         policy_evidence_resolver=resolve_policy_evidence,
     )
-    return HealthcheckApp(app, store)
+    result = HealthcheckApp(app, store)
+    if environment.get("AGENTIC_PROCESS_MODE") == "dispatch-comments":
+        from agentic_task.pilot_publication import build_dispatcher
+
+        result.publication_dispatcher = build_dispatcher(environment, store, backend, resolve_policy_evidence)
+    return result
 
 
 def migrate_database(environment: Mapping[str, str] = os.environ) -> None:
@@ -2064,6 +2114,24 @@ def migrate_database(environment: Mapping[str, str] = os.environ) -> None:
     require_runtime_database_privileges(store)
     template = load_registration(_required_path(environment, "AGENTIC_REGISTRATION_FILE"))
     ensure_disabled_registration(store, template)
+    if environment.get("AGENTIC_COMMENT_PUBLICATION_FILE"):
+        from agentic_task.publication import PublicationConfig, provision_publication
+
+        config = PublicationConfig(**_load_json_object(
+            _required_path(environment, "AGENTIC_COMMENT_PUBLICATION_FILE"), "comment publication",
+        ))
+        registered = store.registered_repository(EXPECTED_PROJECT_ID)
+        assert registered is not None
+        configured_remote, _, _ = pilot_remote_identity(
+            f"https://github.com/{config.owner}/{config.repository}.git"
+        )
+        registered_remote, _, _ = pilot_remote_identity(registered["canonical_remote"])
+        if (config.project_id != EXPECTED_PROJECT_ID or config.service_identity != EXPECTED_SERVICE_IDENTITY
+                or configured_remote != registered_remote
+                or str(config.repository_id) != EXPECTED_GIT_HOST_REPOSITORY_ID
+                or config.target_branch != EXPECTED_TARGET_BRANCH):
+            raise ConfigurationError("comment publication differs from registered pilot")
+        provision_publication(store, config)
 
 
 def require_runtime_database_privileges(store: PostgresStore) -> None:
@@ -2080,14 +2148,15 @@ def require_runtime_database_privileges(store: PostgresStore) -> None:
             "sessions",
             "audit_events",
             "coordination_snapshots",
+            "publication_projects",
         )
     } | {("coordination_snapshots", "INSERT")} | {
         (table, privilege)
-        for table in ("coordination_heads", "coordination_records", "external_effect_attempts")
+        for table in ("coordination_heads", "coordination_records", "external_effect_attempts", "publication_jobs")
         for privilege in ("SELECT", "INSERT", "UPDATE")
     } | {
         (table, privilege)
-        for table in ("coordination_replay", "coordination_audit", "external_effect_deliveries")
+        for table in ("coordination_replay", "coordination_audit", "external_effect_deliveries", "publication_exclusions")
         for privilege in ("SELECT", "INSERT")
     }
     with store.transaction() as cursor:
@@ -2134,8 +2203,12 @@ def main() -> int:
         if process_mode == "migrate":
             migrate_database(os.environ)
             return 0
+        if process_mode == "dispatch-comments":
+            from agentic_task.pilot_publication import run
+
+            return run(build_application(os.environ).publication_dispatcher)
         if process_mode != "service":
-            raise ConfigurationError("AGENTIC_PROCESS_MODE must be service or migrate")
+            raise ConfigurationError("AGENTIC_PROCESS_MODE must be service, migrate or dispatch-comments")
         host, port, log_level = _listen_configuration(os.environ)
         app = build_application(os.environ)
         import uvicorn

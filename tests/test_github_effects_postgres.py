@@ -273,6 +273,10 @@ def test_empty_downgrade_fences_concurrent_reservation_before_post_permission(da
     import psycopg
 
     store, dsn = database
+    # Reverse later schema first; its history guards depend on migration 0006.
+    from agentic_task.postgres import _transaction_body
+    with store.transaction() as cur:
+        cur.execute(_transaction_body((Path(__file__).parents[1] / "migrations/0007_publication_jobs.down.sql").read_text()))
     value = intent()
     migration = (
         Path(__file__).parents[1] / "migrations/0006_external_effect_attempts.down.sql"
@@ -306,4 +310,4 @@ def test_empty_downgrade_fences_concurrent_reservation_before_post_permission(da
                 future.result(timeout=3)
     # The publisher never received may_post. A fresh empty schema can be
     # installed; no successful reservation or historical effect was discarded.
-    assert store.apply_migrations(Path(__file__).parents[1] / "migrations") == [6]
+    assert store.apply_migrations(Path(__file__).parents[1] / "migrations") == [6, 7]

@@ -2118,6 +2118,64 @@ class GovernanceCoordinationBackend:
             response["escalation_reasons"] = list(escalation_reasons)
         return response
 
+    def publication_sources(self, *, accepted_after: datetime | None = None,
+                            attestation_id: str | None = None) -> list[JsonObject]:
+        """Internal historical projection; never authenticates a worker or posts.
+
+        Persistence calls this inside its transaction. Historical review and
+        submission records retain provenance even after the worker exits.
+        """
+        sources = []
+        for submission_id in self._submission_ids:
+            for review in self._approval.review_attestations(submission_id, current_only=False):
+                if ((accepted_after is not None and review.timestamp < accepted_after)
+                        or (attestation_id is not None and review.attestation_id != attestation_id)):
+                    continue
+                if review.goal_sha256 is None:
+                    sources.append({"review": _jsonable(review),
+                                    "unsupported_reason": "legacy_review_without_goal"})
+                    continue
+                events = [event for event in self._governance_audit
+                          if event["event_type"] == "review.recorded"
+                          and event["details"].get("attestation_id") == review.attestation_id]
+                if len(events) != 1:
+                    raise RuntimeError("publication_source_audit_missing_or_ambiguous")
+                event = events[0]
+                assignment_id = event["details"]["assignment_id"]
+                bundle = self._approval.assignment_input_bundle(submission_id, assignment_id)
+                assignment = next(item for item in self._approval.assignments(submission_id)
+                                  if item.assignment_id == assignment_id)
+                if (event["agent_principal_id"] != review.reviewer.principal_id
+                        or event["session_id"] != review.reviewer.session_id
+                        or event["details"]["submission_id"] != submission_id
+                        or assignment.identity != review.reviewer
+                        or any(bundle["checkout"][key] != getattr(review, key)
+                               for key in ("head_sha", "base_sha", "target_sha", "target_branch"))
+                        or bundle["goal_contract"]["sha256"] != review.goal_sha256
+                        or any(bundle["policy"][key] != getattr(review, "policy_" + key)
+                               for key in ("version", "commit", "hash"))):
+                    raise RuntimeError("publication_source_assignment_mismatch")
+                target = bundle["goal_contract"]["pull_request"]
+                sources.append({
+                    "review": _jsonable(review),
+                    "human_principal_id": event["human_principal_id"],
+                    "assignment_id": assignment_id,
+                    "input_bundle_sha256": assignment.input_bundle_hash,
+                    "review_round": assignment.review_round,
+                    "pull_request_number": target["number"],
+                    "pull_request_node_id": target["node_id"],
+                })
+        return sources
+
+    def publication_is_current(self, source: Mapping[str, Any]) -> bool:
+        review = source["review"]
+        current = self._approval.submission(review["submission_id"])
+        return (current.review_round == source["review_round"]
+                and current.head_sha == review["head_sha"]
+                and current.policy_version == review["policy_version"]
+                and dict(current.trusted_context).get("goal_contract_sha256") == review["goal_sha256"]
+                and dict(current.trusted_context).get("policy_commit") == review["policy_commit"])
+
     def record_review(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._mutate("record_review", request, self._record_review)
 
