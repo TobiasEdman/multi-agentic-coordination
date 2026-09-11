@@ -1348,3 +1348,99 @@ reader rejecting the new snapshot version also passed.
   }
 }
 ```
+
+### Durable GitHub comment component (task 0031)
+
+This component prepares the external-effect boundary. It is **not yet wired**
+into `GovernanceBackendFactory`: the committed governance-event producer,
+production resolver and automatic dispatcher remain the next integration
+step. Native review publication and merge-outcome observation also remain
+unimplemented. Nothing in this patch activates hosts or autonomous merge.
+
+`CommentIntent` binds project, repository numeric/node IDs, PR number/node ID,
+reviewed SHA, goal, source-attestation ID/digest, publisher App and bot identity,
+renderer version, exact text and original publication deadline. Its logical
+ID is project + accepted attestation + comment kind. Changing the repository,
+target, publisher, text or deadline conflicts with a previously reserved
+intent; a new delivery ID cannot confer a new publishing opportunity. The
+payload remains a service-artifact reference. The injected resolver must
+select **already committed service-owned authority** and authenticate the
+current caller and policy. Supplying an object built from an uncommitted
+outer transaction or a client message does not satisfy this contract.
+
+`PostgresEffectJournal` opens a separate connection/transaction and copies the
+whole immutable intent into migration 0006's attempt table. It neither takes
+the project's advisory lock nor references an uncommitted snapshot by FK.
+Only a successful first INSERT **and confirmed commit** returns the local
+permission for one comment POST. The `may_have_submitted` row survives outer
+snapshot rollback, response loss, process replacement and new transport IDs.
+There is no lease takeover, reset or timeout-based permission to POST again.
+A crash between journalcommit and POST can therefore leave zero comments and
+an uncertain record requiring explicit handling. Absence is never treated as
+proof that a prior request cannot still finish. Deadline is checked before
+preflight and again after target I/O and journalcommit, immediately before POST.
+
+The journal stores returned artifact identity with a fence and immutable
+binding; `observed` cannot move backward. Runtime grants exclude deletion,
+truncation and edits to delivery associations; triggers also reject deletion
+and truncation by the owner and changes to attempt identity. The exact runtime
+startup privilege check includes the new grants. Downgrade locks both tables
+before checking emptiness and refuses to discard any historical attempt.
+Existing binaries with the old exact-grant startup check fail closed after
+this migration; upgrade the service alongside the schema.
+
+The dedicated `effect-comment` GitHub App profile has issues-write,
+pull-requests-read and metadata-read permissions. It can create a PR issue
+comment, read the exact PR/comment, and obtain a bounded comment-list page.
+It cannot create PRs, publish native reviews, approve, merge, edit or delete
+comments. The previous coordination-author profile is unchanged. The new
+profile uses the existing bounded HTTP helper with explicit close support;
+an uncertain POST is not retried by the transport.
+
+A fresh GET verifies the exact comment body/marker, API resource URL, PR
+binding, numeric/node bot identity and configured App identity. A known
+comment ID is fetched directly. A lost response invokes at most 20 pages of
+100 comments; missing, incomplete, mismatching or ambiguous results remain
+unconfirmed. Moving a PR's head does not erase an existing historical notice,
+though a new publication checks the originally bound head and an open PR
+in preflight. This check is not atomic with the GitHub comment POST; a PR
+can change in between. The notice remains bound to its historical attestation
+and cannot grant current approval.
+This follows GitHub's [issue-comment REST contract](https://docs.github.com/en/rest/issues/comments)
+for PR discussion comments; this is not GitHub review approval.
+
+`DeliveryGateway.supported_kinds` is now explicit and fail-closed. Only a
+configured gateway declaring all three external kinds can satisfy the existing
+full-gateway readiness gate. This comment-only component advertises solely
+`github_comment`; it cannot open autonomous merge. Existing test doubles now
+state the kinds they simulate. Migration regression assertions were updated
+for version 6 in addition to task 0031's originally listed test scope; the
+service privilege check is the necessary corresponding startup change.
+
+Verification: the new tests exercise actual publisher/transport code with
+simulated GitHub responses, plus a real loopback truncated POST. PostgreSQL
+cases use real independent transactions, committed-source selection, outer
+rollback, concurrent publishers, uncertain commits before/after the effect,
+fresh connections and delivery IDs, runtime privileges, and a downgrade race.
+They do not establish a production resolver, cross-vendor approval or physical
+two-machine operation. The following results are bound to the reviewed source commit.
+
+Task 0031 verification identity:
+
+- Source `32c908756afc90526dab0603cf7b33ff2a67f8f0`; base `f974f293750b1b52e4eda2c5c9e23f2253b335b9`.
+- Claim `917d3efa74831735e3cd6dc7b99d11b02ce4ce3f`; goal
+  `sha256:d18835308d6ef544226cf627a44b8cc6c12291e11fa353a2a09344bdb86b7804`.
+- Python 3.14: 326 passed, no skips: `/private/tmp/github-effects-0031-final-py314.xml`,
+  SHA-256 `020dcb5d5bf7fa0641f121a5e51c096bde311403d2fc2e57b576ae825a22b28d`.
+- Python 3.11: 326 passed, no skips: `/private/tmp/github-effects-0031-final-py311.xml`,
+  SHA-256 `589b99544392fbf9f69d92874026362c1be8a43118490203f77ce522dba57998`.
+- PostgreSQL: 53 passed (10 new journal cases and 43 existing regressions), no skips: `/private/tmp/github-effects-0031-postgres-final.xml`,
+  SHA-256 `cd52d127f8c00598ab5e397c05c2f91505c4f55c4e1f1648e83210b781ada427`.
+- Ruff, import/AST smoke and diff checks passed. The PostgreSQL test
+  container used the pinned image below and was removed after testing.
+  `postgres:17.10-bookworm@sha256:9b18b78397054fce88a9552e9d5a3ad5bb7fd258c5b3cc1c5028e46373d6ea8f`.
+- Independent Codex review: scoped source/docs LGTM; Python 3.12,
+  **122 passed**, including all 36 new cases and real loopback, no skips.
+  `/private/tmp/reviewer-github-effects-0031-final-clean-py312.xml`,
+  SHA-256 `171a1442a109fc25e3c22b38917688a4cbf860f53fa9fe17ff6bc8e72111c83e`. This reviewer did not run PostgreSQL;
+  it is same-vendor review, not Claude approval or operational acceptance.
