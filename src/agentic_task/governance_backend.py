@@ -204,6 +204,10 @@ _UNTRUSTED_IDENTITY_KEYS = frozenset(
 )
 _SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
+# One observation per host per physical run; two hosts per run. 32 lets a session
+# serve many runs while keeping the append-only audit bounded well under the
+# audit_query cap that capture_service treats as a truncated history.
+_MAX_HOST_EVIDENCE_PER_SESSION = 32
 _EVIDENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _ACTIVE_BINDING_READ_TOOLS = frozenset({"Read", "Glob", "Grep", "view_image", "update_plan"})
 _FORBIDDEN_RECORD_KEYS = SECRET_IDENTITY_KEYS
@@ -992,11 +996,35 @@ class GovernanceCoordinationBackend:
             raise ApprovalError(
                 "session_identity_mismatch", "session lacks clone/worktree provenance"
             )
+        # Bound how much immutable audit one authenticated session may append.
+        # Without this, any canonical role can write one event per distinct
+        # (run_id, host_id) without limit; once the project's audit exceeds the
+        # query cap, capture_service reports a truncated history and physical
+        # acceptance becomes unobtainable for that project, permanently, because
+        # the audit is append-only. A physical run records one observation per
+        # host, so this bound is far above legitimate use.
+        recorded_by_session = sum(
+            1
+            for event in self._governance_audit
+            if event.get("event_type") == "host_evidence.recorded"
+            and event.get("project_id") == project_id
+            and event.get("session_id") == actor.session_id
+        )
+        if recorded_by_session >= _MAX_HOST_EVIDENCE_PER_SESSION:
+            raise ApprovalError(
+                "host_evidence_quota_exhausted",
+                "this session has recorded the maximum host-evidence entries for the project",
+            )
+        # Keyed by the recording principal as well, so a different principal
+        # cannot take the (run_id, host_id) pair and leave the legitimate agent
+        # permanently unable to record. The read path selects the record written
+        # by the agent the bundle declares for that host.
         matching = [
             event
             for event in self._governance_audit
             if event.get("event_type") == "host_evidence.recorded"
             and event.get("project_id") == project_id
+            and event.get("agent_principal_id") == actor.principal_id
             and isinstance(event.get("details"), Mapping)
             and event["details"].get("run_id") == run_id
             and event["details"].get("host_id") == host_id
