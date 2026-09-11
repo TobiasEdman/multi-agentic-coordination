@@ -1504,3 +1504,43 @@ The full two-person goal remains active. This integration does not activate
 the pilot, launch paid models, merge a PR, or prove operation on Tobias's and
 Colleague B's physical machines. Comment-only delivery still does not satisfy the
 full external-delivery readiness gate for autonomous merging.
+
+Task 0032 verification identity:
+
+- Source `d0e9ff407a20fa36729f702d670a9546c78d2410`; base
+  `a58815804b922a889f1448faa0f2eaca86351c21` (PR #71).
+- Claim `f1c78979f83041d7c763e4d698818d062a854bc2`; goal
+  `sha256:2b1c50092ddb57658aa5af7acb28eef87b5d565ad948648f97bbb39a11030453`.
+- Python 3.14: **472 passed**, no skips, `publication-0032-final-py314.xml`,
+  SHA-256 `c4a58cff0c0ed45e52fb0d5b78ed60899f77892e9d5f0db3a3e9f8c1be4ceba8`.
+- Python 3.11: **472 passed**, no skips, `publication-0032-py311-recheck.xml`,
+  SHA-256 `3f62159b408e0c4f86d04ddc790f3d9be03e690325e9012da6bdc5f766f806a6`.
+  An earlier concurrent run had one loopback timing failure before the local
+  server received the request; the identical suite passed alone without a
+  source change. The earlier 471-pass/1-failure artifact is
+  `publication-0032-final-py311.xml`, SHA-256
+  `12d3954b04a230e86931e4c39248c36db78cb234a9971f4421a9202e8cf2999b`.
+- PostgreSQL: **87 cases verified across an 86-pass run and one corrected
+  fixture rerun**, no skips. The full run's only failure expected migration
+  `[6]` after downgrade, while migration 7 correctly also reapplied; its
+  expectation was corrected to `[6, 7]`. `publication-0032-postgres-final.xml`,
+  SHA-256 `c9c8e8c3d4a52a3171547dd171589f9185eca979ada431207467700a8207dc1f`,
+  records the original 86 passes and one failure. The corrected case passed in
+  `publication-0032-downgrade-final.xml`, SHA-256
+  `e47bf8b52c6e0d7ebe2ea281825aab4d7363bd9dc72abf598fb002d98bbea04b`.
+  These include all 32 new publication cases, across snapshot and indexed
+  storage. The pinned PostgreSQL 17 image is the same as task 0031; the
+  temporary test container was removed after verification.
+- Independent Codex review: source/docs LGTM, **17 passed** on Python 3.12,
+  no skips, `reviewer-publication-0032-final-py312.xml`, SHA-256
+  `4602d6ec7329ff82c013bc9de6177dcaaeba0f1f4526f6bce1fb56558796bb97`.
+  This reviewer did not independently run PostgreSQL. Its nine-file source
+  manifest was checked against the source commit, SHA-256
+  `1ee8f52c87827a82e5ffbc693e521e71274234de690ed2fb2da3b5c3a2f02553`.
+  This remains same-vendor review, not Claude approval.
+- Scoped Ruff, new-file formatting, import smoke and diff checks passed.
+  Docker Compose resolved the optional overlay; assertions verified the
+  publisher's process mode, absent published ports, nonroot/read-only settings,
+  restart policy and stop grace period. This was configuration validation,
+  not deployment. JUnit files and the source manifest are local artifacts
+  under `/private/tmp/`; their recorded hashes do not imply remote availability.
