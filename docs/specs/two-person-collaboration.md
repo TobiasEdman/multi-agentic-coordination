@@ -1196,3 +1196,155 @@ passed. This is same-vendor verification, not Claude approval.
   }
 }
 ```
+
+## Assignment delivery bridge (task 0030)
+
+Task 0030 connects service-selected assignment stages to principal-addressed
+runtime delivery. The service records an immutable obligation when an actionable
+stage exists, in the same project transaction as the governance transition.
+Its identity binds the submission, assignment, worker principal and runtime,
+role, input bundle, goal, operation and original deadline. A merge stage also
+binds the existing authorization. Transport retries never extend that deadline.
+`approval_status.assignment_obligations` exposes pending responsibility and the
+reason a stage ceased to be actionable, including when policy moved before any
+receiver came online. Status reads validate the current policy independently and
+report `policy_binding_current` and `blocked_reason` without granting old work. A sealed integration without a live
+authorization records `blocked_authorization_unavailable`; it does not create
+another approval or rerun the model.
+
+An authenticated receiver opts in with `read_deliveries.assignment_delivery`.
+The service creates at most the requested read limit of transport records, uses
+the actual polling identity as the materialization requester, and records service
+authorship in the immutable obligation. Only linked assignment references enter
+this mode. Generic runtime notices remain in the generic mode, and generic polls
+do not return service assignment notices. Existing signed deliveries retain their
+original signature during permitted dead-session recovery. An expired transport
+can be replaced while the same obligation remains live.
+
+The worker selects work using the delivery ID and original signature. The service
+resolves that exact stored association, effective receiver and current authority;
+it never follows a payload URI or falls back to another assignment. Acceptance
+alone cannot authorize delivery ACK. The service requires a durable successor,
+terminal state or explicit blocked disposition first. Historical references can
+resolve to `no_longer_actionable`, including a visible reason, without running the
+old stage again. Moving the protected policy permanently blocks affected old
+obligations and revokes their scoped credentials. A new submission is required;
+restoring old policy bytes does not reactivate the old work. Malformed or missing
+current policy evidence remains an error and cannot manufacture that disposition.
+
+The production scoped-credential issuer can reconstruct the identical current
+bearer from persisted issuance metadata. It checks the original expiry and the
+persisted token hash and never changes the credential ID, lifetime or recovery
+counter. A changed signer or catalog binding fails closed. This supersedes the
+single replacement limitation described for task 0029 when this production issuer
+is installed; legacy custom issuers without replay retain that limitation. No raw
+bearer is added to snapshots or a new local credential cache.
+
+The verified `agentic-pilot-worker` launcher accepts the existing private
+`--environment-file ABSOLUTE_PATH` followed by the optional `--delivery-stdin`.
+The one-shot worker reads bounded JSON from stdin, retains only the selector,
+attaches to the watcher's existing session through a fresh complete identity
+receipt, and runs under the existing process lock. It leaves that shared session
+active on exit. Each process uses a distinct request namespace so refreshed policy
+evidence does not collide with an earlier process; assignment, candidate and
+merge-authorization identities remain unchanged. SIGTERM/SIGINT exit nonzero,
+leaving delivery recovery to the watcher.
+
+For integration, an evaluation delivery constructs and verifies the prospective
+commit and obtains authorization. It leaves canonical merge execution to a new,
+separately bound `record_merge` delivery. Candidate construction may return an
+empty CI-result list because verification follows construction; this grants no
+approval. Nonempty results still require complete successful exact-SHA evidence,
+and the service refreshes host checks before authorization. The merge worker
+never repeats source fetching, isolated verification or model evaluation. Busy
+workers refresh actual authenticated receiver polls alongside heartbeats, without
+handling or ACKing any other delivery.
+
+Activation remains explicit: set `AGENTIC_WATCHER_ASSIGNMENT_DELIVERY=true` only
+with a wake command invoking the verified worker launcher with `--delivery-stdin`.
+Use matching provisioned session, clone, worktree, role and credential binding in
+the worker and watcher configurations. The example configuration defaults to
+`false`. This change does not activate a host or paid model.
+
+Governance snapshots now use inner state version 2. Old governance writers reject
+that version. Version 1 migration is persisted under the project transaction; preexisting unlinked references in the reserved assignment namespace
+are quarantined or retained as terminal history, never adopted as service work.
+Restore checks forward and reverse delivery associations and assignment bindings.
+
+Verification covers real governance transitions, independent process namespaces,
+strict session receipts, one-shot CLI and verified execve forwarding, and real
+PostgreSQL rollback, concurrent polls and fresh backend instances with both storage
+modes. Model execution and Git-host effects in the scenarios are explicit fixtures.
+The real two-computer acceptance run, Claude's approval, and the separate durable
+GitHub comment/review publisher and ambiguous-effect reconciliation remain part
+of the active collaboration goal.
+
+Verification: 554 passed on Python 3.14, with 27 existing PostgreSQL cases
+skipped in the broad run without a DSN. Both new real PostgreSQL scenarios
+passed separately without skips. Python 3.11 passed 349 cases; independent
+Codex review passed all 52 new non-database cases on 3.12 and returned scoped
+source/docs LGTM (two PostgreSQL cases skipped there). Two existing verified
+worker-environment tests, Ruff, import smoke, diff checks and an actual PR69
+reader rejecting the new snapshot version also passed.
+
+```json
+{
+  "task_id": "0030",
+  "parent_task_id": "0019",
+  "baseline_commit": "0545d44aa04aed6117ce68a6149542d8f140c7b5",
+  "claim_ref": "5bb57d7c4fcb0edb9c9eeaf3a71cc2cbc08c0d06",
+  "source_commit": "7b3bbd1423cb697800b5cbca7db8dff2851f884f",
+  "verification": {
+    "python_3_14": {
+      "artifact": "assignment-delivery-0030-final-py314.xml",
+      "result": {
+        "tests": 581,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 27
+      },
+      "junit_sha256": "93e87ba0fa856b8bdb906a6f98a266020041bbd9fc1318dfd742c86849aba825"
+    },
+    "python_3_11": {
+      "artifact": "assignment-delivery-0030-final-py311.xml",
+      "result": {
+        "tests": 349,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "d95efe9d5263995ee838e0477f49dd2d83e5a0453c647217ffaec147fd40db68"
+    },
+    "postgres": {
+      "artifact": "assignment-delivery-0030-postgres.xml",
+      "result": {
+        "tests": 2,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "effa60e2114455b0ded3c416f3f5773082faa261d7caa3d60fc73846112bb057"
+    },
+    "independent_python_3_12": {
+      "artifact": "reviewer-assignment-delivery-0030-final-py312.xml",
+      "result": {
+        "tests": 54,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 2
+      },
+      "junit_sha256": "51dc4cc3dd7e55b0d4bf1e1f2a203eecaebdcb4922d59dd27cccc1a509290890"
+    },
+    "worker_environment": {
+      "artifact": "assignment-delivery-0030-worker-environment.xml",
+      "result": {
+        "tests": 2,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "459c5ef8e427cfa6991c4051b67243753faa35db85d5bbfab1c9856d24e40a7f"
+    }
+  }
+}
+```
