@@ -784,3 +784,92 @@ LGTM, including 17 full/minimal-context heartbeat differential probes.
   "source_commit": "3cd61752462c3570d0747a58b0986bc0762bbbca"
 }
 ```
+
+## Watcher renewal cadence — H4 follow-up (task 0026)
+
+The watcher now keeps one monotonic renewal deadline shared by polling,
+acknowledgements, idle waits and wake-command maintenance. Poll/ACK/idle renew
+only when due; skipped calls leave the deadline unchanged. Each new wake still
+forces a fresh strict heartbeat before the process starts. Every poll and ACK
+sends the pinned actor identity and undergoes the service's current authority
+checks, even when renewal is skipped. A changed bearer cannot silently select a
+different session or participant.
+
+A fully validated response sets the next deadline to the smaller of 60 seconds
+and one third of the effective remaining lease. The client conservatively
+subtracts the complete request/response-validation duration from the server's
+reported remaining time, using monotonic elapsed time rather than comparing host
+clocks. A failed forced check clears the cached deadline, so the next due-based
+operation must retry validation. Rebootstrap also discards its old schedule.
+
+Effective leases shorter than 0.3 seconds are refused before any polling/wake;
+this avoids the previous submillisecond retry loop. The minimum is an anti-spin
+bound, not a guarantee that transport or scheduling delays cannot outlive a
+lease. Generic `command_wake_handler` callers retain the fixed-interval fallback;
+the production watcher passes the shared deadline callback. Existing independent
+wake cancellation and process-group timeout handling remain in place.
+
+A short-command 25-delivery test previously caused 51 heartbeat mutations (one
+poll, 25 pre-wake checks and 25 acknowledgements); it now causes 25, retaining
+every pre-wake check. Long commands can still add due maintenance renewals. Tests also
+cover exact due boundaries, repeated short idle waits,
+poll→wake→ACK→idle transitions, failure before and at the deadline, delayed or
+expired responses, minimum lease boundaries, local wall-clock jumps and long
+wake maintenance. The ASGI scenario advances server and client clocks together
+through six simulated session TTLs, and credential-switch tests exercise server
+refusal immediately after a successful renewal while another renewal is not due.
+
+Together, tasks 0024–0026 address H4's narrow authorization lookup, growing
+heartbeat snapshot work and redundant renewal cadence. They require Claude's
+review of the exact published versions. Append-only history still grows, ordinary
+operations still serialize their business state, and the project lock can delay
+renewal. Total HTTP deadlines/body bounds, escaped descendants and other pending
+supervision findings remain separate work, as do deployment and physical
+acceptance on Tobias's and Colleague B's computers.
+
+Verification: 258 tests passed on Python 3.14, with one explicit PostgreSQL
+recovery skip because no database was configured for this cadence run. On Python
+3.11, 107 tests passed without skips. The initial 17-case regression run had eight
+failures, eight setup errors for the not-yet-added clock/deadline interface, and
+one passing existing refusal. Independent Codex review ran 83 cases on Python
+3.11 and 47 on Python 3.12, all passing, and returned scoped LGTM. Ruff, import
+smoke and diff checks passed.
+
+```json
+{
+  "task_id": "0026",
+  "parent_task_id": "0019",
+  "baseline_commit": "2e51abfc2730755acabd0dd4050f3850571d8455",
+  "claim_ref": "cb175e35a89c716158b451447d4657842aaa879c",
+  "verification": {
+    "before": {
+      "result": {
+        "tests": 17,
+        "failures": 8,
+        "errors": 8,
+        "skipped": 0
+      },
+      "junit_sha256": "b7be033e04f17733e34dfe3b556949f812285a09282a167900d4faf021a9c797"
+    },
+    "python_3_14": {
+      "result": {
+        "tests": 259,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 1
+      },
+      "junit_sha256": "ade84abb30c2fe9710d937a8560e5685b738b9363cf65f0437ca45c0f4970775"
+    },
+    "python_3_11": {
+      "result": {
+        "tests": 107,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "3469b7bf1f14f62d44c3a95303c7d966baa4658b524ed45b6018d3b86fdb0519"
+    }
+  },
+  "source_commit": "cc36421bdbb935aaa0bc7bfa219bfc6e765c06e0"
+}
+```
