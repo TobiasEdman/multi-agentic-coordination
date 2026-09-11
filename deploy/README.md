@@ -524,6 +524,22 @@ key and cannot issue its own replacement. Old deliveries are not automatically
 readdressed. These recovery paths are tested locally; actual two-host operation
 and managed macOS startup remain unverified.
 
+### Physical two-host acceptance evidence
+
+Once the reviewed 0.7 release and task-0019 stack are installed, use
+`python -m agentic_task.two_host_acceptance` from the reviewed coordination
+profile to capture each host's redacted release/session/log digests, export the
+authenticated service audit and terminal status, and check the complete
+interruption/recovery workflow. The exact agent-operated sequence and evidence
+boundary are in
+[`docs/specs/two-host-acceptance.md`](../docs/specs/two-host-acceptance.md).
+
+A simulation can validate the schema but never sets `physical_acceptance`.
+Unsigned physical evidence also remains pending provenance review. The current
+placeholder release lock, missing trusted capture anchor and absence of a
+Tobias/Colleague B run therefore remain explicit blockers; this command is not pilot
+activation.
+
 Handled receipts are written to a private temporary file, fsynced, and published
 with an exclusive hard link before syncing the directory. A process exit during
 writing therefore cannot expose a torn final receipt. Retries revalidate and sync

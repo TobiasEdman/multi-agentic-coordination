@@ -1581,3 +1581,30 @@ real PostgreSQL transactions with simulated GitHub. Final source-bound counts
 and reviewer artifacts are recorded after the implementation commit. Physical
 two-host verification on Tobias's and Colleague B's computers remains outstanding,
 so the parent goal stays active.
+
+### Reproducible physical acceptance bundle — task 0034
+
+The physical acceptance requirements now have a machine-readable evidence
+contract and a capture/assemble/verify module for the reviewed release. Each
+host agent records safe fields from its initial and replacement service session
+receipts and hashes the exact reviewed release, installation, watcher log,
+worker log and handled journal without copying their paths or contents. A
+coordinator agent exports the bounded authenticated service audit and final
+approval status, then indexes the exact lifecycle events.
+
+The verifier requires two distinct humans, devices and physical hosts; a
+completed rebound assignment from each; separate `evaluate` and `record_merge`
+delivery obligations; ordered observation, recovery re-observation, assignment
+acceptance, work result and acknowledgement; invalidation plus an explicit
+revision and replacement of a stale review; exactly one merge effect; and a
+later healthy monitor with closed terminal state. Incoming host digests are
+checked before assembly. Secret-bearing fields and common token/key values are
+rejected.
+
+Simulation has a separate `simulation_consistent` result and can never set
+`physical_acceptance`. An unsigned physical bundle reports
+`physical_evidence_consistent` but also cannot set that bit: a trusted,
+non-secret host-capture provenance anchor is still missing. The contract is documented in
+[`two-host-acceptance.md`](two-host-acceptance.md). No 0.7 release was published,
+no service was activated and neither participant's computer was exercised by
+this task; the actual two-host run remains required before task 0019 is complete.
