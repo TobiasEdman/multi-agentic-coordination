@@ -50,7 +50,7 @@ wheel-owned operator command through the exact verified launcher:
   --author-name "Operator Name" --author-email operator@example.invalid \
   --trust-root /absolute/operator/release \
   --release-lock /absolute/operator/release/toolchain-lock.json \
-  --wheel /absolute/operator/release/multi_agentic-0.7.0-py3-none-any.whl \
+  --wheel /absolute/operator/release/multi_agentic-0.7.1-py3-none-any.whl \
   --governance-url https://governance.tailnet.example \
   --governance-credential-root /absolute/operator/governance-credentials \
   --governance-origin-file /absolute/operator/governance-credentials/origin.txt \
