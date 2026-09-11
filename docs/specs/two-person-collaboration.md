@@ -1001,3 +1001,97 @@ not Claude approval.
   }
 }
 ```
+
+## Preserve wake supervision failures (task 0028)
+
+Wake cleanup now preserves the original foreground failure, including session
+and remote-authority errors, `KeyboardInterrupt` and `SystemExit`. Failure to
+signal, drain, close, reap, join the monitor or exit the input-file context cannot
+replace that error. The supervisor therefore still recognizes a session failure
+and requests rebootstrap. Cleanup stages are attempted independently; their
+diagnostics contain only a fixed stage and exception class, and a logging failure
+cannot replace the primary error. If no earlier error exists, failed input-file
+or monitor cleanup fails the wake and prevents a handled receipt and ACK.
+
+Synchronization objects are allocated before process creation. Watchdog thread
+construction and start are inside cleanup coverage, including a start that
+creates the thread and then raises. Ordinary setup errors become handled wake
+failures; process-control exceptions retain their identity. The entire watchdog
+loop catches failures, records the failure before signaling, and passes it to the
+foreground. Session/authority exceptions from stop callbacks remain identifiable;
+other ordinary callback errors become redacted wake failures. Both watchdog and
+foreground cleanup fall back to signaling the direct child if signaling its
+process group fails. No signal is assumed to succeed merely because it was
+attempted.
+
+Successful monitor finalization is single-shot. An explicit runner-owned primary
+failure flag separates secondary cleanup errors from failures during success;
+an unrelated exception active in the caller cannot affect that decision. This
+avoids an ambient-exception bug found during independent review of this change.
+
+The initial regression run reproduced 24 failures and two passing existing
+behaviors, including a watchdog callback exception that allowed a real child to
+produce a late effect during stalled renewal. Current tests exercise exact
+exception identity across seven cleanup/reporting stages, setup failure before
+and after actual thread start, watchdog callback failures during blocked renewal,
+group-signal failure with direct-child fallback, and no surviving child/monitor.
+Supervisor tests verify both no receipt/ACK after failed cleanup of a successful
+command and actual rebootstrap after a session failure combined with an input
+cleanup error. The session backend in that test is a stand-in; it verifies the
+supervisor's recovery decision, not a new production credential-rotation claim.
+
+This is a failure-preservation change. It retains the existing five-second drain
+and five-second reap attempt limits. Those limits do not bound arbitrary blocking
+callbacks, stream close, logging or monitor join. Process groups still cannot
+contain detached descendants; captured child output remains unbounded. Shorter
+wake deadlines during in-flight I/O, stronger process containment, signal grace
+and failure-budget counting remain separate work. Claude approval, deployment
+and physical two-host acceptance are still outstanding.
+
+Final verification: 346 tests passed on Python 3.14, with one explicit
+PostgreSQL recovery skip because no database was configured. On Python 3.11,
+216 tests passed without skips. Independent Codex review returned scoped source
+and documentation LGTM and ran all 53 new cases on Python 3.12, passing. Ruff, import smoke and diff
+checks passed. This is same-vendor local verification, not Claude approval.
+
+```json
+{
+  "task_id": "0028",
+  "parent_task_id": "0019",
+  "baseline_commit": "0e980820ceca24f4e0f6744d0b7673616f583715",
+  "claim_ref": "ce851c2800fadfb52ef3f20dabe786789edf69de",
+  "source_commit": "fa6115187ef78646a1d5a922ea327a9d3e50d2c4",
+  "verification": {
+    "before": {
+      "artifact": "watcher-errors-0028-before.xml",
+      "result": {
+        "tests": 26,
+        "failures": 24,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "a88acfdbfeb1ac01377ba10e5c34d7bb0001964e31134cbfaaa5cf80ca392f2b"
+    },
+    "python_3_14": {
+      "artifact": "watcher-errors-0028-final-py314.xml",
+      "result": {
+        "tests": 347,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 1
+      },
+      "junit_sha256": "95a384b25ae8739cb5109cd008f2c9f6a64e421f3396aa5117fe6cd52557cca9"
+    },
+    "python_3_11": {
+      "artifact": "watcher-errors-0028-final-py311.xml",
+      "result": {
+        "tests": 216,
+        "failures": 0,
+        "errors": 0,
+        "skipped": 0
+      },
+      "junit_sha256": "defdc6e7448a4a6f5ae265a5d7da5dd3ec95eb63642936a6302a6fb7e8acc4e4"
+    }
+  }
+}
+```
