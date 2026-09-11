@@ -512,6 +512,7 @@ def _build_runtime(
         maximum=3600,
     )
     wake_argv = _wake_command(environment)
+    owns_backend = backend is None
     if backend is None:
         governance_url = _required_string(environment, GOVERNANCE_URL_ENV)
         token_path = Path(_required_string(environment, GOVERNANCE_TOKEN_FILE_ENV))
@@ -519,27 +520,32 @@ def _build_runtime(
             governance_url,
             CredentialFileProvider(token_path, environment=environment).get_credential,
         )
-    lease = _SessionLease(backend, environment)
-    features = backend.capabilities().get("features", {})
-    if not isinstance(features, Mapping) or features.get("session_binding_receipts") is not True:
-        raise WatcherConfigurationError("service does not support bound session heartbeat receipts")
-    lease.bootstrap()
-    wake = command_wake_handler(
-        wake_argv,
-        timeout_seconds=wake_timeout,
-        heartbeat=lease.renew,
-        heartbeat_interval=lambda: lease.interval,
-        heartbeat_due_in=lease.seconds_until_renewal,
-        should_stop=should_stop,
-    )
-    watcher = DurableRuntimeWatcher(
-        _RenewingDeliveryClient(lease),
-        project_id=project_id,
-        journal_root=journal_root,
-        wake=wake,
-        safety_critical=True,
-    )
-    return _WatcherRuntime(watcher, poll_seconds, lease)
+    try:
+        lease = _SessionLease(backend, environment)
+        features = backend.capabilities().get("features", {})
+        if not isinstance(features, Mapping) or features.get("session_binding_receipts") is not True:
+            raise WatcherConfigurationError("service does not support bound session heartbeat receipts")
+        lease.bootstrap()
+        wake = command_wake_handler(
+            wake_argv,
+            timeout_seconds=wake_timeout,
+            heartbeat=lease.renew,
+            heartbeat_interval=lambda: lease.interval,
+            heartbeat_due_in=lease.seconds_until_renewal,
+            should_stop=should_stop,
+        )
+        watcher = DurableRuntimeWatcher(
+            _RenewingDeliveryClient(lease),
+            project_id=project_id,
+            journal_root=journal_root,
+            wake=wake,
+            safety_critical=True,
+        )
+        return _WatcherRuntime(watcher, poll_seconds, lease)
+    except BaseException:
+        if owns_backend:
+            backend.close()
+        raise
 
 
 def build_watcher(
@@ -583,6 +589,20 @@ def run_supervisor(
         _emit("watcher.startup_failed", {"error": type(exc).__name__})
         print(f"watcher startup failed: {type(exc).__name__}", file=sys.stderr, flush=True)
         return 2
+    try:
+        return _supervise_runtime(runtime, sleep=sleep, stopping=stopping, failures=failures)
+    finally:
+        if backend is None:
+            runtime.lease.backend.close()
+
+
+def _supervise_runtime(
+    runtime: _WatcherRuntime,
+    *,
+    sleep: Callable[[float], None],
+    stopping: Callable[[], bool],
+    failures: tuple[type[Exception], ...],
+) -> int:
     watcher, poll_seconds, lease = runtime.watcher, runtime.poll_seconds, runtime.lease
     consecutive_failures = 0
     needs_bootstrap = False

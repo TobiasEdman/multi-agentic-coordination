@@ -391,6 +391,33 @@ def test_old_server_without_bound_heartbeat_is_rejected(tmp_path: Path) -> None:
     assert backend.sessions == []
 
 
+@pytest.mark.parametrize("injected", [False, True])
+@pytest.mark.parametrize("startup_failure", [False, True])
+def test_supervisor_closes_only_its_owned_backend(
+    tmp_path: Path, monkeypatch: Any, injected: bool, startup_failure: bool,
+) -> None:
+    class ClosingBackend(FakeBackend):
+        closed = 0
+
+        def capabilities(self) -> Any:
+            if startup_failure:
+                raise RemoteAPIError("unavailable", "private", request_id=None, status=503)
+            return super().capabilities()
+
+        def close(self) -> None:
+            self.closed += 1
+
+    backend = ClosingBackend()
+    monkeypatch.setattr("agentic_task.pilot_watcher.RemoteCoordinationBackend", lambda *a, **k: backend)
+    env = environment(
+        tmp_path, AGENTIC_GOVERNANCE_URL="https://service.example",
+        AGENTIC_GOVERNANCE_TOKEN_FILE=str(tmp_path / "test-token"),
+    )
+    result = run_supervisor(env, backend=backend if injected else None, should_stop=lambda: True)
+    assert result == (2 if startup_failure else 0)
+    assert backend.closed == (0 if injected else 1)
+
+
 @pytest.mark.parametrize(
     "value", [None, "not-a-time", "2026-01-01T00:00:00", "0001-01-01T00:00:00+01:00"]
 )

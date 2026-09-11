@@ -10,15 +10,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import math
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
 import threading
 import time
+import weakref
 from typing import Any, Callable, Mapping, Protocol
-from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 from agentic_task.backend import PROTOCOL_VERSION
+from agentic_task.http_worker import (
+    MAX_METADATA_BYTES, MAX_REQUEST_BYTES, MAX_RESPONSE_BYTES,
+    metadata_bytes, read_frame, remaining, send_frame,
+)
 
 
 CAPABILITIES_PATH = "/v1/capabilities"
@@ -105,48 +114,139 @@ class HTTPTransport(Protocol):
     def send(self, request: HTTPRequest) -> HTTPResponse: ...
 
 
-class _NoRedirects(HTTPRedirectHandler):
-    """Do not forward bearer credentials through redirects."""
+_HTTP_WORKER_PATH = Path(__file__).with_name("http_worker.py")
 
-    def redirect_request(  # type: ignore[override]
-        self,
-        req: Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Mapping[str, str],
-        newurl: str,
-    ) -> None:
-        return None
+
+class _HTTPWorkerState:
+    def __init__(self) -> None:
+        self.process: subprocess.Popen[bytes] | None = None
+        self.channel: socket.socket | None = None
+
+    def retire(self) -> None:
+        if self.channel is not None:
+            try:
+                self.channel.close()
+            except OSError:
+                pass
+            self.channel = None
+        process = self.process
+        if process is not None:
+            try:
+                if process.poll() is None:
+                    process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired):
+                # Retain an unreaped process: never silently accumulate replacements.
+                return
+            self.process = None
 
 
 class UrllibHTTPTransport:
-    """Small standard-library HTTPS transport used outside tests."""
+    """Stdlib HTTP in one reusable, killable helper with bounded private IPC.
 
-    def __init__(self) -> None:
-        self._opener = build_opener(_NoRedirects())
+    A single deadline covers queueing, startup elapsed time and all network/IPC
+    stages. OS process creation and scheduling are not hard real-time operations;
+    retirement allows at most one additional second to reap a killed helper.
+    """
+
+    def __init__(self, *, max_response_bytes: int = MAX_RESPONSE_BYTES) -> None:
+        if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= MAX_RESPONSE_BYTES:
+            raise ValueError("invalid HTTP response byte limit")
+        self._max_response_bytes = max_response_bytes
+        self._lock = threading.Lock()
+        self._state = _HTTPWorkerState()
+        self._closed = False
+        self._finalizer = weakref.finalize(self, self._state.retire)
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self._state.retire()
+
+    def __enter__(self) -> UrllibHTTPTransport:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
+
+    def _start(self) -> socket.socket:
+        state = self._state
+        if state.process is not None and state.channel is None:
+            # send() owns the one bounded retirement attempt for this call.
+            # Do not wait here and then repeat that wait in its error handler.
+            raise OSError("HTTP helper cleanup is incomplete")
+        if state.process is not None and state.process.poll() is not None:
+            state.retire()
+            if state.process is not None:
+                raise OSError("HTTP helper cleanup is incomplete")
+        if state.channel is None:
+            if os.name != "posix":
+                raise OSError("HTTP helper requires a POSIX runtime")
+            parent, child = socket.socketpair()
+            try:
+                # Preserve system proxy/CA behavior, not unrelated runtime secrets.
+                names = {"LANG", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUEST_METHOD"}
+                environment = {k: v for k, v in os.environ.items()
+                               if k in names or k.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}}
+                state.process = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-B", str(_HTTP_WORKER_PATH),
+                     str(child.fileno()), str(os.getpid())],
+                    pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    env=environment, close_fds=True,
+                )
+                state.channel = parent
+            except BaseException:
+                parent.close()
+                raise
+            finally:
+                child.close()
+        return state.channel
 
     def send(self, request: HTTPRequest) -> HTTPResponse:
-        raw_request = Request(
-            request.url,
-            data=request.body,
-            headers=dict(request.headers),
-            method=request.method,
-        )
+        if isinstance(request.timeout, bool) or not math.isfinite(request.timeout) or request.timeout <= 0:
+            raise ValueError("HTTP timeout must be finite and positive")
+        deadline = time.monotonic() + request.timeout
+        body = request.body if request.body is not None else b""
+        if not isinstance(body, bytes) or len(body) > MAX_REQUEST_BYTES:
+            raise ValueError("HTTP request exceeds its byte limit")
+        nonce = uuid4().hex
+        encoded = metadata_bytes({
+            "nonce": nonce, "method": request.method, "url": request.url,
+            "headers": dict(request.headers), "has_body": request.body is not None,
+            "deadline": deadline, "max_response_bytes": self._max_response_bytes,
+        })
+        # A queued timeout does not own the helper and must not kill its caller.
+        if not self._lock.acquire(timeout=remaining(deadline)):
+            raise TimeoutError("HTTP exchange deadline expired while queued")
         try:
-            response = self._opener.open(raw_request, timeout=request.timeout)
-        except HTTPError as exc:
-            return HTTPResponse(
-                status=exc.code,
-                headers=dict(exc.headers.items()),
-                body=exc.read(),
-            )
-        with response:
-            return HTTPResponse(
-                status=response.status,
-                headers=dict(response.headers.items()),
-                body=response.read(),
-            )
+            if self._closed:
+                raise OSError("HTTP transport is closed")
+            remaining(deadline)
+            channel = self._start()
+            send_frame(channel, encoded, MAX_METADATA_BYTES, deadline)
+            send_frame(channel, body, MAX_REQUEST_BYTES, deadline)
+            header = json.loads(read_frame(channel, MAX_METADATA_BYTES, deadline))
+            if not isinstance(header, dict) or header.get("nonce") != nonce:
+                raise OSError("HTTP helper reply is invalid")
+            response = read_frame(channel, self._max_response_bytes, deadline)
+            if "error" in header:
+                raise OSError("HTTP exchange failed")
+            if set(header) != {"nonce", "status", "headers"} or type(header["status"]) is not int or not 100 <= header["status"] <= 599:
+                raise OSError("HTTP helper reply is invalid")
+            headers = header["headers"]
+            if not isinstance(headers, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in headers.items()):
+                raise OSError("HTTP helper headers are invalid")
+            remaining(deadline)
+            return HTTPResponse(header["status"], headers, response)
+        except BaseException:
+            self._state.retire()
+            raise
+        finally:
+            self._lock.release()
 
 
 class RemoteCoordinationError(RuntimeError):
@@ -249,8 +349,8 @@ class RemoteCoordinationBackend:
         self._base_url = self._validate_base_url(base_url)
         if not protocol_version:
             raise RemoteConfigurationError("protocol_version must not be empty")
-        if timeout <= 0:
-            raise RemoteConfigurationError("timeout must be positive")
+        if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
+            raise RemoteConfigurationError("timeout must be finite and positive")
         if max_credential_ttl <= 0:
             raise RemoteConfigurationError("max_credential_ttl must be positive")
 
@@ -263,6 +363,17 @@ class RemoteCoordinationBackend:
         self._request_id_factory = request_id_factory
         self._capabilities: dict[str, Any] | None = None
         self._capabilities_lock = threading.Lock()
+
+    def close(self) -> None:
+        close = getattr(self._transport, "close", None)
+        if close is not None:
+            close()
+
+    def __enter__(self) -> RemoteCoordinationBackend:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self.close()
 
     @staticmethod
     def _validate_base_url(base_url: str) -> str:
