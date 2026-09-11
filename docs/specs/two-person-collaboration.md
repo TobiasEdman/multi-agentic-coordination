@@ -1,0 +1,150 @@
+# SPEC — Agent collaboration across two people and machines
+
+Created: 2026-09-10. Repository: multi-agentic.
+Status: proposed execution scope; inventory verified against `d02d0a8`.
+This records the goal and acceptance requirements; it does not activate or change policy.
+
+## Goal and provenance
+
+[user-stated 2026-09-10] Fill the identified gaps for Tobias and Colleague B's agent-driven collaboration.
+[user-stated 2026-09-10] Colleague B, like Tobias, uses multiple agents.
+Outcome: a bounded task proceeds through assignment, implementation, independent review,
+integration and verification without either human relaying messages between agents.
+Interrupted sessions must recover without duplicate work or reuse of obsolete approvals.
+
+## Current evidence
+
+- The remote pilot already models people, devices, persistent agent principals and sessions:
+  `deploy/provisioning.example.json`, `src/agentic_task/approval.py`, `pilot_provisioning.py`.
+- `delivery.py` already provides authenticated addressed deliveries, retries and dead letters.
+- `pilot_watcher.py` supervises a receiver and calls a host-configured wake command.
+- `governance_backend.py` already supports assignment recovery and SHA-bound review/merge.
+- `tests/test_delivery.py` includes an in-process ASGI round trip; it is not a two-host test.
+- Existing baseline: delivery, pilot-watcher and governance-backend suites: **93 passed, 5.63 s**.
+- Local `comms_protocol.py` trusts Tobias and fixed runtime App identities. This limitation
+  must not be mistaken for absence of multi-person identity in the separate pilot service.
+- Local `tell` and its continuity directory do not transport messages between computers.
+- PRs 49 and 50 were OPEN when checked on 2026-09-10; neither is assumed installed.
+- Architecture remains the shared HTTPS governance service with PostgreSQL-backed state;
+  GitHub carries code and published evidence, not a replacement coordination database.
+- Colleague B reports runtime availability,
+  write access to both repositories, cloned checkouts and HTTPS remotes (issue 4 below).
+- Release v0.6.0 still distributes `agentic-task-colleague_b-0.6.0-ea0d979.zip`; example-consumer's
+  local toolchain is 0.7.0. Verify compatibility and prepare a reviewed matching release
+  before recommending mutating CLI operations. His installation outcome is still pending.
+
+## Confirmed gaps and constraints
+
+1. Receiver availability is recorded by runtime name (`_runtime_watcher_polls[actor.runtime]`),
+   not by participant. One Claude poll does not prove both people's Claude agents reachable.
+2. Fault injection after wake but before `_write_handled` reproduces two wake calls for one
+   delivery after restart. The existing journal covers lost ACK responses, not this window.
+   A successful wake-command exit does not prove that the agent accepted or completed work.
+3. A delivery targets a principal AND session; replacement-session recovery must explicitly
+   reconnect outstanding obligations. Never silently widen receipt or credential scope.
+4. Confirmed: polling alone does not renew the session, and the watcher has no heartbeat.
+   Fixture polls fail at its 3,600-second TTL; explicit heartbeats work through 7,500 seconds.
+   Long wake commands also need renewal. Bearer rotation remains a separate operator boundary.
+5. Shared dependency/expectation models exist, but an end-to-end next-step dispatcher is not
+   established by those models alone. Trace actual callers before proposing new storage.
+6. Actual two-host installation, agent startup and interruption recovery remain unverified.
+7. Reproduced on `d02d0a8`: two authenticated watcher polls through the real
+   `PostgresSnapshotBackend` both succeed, but the next `capabilities` operation reports
+   `live_runtime_watchers=[]`. Each transaction restores a new governance backend, whose
+   ephemeral liveness state is empty. Evidence used a copying in-memory snapshot store,
+   actual governance backend and fixture identities; no live database was exercised.
+   Fix must preserve leases between transactions while invalidating them on a real service
+   restart, and must bind leases to the intended participants rather than runtime labels.
+8. `GovernanceBackendFactory.create/restore` do not pass a `delivery_gateway`, although
+   autonomous merge requires one. Production adapter/wiring must be verified explicitly;
+   fake gateways in passing scenario tests are not evidence of a deployable integration.
+   This fails closed before the watcher lease check: autonomous merge is unavailable.
+   Runtime wakeup itself does not require that gateway. Both missing wiring and lost leases
+   are deployment blockers; neither observation establishes an unauthorized merge path.
+9. The shipped watcher supervisor is a Linux systemd unit. There is no shipped launchd
+   configuration for either participant's Mac. The Python watcher can run manually;
+   managed startup/restart and host sleep/reconnect on macOS still need implementation.
+10. Injecting the real `RemoteAPIError(session_expired)` into `run_supervisor` confirms
+    that it escapes with only `watcher.started` emitted. Expiry needs explicit handling
+    and recovery semantics; simply restarting does not prove old obligations reconnect.
+
+## Proposed implementation order
+
+1. Register and claim the work under the repository workflow. Record live activation
+   prerequisites: reviewed release, actual HTTPS/PostgreSQL host, operator provisioning,
+   protected policy, participant startup mode and a bounded run budget. These are required
+   for operational acceptance; local fixes and tests need not wait for live activation.
+2. Wire and test the production delivery gateway. In parallel, fix participant availability
+   using existing authenticated principal/device/session bindings. PR 50's static channel
+   inventory describes participants; it is not the authority for live leases or identities.
+   The gateway must be present before the integrated autonomous readiness path can pass.
+3. Preserve fresh leases between database transactions while requiring a fresh poll after
+   an actual service restart. Preserve the invariant stated in `governance_backend.py`:
+   "after a service restart every production watcher must re-prove itself with a fresh
+   authenticated poll". An unrelated participant cannot satisfy a required recipient's lease.
+4. Add heartbeat during polling and long wake handling, explicit remote-error recovery,
+   and macOS startup/restart support. A published reviewed wheel is required for installation,
+   but packaging/heartbeat development and local tests do not depend on a published release.
+5. Connect durable delivery to receiver-side deduplication and reconciliation by delivery ID.
+   Connect assignment recovery, dependency transitions and deadlines to recorded next actions.
+6. Run a reproducible integration scenario with a real PostgreSQL store and isolated
+   participants, then repeat on both physical hosts. Record these as separate results.
+
+## Proposed work split after registration
+
+Claude's independent review is in its worktree at
+`docs/reviews/two-person-collaboration-claude-review-2026-09-10.md` (2026-09-10, base `d02d0a8`).
+This allocation is a proposal, not a task claim or a notice that implementation has begun.
+
+| Work | Proposed writer | Required verification |
+|---|---|---|
+| Gateway factory and external observation adapter | Claude | Real factory create/restore; unavailable gateway refuses merge |
+| Participant leases across transactions/restarts | Codex | Four recipients; isolation, expiry, service restart and PostgreSQL boundary |
+| Heartbeat, remote errors and macOS supervisor | Claude | Long wake, credential expiry, restart and host reconnect |
+| Receipt reconciliation and replacement-session obligations | Codex | Crash windows, lost responses, stale-session rejection, one code effect |
+| Dependency/deadline dispatcher and end-to-end scenario | Codex | Recorded owner/next action and full cross-host recovery |
+| Reviewed release and installation provenance | Existing task 0011 owner | Matching artifact, source and lock; successful installs on both hosts |
+| Declarative participant/channel inventory | Existing PR 50 owner | Both people's agents represented; diagnostics confer no authority |
+
+Keep code changes in separate writer-owned PRs, with the other vendor reviewing each.
+`approval._independent` checks structural independence, but autonomous goal-mode review also
+requires a verified vendor different from every code actor's vendor. Two computers do not
+waive this gate. Combining Claude and Codex code authorship in one candidate can exhaust the
+available reviewer vendors. Human ownership, device identity and vendor checks stay distinct.
+
+## Acceptance checks
+
+| Scenario | Required observation |
+|---|---|
+| Two people both run Claude and Codex | Correct principal receives each task; no runtime-wide impersonation |
+| One participant is offline | Another participant's poll cannot mark that receiver available |
+| Crash after wake, before local receipt | Retry causes no duplicate assignment or code side effect |
+| Lost delivery/acceptance response | Retry reconciles the same ID and reports its actual state |
+| Session replaced | Validated recovery preserves the obligation; stale session cannot act |
+| Session/credential expires | Recovery stays inside prior authority or produces an explicit escalation |
+| Task unblocks or deadline expires | Responsible agent receives a recorded next action; no silent wait |
+| Head or target changes after review | Old approval is rejected; current version is reviewed |
+| Service/network restarts | Persisted state recovers; no fabricated receipt or authority |
+| Both hosts restart during a task | End-to-end result reconciles; humans do not relay messages |
+
+For the physical run, retain each host's toolchain digest, authenticated principal/device
+and session IDs, assignment/delivery IDs, service event records, injected interruption and
+recovery timestamps, and exact PR head/base plus rejected stale review. Record receipt,
+accepted assignment and completed work separately. Never put credentials in the evidence.
+The first bounded example-consumer task should exercise these transitions with both people's
+agents; a successful local simulation or a manually relayed issue comment is insufficient.
+
+## Boundaries and unresolved inputs
+
+Reuse existing service, delivery, assignment and provisioning code before adding components.
+Local/in-process tests establish code behaviour only; physical two-host evidence is separate.
+No live pilot activation, credential provisioning, paid model runs or infrastructure changes
+are implied by this draft. They need concrete environments and applicable operator authority.
+Do not give a worker the operator signing key to solve automatic restart.
+Colleague B's OS, runtime entry points, host availability and preferred automatic-start mode were
+requested in a private issue.
+Colleague B's onboarding post: a private issue.
+Host availability, Tailscale, additional runtimes and automatic-start mode remain unanswered.
+The runtime/vendor review-independence policy remains in force with multiple agents per person.
+Production credential-renewal design and the initial autonomy/cost window remain open.
+Implementation must use the repo's task-claim workflow; no claim has been fabricated here.
