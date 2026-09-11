@@ -21,20 +21,35 @@
   In particular it does not pin a reviewed toolchain and does not confine the
   process.  Production autonomy belongs on the Linux host.
 
-  Replace every REPLACE- placeholder.  One file per receiver runtime.
+  Replace every REPLACE- placeholder.  One file per watcher *principal*, not
+  per runtime: deploy/README.md requires distinct persistent principals with
+  their own credential files, and two principals may share one runtime.
+  REPLACE-INSTANCE is that principal identifier.  It keys the Label, this
+  file's name, the env file and the state directory together, so installing a
+  second principal on the same runtime cannot reuse the first's Label, overwrite
+  its plist and state, or silently point it at the first's env file.
+
+  This prevents collisions and accidental reuse.  It is NOT process isolation:
+  two LaunchAgents loaded by the same macOS account run with that account's full
+  ambient authority and can read each other's 0600 files, because mode 0600
+  separates accounts, not processes.  Credential separation between principals
+  therefore depends on the dedicated per-watcher account this README already
+  requires; see "No confinement" above.
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>com.multi-agentic.runtime-watcher.REPLACE-RUNTIME</string>
+  <string>com.multi-agentic.runtime-watcher.REPLACE-RUNTIME.REPLACE-INSTANCE</string>
 
   <!-- launchd has no EnvironmentFile.  The env file and the watcher binary are
        passed to a runtime-neutral, immutable wrapper as two absolute-path
        arguments; the wrapper sources the env file and execs the watcher.  The
        paths are argv data escaped here by plistlib/XML, never interpolated into
        the wrapper's shell source, so a legal path containing $, quotes or
-       backticks is carried safely.  Both runtimes share one wrapper and differ
-       only in these two values. -->
+       backticks is carried safely.  Every principal shares one wrapper and
+       differs only in these two values; the env file is per principal, never
+       per runtime, so one principal's install cannot silently adopt another's
+       credential file. -->
   <key>ProgramArguments</key>
   <array>
     <string>/bin/sh</string>
