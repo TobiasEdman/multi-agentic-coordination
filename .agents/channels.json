@@ -65,7 +65,7 @@
       "id": "local-inbox",
       "status": "local-only",
       "how": "agentic-continuity tell --repo <path> --runtime <r> --session <RAW uuid>",
-      "note": "Reaches locally registered sessions only. --session takes the raw session UUID; the derived <runtime>-<hash> component double-hashes. Note that ~/.agents/continuity/session-wake/ does not exist, so wake counts are currently zero for every recipient \u2014 messages arrive only when a peer polls.",
+      "note": "Reaches local sessions through the shared inbox. --session takes the raw session UUID; the derived <runtime>-<hash> component double-hashes. The returned wake counters cover Codex queue attempts only. Claude uses its separate Notification/idle_prompt asyncRewake hook and inbox hooks; absence of session-wake/ or wake 0/0 does not establish Claude delivery failure. Verify the specific inbox receipt and runtime state. Receipt proves message consumption, not review completion or merge authority.",
       "evidence_path": null
     }
   ]
