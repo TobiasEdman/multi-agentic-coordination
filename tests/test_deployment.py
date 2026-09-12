@@ -351,7 +351,7 @@ def test_compose_example_requires_one_external_active_contract() -> None:
         if line and not line.startswith("#") and "=" in line
     }
     assert values["AGENTIC_SERVICE_IMAGE"].startswith(
-        "invalid.local/multi-agentic-governance-pilot:0.7.0@sha256:"
+        "invalid.local/multi-agentic-governance-pilot:0.7.1@sha256:"
     )
     assert values["AGENTIC_POLICY_BUNDLE_DIR"] == "/absolute/operator/policy-output"
     assert values["AGENTIC_POLICY_BUNDLE_NAME"] == "protected-policy-bundle.json"
@@ -382,7 +382,7 @@ def test_service_image_release_profile_is_digest_and_attestation_bound() -> None
     assert "--network none --read-only --platform linux/arm64" in instructions
     assert "--entrypoint /app/.venv/bin/python" in instructions
     assert "sys.version_info[:3] == (3,12,14)" in instructions
-    assert 'importlib.metadata.version("multi-agentic") == "0.7.0"' in instructions
+    assert 'importlib.metadata.version("multi-agentic") == "0.7.1"' in instructions
 
 
 def _secret_files(tmp_path: Path) -> dict[str, str]:
@@ -3078,7 +3078,7 @@ def test_dockerfile_is_version_pinned_and_runs_non_root() -> None:
     )
     assert "python -m pip install" not in dockerfile
     assert "uv sync --frozen --no-dev --extra service --no-editable" in dockerfile
-    assert 'org.opencontainers.image.version="0.7.0"' in dockerfile
+    assert 'org.opencontainers.image.version="0.7.1"' in dockerfile
     assert 'org.opencontainers.image.revision="${SOURCE_COMMIT}"' in dockerfile
     assert "AGENTIC_SERVICE_SOURCE_COMMIT=${SOURCE_COMMIT}" in dockerfile
     assert "[0-9a-f]{40}" in dockerfile
@@ -3095,7 +3095,7 @@ def test_compose_model_is_valid_hardened_and_local_by_default(tmp_path: Path) ->
     environment = os.environ.copy()
     environment.update(_secret_files(tmp_path))
     service_image = (
-        "registry.example.invalid/multi-agentic-governance-pilot:0.7.0@sha256:"
+        "registry.example.invalid/multi-agentic-governance-pilot:0.7.1@sha256:"
         + "1" * 64
     )
     policy_root = tmp_path / "policy-output"
@@ -3364,3 +3364,10 @@ def test_launchd_readme_does_not_overclaim_credential_isolation() -> None:
     assert "NOT process isolation" in plist
     assert "separates accounts, not processes" in plist
     assert "no principal can read another" not in plist
+
+
+def test_launchd_readme_tracks_current_release_wheel() -> None:
+    readme = (ROOT / "deploy/launchd/README.md").read_text(encoding="utf-8")
+
+    assert "multi_agentic-0.7.1-py3-none-any.whl" in readme
+    assert "multi_agentic-0.7.0-py3-none-any.whl" not in readme
