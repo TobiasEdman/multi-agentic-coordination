@@ -128,15 +128,45 @@ contains the path, not the bearer:
 }
 ```
 
-Run the module with the absolute Python from the reviewed coordination profile.
-It performs one strict heartbeat and publishes the returned safe binding receipt:
+Use the reviewed coordination profile and its repository/release/runtime variables
+from the [installed setup](../../src/agentic_task/resources/agents-readme.md).
+Pass the existing private service origin and credential paths explicitly through
+the verifier on each authenticated command. The JSON config must repeat those
+same origin and token paths. Do not set `AGENTIC_VERIFIED_*` variables manually;
+the launcher establishes them after checking the installed release and inputs.
 
 ```bash
 ACCEPTANCE_PYTHON=/absolute/reviewed/coordination-profile/bin/python
 test -x "$ACCEPTANCE_PYTHON"
-"$ACCEPTANCE_PYTHON" -I -m agentic_task.two_host_acceptance capture-session \
-  initial-session-config.json initial-session.json
+
+acceptance_verified() {
+  "$OPERATOR_PYTHON" -I -S -B \
+    -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled \
+    "$OPERATOR_VERIFIER" \
+    --repo "$REPOSITORY" --operator-prefix "$OPERATOR_PREFIX" \
+    --install-profile coordination \
+    --runtime-root "$OPERATOR_RUNTIME_ROOT" --git "$OPERATOR_GIT" \
+    --trust-root "$OPERATOR_RELEASE_ROOT" \
+    --release-lock "$RELEASE_LOCK" --wheel "$OPERATOR_WHEEL" \
+    --author-name "${AGENT_AUTHOR_NAME:?this runtime's agent author}" \
+    --author-email "${AGENT_AUTHOR_EMAIL:?this runtime's vendor noreply address}" \
+    --governance-url "$GOVERNANCE_URL" \
+    --governance-credential-root "$GOVERNANCE_CREDENTIAL_ROOT" \
+    --governance-origin-file "$GOVERNANCE_ORIGIN_FILE" \
+    --governance-token-file "$GOVERNANCE_TOKEN_FILE" \
+    agentic-task -- acceptance "$@"
+}
+
+acceptance_verified capture-session "$REPOSITORY" \
+  /absolute/evidence/initial-session-config.json /absolute/evidence/initial-session.json
 ```
+
+The repository argument must equal the verifier's absolute `--repo`. The command
+performs one strict heartbeat and publishes the returned safe binding receipt.
+The same dispatch supports `record-provenance`, `capture-service` and
+`verify-online`; all four require the verified repository and runtime context
+before reading any acceptance input. Offline `capture-host`, `assemble` and
+`verify` continue to use `ACCEPTANCE_PYTHON` without service credentials.
 
 The coordinator agent then drives one bounded submission. At least one addressed
 assignment delivery on each host must have been observed but remain unacknowledged
@@ -225,8 +255,9 @@ credential file:
 ```
 
 ```bash
-"$ACCEPTANCE_PYTHON" -I -m agentic_task.two_host_acceptance record-provenance \
-  colleague_b-provenance-config.json colleague_b-provenance-receipt.json
+acceptance_verified record-provenance "$REPOSITORY" \
+  /absolute/evidence/colleague_b-provenance-config.json \
+  /absolute/evidence/colleague_b-provenance-receipt.json
 ```
 
 The command checks the observation digest locally and asks the authenticated
@@ -274,8 +305,9 @@ fresh project history and the terminal submission status through the
 ```
 
 ```bash
-"$ACCEPTANCE_PYTHON" -I -m agentic_task.two_host_acceptance capture-service service-config.json \
-  service-audit.json approval-status.json
+acceptance_verified capture-service "$REPOSITORY" \
+  /absolute/evidence/service-config.json \
+  /absolute/evidence/service-audit.json /absolute/evidence/approval-status.json
 ```
 
 The lifecycle file is a small index. It names the audit IDs for submission,
@@ -297,8 +329,8 @@ example assembly manifest is
   two-host-acceptance-manifest.json two-host-acceptance.json
 "$ACCEPTANCE_PYTHON" -I -m agentic_task.two_host_acceptance verify \
   two-host-acceptance.json
-"$ACCEPTANCE_PYTHON" -I -m agentic_task.two_host_acceptance verify-online \
-  two-host-acceptance.json service-config.json
+acceptance_verified verify-online "$REPOSITORY" \
+  /absolute/evidence/two-host-acceptance.json /absolute/evidence/service-config.json
 ```
 
 `assemble` resolves relative source paths against the manifest directory,
