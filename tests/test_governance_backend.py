@@ -772,7 +772,9 @@ def test_host_evidence_is_session_bound_idempotent_and_restart_safe() -> None:
             "captured_at": captured_at,
         }
     )
-    assert_error(another_principal, "host_evidence_conflict")
+    assert another_principal["ok"], another_principal
+    assert another_principal["host_evidence"]["agent_principal_id"] == "agent-security"
+    assert another_principal["host_evidence"]["audit_id"] != receipt["audit_id"]
 
 
 def test_host_evidence_rejects_scoped_or_inactive_session_credentials() -> None:

@@ -80,6 +80,7 @@ def _host(
         "run_id": RUN,
         "project_id": PROJECT,
         "host_id": host_id,
+        "provenance_agent_principal_id": agent,
         "human_principal_id": human,
         "device_id": device,
         "captured_at": "2026-09-11T10:45:00Z",
@@ -1556,6 +1557,7 @@ def test_capture_hashes_files_and_extracts_service_bound_identity(tmp_path: Path
         "evidence_mode": "simulation",
         "run_id": RUN,
         "host_id": "tobias-mac",
+        "provenance_agent_principal_id": "agent:tobias",
         "repository": {
             "path": str(repo),
             "canonical_remote": REMOTE,
@@ -1582,6 +1584,12 @@ def test_capture_hashes_files_and_extracts_service_bound_identity(tmp_path: Path
     captured = capture_host(config, now=datetime(2026, 9, 11, 10, 12, tzinfo=timezone.utc))
     assert captured["project_id"] == PROJECT
     assert captured["human_principal_id"] == "human:tobias"
+    assert captured["provenance_agent_principal_id"] == "agent:tobias"
+    with pytest.raises(AcceptanceError, match="provenance agent must be declared"):
+        capture_host(
+            {**config, "provenance_agent_principal_id": "agent:undeclared"},
+            now=datetime(2026, 9, 11, 10, 12, tzinfo=timezone.utc),
+        )
     assert captured["agents"][0]["model"] == "GPT-6"
     assert captured["repository"]["candidate_head_sha"] == candidate
     assert captured["toolchain"]["wheel_sha256"] == "sha256:" + wheel_sha
@@ -2172,6 +2180,22 @@ def test_host_provenance_crosses_asgi_postgres_and_restart(
         )
         assert wrong.status == 403
         assert wrong.body["error"]["code"] == "identity_binding_mismatch"
+        foreign_body = {
+            **body,
+            "request_id": "asgi-foreign-host-label",
+            "idempotency_key": "asgi-foreign-host-label",
+            "human_principal_id": "human-security",
+            "agent_principal_id": wrong_identity.principal_id,
+            "delegation_root_id": wrong_identity.delegation_root_id,
+            "session_id": wrong_identity.session_id,
+            "credential_id": wrong_identity.credential_id,
+        }
+        foreign = asgi_request(
+            make_app(), "POST", "/v1/evidence/host", token=wrong_token,
+            request_id=foreign_body["request_id"],
+            idempotency_key=foreign_body["idempotency_key"], body=foreign_body,
+        )
+        assert foreign.status == 200, foreign.body
         recorded = asgi_request(
             make_app(),
             "POST",
@@ -2215,8 +2239,46 @@ def test_host_provenance_crosses_asgi_postgres_and_restart(
             for event in after_restart["events"]
             if event["event_type"] == "host_evidence.recorded"
         ]
-        assert len(provenance) == 1
-        assert provenance[0]["details"]["observation_sha256"] == "sha256:" + "a" * 64
+        assert len(provenance) == 2
+        assert {event["agent_principal_id"] for event in provenance} == {
+            identity.principal_id, wrong_identity.principal_id,
+        }
+
+        # Independent service instances share admission through PostgreSQL's
+        # project transaction. A new factory on every call also exercises
+        # restoration rather than an in-process counter.
+        from concurrent.futures import ThreadPoolExecutor
+
+        def append_capture(index: int):
+            capture_id = f"asgi-capture-{index}"
+            return asgi_request(
+                make_app(), "POST", "/v1/evidence/host", token=token,
+                request_id=capture_id, idempotency_key=capture_id,
+                body={
+                    **body, "request_id": capture_id, "idempotency_key": capture_id,
+                    "run_id": f"capture-{index}",
+                },
+            )
+
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            outcomes = list(executor.map(append_capture, range(35)))
+        assert sum(response.status == 200 for response in outcomes) == 31
+        for response in outcomes:
+            if response.status != 200:
+                assert response.body["error"]["code"] == "host_evidence_limit_exceeded", response.body
+        replay_id = "asgi-replay-at-capacity"
+        replay = asgi_request(
+            make_app(), "POST", "/v1/evidence/host", token=token,
+            request_id=replay_id, idempotency_key=replay_id,
+            body={**body, "request_id": replay_id, "idempotency_key": replay_id},
+        )
+        assert replay.status == 200, replay.body
+        assert replay.body["data"]["host_evidence"] == receipt
+        final_snapshot = snapshot(make_app(), "asgi-acceptance-after-capacity")
+        assert sum(
+            event["event_type"] == "host_evidence.recorded"
+            for event in final_snapshot["events"]
+        ) == 33
     finally:
         with psycopg.connect(admin_dsn, autocommit=True) as admin:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database)))

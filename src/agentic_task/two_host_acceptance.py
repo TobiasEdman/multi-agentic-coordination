@@ -671,6 +671,7 @@ def capture_host(config: Mapping[str, Any], *, now: datetime | None = None) -> d
         "evidence_mode",
         "run_id",
         "host_id",
+        "provenance_agent_principal_id",
         "repository",
         "toolchain",
         "agents",
@@ -685,6 +686,9 @@ def capture_host(config: Mapping[str, Any], *, now: datetime | None = None) -> d
         raise AcceptanceError("evidence_mode must be physical or simulation")
     run_id = _identifier(config.get("run_id"), "run_id")
     host_id = _identifier(config.get("host_id"), "host_id")
+    provenance_principal = _identifier(
+        config.get("provenance_agent_principal_id"), "provenance_agent_principal_id"
+    )
 
     repository = config.get("repository")
     if not isinstance(repository, Mapping) or set(repository) != {
@@ -803,6 +807,8 @@ def capture_host(config: Mapping[str, Any], *, now: datetime | None = None) -> d
         raise AcceptanceError("one host capture must contain one human, device and project")
     if len({item["agent_principal_id"] for item in captured_agents}) != len(captured_agents):
         raise AcceptanceError("agent principal IDs must be unique within a host capture")
+    if provenance_principal not in {item["agent_principal_id"] for item in captured_agents}:
+        raise AcceptanceError("provenance agent must be declared in the host capture")
 
     artifacts = config.get("artifacts")
     if not isinstance(artifacts, list):
@@ -841,6 +847,7 @@ def capture_host(config: Mapping[str, Any], *, now: datetime | None = None) -> d
         "run_id": run_id,
         "project_id": next(iter(projects)),
         "host_id": host_id,
+        "provenance_agent_principal_id": provenance_principal,
         "human_principal_id": next(iter(humans)),
         "device_id": next(iter(devices)),
         "captured_at": observed_at.isoformat().replace("+00:00", "Z"),
@@ -897,6 +904,8 @@ def record_host_provenance(
     supplied_digest = unsigned.pop("observation_sha256", None)
     if not isinstance(supplied_digest, str) or supplied_digest != _digest(unsigned):
         raise AcceptanceError("host observation digest does not match its canonical content")
+    if observation.get("provenance_agent_principal_id") != principal:
+        raise AcceptanceError("provenance agent differs from the captured host selection")
     agents = observation.get("agents")
     matches = (
         [
@@ -1302,6 +1311,11 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
                 blockers.append(f"duplicate_agent_principal_id:{principal}")
             agent_by_id[principal] = (host, agent)
 
+    for host_id, host in host_by_id.items():
+        selected = agent_by_id.get(str(host.get("provenance_agent_principal_id")))
+        if selected is None or selected[0].get("host_id") != host_id:
+            blockers.append(f"host_provenance_agent_selection_mismatch:{host_id}")
+
     if len({host.get("human_principal_id") for host in hosts if isinstance(host, Mapping)}) != 2:
         blockers.append("two_distinct_humans_required")
     if len({host.get("device_id") for host in hosts if isinstance(host, Mapping)}) != 2:
@@ -1359,6 +1373,18 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
                 for event in run_provenance
                 if event.get("details", {}).get("host_id") == host_id
             ]
+            selected_principal = str(host.get("provenance_agent_principal_id"))
+            selected_pair = agent_by_id.get(selected_principal)
+            if selected_pair is None or selected_pair[0].get("host_id") != host_id:
+                continue
+            selected_evidence = [
+                event for event in matching
+                if event.get("agent_principal_id") == selected_principal
+            ]
+            # Host IDs are caller-supplied labels. A different principal's
+            # record must neither claim the label nor hide a valid capture.
+            # Retain the mismatch diagnostic when there is only foreign data.
+            matching = selected_evidence or matching
             if len(matching) != 1:
                 blockers.append(f"host_provenance_event_count:{host_id}:{len(matching)}")
                 continue
@@ -1367,7 +1393,7 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
                 blockers.append(f"host_provenance_audit_source:{event.get('audit_id')}")
             principal = str(event.get("agent_principal_id"))
             pair = agent_by_id.get(principal)
-            if pair is None or pair[0].get("host_id") != host_id:
+            if principal != selected_principal or pair is None or pair[0].get("host_id") != host_id:
                 blockers.append(f"host_provenance_agent_mismatch:{host_id}")
                 continue
             _, agent = pair
@@ -1409,8 +1435,6 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
             except AcceptanceError:
                 blockers.append(f"invalid_host_provenance_timestamp:{host_id}")
             provenance_actor_by_host[host_id] = principal
-        if len(run_provenance) != len(host_by_id):
-            blockers.append("exactly_one_provenance_event_per_host_required")
 
     status = service.get("approval_status")
     if not isinstance(status, Mapping) or status.get("ok") is not True:

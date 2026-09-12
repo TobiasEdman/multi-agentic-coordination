@@ -99,6 +99,10 @@ JsonObject = dict[str, Any]
 Clock = Callable[[], datetime]
 NonceSource = Callable[[], bytes]
 
+# Acceptance runs use a fresh, bounded project history. Count by persistent
+# principal so session replacement cannot refill the append allowance.
+_MAX_HOST_EVIDENCE_PER_PRINCIPAL = 32
+
 _CANONICAL_ROLES = frozenset(
     {
         "proposer",
@@ -992,18 +996,23 @@ class GovernanceCoordinationBackend:
             raise ApprovalError(
                 "session_identity_mismatch", "session lacks clone/worktree provenance"
             )
-        matching = [
+        principal_evidence = [
             event
             for event in self._governance_audit
             if event.get("event_type") == "host_evidence.recorded"
             and event.get("project_id") == project_id
-            and isinstance(event.get("details"), Mapping)
+            and event.get("agent_principal_id") == actor.principal_id
+        ]
+        matching = [
+            event
+            for event in principal_evidence
+            if isinstance(event.get("details"), Mapping)
             and event["details"].get("run_id") == run_id
             and event["details"].get("host_id") == host_id
         ]
         if len(matching) > 1:
             raise ApprovalError(
-                "invalid_state", "multiple host-evidence records exist for one run and host"
+                "invalid_state", "multiple host-evidence records exist for one principal, run and host"
             )
         if matching:
             event = matching[0]
@@ -1017,10 +1026,18 @@ class GovernanceCoordinationBackend:
             ):
                 raise ApprovalError(
                     "host_evidence_conflict",
-                    "another authenticated record already owns this run and host",
+                    "this principal already recorded different evidence for this run and host",
                 )
             return {"host_evidence": self._host_evidence_receipt(event)}
 
+        # Deduplication precedes the limit so a lost response can still be
+        # recovered at capacity. The existing mutation lock/transaction makes
+        # checking this durable journal and appending the event atomic.
+        if len(principal_evidence) >= _MAX_HOST_EVIDENCE_PER_PRINCIPAL:
+            raise ApprovalError(
+                "host_evidence_limit_exceeded",
+                "host evidence allowance exhausted for this principal in this pilot project",
+            )
         self._audit("host_evidence.recorded", now, project_id, claims, details)
         return {"host_evidence": self._host_evidence_receipt(self._governance_audit[-1])}
 

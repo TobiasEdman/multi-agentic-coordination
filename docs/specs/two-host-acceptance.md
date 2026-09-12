@@ -44,10 +44,27 @@ After local capture, each host agent sends only its canonical observation digest
 run ID, host ID and capture time through `record_host_evidence`. The service
 derives the human, persistent agent, device, clone, worktree, runtime, model,
 roles, current recovery session and base credential ID from authenticated live
-state. It stores one immutable `host_evidence.recorded` audit event per run and
-host. The returned receipt contains IDs and digests but no credential. An exact
-retry is idempotent; another digest, principal or session conflicts and fails.
+state. It stores one immutable `host_evidence.recorded` audit event per run,
+host and persistent agent principal. The returned receipt contains IDs and
+digests but no credential. An exact retry is idempotent; another digest or
+session for the same principal conflicts and fails. Another principal has its
+own record and cannot reserve the host label. Before capture, the host config
+selects one `provenance_agent_principal_id` from its `agents` list. This selection
+is included in the hashed observation, and the provenance-capture command must
+use that exact agent. Verification requires exactly one record from this
+selected principal; other agents, including siblings declared on the same host,
+cannot replace it or prevent its verification. All selected records retain the
+full identity, capture-time and observation-digest checks.
 Assignment-scoped credentials and stopped, revoked or expired sessions fail.
+
+Each principal can append at most 32 host-evidence records in one pilot project.
+The service counts its durable journal within the mutation transaction, so
+concurrent calls, service restarts and replacement sessions share the same
+allowance. Idempotent retries consume no extra records and remain usable at the
+limit. A different principal retains its own allowance. This is a bound on this
+capture operation for the fresh pilot history below, not a general audit
+retention or service rate-limit policy. Further runs after exhausting it require
+a new bounded pilot project through the existing provisioning workflow.
 
 The coordinator obtains audit history and terminal status through one
 authenticated `acceptance_snapshot` operation. The service executes that
@@ -81,6 +98,11 @@ Do not start the physical run until all of these are true:
 5. The run has one exact candidate head, the initial target, the distinct target
    reviewed after deliberate movement, and the recorded merge commit that is
    current after the effect.
+
+The unreleased v1 host-capture contract now requires an explicit provenance
+agent selection. Earlier rehearsal observations without it must be recaptured;
+the verifier does not infer the selection from array order or the first journal
+writer. This does not migrate or certify earlier physical evidence.
 
 ## Agent-operated run
 
@@ -152,6 +174,7 @@ completed, rebound assignment.
   "evidence_mode": "physical",
   "run_id": "REPLACE_WITH_SHARED_RUN_ID",
   "host_id": "colleague_b-mac",
+  "provenance_agent_principal_id": "REPLACE_WITH_CAPTURE_AGENT_PRINCIPAL_ID",
   "repository": {
     "path": "/absolute/path/to/example-consumer",
     "canonical_remote": "https://github.com/REPLACE_WITH_APPROVED_OWNER/example-consumer.git",
