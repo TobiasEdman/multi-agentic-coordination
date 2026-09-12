@@ -1193,20 +1193,6 @@ def _event_actor_matches(
         blockers.append(f"{label}_actor_mismatch:{event.get('audit_id')}")
 
 
-def _declared_agent_host(
-    agent_by_id: Mapping[str, tuple[Mapping[str, Any], Mapping[str, Any]]],
-    event: Mapping[str, Any],
-) -> str | None:
-    """Return the host this event's recording principal is declared for, if any."""
-
-    pair = agent_by_id.get(str(event.get("agent_principal_id")))
-    if pair is None:
-        return None
-    host = pair[0]
-    host_id = host.get("host_id")
-    return host_id if isinstance(host_id, str) else None
-
-
 def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
     blockers: list[str] = []
     mode = bundle.get("evidence_mode")
@@ -1373,17 +1359,6 @@ def _verify_consistency(bundle: Mapping[str, Any]) -> list[str]:
                 for event in run_provenance
                 if event.get("details", {}).get("host_id") == host_id
             ]
-            # Prefer records written by an agent this bundle declares for this
-            # host. Producing one requires that agent's own authenticated
-            # session, so an unrelated principal recording the same
-            # (run_id, host_id) can no longer block verification by pushing the
-            # count above one. Falling back to every match when none is declared
-            # keeps the precise agent-mismatch diagnostic below for a lone
-            # foreign record instead of degrading it to a bare count.
-            declared = [
-                event for event in matching if _declared_agent_host(agent_by_id, event) == host_id
-            ]
-            matching = declared or matching
             if len(matching) != 1:
                 blockers.append(f"host_provenance_event_count:{host_id}:{len(matching)}")
                 continue

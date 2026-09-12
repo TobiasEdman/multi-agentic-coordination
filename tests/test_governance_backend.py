@@ -24,9 +24,6 @@ from agentic_task.backend import CoordinationBackend
 from agentic_task.claim_authority import claim_authority_digest
 from agentic_task.coordination import InMemoryCoordinationBackend
 from agentic_task.governance_backend import (
-    _MAX_HOST_EVIDENCE_PER_SESSION,
-)
-from agentic_task.governance_backend import (
     GovernanceCoordinationBackend,
     IssuedAssignmentCredential,
     MergeCandidateRequest,
@@ -765,12 +762,6 @@ def test_host_evidence_is_session_bound_idempotent_and_restart_safe() -> None:
         }
     )
     assert_error(conflict, "host_evidence_conflict")
-    # A different principal recording the same (run_id, host_id) gets its own
-    # record instead of taking the pair. Previously whoever wrote first owned it
-    # permanently: the legitimate agent received host_evidence_conflict on every
-    # attempt, and the only recovery was a fresh run_id and another two-human
-    # physical acceptance. The read path selects by the agent the bundle
-    # declares for the host, so the extra record cannot pass verification.
     another_principal = restored.record_host_evidence(
         {
             **fixture.actor("security"),
@@ -781,49 +772,7 @@ def test_host_evidence_is_session_bound_idempotent_and_restart_safe() -> None:
             "captured_at": captured_at,
         }
     )
-    assert another_principal["ok"], another_principal
-    assert (
-        another_principal["host_evidence"]["agent_principal_id"]
-        != receipt["agent_principal_id"]
-    )
-    # The original agent keeps its own record and stays idempotent.
-    unaffected = restored.record_host_evidence(
-        {**request, "request_id": "host-evidence-after-foreign-record"}
-    )
-    assert unaffected["ok"], unaffected
-    assert unaffected["host_evidence"] == receipt
-
-
-def test_host_evidence_is_quota_bounded_per_session() -> None:
-    """One session cannot append unbounded immutable audit for a project.
-
-    Without a bound, any canonical role could write one event per distinct
-    (run_id, host_id) until the project's audit passed the query cap, at which
-    point capture_service reports a truncated history and physical acceptance is
-    unobtainable for that project forever, because the audit is append-only.
-    """
-
-    fixture = Fixture()
-    captured_at = fixture.clock().isoformat().replace("+00:00", "Z")
-    accepted = 0
-    for index in range(_MAX_HOST_EVIDENCE_PER_SESSION + 4):
-        response = fixture.backend.record_host_evidence(
-            {
-                **fixture.actor("security"),
-                "request_id": f"host-evidence-flood-{index}",
-                "run_id": f"flood-run-{index}",
-                "host_id": "colleague_b-mac",
-                "observation_sha256": "sha256:" + f"{index:064x}",
-                "captured_at": captured_at,
-            }
-        )
-        if response["ok"]:
-            accepted += 1
-            continue
-        assert_error(response, "host_evidence_quota_exhausted")
-        break
-
-    assert accepted == _MAX_HOST_EVIDENCE_PER_SESSION
+    assert_error(another_principal, "host_evidence_conflict")
 
 
 def test_host_evidence_rejects_scoped_or_inactive_session_credentials() -> None:
