@@ -2,6 +2,12 @@
 
 Decision memo for Tobias, 2026-09-11. Written at his request. No action taken.
 
+**Revised 2026-09-12** against merged `6294ce7`, after review found the technical
+section describing a pre-#77/#82 tree. The revision separates code availability from
+package publication from operator activation, and records that reductions of
+task0019's acceptance criteria need a decision from you. The recommendation is
+unchanged.
+
 ## The short version
 
 **This is not an engineering decision. It is an organisational one.**
@@ -27,15 +33,31 @@ repository into an organisation". Everything else follows from that answer.
 4. Configure and verify app-bound branch protection there.
 5. Protect a policy naming the new canonical remote.
 
-**Technical, all currently placeholders**
+**Technical — separate three things that are easy to conflate**
 
-6. A real service image. `deploy/compose.env.example` pins
-   `invalid.local/multi-agentic-governance-pilot:0.7.0@sha256:0000…` — a
-   deliberate fail-closed sentinel, not a build.
-7. A published **0.7.0 wheel**. One release has ever shipped, `v0.6.0`. Both the
-   systemd watcher unit and example-consumer's `toolchain-lock.json` pin 0.7.0, and
-   that lock carries 40 zeros for `reviewed_source.commit` and 64 for
-   `wheel.sha256`. So neither platform has a runnable verified path today.
+The distinction matters because work landed since this memo was drafted moved the
+first of them and none of the others. *Code exists in reviewed main* is not *a
+package exists*, and neither is *an operator has activated anything*. Verified at
+merged `6294ce7`:
+
+| | State | Evidence |
+|---|---|---|
+| Code availability | **Moved.** Source is 0.7.1; macOS supervision shipped; acceptance commands dispatch through the verified launcher. | `pyproject.toml:3`; `deploy/launchd/`; #77, #82 |
+| Published package | **Unchanged.** No 0.7.1 release exists. | `gh release list` → only `v0.6.0`, 2026-08-27 |
+| Operator activation | **Unchanged.** Nothing is running. | items 1–5 and 8–10 below |
+
+6. A real service image. `deploy/compose.env.example:6` now pins
+   `invalid.local/multi-agentic-governance-pilot:**0.7.1**@sha256:0000…`. The
+   version moved with the source; it is still the same deliberate fail-closed
+   sentinel — an invalid registry host and a 64-zero digest — not a build.
+7. A published **0.7.1 wheel**. One release has ever shipped, `v0.6.0`. The version
+   pin advanced to 0.7.1 in `toolchain-lock.json` (`package.version`), but the
+   binding that would make it runnable did not: `package.reviewed_source.commit` is
+   still 40 zeros, and both `package.wheel.sha256` and
+   `package.wheel.embedded_lock_sha256` are still 64 zeros. A lock naming a version
+   it cannot verify is not a verified path, so the conclusion is unchanged —
+   **neither platform has a runnable verified path today** — even though the number
+   in it changed.
 8. Around twenty secrets and config values: three separate PostgreSQL passwords
    (bootstrap/migration/runtime), an operator signing key, a selection secret, a
    policy evidence key, a worker attestation key, a provisioning manifest, a worker
@@ -50,10 +72,15 @@ repository into an organisation". Everything else follows from that answer.
 
 11. An autonomy and cost window. The spec lists "paid model runs" among the things
     activation implies, and the initial autonomy scope is recorded as still open.
-12. A supervised watcher per receiver principal. Neither participant can currently
-    run one: the only shipped supervisor is systemd (Linux), both of you are on
-    macOS, and #59 added a documented macOS supervisor that explicitly cannot
-    recover a session on its own.
+12. A supervised watcher per receiver principal. The platform gap is closed;
+    the recovery gap is not. `deploy/launchd/` ships a macOS supervisor alongside
+    the systemd unit, and #80 keyed it by principal rather than runtime, so "both
+    of you are on macOS and only Linux is supported" is no longer the blocker.
+    What remains is the limit `deploy/launchd/README.md:28` states directly: *an
+    expired or stopped session stays unusable — the watcher cannot create a
+    session on its own.* Recovery needs the service to rebind outstanding
+    obligations, which returns to item 9. Supervision is available; unattended
+    recovery is not.
 
 ## What stays blocked if you do not activate
 
@@ -63,7 +90,8 @@ repository into an organisation". Everything else follows from that answer.
   session replacement, credential expiry or two-host operation.
 - Colleague B's participation beyond reading and reviewing. He cannot receive an
   assignment through the service, and his install is separately blocked on the
-  unpublished 0.7.0 wheel.
+  unpublished 0.7.1 wheel — a package gate, not a code gate, and one that a
+  publication decision alone would clear.
 - Autonomous merge end to end. The two preconditions I found (#57 H1/H2) are being
   fixed in the stack, but they can only be *acceptance-tested* against a running
   service.
@@ -85,10 +113,20 @@ real day of two-runtime work.
 
 ## Options
 
-**A. Park it explicitly.** Decide the service stays inactive. I relabel the affected
-acceptance rows in the two-person spec as out of scope so nobody builds against a
-service that is not coming, and the plan is rewritten around what the forge already
-enforces. Cost: near zero. Loses service-mediated assignment and delivery.
+> **Constraint on A and D.** Both narrow what counts as done, and neither is mine to
+> apply. Task0019's acceptance criteria currently include PostgreSQL delivery and
+> recovery and a real two-host run; those remain the standing goal until **you**
+> decide otherwise. Nothing below authorises relabelling an acceptance row, and this
+> memo does not itself change scope. If you pick A or D, the scope reduction is a
+> separate, explicit decision recorded against task0019 — not a consequence of
+> choosing an option here.
+
+**A. Park it explicitly.** Decide the service stays inactive. On your decision — see
+the constraint above — the affected acceptance rows in the two-person spec are
+relabelled out of scope so nobody builds against a service that is not coming, and
+the plan is rewritten around what the forge already enforces. Cost: near zero. Loses
+service-mediated assignment and delivery, and gives up the PostgreSQL and two-host
+evidence rather than deferring it.
 
 **B. Answer only the organisation question now, defer the rest.** Decide whether the
 repo moves to a Team/Enterprise org. If no, that *is* option A and everything
@@ -96,25 +134,31 @@ downstream is settled in one sentence. If yes, activation becomes a sequenced
 project rather than an open question. Cost: one decision, no work.
 
 **C. Activate.** Commit to the transfer, the org, the paid plan, publishing a
-reviewed 0.7.0 release, provisioning credentials, and standing up PostgreSQL plus
+reviewed 0.7.1 release, provisioning credentials, and standing up PostgreSQL plus
 HTTPS. Unblocks the full arc. Cost: real operator work, a cost window, and an
-infrastructure dependency you will own.
+infrastructure dependency you will own. Note this is now the only option that keeps
+task0019's acceptance criteria intact as written.
 
 **D. Minimal single-host activation for evidence only.** Stand the service up on one
 machine with throwaway credentials purely to run the acceptance tests, never
 carrying real authority, and keep the pilot registration disabled. Buys the evidence
 without the organisational commitment. Cost: moderate; risk of it quietly becoming
-production.
+production. Single-host by definition does not produce the two-host evidence, so
+choosing it means deciding — explicitly, per the constraint above — that the two-host
+row is deferred or dropped.
 
 ## Recommendation
 
 **B, and I expect the answer to be A.** The organisational step is the real gate and
 it is the cheapest thing to resolve — one sentence from you settles the entire
 downstream question, whereas leaving it open keeps generating plan items that
-presuppose an answer nobody has given. Five merges landed today without the service;
-that is evidence the GitHub-side loop is load-bearing on its own, and it argues for
-narrowing the spec to what the forge enforces rather than for building toward a
-service that needs a repository transfer to exist.
+presuppose an answer nobody has given.
+
+The evidence for that expectation has strengthened since this memo was drafted: the
+GitHub-side loop has since carried the whole #77–#82 integration to `main` without a
+service running. That is a reason to *expect* A, not permission to act on it — the
+recommendation is still B, and narrowing the spec remains subject to the constraint
+above rather than following from this paragraph.
 
 If you want the evidence without the commitment, **D** is defensible, but only with a
 written expiry — an "evidence only" service that survives a month becomes production
