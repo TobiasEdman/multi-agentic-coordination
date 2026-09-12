@@ -10,6 +10,33 @@
 - **Source spec:** [`multi-agentic/docs/specs/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) (v2, multi-vendor).
 - **Status:** {{STATUS}}
 
+## Who you are coordinating with
+
+**Run `agentic-task doctor .` before you coordinate.** Its first output block
+is the channel inventory: who participates, whether their sessions are local or
+hosted, and which channels reach them.
+
+Declare that topology in `.agents/channels.json` as soon as a second runtime
+works in this repo. doctor warns while the declaration is missing and fails
+when it is malformed or disagrees with the task ledger. The authoring contract
+is `.agents/channels.schema.json` in the multi-agentic repository; it is **not
+yet shipped by the installer**, because packaging it changes pinned v4
+installer source and that needs its own reviewed rollout. Copy it, or write the
+declaration against the fields doctor validates.
+
+**It is declared input, not truth.** doctor confirms only what this repository
+can show: schema validity, agreement with runtimes that have actually claimed
+work, and the existence of a channel's `evidence_path` where one applies.
+Anything else prints as *not verifiable offline*. Do not declare participant
+identity here — an identity an offline checker cannot authenticate will
+eventually be wrong and believed; the authenticated durable record proves it.
+
+Two facts worth capturing, because both have cost real time: a **hosted**
+participant (one whose sessions run as a web or cloud agent rather than a local
+CLI) never registers in the local session store, so its absence there is not
+evidence it is away; and a channel whose backing service is inactive is not a
+way to reach anyone, however well documented.
+
 ## Build & test
 
 ```bash

@@ -10,6 +10,34 @@
 - **Source spec:** [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md) (v2, multi-vendor). Translated from `lessons-repo/docs/plans/tier2_multi_agent.md` commit `2563a7ec`; that path is now a redirect stub.
 - **Status:** alpha, private. No public release. No external consumers.
 
+## Who you are coordinating with
+
+**Run `agentic-task doctor .` before you coordinate.** Its first output block
+is the channel inventory: who participates, whether their sessions are local or
+hosted, and which channels reach them. Start there rather than reconstructing
+it from prose or from a local session store.
+
+**Read it for what it is.** The declaration in
+[`.agents/channels.json`](.agents/channels.json) is *declared* input, not a
+source of truth. doctor validates its schema, cross-checks it against runtimes
+that have actually claimed work in `.agents/tasks/` — failing on disagreement —
+and confirms a channel's evidence path exists where one is derivable. Anything
+it cannot derive offline is printed as **not verifiable offline**, and you
+should treat it exactly that sceptically.
+
+In particular, **participant identity is not declared here at all.** An earlier
+revision published a `posts_as` field; it was false within a day and nothing
+checked it. Identity is proven by the authenticated durable record on GitHub,
+which is the only place that can prove it.
+
+Two facts the declaration records have already cost real time. As observed on
+2026-09-11, the specific `te-codex` participant behind the durable record did
+not register locally; do not generalize that observation to the Codex runtime,
+because local Codex sessions are also observed. Re-derive locality from the
+current session and durable GitHub record. The `governance` service primitives
+are still fail-closed sentinels rather than a usable channel. If this section
+and `doctor` disagree, distrust both and check the durable record.
+
 ## Build & test
 
 ```bash
@@ -84,4 +112,10 @@ Claude, Codex, and future runtimes use the same personal continuity store at
 `~/.agents/continuity/`. Runtime-specific checkpoint, inbox, active-session,
 and active-job directories are read-only migration sources. Use the shared
 `checkpoint`, `recall`, `tell`, and `handoff` skills; use task-scoped immutable
-handoffs for cross-machine transfer, never a mutable `LATEST.md`.
+handoffs for cross-machine transfer, never a mutable `LATEST.md`. `tell`
+reaches locally registered sessions only — check the channel inventory above
+before assuming it reaches a given participant.
+
+Record a diagnosis as a diagnosis. A checkpoint that states an inference
+without the evidence behind it reads as an observation to the next session,
+which is how a wrong root cause survives a session boundary.

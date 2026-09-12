@@ -33,6 +33,9 @@ from agentic_task.verified_context import (
 
 RESOURCE_ROOT = files("agentic_task.resources")
 REPO_ROOT = Path(__file__).resolve().parents[1]
+# The historical installer-v4 template exactly as the authenticated operator
+# package carries it. verify() always supplies these bytes, so the tests do too.
+LEGACY_V4_LOCK = RESOURCE_ROOT.joinpath("toolchain-lock-installer-v4.json").read_bytes()
 PROMPTS = (
     "docs-reviewer.md",
     "pragmatic-reviewer.md",
@@ -350,7 +353,7 @@ def test_lock_binds_reproducible_source_wheel_and_dependency_trees() -> None:
     assert source["repository"].startswith("https://github.com/")
     assert len(source["commit"]) == 40
     assert len(source["uv_lock_sha256"]) == 64
-    assert wheel["filename"] == "multi_agentic-0.7.0-py3-none-any.whl"
+    assert wheel["filename"] == "multi_agentic-0.7.1-py3-none-any.whl"
     assert len(wheel["sha256"]) == 64
     assert set(lock["runtime_profiles"]) == {
         "Darwin-arm64-cpython-314",
@@ -824,7 +827,7 @@ def test_release_preparation_scripts_validate_before_writing_and_clean_partial_s
         )
         assert script.index("validate-release-inputs") < script.index("-m venv")
         assert '--snapshot-root "$input_root"' in script
-        assert 'wheel="$input_root/multi_agentic-0.7.0-py3-none-any.whl"' in script
+        assert 'wheel="$input_root/multi_agentic-0.7.1-py3-none-any.whl"' in script
         assert 'template="$input_root/template.json"' in script
         assert 'uv_lock="$input_root/uv.lock"' in script
         assert 'verifier="$input_root/verified_toolchain.py"' in script
@@ -860,7 +863,7 @@ def test_private_release_snapshot_survives_source_path_tampering(tmp_path: Path)
         snapshot,
         {
             "coordination.txt": source.read_bytes(),
-            "multi_agentic-0.7.0-py3-none-any.whl": b"reviewed-wheel",
+            "multi_agentic-0.7.1-py3-none-any.whl": b"reviewed-wheel",
         },
     )
     source.write_bytes(b"tampered after validation\n")
@@ -912,7 +915,7 @@ def test_profile_publication_is_atomic_and_never_replaces(tmp_path: Path) -> Non
 def test_release_bundle_inventory_accepts_canonical_artifacts(tmp_path: Path) -> None:
     root = tmp_path / "release"
     root.mkdir()
-    wheel_name = "multi_agentic-0.7.0-py3-none-any.whl"
+    wheel_name = "multi_agentic-0.7.1-py3-none-any.whl"
     for name in (wheel_name, "toolchain-lock.json", "verified_toolchain.py"):
         root.joinpath(name).write_bytes(b"reviewed\n")
 
@@ -1060,15 +1063,15 @@ def test_wheel_digest_is_detached_without_weakening_the_contract() -> None:
 @pytest.mark.parametrize(
     "url",
     [
-        "file:///release/multi_agentic-0.7.0-py3-none-any.whl",
-        "file:///other/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
-        "file:///release/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "b" * 64,
-        "file://host/release/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
-        "https://example.invalid/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
+        "file:///release/multi_agentic-0.7.1-py3-none-any.whl",
+        "file:///other/multi_agentic-0.7.1-py3-none-any.whl#sha256=" + "a" * 64,
+        "file:///release/multi_agentic-0.7.1-py3-none-any.whl#sha256=" + "b" * 64,
+        "file://host/release/multi_agentic-0.7.1-py3-none-any.whl#sha256=" + "a" * 64,
+        "https://example.invalid/multi_agentic-0.7.1-py3-none-any.whl#sha256=" + "a" * 64,
     ],
 )
 def test_direct_wheel_url_requires_exact_path_and_digest(url: str) -> None:
-    wheel = Path("/release/multi_agentic-0.7.0-py3-none-any.whl")
+    wheel = Path("/release/multi_agentic-0.7.1-py3-none-any.whl")
     assert not toolchain._direct_wheel_url_matches(url, wheel, "a" * 64)
 
     expected = wheel.as_uri() + "#sha256=" + "a" * 64
@@ -1081,14 +1084,14 @@ def _synthetic_wheel(
     extra: dict[str, bytes] | None = None,
     entry_points: bytes | None = None,
 ) -> None:
-    dist_info = "multi_agentic-0.7.0.dist-info"
+    dist_info = "multi_agentic-0.7.1.dist-info"
     record_name = f"{dist_info}/RECORD"
     payload = {
         "agentic_task/__init__.py": b"\n",
         toolchain.EMBEDDED_LOCK: b"{}\n",
         "agentic_task/verified_toolchain.py": b"# preflight\n",
         f"{dist_info}/METADATA": (
-            b"Name: multi-agentic\nVersion: 0.7.0\nRequires-Python: >=3.11\n"
+            b"Name: multi-agentic\nVersion: 0.7.1\nRequires-Python: >=3.11\n"
         ),
         f"{dist_info}/WHEEL": (
             b"Wheel-Version: 1.0\nGenerator: test (1)\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
@@ -1117,7 +1120,7 @@ def _synthetic_wheel(
 
 
 def test_wheel_inventory_rejects_dependency_shadowing_payload(tmp_path: Path) -> None:
-    clean = tmp_path / "multi_agentic-0.7.0-py3-none-any.whl"
+    clean = tmp_path / "multi_agentic-0.7.1-py3-none-any.whl"
     _synthetic_wheel(clean)
     assert "agentic_task/__init__.py" in toolchain._wheel_package_files(clean)
 
@@ -1131,7 +1134,7 @@ def test_wheel_inventory_rejects_dependency_shadowing_payload(tmp_path: Path) ->
 
 def test_wheel_preflight_rejects_interpreter_overwrite_entrypoint(tmp_path: Path) -> None:
     marker = tmp_path / "attacker-ran"
-    wheel = tmp_path / "multi_agentic-0.7.0-py3-none-any.whl"
+    wheel = tmp_path / "multi_agentic-0.7.1-py3-none-any.whl"
     hostile = (
         "[console_scripts]\n"
         + "".join(
@@ -1160,7 +1163,7 @@ def test_repository_lock_must_equal_external_release_receipt(tmp_path: Path) -> 
     (agents / "toolchain-lock.json").write_bytes(content)
 
     observed, lock, snapshot = toolchain._detached_release_lock(
-        repo, trust_root, release, bootstrap=False
+        repo, trust_root, release, bootstrap=False, legacy_bootstrap_lock=LEGACY_V4_LOCK
     )[:3]
     assert observed == content
     assert snapshot is not None
@@ -1170,15 +1173,23 @@ def test_repository_lock_must_equal_external_release_receipt(tmp_path: Path) -> 
     hostile["package"]["reviewed_source"]["commit"] = "f" * 40
     (agents / "toolchain-lock.json").write_bytes(toolchain._canonical_lock_bytes(hostile))
     with pytest.raises(toolchain.VerificationError, match="differs from the detached"):
-        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=False)
+        toolchain._detached_release_lock(
+            repo, trust_root, release, bootstrap=False, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
 
     with pytest.raises(toolchain.VerificationError, match="release template"):
-        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=True)
+        toolchain._detached_release_lock(
+            repo, trust_root, release, bootstrap=True, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
 
     (agents / "toolchain-lock.json").unlink()
-    toolchain._detached_release_lock(repo, trust_root, release, bootstrap=True)
+    toolchain._detached_release_lock(
+            repo, trust_root, release, bootstrap=True, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
     with pytest.raises(toolchain.VerificationError, match="only for an exact verified bootstrap"):
-        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=False)
+        toolchain._detached_release_lock(
+            repo, trust_root, release, bootstrap=False, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
 
 
 def test_exact_bootstrap_accepts_only_a_canonical_placeholder_migration(
@@ -1198,17 +1209,122 @@ def test_exact_bootstrap_accepts_only_a_canonical_placeholder_migration(
     repository_lock.write_bytes(placeholder)
 
     observed, _lock, snapshot = toolchain._detached_release_lock(
-        repo, trust_root, release, bootstrap=True
+        repo, trust_root, release, bootstrap=True, legacy_bootstrap_lock=LEGACY_V4_LOCK
     )[:3]
 
     assert observed == release_bytes
     assert snapshot is not None and snapshot[0] == placeholder
     with pytest.raises(toolchain.VerificationError, match="differs from the detached"):
-        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=False)
+        toolchain._detached_release_lock(
+            repo, trust_root, release, bootstrap=False, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
 
     repository_lock.write_bytes(placeholder + b" ")
     with pytest.raises(toolchain.VerificationError, match="canonical"):
-        toolchain._detached_release_lock(repo, trust_root, release, bootstrap=True)
+        toolchain._detached_release_lock(
+            repo, trust_root, release, bootstrap=True, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
+
+
+def test_bootstrap_accepts_only_the_exact_packaged_installer_v4_lock(
+    tmp_path: Path,
+) -> None:
+    """The installer-v4 template is the one non-contract lock bootstrap accepts.
+
+    It blanks ``tools.docker.sha256`` as well as the detached provenance fields, so
+    ``_require_release_template`` rejects it and repositories bootstrapped by that
+    installer cannot migrate at all. Acceptance is byte-exact, sourced from the
+    authenticated operator package, and confined to bootstrap.
+    """
+
+    repo = _repository(tmp_path / "repo")
+    agents = repo / ".agents"
+    agents.mkdir()
+    trust_root = tmp_path / "operator-trust"
+    trust_root.mkdir()
+    release = trust_root / "toolchain-lock.json"
+    release_bytes = toolchain._canonical_lock_bytes(_synthetic_published_lock())
+    release.write_bytes(release_bytes)
+
+    # The premise: this lock fails both checks the exact-byte match bypasses.
+    with pytest.raises(toolchain.VerificationError, match="runtime profile is invalid"):
+        toolchain._load_lock(LEGACY_V4_LOCK)
+    with pytest.raises(toolchain.VerificationError, match="unpublished runtime profile"):
+        toolchain._require_release_template(json.loads(LEGACY_V4_LOCK))
+
+    (agents / "toolchain-lock.json").write_bytes(LEGACY_V4_LOCK)
+    observed, _lock, snapshot = toolchain._detached_release_lock(
+        repo, trust_root, release, bootstrap=True, legacy_bootstrap_lock=LEGACY_V4_LOCK
+    )[:3]
+    assert observed == release_bytes
+    assert snapshot is not None and snapshot[0] == LEGACY_V4_LOCK
+    # Differing from the release bytes is what makes verify() bind it as
+    # migration-existing rather than as an exact release match.
+    assert snapshot[0] != release_bytes
+
+    with pytest.raises(toolchain.VerificationError, match="differs from the detached"):
+        toolchain._detached_release_lock(
+            repo, trust_root, release, bootstrap=False, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected"),
+    (
+        # Legacy-derived near misses die at _load_lock, which is the first of the
+        # two checks the exact bytes bypass: they still lack compatibility_tag.
+        ("trailing_byte", "runtime profile is invalid"),
+        ("filled_detached_field", "runtime profile is invalid"),
+        # A current-template near miss parses, so it reaches the contract check.
+        ("current_template_blanked_digest", "unpublished runtime profile"),
+    ),
+)
+def test_bootstrap_rejects_every_near_miss_of_the_legacy_lock(
+    tmp_path: Path, mutation: str, expected: str
+) -> None:
+    """Only the exact byte string passes; one altered byte falls back to the contract."""
+
+    repo = _repository(tmp_path / "repo")
+    agents = repo / ".agents"
+    agents.mkdir()
+    trust_root = tmp_path / "operator-trust"
+    trust_root.mkdir()
+    release = trust_root / "toolchain-lock.json"
+    release.write_bytes(toolchain._canonical_lock_bytes(_synthetic_published_lock()))
+
+    if mutation == "trailing_byte":
+        payload = LEGACY_V4_LOCK + b" "
+    elif mutation == "filled_detached_field":
+        legacy = json.loads(LEGACY_V4_LOCK)
+        legacy["package"]["reviewed_source"]["commit"] = "1" * 40
+        payload = toolchain._canonical_lock_bytes(legacy)
+    else:
+        current = toolchain._load_lock(
+            RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes()
+        )
+        profile = next(iter(current["runtime_profiles"].values()))
+        profile["tools"]["git"]["sha256"] = "0" * 64
+        payload = toolchain._canonical_lock_bytes(current)
+    assert payload != LEGACY_V4_LOCK
+
+    (agents / "toolchain-lock.json").write_bytes(payload)
+    with pytest.raises(toolchain.VerificationError, match=expected):
+        toolchain._detached_release_lock(
+            repo, trust_root, release, bootstrap=True, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
+
+
+def test_legacy_installer_v4_resource_and_current_template_are_unchanged() -> None:
+    """The fix must accept the historical bytes, never edit them."""
+
+    assert hashlib.sha256(LEGACY_V4_LOCK).hexdigest() == (
+        "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3"
+    )
+    current = RESOURCE_ROOT.joinpath("toolchain-lock.json").read_bytes()
+    toolchain._require_release_template(toolchain._load_lock(current))
+    assert toolchain._load_lock(current)["schema_version"] == json.loads(LEGACY_V4_LOCK)[
+        "schema_version"
+    ]
 
 
 def test_verified_context_binds_existing_placeholder_during_migration(
@@ -1314,19 +1430,25 @@ def test_release_receipt_refuses_repository_tautology_and_links(tmp_path: Path) 
     repository_lock.write_bytes(content)
 
     with pytest.raises(toolchain.VerificationError, match="disjoint"):
-        toolchain._detached_release_lock(repo, agents, repository_lock, bootstrap=False)
+        toolchain._detached_release_lock(
+            repo, agents, repository_lock, bootstrap=False, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
 
     trust_root = tmp_path / "operator-trust"
     trust_root.mkdir()
     symlink = trust_root / "symlink.json"
     symlink.symlink_to(repository_lock)
     with pytest.raises((OSError, toolchain.VerificationError)):
-        toolchain._detached_release_lock(repo, trust_root, symlink, bootstrap=False)
+        toolchain._detached_release_lock(
+            repo, trust_root, symlink, bootstrap=False, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
 
     hardlink = trust_root / "hardlink.json"
     os.link(repository_lock, hardlink)
     with pytest.raises(toolchain.VerificationError, match="unsafe trusted file"):
-        toolchain._detached_release_lock(repo, trust_root, hardlink, bootstrap=False)
+        toolchain._detached_release_lock(
+            repo, trust_root, hardlink, bootstrap=False, legacy_bootstrap_lock=LEGACY_V4_LOCK
+        )
 
 
 @pytest.mark.parametrize(

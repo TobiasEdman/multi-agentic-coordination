@@ -90,6 +90,8 @@ def runtime_receiver() -> dict[str, str]:
 
 
 class FakeGateway:
+    supported_kinds = frozenset({"github_comment", "github_review", "github_merge"})
+
     def __init__(self) -> None:
         self.submissions: list[DeliverySubmissionRequest] = []
         self.observations: list[DeliveryObservationRequest] = []

@@ -15,7 +15,7 @@ import threading
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Protocol
 
 from agentic_task.backend import PROTOCOL_VERSION
 from agentic_task.record_policy import AUTHORITY_DECISION_KEYS, SECRET_IDENTITY_KEYS
@@ -24,6 +24,40 @@ from agentic_task.governance_policy import normalize_remote
 
 JsonObject = dict[str, Any]
 Clock = Callable[[], datetime]
+
+
+class CoordinationHistory(Protocol):
+    """Read previously committed core records within the current transaction."""
+
+    def replay(self, request_id: str) -> Mapping[str, Any] | None: ...
+
+    def audit_events(
+        self, project_id: str, after: str | None, event_types: list[str] | None, limit: int,
+    ) -> list[JsonObject]: ...
+
+
+def _same_heartbeat_request(previous: str, current: str) -> bool:
+    """Ignore only refreshed service policy observation times during replay.
+
+    Keep raw fingerprints in durable history, including legacy entries. The
+    HTTP boundary revalidates current policy and credentials on every call;
+    policy identity, actor identity and all client fields still compare exactly.
+    """
+    def stable(value: str) -> str:
+        request = json.loads(value)
+        if not isinstance(request, dict):
+            raise ValueError("heartbeat fingerprint must be a JSON object")
+        evidence = request.get("_service_policy_evidence")
+        if isinstance(evidence, dict):
+            evidence.pop("verified_at", None)
+            evidence.pop("expires_at", None)
+        return json.dumps(request, sort_keys=True, separators=(",", ":"))
+
+    try:
+        return stable(previous) == stable(current)
+    except (TypeError, ValueError):
+        return False
+
 
 _MUTATING_OPERATIONS = (
     "start_session",
@@ -243,6 +277,9 @@ class InMemoryCoordinationBackend:
         self._handoffs: list[JsonObject] = []
         self._audit_events: list[JsonObject] = []
         self._idempotency: dict[str, JsonObject] = {}
+        # Internal transaction-scoped history reader. New records remain in
+        # the local buffers so persistence can commit them with the mutation.
+        self._history: CoordinationHistory | None = None
         self._fence_counters: dict[str, int] = {}
         self._counters = {"audit": 0, "claim": 0, "handoff": 0, "message": 0}
 
@@ -1104,7 +1141,13 @@ class InMemoryCoordinationBackend:
                 return self._with_time(
                     _error("invalid_request", "limit must be between 1 and 1000"), now
                 )
-            events = [event for event in self._audit_events if event["project_id"] == project_id]
+            archived = (
+                self._history.audit_events(project_id, after, event_types, limit)
+                if self._history is not None else []
+            )
+            events = [*archived, *[
+                event for event in self._audit_events if event["project_id"] == project_id
+            ]]
             if after:
                 events = [event for event in events if event["audit_id"] > after]
             if event_types is not None:
@@ -1118,6 +1161,33 @@ class InMemoryCoordinationBackend:
 
         with self._lock:
             self._available = bool(available)
+
+    def attach_history(self, history: CoordinationHistory) -> None:
+        """Attach an internal ledger for this transaction, never a wire input.
+
+        Export contains only newly produced audit/replay records while attached.
+        The persistence adapter owns their atomic flush and the durable history.
+        """
+        with self._lock:
+            self._history = history
+
+    def authorization_context(self, principal_id: str, session_id: str) -> JsonObject:
+        """Read one detached identity/session pair; this does not grant authority.
+
+        Keep the pair and revocation observation under one lock without copying
+        unrelated history. Only internal governance validation uses this lookup;
+        it is not a remotely callable operation or client-supplied context.
+        """
+        with self._lock:
+            session = self._sessions.get(session_id)
+            credential_id = session.get("credential_id") if isinstance(session, Mapping) else None
+            return copy.deepcopy({
+                "identity": self._identities.get(principal_id),
+                "session": session,
+                "session_credential_revoked": (
+                    isinstance(credential_id, str) and credential_id in self._revoked_credentials
+                ),
+            })
 
     def export_state(self) -> JsonObject:
         """Export JSON-serializable durable state for restart/fault tests."""
@@ -1210,8 +1280,13 @@ class InMemoryCoordinationBackend:
                     _error("invalid_request", "request must be JSON serializable"), now
                 )
             previous = self._idempotency.get(request_id)
+            if previous is None and self._history is not None:
+                previous = self._history.replay(request_id)
             if previous:
-                if previous["operation"] != name or previous["fingerprint"] != fingerprint:
+                same_payload = previous["fingerprint"] == fingerprint
+                if not same_payload and name == "heartbeat" and previous["operation"] == name:
+                    same_payload = _same_heartbeat_request(previous["fingerprint"], fingerprint)
+                if previous["operation"] != name or not same_payload:
                     return self._with_time(
                         _error(
                             "idempotency_conflict",

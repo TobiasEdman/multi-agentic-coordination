@@ -17,6 +17,7 @@ import hmac
 import json
 import os
 import re
+import tempfile
 import time
 from bisect import bisect_right
 from collections.abc import Callable, Mapping
@@ -206,6 +207,8 @@ class ObservedDeliveryArtifact:
 class DeliveryGateway(Protocol):
     """Target adapter with deliberately separate mutate and read methods."""
 
+    supported_kinds: frozenset[str]
+
     def submit(self, request: DeliverySubmissionRequest) -> SubmittedDeliveryArtifact: ...
 
     def observe(self, request: DeliveryObservationRequest) -> ObservedDeliveryArtifact | None: ...
@@ -390,7 +393,7 @@ def _sender(value: Mapping[str, Any]) -> dict[str, str]:
 class DurableDeliveryOutbox:
     """In-memory durable state machine with JSON snapshot persistence."""
 
-    STATE_VERSION = "1"
+    STATE_VERSION = "2"
 
     def __init__(
         self,
@@ -440,10 +443,17 @@ class DurableDeliveryOutbox:
         return self._signing_key is not None and self._signing_key_id is not None
 
     @property
-    def gatewayed(self) -> bool:
-        """Whether an external-observation gateway is actually configured."""
+    def supported_kinds(self) -> frozenset[str]:
+        kinds = getattr(self._gateway, "supported_kinds", frozenset())
+        if not isinstance(kinds, frozenset) or not kinds <= GITHUB_DELIVERY_KINDS:
+            return frozenset()
+        return kinds
 
-        return self._gateway is not None
+    @property
+    def gatewayed(self) -> bool:
+        """Whether a gateway explicitly supports every required GitHub kind."""
+
+        return GITHUB_DELIVERY_KINDS <= self.supported_kinds
 
     @staticmethod
     def _immutable_envelope(record: Mapping[str, Any]) -> JsonObject:
@@ -489,6 +499,131 @@ class DurableDeliveryOutbox:
         except DeliveryError:
             return False
         return isinstance(supplied, str) and hmac.compare_digest(expected, supplied)
+
+    def _binding_signature(self, binding: Mapping[str, Any]) -> str:
+        if self._signing_key is None:
+            raise DeliveryError("delivery_unavailable", "delivery signing authority is unavailable")
+        body = {key: value for key, value in binding.items() if key != "signature"}
+        return "hmac-sha256:" + hmac.new(
+            self._signing_key, b"delivery-receiver-binding-v1\0" + _canonical_json(body),
+            hashlib.sha256,
+        ).hexdigest()
+
+    def _effective_receiver(self, record: Mapping[str, Any]) -> Mapping[str, Any]:
+        original = record["receiver"]
+        binding = record.get("receiver_binding")
+        if binding is None:
+            return original
+        fields = {
+            "delivery_id", "delivery_signature", "receiver", "previous_runtime_session",
+            "generation", "rebound_at", "signature",
+        }
+        if not isinstance(binding, Mapping) or set(binding) != fields:
+            raise DeliveryError("invalid_delivery_state", "receiver binding is malformed")
+        receiver = validate_delivery_receiver("runtime_wakeup", binding.get("receiver"))
+        generation = binding.get("generation")
+        supplied = binding.get("signature")
+        if (
+            record["delivery_kind"] != "runtime_wakeup"
+            or binding["delivery_id"] != record["delivery_id"]
+            or binding["delivery_signature"] != record["signature"]
+            or receiver["runtime_principal"] != original["runtime_principal"]
+            or receiver["runtime"] != original["runtime"]
+            or receiver["runtime_session"] == binding["previous_runtime_session"]
+            or not isinstance(generation, int) or isinstance(generation, bool) or generation < 1
+            or not isinstance(supplied, str)
+            or not hmac.compare_digest(supplied, self._binding_signature(binding))
+            or not (
+                _parse_timestamp(record["requested_at"])
+                <= _parse_timestamp(binding["rebound_at"])
+                < _parse_timestamp(record["expires_at"])
+            )
+        ):
+            raise DeliveryError("invalid_delivery_state", "receiver binding integrity is invalid")
+        _identifier(binding["previous_runtime_session"], "previous_runtime_session")
+        return receiver
+
+    def recover_for_receiver(
+        self, *, project_id: str, actor: Mapping[str, Any],
+        previous_session_ids: frozenset[str], now: datetime, limit: int = 100,
+    ) -> list[JsonObject]:
+        """Move live notifications from sessions already validated by governance.
+
+        This internal method does not authorize session succession. The caller
+        must authenticate the polling actor and prove that every source session
+        has ended and shares its complete device/clone/worktree/role binding.
+        Preserve the original envelope and signature for durable wake receipts.
+        """
+        project = _identifier(project_id, "project_id")
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise DeliveryError("invalid_delivery_limit", "recovery limit must be 1 through 100")
+        exact_actor = _sender(actor)
+        target = {
+            "type": "runtime", "runtime": exact_actor["runtime"],
+            "runtime_principal": exact_actor["agent_principal_id"],
+            "runtime_session": exact_actor["session_id"],
+        }
+        source_ids = previous_session_ids - {exact_actor["session_id"]}
+        candidates = []
+        for source_id in sorted(source_ids):
+            key = self._receiver_key(project, {**target, "runtime_session": source_id})
+            for delivery_id in self._receiver_index.get(key, ()):
+                record = self._records[delivery_id]
+                if not self._signature_valid(record):
+                    raise DeliveryError("invalid_delivery_state", "stored delivery signature is invalid")
+                receiver = self._effective_receiver(record)
+                if (
+                    record["project_id"] != project
+                    or self._receiver_key(project, receiver) != key
+                ):
+                    raise DeliveryError("invalid_delivery_state", "receiver index is inconsistent")
+                if record["state"] not in {"acknowledged", "dead_letter"} and (
+                    _parse_timestamp(record["requested_at"]) <= now
+                    < _parse_timestamp(record["expires_at"])
+                ):
+                    candidates.append((record, source_id, key))
+                    if len(candidates) >= limit:
+                        break
+            if len(candidates) >= limit:
+                break
+        recovered = []
+        for record, source_id, key in candidates:
+            if self._effective_receiver(record)["runtime"] != target["runtime"]:
+                # Legacy admission accepted a wrong runtime label for a valid
+                # principal/session. Isolate that bad notification so it cannot
+                # prevent recovery of other deliveries indexed to this session.
+                self._dead_letter(record, now, "receiver", "delivery_receiver_binding_mismatch")
+                continue
+            prior = record.get("receiver_binding")
+            binding = {
+                "delivery_id": record["delivery_id"], "delivery_signature": record["signature"],
+                "receiver": target, "previous_runtime_session": source_id,
+                "generation": prior["generation"] + 1 if prior else 1,
+                "rebound_at": _timestamp(now),
+            }
+            binding["signature"] = self._binding_signature(binding)
+            record["receiver_binding"] = binding
+            self._receiver_index[key].remove(record["delivery_id"])
+            if not self._receiver_index[key]:
+                del self._receiver_index[key]
+            self._receiver_index.setdefault(self._receiver_key(project, target), []).append(
+                record["delivery_id"]
+            )
+            # Observation belongs to the receiver that fetched the notification.
+            # Its successor must perform its own authenticated fetch before ACK.
+            if record["state"] == "externally_observed":
+                record["state"] = "submitted"
+                record["externally_observed_at"] = None
+                record["history"].append({
+                    "from": "externally_observed", "to": "submitted",
+                    "at": _timestamp(now), "reason": "receiver_session_rebound",
+                })
+            self._append_event(record, now, "delivery.receiver_rebound")
+            recovered.append({
+                "delivery_id": record["delivery_id"], "previous_session_id": source_id,
+                "session_id": exact_actor["session_id"], "generation": binding["generation"],
+            })
+        return recovered
 
     @staticmethod
     def _receiver_key(project_id: str, receiver: Mapping[str, Any]) -> str:
@@ -547,6 +682,7 @@ class DurableDeliveryOutbox:
         payload: object,
         sender: Mapping[str, Any],
         now: datetime,
+        fresh_record: bool = False,
     ) -> JsonObject:
         if not self.available:
             raise DeliveryError("delivery_unavailable", "delivery signing authority is unavailable")
@@ -568,7 +704,7 @@ class DurableDeliveryOutbox:
         }
         fingerprint = _sha256(fingerprint_body)
         duplicate_id = self._fingerprints.get(fingerprint)
-        if duplicate_id is not None:
+        if duplicate_id is not None and not fresh_record:
             duplicate = self._records.get(duplicate_id)
             if (
                 isinstance(duplicate, Mapping)
@@ -640,7 +776,7 @@ class DurableDeliveryOutbox:
             raise DeliveryError("invalid_delivery_receipt", "delivery receipt is forged")
         exact_actor = _sender(actor)
         sender_matches = record.get("sender") == exact_actor
-        receiver = record.get("receiver")
+        receiver = self._effective_receiver(record)
         receiver_matches = (
             receiver_allowed
             and isinstance(receiver, Mapping)
@@ -668,6 +804,39 @@ class DurableDeliveryOutbox:
         record["dead_letter_stage"] = stage
         record["last_error"] = code
         record["next_attempt_at"] = None
+
+    def inspect(self, delivery_id: str) -> JsonObject | None:
+        """Internal snapshot lookup; this does not authorize a client operation."""
+
+        if not isinstance(delivery_id, str):
+            return None
+        record = self._records.get(delivery_id)
+        return self._public(record) if record is not None else None
+
+    def quarantine(self, delivery_id: str, *, now: datetime, reason: str) -> None:
+        """Record a service-side migration rejection without granting a receipt."""
+        record = self._records[delivery_id]
+        if record["state"] not in {"acknowledged", "dead_letter"}:
+            self._dead_letter(record, now, "migration", reason)
+
+    def resolve_for_receiver(
+        self, *, delivery_id: object, signature: object,
+        actor: Mapping[str, Any], now: datetime,
+    ) -> JsonObject:
+        """Authenticate an observed reference before an internal resolver uses it."""
+
+        record = self._record(delivery_id, signature, actor, now, receiver_allowed=True)
+        receiver = self._effective_receiver(record)
+        if (
+            record["delivery_kind"] != "runtime_wakeup"
+            or receiver.get("runtime_principal") != actor.get("agent_principal_id")
+            or receiver.get("runtime_session") != actor.get("session_id")
+            or receiver.get("runtime") != actor.get("runtime")
+        ):
+            raise DeliveryError("delivery_principal_mismatch", "reference belongs to another receiver")
+        if record["state"] not in {"externally_observed", "acknowledged"}:
+            raise DeliveryError("delivery_not_observed", "reference has not been observed")
+        return self._public(record)
 
     def _failure(self, record: JsonObject, now: datetime, stage: str, code: str) -> None:
         record["failure_count"] = int(record["failure_count"]) + 1
@@ -705,7 +874,7 @@ class DurableDeliveryOutbox:
                 artifact_sha=str(record["payload"]["artifact_sha"]),
             )
         else:
-            if self._gateway is None:
+            if self._gateway is None or kind not in self.supported_kinds:
                 self._failure(record, now, "submit", "delivery_gateway_unavailable")
                 return self._public(record)
             try:
@@ -766,7 +935,7 @@ class DurableDeliveryOutbox:
             )
         self._require_retry_due(record, now)
         record["attempt_count"] = int(record["attempt_count"]) + 1
-        if self._gateway is None:
+        if self._gateway is None or record["delivery_kind"] not in self.supported_kinds:
             self._failure(record, now, "observe", "delivery_gateway_unavailable")
             return self._public(record)
         try:
@@ -826,6 +995,7 @@ class DurableDeliveryOutbox:
         actor: Mapping[str, Any],
         now: datetime,
         limit: int = 100,
+        eligible_ids: frozenset[str] | None = None,
     ) -> tuple[list[JsonObject], list[str]]:
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
             raise DeliveryError("invalid_delivery_limit", "delivery limit must be 1 through 100")
@@ -837,10 +1007,12 @@ class DurableDeliveryOutbox:
             (project, exact_actor["agent_principal_id"], exact_actor["session_id"])
         )
         for delivery_id in self._receiver_index.get(receiver_key, ()):
+            if eligible_ids is not None and delivery_id not in eligible_ids:
+                continue
             record = self._records.get(delivery_id)
             if record is None:
                 continue
-            receiver = record.get("receiver")
+            receiver = self._effective_receiver(record)
             if (
                 record.get("project_id") != project
                 or not isinstance(receiver, Mapping)
@@ -935,7 +1107,7 @@ class DurableDeliveryOutbox:
             }
         self._receiver_index = {}
         for delivery_id, record in self._records.items():
-            receiver = record.get("receiver")
+            receiver = self._effective_receiver(record)
             if isinstance(receiver, Mapping):
                 key = self._receiver_key(str(record["project_id"]), receiver)
                 if key:
@@ -987,7 +1159,7 @@ class DurableDeliveryOutbox:
                 "delivery cannot be acknowledged before independent external observation",
             )
         exact_actor = _sender(actor)
-        receiver = record["receiver"]
+        receiver = self._effective_receiver(record)
         if record["delivery_kind"] == "runtime_wakeup":
             authorized = (
                 receiver["runtime_principal"] == exact_actor["agent_principal_id"]
@@ -1037,7 +1209,7 @@ class DurableDeliveryOutbox:
         )
 
     def restore_state(self, state: Mapping[str, Any]) -> None:
-        if state.get("state_version") != self.STATE_VERSION:
+        if state.get("state_version") not in {"1", self.STATE_VERSION}:
             raise DeliveryError("invalid_delivery_state", "unsupported delivery state version")
         records = state.get("records")
         fingerprints = state.get("fingerprints")
@@ -1091,6 +1263,9 @@ class DurableDeliveryOutbox:
                 raise DeliveryError(
                     "invalid_delivery_state", "delivery receipt integrity is invalid"
                 )
+            if state.get("state_version") == "1" and "receiver_binding" in record:
+                raise DeliveryError("invalid_delivery_state", "legacy state has a receiver binding")
+            self._effective_receiver(record)
             external_id = record.get("external_artifact_id")
             external_sha = record.get("external_artifact_sha")
             if record["state"] in {"submitted", "externally_observed", "acknowledged"} and (
@@ -1110,7 +1285,7 @@ class DurableDeliveryOutbox:
             raise DeliveryError("invalid_delivery_state", "delivery fingerprint index is invalid")
         rebuilt_receiver_index: dict[str, list[str]] = {}
         for delivery_id, record in restored.items():
-            receiver = record["receiver"]
+            receiver = self._effective_receiver(record)
             key = self._receiver_key(str(record["project_id"]), receiver)
             if key:
                 rebuilt_receiver_index.setdefault(key, []).append(delivery_id)
@@ -1125,7 +1300,9 @@ class DurableDeliveryOutbox:
                     "invalid_delivery_state", "delivery receiver index is malformed"
                 )
             normalized_receiver_index[key] = list(identifiers)
-        if normalized_receiver_index != rebuilt_receiver_index:
+        if {key: sorted(ids) for key, ids in normalized_receiver_index.items()} != {
+            key: sorted(ids) for key, ids in rebuilt_receiver_index.items()
+        }:
             raise DeliveryError("invalid_delivery_state", "delivery receiver index is inconsistent")
         normalized_events: list[JsonObject] = []
         previous_sequence = 0
@@ -1186,6 +1363,7 @@ class DurableRuntimeWatcher:
         journal_root: Path,
         wake: Callable[[Mapping[str, Any]], None],
         safety_critical: bool = True,
+        recover_previous_sessions: bool = True,
         clock: Callable[[], float] = time.time,
     ) -> None:
         self._client = client
@@ -1193,6 +1371,7 @@ class DurableRuntimeWatcher:
         self._journal_root = journal_root
         self._wake = wake
         self._safety_critical = safety_critical
+        self._recover_previous_sessions = recover_previous_sessions
         self._clock = clock
         journal_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if journal_root.is_symlink() or not journal_root.is_dir():
@@ -1217,22 +1396,36 @@ class DurableRuntimeWatcher:
             "wake_status": wake_status,
         }
         encoded = _canonical_json(value) + b"\n"
+        # Publish only a complete, fsynced inode. A process interruption must
+        # never leave a partial receipt at the final path and wedge polling.
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=".handled-", suffix=".tmp", dir=self._journal_root,
+        )
         try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            return
-        try:
-            view = memoryview(encoded)
-            while view:
-                written = os.write(descriptor, view)
-                if written <= 0:
-                    raise DeliveryError(
-                        "watcher_journal_write_failed", "handled receipt write made no progress"
-                    )
-                view = view[written:]
-            os.fsync(descriptor)
+            try:
+                view = memoryview(encoded)
+                while view:
+                    written = os.write(descriptor, view)
+                    if written <= 0:
+                        raise DeliveryError(
+                            "watcher_journal_write_failed", "handled receipt write made no progress"
+                        )
+                    view = view[written:]
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+            try:
+                # Unlike replace(), link() cannot overwrite a competing
+                # receipt. A prior winner must match before we acknowledge.
+                os.link(temporary, path)
+            except FileExistsError:
+                if not self._handled(delivery):
+                    raise DeliveryError("invalid_watcher_journal", "competing receipt disappeared")
         finally:
-            os.close(descriptor)
+            os.unlink(temporary)
+        self._sync_journal_directory()
+
+    def _sync_journal_directory(self) -> None:
         directory = os.open(self._journal_root, os.O_RDONLY)
         try:
             os.fsync(directory)
@@ -1242,10 +1435,14 @@ class DurableRuntimeWatcher:
     def _handled(self, delivery: Mapping[str, Any]) -> bool:
         path = self._handled_path(str(delivery["delivery_id"]))
         try:
-            decoded = json.loads(path.read_bytes())
+            with path.open("rb") as receipt:
+                decoded = json.load(receipt)
+                # Also covers a complete pre-upgrade receipt or publication
+                # interrupted before directory fsync in the previous poll.
+                os.fsync(receipt.fileno())
         except FileNotFoundError:
             return False
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             raise DeliveryError(
                 "invalid_watcher_journal", "watcher handled receipt is malformed"
             ) from exc
@@ -1262,10 +1459,14 @@ class DurableRuntimeWatcher:
             )
         if decoded.get("wake_status") not in {"delivered", "advisory_degraded"}:
             raise DeliveryError("invalid_watcher_journal", "watcher handled status is malformed")
+        self._sync_journal_directory()
         return True
 
     def poll_once(self) -> int:
-        response = self._client.read_deliveries({"project_id": self._project_id, "limit": 100})
+        request = {"project_id": self._project_id, "limit": 100}
+        if self._recover_previous_sessions:
+            request["recover_previous_sessions"] = True
+        response = self._client.read_deliveries(request)
         if response.get("ok") is not True:
             raise DeliveryError("delivery_poll_failed", "receiver delivery poll failed")
         deliveries = response.get("deliveries")

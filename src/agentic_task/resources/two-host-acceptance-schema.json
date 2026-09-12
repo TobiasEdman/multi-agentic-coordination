@@ -1,0 +1,411 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/TobiasEdman/multi-agentic/blob/main/src/agentic_task/resources/two-host-acceptance-schema.json",
+  "title": "multi-agentic physical two-host acceptance evidence",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "$schema",
+    "schema",
+    "schema_version",
+    "evidence_mode",
+    "run_id",
+    "project_id",
+    "repository",
+    "window",
+    "hosts",
+    "service",
+    "lifecycle",
+    "bundle_sha256"
+  ],
+  "properties": {
+    "$schema": {"type": "string", "minLength": 1},
+    "schema": {"const": "multi-agentic.two-host-acceptance"},
+    "schema_version": {"const": 1},
+    "evidence_mode": {"enum": ["physical", "simulation"]},
+    "run_id": {"$ref": "#/$defs/identifier"},
+    "project_id": {"$ref": "#/$defs/identifier"},
+    "repository": {"$ref": "#/$defs/repository"},
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["started_at", "completed_at"],
+      "properties": {
+        "started_at": {"$ref": "#/$defs/timestamp"},
+        "completed_at": {"$ref": "#/$defs/timestamp"}
+      }
+    },
+    "hosts": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "items": {"$ref": "#/$defs/host"}
+    },
+    "service": {"$ref": "#/$defs/service"},
+    "lifecycle": {"$ref": "#/$defs/lifecycle"},
+    "bundle_sha256": {"$ref": "#/$defs/digest"}
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$"
+    },
+    "sha40": {
+      "type": "string",
+      "pattern": "^(?!0{40}$)[0-9a-f]{40}$"
+    },
+    "digest": {
+      "type": "string",
+      "pattern": "^sha256:(?!0{64}$)[0-9a-f]{64}$"
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "(?:Z|\\+00:00)$"
+    },
+    "repository": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "git_host_repository_id",
+        "canonical_remote",
+        "candidate_head_sha",
+        "initial_target_sha",
+        "reviewed_target_sha",
+        "current_target_sha",
+        "target_branch"
+      ],
+      "properties": {
+        "git_host_repository_id": {"$ref": "#/$defs/identifier"},
+        "canonical_remote": {"type": "string", "pattern": "^https://github\\.com/[^/]+/[^/]+\\.git$"},
+        "candidate_head_sha": {"$ref": "#/$defs/sha40"},
+        "initial_target_sha": {"$ref": "#/$defs/sha40"},
+        "reviewed_target_sha": {"$ref": "#/$defs/sha40"},
+        "current_target_sha": {"$ref": "#/$defs/sha40"},
+        "target_branch": {"$ref": "#/$defs/identifier"}
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["label", "sha256", "size_bytes"],
+      "properties": {
+        "label": {"$ref": "#/$defs/identifier"},
+        "sha256": {"$ref": "#/$defs/digest"},
+        "size_bytes": {"type": "integer", "minimum": 1, "maximum": 134217728}
+      }
+    },
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "agent_principal_id",
+        "human_principal_id",
+        "delegation_root_id",
+        "device_id",
+        "clone_id",
+        "worktree_id",
+        "runtime",
+        "model",
+        "roles",
+        "initial_session_id",
+        "initial_credential_id",
+        "recovery_session_id",
+        "recovery_credential_id",
+        "interruption"
+      ],
+      "properties": {
+        "agent_principal_id": {"$ref": "#/$defs/identifier"},
+        "human_principal_id": {"$ref": "#/$defs/identifier"},
+        "delegation_root_id": {"$ref": "#/$defs/identifier"},
+        "device_id": {"$ref": "#/$defs/identifier"},
+        "clone_id": {"$ref": "#/$defs/identifier"},
+        "worktree_id": {"$ref": "#/$defs/identifier"},
+        "runtime": {"enum": ["claude", "codex", "mistral"]},
+        "model": {"type": "string", "minLength": 1, "maxLength": 200, "pattern": "^[^\\u0000-\\u001f\\u007f]+$"},
+        "roles": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/identifier"}
+        },
+        "initial_session_id": {"$ref": "#/$defs/identifier"},
+        "initial_credential_id": {"$ref": "#/$defs/identifier"},
+        "recovery_session_id": {"$ref": "#/$defs/identifier"},
+        "recovery_credential_id": {"$ref": "#/$defs/identifier"},
+        "interruption": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "at"],
+          "properties": {
+            "kind": {"enum": ["host_restart", "network_disconnect", "process_kill", "sleep_wake"]},
+            "at": {"$ref": "#/$defs/timestamp"}
+          }
+        }
+      }
+    },
+    "host": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schema_version",
+        "evidence_mode",
+        "run_id",
+        "project_id",
+        "host_id",
+        "provenance_agent_principal_id",
+        "human_principal_id",
+        "device_id",
+        "captured_at",
+        "platform",
+        "repository",
+        "toolchain",
+        "agents",
+        "artifacts",
+        "observation_sha256"
+      ],
+      "properties": {
+        "schema_version": {"const": 1},
+        "evidence_mode": {"enum": ["physical", "simulation"]},
+        "run_id": {"$ref": "#/$defs/identifier"},
+        "project_id": {"$ref": "#/$defs/identifier"},
+        "host_id": {"$ref": "#/$defs/identifier"},
+        "provenance_agent_principal_id": {"$ref": "#/$defs/identifier"},
+        "human_principal_id": {"$ref": "#/$defs/identifier"},
+        "device_id": {"$ref": "#/$defs/identifier"},
+        "captured_at": {"$ref": "#/$defs/timestamp"},
+        "platform": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["system", "release", "machine", "python"],
+          "properties": {
+            "system": {"type": "string", "minLength": 1, "maxLength": 128},
+            "release": {"type": "string", "minLength": 1, "maxLength": 256},
+            "machine": {"type": "string", "minLength": 1, "maxLength": 128},
+            "python": {"type": "string", "minLength": 1, "maxLength": 64}
+          }
+        },
+        "repository": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "canonical_remote",
+            "candidate_head_sha",
+            "initial_target_sha",
+            "reviewed_target_sha",
+            "current_target_sha",
+            "target_branch"
+          ],
+          "properties": {
+            "canonical_remote": {"type": "string", "minLength": 1},
+            "candidate_head_sha": {"$ref": "#/$defs/sha40"},
+            "initial_target_sha": {"$ref": "#/$defs/sha40"},
+            "reviewed_target_sha": {"$ref": "#/$defs/sha40"},
+            "current_target_sha": {"$ref": "#/$defs/sha40"},
+            "target_branch": {"$ref": "#/$defs/identifier"}
+          }
+        },
+        "toolchain": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["version", "source_commit", "lock_sha256", "install_manifest_sha256", "wheel_sha256"],
+          "properties": {
+            "version": {"type": "string", "minLength": 1, "maxLength": 64},
+            "source_commit": {"$ref": "#/$defs/sha40"},
+            "lock_sha256": {"$ref": "#/$defs/digest"},
+            "install_manifest_sha256": {"$ref": "#/$defs/digest"},
+            "wheel_sha256": {"$ref": "#/$defs/digest"}
+          }
+        },
+        "agents": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 16,
+          "items": {"$ref": "#/$defs/agent"}
+        },
+        "artifacts": {
+          "type": "array",
+          "minItems": 7,
+          "maxItems": 64,
+          "items": {"$ref": "#/$defs/artifact"}
+        },
+        "observation_sha256": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "audit_event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "audit_id",
+        "audit_source",
+        "event_type",
+        "project_id",
+        "at",
+        "human_principal_id",
+        "agent_principal_id",
+        "session_id",
+        "details"
+      ],
+      "properties": {
+        "audit_id": {"$ref": "#/$defs/identifier"},
+        "audit_source": {"enum": ["coordination", "governance"]},
+        "event_type": {"$ref": "#/$defs/identifier"},
+        "project_id": {"$ref": "#/$defs/identifier"},
+        "at": {"$ref": "#/$defs/timestamp"},
+        "human_principal_id": {"anyOf": [{"$ref": "#/$defs/identifier"}, {"type": "null"}]},
+        "agent_principal_id": {"anyOf": [{"$ref": "#/$defs/identifier"}, {"type": "null"}]},
+        "session_id": {"anyOf": [{"$ref": "#/$defs/identifier"}, {"type": "null"}]},
+        "details": {"type": "object"}
+      }
+    },
+    "service": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "history_complete",
+        "snapshot_sha256",
+        "audit_export_sha256",
+        "status_export_sha256",
+        "events",
+        "approval_status",
+        "evidence_sha256"
+      ],
+      "properties": {
+        "source": {"const": "authenticated-acceptance-snapshot"},
+        "history_complete": {"const": true},
+        "snapshot_sha256": {"$ref": "#/$defs/digest"},
+        "audit_export_sha256": {"$ref": "#/$defs/digest"},
+        "status_export_sha256": {"$ref": "#/$defs/digest"},
+        "events": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 999,
+          "items": {"$ref": "#/$defs/audit_event"}
+        },
+        "approval_status": {"type": "object"},
+        "evidence_sha256": {"$ref": "#/$defs/digest"}
+      }
+    },
+    "host_recovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host_id",
+        "agent_principal_id",
+        "initial_session_event",
+        "recovery_session_event",
+        "delivery_rebound_event"
+      ],
+      "properties": {
+        "host_id": {"$ref": "#/$defs/identifier"},
+        "agent_principal_id": {"$ref": "#/$defs/identifier"},
+        "initial_session_event": {"$ref": "#/$defs/identifier"},
+        "recovery_session_event": {"$ref": "#/$defs/identifier"},
+        "delivery_rebound_event": {"$ref": "#/$defs/identifier"}
+      }
+    },
+    "assignment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host_id",
+        "agent_principal_id",
+        "assignment_id",
+        "delivery_id",
+        "role",
+        "purpose",
+        "operation",
+        "session_stage",
+        "acceptance_kind",
+        "delivery_requested_event",
+        "delivery_observed_event",
+        "delivery_reobserved_event",
+        "assignment_accepted_event",
+        "result_event",
+        "delivery_acknowledged_event"
+      ],
+      "properties": {
+        "host_id": {"$ref": "#/$defs/identifier"},
+        "agent_principal_id": {"$ref": "#/$defs/identifier"},
+        "assignment_id": {"$ref": "#/$defs/identifier"},
+        "delivery_id": {"$ref": "#/$defs/identifier"},
+        "role": {"$ref": "#/$defs/identifier"},
+        "purpose": {"enum": ["old_review", "stale_authorization", "stale_target_move", "current_review", "fresh_authorization", "integration", "monitor"]},
+        "operation": {"enum": ["evaluate", "record_merge"]},
+        "session_stage": {"enum": ["initial", "recovery"]},
+        "acceptance_kind": {"enum": ["direct", "session_rebound"]},
+        "delivery_requested_event": {
+          "anyOf": [{"$ref": "#/$defs/identifier"}, {"type": "null"}]
+        },
+        "delivery_observed_event": {"$ref": "#/$defs/identifier"},
+        "delivery_reobserved_event": {
+          "anyOf": [{"$ref": "#/$defs/identifier"}, {"type": "null"}]
+        },
+        "assignment_accepted_event": {
+          "anyOf": [{"$ref": "#/$defs/identifier"}, {"type": "null"}]
+        },
+        "result_event": {"$ref": "#/$defs/identifier"},
+        "delivery_acknowledged_event": {"$ref": "#/$defs/identifier"}
+      }
+    },
+    "lifecycle": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "submission_id",
+        "submission_event",
+        "revision_event",
+        "host_recoveries",
+        "assignments",
+        "stale_review",
+        "effect"
+      ],
+      "properties": {
+        "submission_id": {"$ref": "#/$defs/identifier"},
+        "submission_event": {"$ref": "#/$defs/identifier"},
+        "revision_event": {"$ref": "#/$defs/identifier"},
+        "host_recoveries": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": {"$ref": "#/$defs/host_recovery"}
+        },
+        "assignments": {
+          "type": "array",
+          "minItems": 7,
+          "maxItems": 16,
+          "items": {"$ref": "#/$defs/assignment"}
+        },
+        "stale_review": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "stale_authority_event",
+            "target_moved_event",
+            "stale_authorization_id",
+            "replacement_review_event"
+          ],
+          "properties": {
+            "stale_authority_event": {"$ref": "#/$defs/identifier"},
+            "target_moved_event": {"$ref": "#/$defs/identifier"},
+            "stale_authorization_id": {"$ref": "#/$defs/identifier"},
+            "replacement_review_event": {"$ref": "#/$defs/identifier"}
+          }
+        },
+        "effect": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["fresh_authority_event", "merge_event", "monitor_event", "merge_id", "next_action"],
+          "properties": {
+            "fresh_authority_event": {"$ref": "#/$defs/identifier"},
+            "merge_event": {"$ref": "#/$defs/identifier"},
+            "monitor_event": {"$ref": "#/$defs/identifier"},
+            "merge_id": {"$ref": "#/$defs/identifier"},
+            "next_action": {"const": "none_terminal_closed"}
+          }
+        }
+      }
+    }
+  }
+}

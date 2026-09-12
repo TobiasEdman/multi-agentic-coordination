@@ -1,0 +1,28 @@
+{
+  "schema": "multi-agentic.two-host-acceptance",
+  "schema_version": 1,
+  "evidence_mode": "physical",
+  "run_id": "REPLACE_WITH_UNIQUE_RUN_ID",
+  "project_id": "example-consumer-pilot",
+  "repository": {
+    "git_host_repository_id": "1000000001",
+    "canonical_remote": "https://github.com/REPLACE_WITH_APPROVED_OWNER/example-consumer.git",
+    "candidate_head_sha": "REPLACE_WITH_40_LOWERCASE_HEX",
+    "initial_target_sha": "REPLACE_WITH_40_LOWERCASE_HEX",
+    "reviewed_target_sha": "REPLACE_WITH_DIFFERENT_40_LOWERCASE_HEX",
+    "current_target_sha": "REPLACE_WITH_RECORDED_MERGE_40_LOWERCASE_HEX",
+    "target_branch": "main"
+  },
+  "window": {
+    "started_at": "REPLACE_WITH_UTC_TIMESTAMP",
+    "completed_at": "REPLACE_WITH_LATER_UTC_TIMESTAMP"
+  },
+  "host_observation_files": [
+    "tobias-host-observation.json",
+    "colleague_b-host-observation.json"
+  ],
+  "service_audit_file": "service-audit.json",
+  "approval_status_file": "approval-status.json",
+  "history_complete": true,
+  "lifecycle_file": "lifecycle.json"
+}

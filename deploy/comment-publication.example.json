@@ -1,0 +1,16 @@
+{
+  "project_id": "example-consumer-pilot",
+  "service_identity": "github-app:example-consumer-governance",
+  "owner": "TobiasEdman",
+  "repository": "example-consumer",
+  "repository_id": 1000000001,
+  "repository_node_id": "REPLACE_WITH_VERIFIED_REPOSITORY_NODE_ID",
+  "target_branch": "main",
+  "publisher_app_id": 0,
+  "publisher_user_id": 0,
+  "publisher_user_node_id": "REPLACE_WITH_VERIFIED_BOT_NODE_ID",
+  "publisher_login": "REPLACE_WITH_VERIFIED_APP[bot]",
+  "accepted_after": "2026-09-11T00:00:00Z",
+  "ttl_seconds": 86400,
+  "enabled": false
+}

@@ -41,6 +41,13 @@ from typing import Any
 
 
 EMBEDDED_LOCK = "agentic_task/resources/toolchain-lock.json"
+# The installer-v4 template predates the rule that a release template may leave
+# only detached provenance blank: it also blanks ``tools.docker.sha256`` in every
+# runtime profile, so ``_require_release_template`` rejects it. Repositories
+# bootstrapped by that installer therefore carry a lock no current release can
+# migrate. Bootstrap accepts this one historical byte string exactly, read from
+# the authenticated operator package rather than from the repository.
+LEGACY_INSTALLER_V4_LOCK = "agentic_task/resources/toolchain-lock-installer-v4.json"
 BUILD_CONSTRAINTS = "build-constraints.txt"
 _RELEASE_REQUIREMENT_INPUTS = (
     "deploy/release-runtime/requirements/coordination.txt",
@@ -202,6 +209,29 @@ _WORKER_ENVIRONMENT_KEYS = {
     "AGENTIC_WORKER_VERIFICATION_IMAGE",
 }
 _OPTIONAL_WORKER_ENVIRONMENT_KEYS = {"AGENTIC_ROLLBACK_GIT_TOKEN_FILE"}
+_WATCHER_ENVIRONMENT_KEYS = {
+    "AGENTIC_WATCHER_ASSIGNMENT_DELIVERY",
+    "AGENTIC_GOVERNANCE_URL",
+    "AGENTIC_GOVERNANCE_TOKEN_FILE",
+    "AGENTIC_WORKER_REPOSITORY",
+    "AGENTIC_WORKER_AUTHOR_NAME",
+    "AGENTIC_WORKER_AUTHOR_EMAIL",
+    "AGENTIC_WATCHER_PROJECT_ID",
+    "AGENTIC_WATCHER_CLONE_ID",
+    "AGENTIC_WATCHER_WORKTREE_ID",
+    "AGENTIC_WATCHER_ROLE",
+    "AGENTIC_WATCHER_RUNTIME",
+    "AGENTIC_WATCHER_MODEL",
+    "AGENTIC_WATCHER_JOURNAL_ROOT",
+    "AGENTIC_WATCHER_WAKE_COMMAND_JSON",
+    "AGENTIC_WATCHER_POLL_SECONDS",
+    "AGENTIC_WATCHER_WAKE_TIMEOUT_SECONDS",
+}
+_OPTIONAL_WATCHER_ENVIRONMENT_KEYS = {
+    "AGENTIC_WATCHER_ASSIGNMENT_DELIVERY",
+    "AGENTIC_WATCHER_POLL_SECONDS",
+    "AGENTIC_WATCHER_WAKE_TIMEOUT_SECONDS",
+}
 
 
 class VerificationError(RuntimeError):
@@ -1832,6 +1862,7 @@ def _detached_release_lock(
     release_lock: Path,
     *,
     bootstrap: bool,
+    legacy_bootstrap_lock: bytes,
 ) -> tuple[
     bytes,
     dict[str, Any],
@@ -1855,10 +1886,20 @@ def _detached_release_lock(
             raise VerificationError(
                 "repository lock differs from the detached operator release lock"
             )
-        existing = _load_lock(repository_snapshot[0])
-        if repository_snapshot[0] != _canonical_lock_bytes(existing):
-            raise VerificationError("repository placeholder lock is not canonical")
-        _require_release_template(existing)
+        # One historical exception, byte-exact and bootstrap-only. The installer-v4
+        # template fails two independent checks below: its runtime profiles predate
+        # platform.compatibility_tag, so _load_lock rejects it, and it blanks
+        # tools.docker.sha256, so _require_release_template rejects it. Comparing
+        # the raw bytes first is what lets a repository bootstrapped by that
+        # installer migrate at all. The comparand comes from the authenticated
+        # operator package, never from the repository, so a single altered byte
+        # falls through to the full contract below and is rejected. These bytes are
+        # only ever hashed as the migration context lock, never parsed as a lock.
+        if repository_snapshot[0] != legacy_bootstrap_lock:
+            existing = _load_lock(repository_snapshot[0])
+            if repository_snapshot[0] != _canonical_lock_bytes(existing):
+                raise VerificationError("repository placeholder lock is not canonical")
+            _require_release_template(existing)
     return (
         release_bytes,
         lock,
@@ -3722,6 +3763,9 @@ def verify(
     if embedded is None:
         raise VerificationError("operator package is missing its embedded lock")
     embedded_value = _load_lock(embedded)
+    legacy_bootstrap_lock = files.get(LEGACY_INSTALLER_V4_LOCK)
+    if legacy_bootstrap_lock is None:
+        raise VerificationError("operator package is missing its legacy installer-v4 lock")
     # Provenance that cannot be embedded in the artifact it identifies (the
     # final wheel digest, embedded-lock digest, and source commit) lives in an
     # operator-held detached receipt.  A repository copy is data, not a trust
@@ -3732,7 +3776,13 @@ def verify(
         repository_snapshot,
         release_snapshot,
         trust_root_identity,
-    ) = _detached_release_lock(repo, trust_root, release_lock, bootstrap=bootstrap)
+    ) = _detached_release_lock(
+        repo,
+        trust_root,
+        release_lock,
+        bootstrap=bootstrap,
+        legacy_bootstrap_lock=legacy_bootstrap_lock,
+    )
     if _lock_contract(lock) != _lock_contract(embedded_value):
         raise VerificationError("detached release lock differs from the operator wheel contract")
     _require_published_lock(lock)
@@ -5648,18 +5698,46 @@ def _verify_operator_signer_paths(
 
 
 def _worker_environment_argument(arguments: list[str]) -> Path:
+    base = arguments[:-1] if len(arguments) == 3 and arguments[-1] == "--delivery-stdin" else arguments
+    return _daemon_environment_argument(base, "pilot worker")
+
+
+def _daemon_environment_argument(arguments: list[str], label: str) -> Path:
     if len(arguments) != 2 or arguments[0] != "--environment-file":
-        raise VerificationError("pilot worker requires exactly --environment-file ABSOLUTE_PATH")
-    return _absolute_normalized(Path(arguments[1]), "pilot worker environment file")
+        raise VerificationError(f"{label} requires exactly --environment-file ABSOLUTE_PATH")
+    return _absolute_normalized(Path(arguments[1]), f"{label} environment file")
 
 
 def _read_worker_environment(path: Path, credential_root: Path) -> dict[str, str]:
+    return _read_daemon_environment(
+        path,
+        credential_root,
+        label="pilot worker",
+        keys=_WORKER_ENVIRONMENT_KEYS,
+        optional_keys=_OPTIONAL_WORKER_ENVIRONMENT_KEYS,
+    )
+
+
+def _read_daemon_environment(
+    path: Path,
+    credential_root: Path,
+    *,
+    label: str,
+    keys: set[str],
+    optional_keys: set[str],
+    expected_root_identity: str | None = None,
+) -> dict[str, str]:
     if path.parent != credential_root:
         raise VerificationError(
-            "pilot worker environment must be a direct governance credential-root child"
+            f"{label} environment must be a direct governance credential-root child"
         )
-    root_fd = _open_directory_chain(credential_root, "worker credential root")
+    root_fd = _open_directory_chain(credential_root, f"{label} credential root")
     try:
+        if (
+            expected_root_identity is not None
+            and _mutable_directory_marker(os.fstat(root_fd)) != expected_root_identity
+        ):
+            raise VerificationError(f"{label} credential root changed after verification")
         marker = os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
         if (
             not stat.S_ISREG(marker.st_mode)
@@ -5667,39 +5745,43 @@ def _read_worker_environment(path: Path, credential_root: Path) -> dict[str, str
             or stat.S_IMODE(marker.st_mode) != 0o600
             or marker.st_nlink != 1
         ):
-            raise VerificationError("pilot worker environment must be owner-only mode 0600")
+            raise VerificationError(f"{label} environment must be owner-only mode 0600")
         content = _read_regular_at(
             root_fd,
             path.name,
             path,
             max_bytes=64 * 1024,
         )
+        if _config_marker(marker) != _config_marker(
+            os.stat(path.name, dir_fd=root_fd, follow_symlinks=False)
+        ):
+            raise VerificationError(f"{label} environment changed while reading")
     finally:
         os.close(root_fd)
     try:
         text = content.decode("utf-8", "strict")
     except UnicodeError as exc:
-        raise VerificationError("pilot worker environment is not UTF-8") from exc
+        raise VerificationError(f"{label} environment is not UTF-8") from exc
     values: dict[str, str] = {}
     for line in text.splitlines():
         if not line or line.startswith("#"):
             continue
         if "=" not in line:
-            raise VerificationError("pilot worker environment has an ambiguous line")
+            raise VerificationError(f"{label} environment has an ambiguous line")
         key, value = line.split("=", 1)
         if (
-            key not in _WORKER_ENVIRONMENT_KEYS
+            key not in keys
             or key in values
             or not value
             or value != value.strip()
             or len(value) > 8192
             or any(ord(character) < 32 or ord(character) == 127 for character in value)
         ):
-            raise VerificationError("pilot worker environment has an invalid entry")
+            raise VerificationError(f"{label} environment has an invalid entry")
         values[key] = value
-    required = _WORKER_ENVIRONMENT_KEYS - _OPTIONAL_WORKER_ENVIRONMENT_KEYS
+    required = keys - optional_keys
     if not required.issubset(values):
-        raise VerificationError("pilot worker environment is incomplete")
+        raise VerificationError(f"{label} environment is incomplete")
     return values
 
 
@@ -5806,6 +5888,95 @@ def _configure_worker_environment(
     environment.update(values)
 
 
+def _configure_watcher_environment(
+    arguments: list[str],
+    *,
+    repo: Path,
+    runtime_root: Path,
+    operator_prefix: Path,
+    trust_root: Path,
+    environment: dict[str, str],
+) -> None:
+    credential_root = Path(environment["AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT"])
+    values = _read_daemon_environment(
+        _daemon_environment_argument(arguments, "pilot watcher"),
+        credential_root,
+        label="pilot watcher",
+        keys=_WATCHER_ENVIRONMENT_KEYS,
+        optional_keys=_OPTIONAL_WATCHER_ENVIRONMENT_KEYS,
+        expected_root_identity=environment["AGENTIC_VERIFIED_GOVERNANCE_CREDENTIAL_ROOT_IDENTITY"],
+    )
+    expected = {
+        "AGENTIC_GOVERNANCE_URL": environment["AGENTIC_GOVERNANCE_URL"],
+        "AGENTIC_GOVERNANCE_TOKEN_FILE": environment["AGENTIC_GOVERNANCE_TOKEN_FILE"],
+        "AGENTIC_WORKER_REPOSITORY": os.fspath(repo),
+        "AGENTIC_WORKER_AUTHOR_NAME": environment["GIT_AUTHOR_NAME"],
+        "AGENTIC_WORKER_AUTHOR_EMAIL": environment["GIT_AUTHOR_EMAIL"],
+    }
+    if any(values[key] != value for key, value in expected.items()):
+        raise VerificationError("pilot watcher environment differs from launcher bindings")
+    if values["AGENTIC_WATCHER_RUNTIME"] not in {"claude", "codex"}:
+        raise VerificationError("pilot watcher runtime is unsupported")
+    if values.get("AGENTIC_WATCHER_ASSIGNMENT_DELIVERY", "false") not in {"true", "false"}:
+        raise VerificationError("pilot watcher assignment delivery must be true or false")
+    for key, minimum, maximum in (
+        ("AGENTIC_WATCHER_POLL_SECONDS", 5, 300),
+        ("AGENTIC_WATCHER_WAKE_TIMEOUT_SECONDS", 1, 3600),
+    ):
+        if key in values:
+            try:
+                valid = minimum <= int(values[key]) <= maximum
+            except ValueError:
+                valid = False
+            if not valid:
+                raise VerificationError("pilot watcher interval is outside its bounds")
+    try:
+        command = json.loads(values["AGENTIC_WATCHER_WAKE_COMMAND_JSON"])
+    except json.JSONDecodeError as exc:
+        raise VerificationError("pilot watcher wake command is not JSON") from exc
+    if (
+        not isinstance(command, list)
+        or not 1 <= len(command) <= 64
+        or any(
+            not isinstance(value, str)
+            or not value
+            or len(value) > 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)
+            for value in command
+        )
+    ):
+        raise VerificationError("pilot watcher wake command is invalid")
+    _absolute_normalized(Path(command[0]), "pilot watcher wake executable")
+
+    protected = (
+        repo,
+        runtime_root,
+        operator_prefix,
+        trust_root,
+        credential_root,
+        Path(environment["AGENTIC_VERIFIED_GIT_DIR"]),
+        Path(environment["AGENTIC_VERIFIED_GIT_COMMON_DIR"]),
+    )
+    mutable_roots = []
+    for value, label in (
+        (values["AGENTIC_WATCHER_JOURNAL_ROOT"], "pilot watcher journal"),
+        (environment.get("TMPDIR", ""), "pilot watcher TMPDIR"),
+    ):
+        path = _absolute_normalized(Path(value), label)
+        descriptor = _open_directory_chain(path, label)
+        try:
+            marker = os.fstat(descriptor)
+            if marker.st_uid != os.getuid() or stat.S_IMODE(marker.st_mode) != 0o700:
+                raise VerificationError(f"{label} must be current-owner mode 0700")
+        finally:
+            os.close(descriptor)
+        _require_disjoint_trust_root(path, *protected, *mutable_roots)
+        mutable_roots.append(path)
+    for key in ("HOME", "AGENT_CONTINUITY_HOME", "AGENT_ID", "AGENT_RUNTIME"):
+        environment.pop(key, None)
+    environment.update(values)
+
+
 def _require_bound_repo(
     tool: str, arguments: list[str], repo: Path, trust_root: Path | None = None
 ) -> bool:
@@ -5815,10 +5986,7 @@ def _require_bound_repo(
             raise VerificationError("verify does not accept child command arguments")
         return False
     if tool == "agentic-pilot-watcher":
-        # The watcher is configured exclusively through its verified
-        # environment file; any argument is outside the reviewed grammar.
-        if arguments:
-            raise VerificationError("pilot watcher does not accept child command arguments")
+        _daemon_environment_argument(arguments, "pilot watcher")
         return True
     if not arguments:
         raise VerificationError("verified dispatch requires an explicit command")
@@ -5844,6 +6012,12 @@ def _require_bound_repo(
         command = arguments[0]
         direct_service = {"adjudicate", "submit", "submit-prepare"}
         grouped_service = {
+            "acceptance": {
+                "capture-session",
+                "record-provenance",
+                "capture-service",
+                "verify-online",
+            },
             "approval": {"status"},
             "assignment": {"accept", "next"},
             "governance": {
@@ -6057,6 +6231,15 @@ def main(argv: list[str] | None = None) -> int:
                 lock=lock,
                 environment=environment,
             )
+        elif args.tool == "agentic-pilot-watcher":
+            _configure_watcher_environment(
+                forwarded,
+                repo=args.repo,
+                runtime_root=args.runtime_root,
+                operator_prefix=args.operator_prefix,
+                trust_root=args.trust_root,
+                environment=environment,
+            )
     except (OSError, UnicodeError, VerificationError) as exc:
         print(f"verified toolchain refused execution: {exc}", file=sys.stderr)
         return 1
@@ -6088,8 +6271,8 @@ def main(argv: list[str] | None = None) -> int:
     if _regular_identity(trusted_python) != environment["AGENTIC_VERIFIED_PYTHON_IDENTITY"]:
         print("verified toolchain refused execution: operator Python changed", file=sys.stderr)
         return 1
-    if args.tool == "agentic-pilot-worker":
-        repository_fd = _open_directory_chain(args.repo, "pilot worker repository")
+    if args.tool in {"agentic-pilot-worker", "agentic-pilot-watcher"}:
+        repository_fd = _open_directory_chain(args.repo, "pilot daemon repository")
         try:
             os.fchdir(repository_fd)
         finally:
@@ -6106,15 +6289,17 @@ def main(argv: list[str] | None = None) -> int:
             os.fspath(site_root),
             module,
         ]
+        if args.tool == "agentic-pilot-worker" and forwarded[-1:] == ["--delivery-stdin"]:
+            worker_argv.append("--delivery-stdin")
         try:
             os.execve(trusted_python, worker_argv, environment)
         except OSError as exc:
             print(
-                f"verified toolchain refused execution: pilot worker exec failed: {exc}",
+                f"verified toolchain refused execution: pilot daemon exec failed: {exc}",
                 file=sys.stderr,
             )
             return 1
-        print("verified toolchain refused execution: pilot worker exec returned", file=sys.stderr)
+        print("verified toolchain refused execution: pilot daemon exec returned", file=sys.stderr)
         return 1
     try:
         completed = _run_bounded(

@@ -24,7 +24,7 @@ import re
 import secrets
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, fields, is_dataclass, replace
+from dataclasses import dataclass, field as dataclass_field, fields, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from typing import Any, Protocol
@@ -32,6 +32,11 @@ from typing import Any, Protocol
 from agentic_task.attestation import (
     SIGNED_ATTESTATION_FIELDS,
     WorkerAttestationBinding,
+)
+from agentic_task.assignment_delivery import (
+    AssignmentDeliveryError,
+    AssignmentObligations,
+    delivery_payload as assignment_delivery_payload,
 )
 from agentic_task.active_binding_contract import (
     ACTIVE_BINDING_BASE_FIELDS,
@@ -72,6 +77,7 @@ from agentic_task.delivery import (
     DeliveryError,
     DeliveryGateway,
     DurableDeliveryOutbox,
+    validate_delivery_request,
 )
 from agentic_task.governance_policy import normalize_remote
 from agentic_task.record_policy import SECRET_IDENTITY_KEYS
@@ -92,6 +98,10 @@ from agentic_task.reviewer_policy import (
 JsonObject = dict[str, Any]
 Clock = Callable[[], datetime]
 NonceSource = Callable[[], bytes]
+
+# Acceptance runs use a fresh, bounded project history. Count by persistent
+# principal so session replacement cannot refill the append allowance.
+_MAX_HOST_EVIDENCE_PER_PRINCIPAL = 32
 
 _CANONICAL_ROLES = frozenset(
     {
@@ -118,6 +128,7 @@ _PHASE_2_OPERATIONS = (
     "create_handoff",
 )
 _GOVERNANCE_OPERATIONS = (
+    "record_host_evidence",
     "register_active_binding",
     "revoke_active_binding",
     "submit_change",
@@ -134,6 +145,7 @@ _GOVERNANCE_OPERATIONS = (
     "retry_delivery",
 )
 _EXTENSION_OPERATIONS = (
+    "acceptance_snapshot",
     "assignment_next",
     "assignment_accept",
     "approval_status",
@@ -141,6 +153,34 @@ _EXTENSION_OPERATIONS = (
 )
 _RETRIABLE_GOVERNANCE_ERRORS = frozenset({"verification_pending"})
 _RETRIABLE_RECORD_MERGE_ERRORS = frozenset({"git_host_unavailable"})
+_MERGE_EFFECT_AUTHORIZATION_FIELDS = (
+    "submission_id",
+    "assignment_id",
+    "head_sha",
+    "target_sha",
+    "prospective_merge_sha",
+    "candidate_id",
+    "prospective_tree_sha",
+    "staging_ref",
+    "goal_sha256",
+    "policy_version",
+    "policy_commit",
+    "policy_hash",
+    "required_ci_sha256",
+    "required_check_apps",
+    "successful_check_results",
+    "autonomous",
+    "pull_request_number",
+    "pull_request_node_id",
+    "reviewer_system_policy_version",
+    "reviewer_system_policy_sha256",
+    "task_id",
+    "submission_kind",
+    "coordination_metadata_paths",
+    "claim_authority_sha256",
+    "issued_at",
+    "expires_at",
+)
 _TOP_LEVEL_ACTOR_BINDINGS = frozenset(
     {
         "agent_principal_id",
@@ -168,6 +208,7 @@ _UNTRUSTED_IDENTITY_KEYS = frozenset(
 )
 _SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
 _HASH_RE = re.compile(r"[0-9a-f]{64}\Z")
+_EVIDENCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}\Z")
 _ACTIVE_BINDING_READ_TOOLS = frozenset({"Read", "Glob", "Grep", "view_image", "update_plan"})
 _FORBIDDEN_RECORD_KEYS = SECRET_IDENTITY_KEYS
 _COMMON_REQUEST_FIELDS = frozenset(
@@ -189,6 +230,13 @@ _COMMON_REQUEST_FIELDS = frozenset(
     }
 )
 _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
+    "heartbeat": frozenset({
+        "clone_id", "worktree_id", "runtime", "model", "roles", "require_session_binding",
+    }),
+    "record_host_evidence": frozenset({
+        "run_id", "host_id", "observation_sha256", "captured_at",
+    }),
+    "acceptance_snapshot": frozenset({"submission_id", "limit"}),
     "register_active_binding": frozenset({"binding"}),
     "revoke_active_binding": frozenset({"active_binding_id", "active_binding_sha256"}),
     "request_delivery": frozenset({"delivery_kind", "receiver", "payload"}),
@@ -196,7 +244,9 @@ _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
     "observe_delivery": frozenset({"delivery_id", "delivery_signature"}),
     "acknowledge_delivery": frozenset({"delivery_id", "delivery_signature"}),
     "retry_delivery": frozenset({"delivery_id", "delivery_signature"}),
-    "read_deliveries": frozenset({"limit", "after_event_id"}),
+    "read_deliveries": frozenset({
+        "limit", "after_event_id", "recover_previous_sessions", "assignment_delivery",
+    }),
     "submit_change": frozenset(
         {
             "organization_id",
@@ -267,8 +317,12 @@ _REQUEST_FIELDS: Mapping[str, frozenset[str]] = {
         }
     ),
     "authorize_revert": frozenset({"submission_id", "assignment_id", "signal"}),
-    "assignment_next": frozenset({"submission_id", "role", "include_accepted"}),
-    "assignment_accept": frozenset({"submission_id", "assignment_id"}),
+    "assignment_next": frozenset({
+        "submission_id", "role", "include_accepted", "resume_merge", "delivery_id", "delivery_signature",
+    }),
+    "assignment_accept": frozenset({
+        "submission_id", "assignment_id", "resume_merge", "delivery_id", "delivery_signature",
+    }),
     "approval_status": frozenset({"submission_id"}),
 }
 
@@ -404,6 +458,9 @@ class MergeExecutionRequest:
     claim_authority: Mapping[str, Any]
     claim_authority_sha256: str
     submission_kind: str = "implementation"
+    pre_cas_guard: Callable[[], None] | None = dataclass_field(
+        default=None, compare=False, repr=False
+    )
 
 
 @dataclass(frozen=True)
@@ -608,7 +665,7 @@ def _find_forbidden_record_key(value: Any) -> str | None:
 class GovernanceCoordinationBackend:
     """Compose live coordination authority with the autonomous approval engine."""
 
-    STATE_VERSION = "1"
+    STATE_VERSION = "2"
 
     def __init__(
         self,
@@ -632,7 +689,11 @@ class GovernanceCoordinationBackend:
         delivery_max_failures: int = 5,
         delivery_retry_base_seconds: int = 5,
         autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
+        autonomous_watcher_principals: Sequence[str] | None = None,
+        watcher_credential_revoked: Callable[[str], bool] | None = None,
+        watcher_credential_current: Callable[[Mapping[str, Any]], bool] | None = None,
         watcher_lease_seconds: int = 900,
+        watcher_boot_id: str | None = None,
     ) -> None:
         configured = dict(principal_catalog)
         if any(key != identity.principal_id for key, identity in configured.items()):
@@ -744,14 +805,36 @@ class GovernanceCoordinationBackend:
         ):
             raise ValueError("watcher lease must be between 60 seconds and 24 hours")
         self._autonomous_watcher_runtimes = watcher_runtimes
+        watcher_principals = tuple(
+            sorted(catalog) if autonomous_watcher_principals is None
+            else autonomous_watcher_principals
+        )
+        if (
+            (autonomous_watcher_principals is not None and not watcher_principals)
+            or any(not isinstance(item, str) or item not in catalog for item in watcher_principals)
+            or len(set(watcher_principals)) != len(watcher_principals)
+        ):
+            raise ValueError("autonomous watcher principals must name distinct configured principals")
+        self._autonomous_watcher_principals = watcher_principals
+        self._watcher_credential_revoked = watcher_credential_revoked
+        self._watcher_credential_current = watcher_credential_current
         self._watcher_lease_seconds = watcher_lease_seconds
-        # Liveness is deliberately not persisted: after a service restart every
-        # production watcher must re-prove itself with a fresh authenticated
-        # poll before any autonomous merge can be authorized again.
-        self._runtime_watcher_polls: dict[str, datetime] = {}
+        if watcher_boot_id is not None and (
+            not isinstance(watcher_boot_id, str)
+            or re.fullmatch(r"[0-9a-f]{32}", watcher_boot_id) is None
+        ):
+            raise ValueError("watcher boot ID must be 32 lowercase hexadecimal characters")
+        # The service factory supplies a fresh ID at process startup and keeps
+        # it across transaction-local backend reconstructions. Persist leases
+        # with that ID so rollback is atomic, but never recover the trusted ID
+        # from the snapshot: after a service restart every watcher must prove
+        # itself with a fresh authenticated poll before autonomous merge.
+        self._watcher_boot_id = watcher_boot_id or secrets.token_hex(16)
+        self._watcher_polls: dict[str, JsonObject] = {}
         self._lock = threading.RLock()
         self._idempotency: dict[str, JsonObject] = {}
         self._submission_ids: list[str] = []
+        self._assignment_obligations = AssignmentObligations()
         self._accepted_assignments: dict[str, JsonObject] = {}
         self._assignment_credentials: dict[str, JsonObject] = {}
         self._volatile_assignment_tokens: dict[str, str] = {}
@@ -785,7 +868,194 @@ class GovernanceCoordinationBackend:
         return self._coordination.start_session(request)
 
     def heartbeat(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
-        return self._coordination.heartbeat(request)
+        expected_fields = ("clone_id", "worktree_id", "runtime", "model", "roles")
+        mode = request.get("require_session_binding", False)
+        if not isinstance(mode, bool):
+            return self._response(_error("invalid_request", "session binding mode must be boolean"))
+        if not mode and not any(field in request for field in expected_fields):
+            # Explicitly advertised legacy contract: no binding receipt is issued.
+            return self._coordination.heartbeat(request)
+        with self._lock:
+            try:
+                if mode:
+                    self._validate_request_fields("heartbeat", request)
+                    if any(field not in request for field in (*expected_fields, "project_id")):
+                        raise ApprovalError(
+                            "session_binding_required", "heartbeat requires the complete session binding",
+                        )
+                _, session = self._trusted_actor_session({
+                    key: value for key, value in request.items()
+                    if key not in (*expected_fields, "require_session_binding")
+                })
+                for field in (*expected_fields, "project_id"):
+                    if field not in request or request[field] != session.get(field):
+                        raise ApprovalError(
+                            "session_binding_mismatch",
+                            "heartbeat session differs from the configured receiver binding",
+                        )
+                result = dict(self._coordination.heartbeat(request))
+                if mode and result.get("ok") is True:
+                    result["session_binding"] = {
+                        "schema_version": "1", "request_id": request["request_id"],
+                        **{field: session[field] for field in (
+                            "project_id", "clone_id", "worktree_id", "runtime", "model", "roles",
+                            "session_id", "credential_id", "agent_principal_id", "human_principal_id",
+                            "delegation_root_id", "device_id", "started_at", "status",
+                        )},
+                        "expires_at": result["expires_at"], "server_time": result["server_time"],
+                    }
+                return result
+            except ApprovalError as exc:
+                return self._response(_error(exc.code, str(exc)))
+
+    def heartbeat_view(
+        self, coordination: InMemoryCoordinationBackend,
+        assignment_credentials: Mapping[str, Any],
+    ) -> "GovernanceCoordinationBackend":
+        """Internal isolated view for heartbeat dispatch over indexed context.
+
+        Only heartbeat may run on this view. Constitutional configuration is
+        inherited from a fresh factory instance; live registration, revocation,
+        session and assignment authority come from the current DB transaction.
+        Heartbeat shares the normal validator and never accesses approval state.
+        """
+        view = copy.copy(self)
+        view._lock = threading.RLock()
+        view._coordination = coordination
+        view._assignment_credentials = copy.deepcopy(dict(assignment_credentials))
+        return view
+
+    def record_host_evidence(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Bind one redacted host-observation digest to a live base session."""
+
+        return self._mutate("record_host_evidence", request, self._record_host_evidence)
+
+    def _record_host_evidence(
+        self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
+    ) -> JsonObject:
+        claims = self._actor_claims(request)
+        self._require_actor_role(claims, set(_CANONICAL_ROLES))
+        _, session = self._trusted_actor_session(request)
+        if actor.credential_id != session.get("credential_id") or any(
+            field in request for field in ("credential_submission_id", "credential_assignment_id")
+        ):
+            raise ApprovalError(
+                "base_session_credential_required",
+                "host evidence requires the live base-session credential",
+            )
+
+        project_id = _required_string(request, "project_id")
+        run_id = _required_string(request, "run_id")
+        host_id = _required_string(request, "host_id")
+        if _EVIDENCE_ID_RE.fullmatch(run_id) is None or _EVIDENCE_ID_RE.fullmatch(host_id) is None:
+            raise ApprovalError(
+                "invalid_request", "run_id and host_id must be bounded canonical identifiers"
+            )
+        observation_sha256 = _required_string(request, "observation_sha256")
+        if (
+            not observation_sha256.startswith("sha256:")
+            or _HASH_RE.fullmatch(observation_sha256.removeprefix("sha256:")) is None
+        ):
+            raise ApprovalError(
+                "invalid_request", "observation_sha256 must be a lowercase SHA-256 digest"
+            )
+        captured_at_text = _required_string(request, "captured_at")
+        try:
+            if not captured_at_text.endswith("Z"):
+                raise ValueError("UTC required")
+            captured_at = _parse_timestamp(captured_at_text)
+            session_started_at = _parse_timestamp(str(session.get("started_at", "")))
+        except (ValueError, OverflowError) as exc:
+            raise ApprovalError(
+                "invalid_request", "captured_at and the session start must be UTC timestamps"
+            ) from exc
+        if captured_at < session_started_at or captured_at > now:
+            raise ApprovalError(
+                "invalid_host_evidence_time",
+                "host evidence must be captured during the authenticated session",
+            )
+
+        details = {
+            "run_id": run_id,
+            "host_id": host_id,
+            "observation_sha256": observation_sha256,
+            "captured_at": _timestamp(captured_at),
+            "delegation_root_id": actor.delegation_root_id,
+            "device_id": actor.device_id,
+            "clone_id": session.get("clone_id"),
+            "worktree_id": session.get("worktree_id"),
+            "runtime": actor.runtime,
+            "model": actor.model,
+            "roles": sorted(str(role) for role in session.get("roles", ())),
+            "credential_id": actor.credential_id,
+        }
+        if any(
+            not isinstance(details[field], str) or not details[field]
+            for field in ("clone_id", "worktree_id")
+        ):
+            raise ApprovalError(
+                "session_identity_mismatch", "session lacks clone/worktree provenance"
+            )
+        principal_evidence = [
+            event
+            for event in self._governance_audit
+            if event.get("event_type") == "host_evidence.recorded"
+            and event.get("project_id") == project_id
+            and event.get("agent_principal_id") == actor.principal_id
+        ]
+        matching = [
+            event
+            for event in principal_evidence
+            if isinstance(event.get("details"), Mapping)
+            and event["details"].get("run_id") == run_id
+            and event["details"].get("host_id") == host_id
+        ]
+        if len(matching) > 1:
+            raise ApprovalError(
+                "invalid_state", "multiple host-evidence records exist for one principal, run and host"
+            )
+        if matching:
+            event = matching[0]
+            actor_binding = {
+                "human_principal_id": claims.get("human_principal_id"),
+                "agent_principal_id": actor.principal_id,
+                "session_id": actor.session_id,
+            }
+            if event.get("details") != details or any(
+                event.get(field) != value for field, value in actor_binding.items()
+            ):
+                raise ApprovalError(
+                    "host_evidence_conflict",
+                    "this principal already recorded different evidence for this run and host",
+                )
+            return {"host_evidence": self._host_evidence_receipt(event)}
+
+        # Deduplication precedes the limit so a lost response can still be
+        # recovered at capacity. The existing mutation lock/transaction makes
+        # checking this durable journal and appending the event atomic.
+        if len(principal_evidence) >= _MAX_HOST_EVIDENCE_PER_PRINCIPAL:
+            raise ApprovalError(
+                "host_evidence_limit_exceeded",
+                "host evidence allowance exhausted for this principal in this pilot project",
+            )
+        self._audit("host_evidence.recorded", now, project_id, claims, details)
+        return {"host_evidence": self._host_evidence_receipt(self._governance_audit[-1])}
+
+    @staticmethod
+    def _host_evidence_receipt(event: Mapping[str, Any]) -> JsonObject:
+        details = event.get("details")
+        if not isinstance(details, Mapping):  # pragma: no cover - constructed above
+            raise ApprovalError("invalid_state", "host-evidence audit details are malformed")
+        return {
+            "schema_version": "1",
+            "audit_id": event.get("audit_id"),
+            "recorded_at": event.get("at"),
+            "project_id": event.get("project_id"),
+            "human_principal_id": event.get("human_principal_id"),
+            "agent_principal_id": event.get("agent_principal_id"),
+            "session_id": event.get("session_id"),
+            **copy.deepcopy(dict(details)),
+        }
 
     def stop_session(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._coordination.stop_session(request)
@@ -1175,11 +1445,39 @@ class GovernanceCoordinationBackend:
         self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
     ) -> JsonObject:
         try:
+            kind, receiver, payload = validate_delivery_request({
+                "delivery_kind": request.get("delivery_kind"),
+                "receiver": request.get("receiver"), "payload": request.get("payload"),
+            })
+            if (payload["artifact_id"].startswith("assignment-obligation-")
+                    or payload["pointer"].startswith("agentic-artifact://assignment-obligations/")):
+                raise DeliveryError("reserved_delivery_namespace", "assignment delivery is service-owned")
+            if kind == "runtime_wakeup":
+                state = self._coordination.export_state()
+                principal_id = receiver["runtime_principal"]
+                principal = self._principal_catalog.get(principal_id)
+                registered = state["identities"].get(principal_id, {})
+                session = state["sessions"].get(receiver["runtime_session"], {})
+                if (
+                    principal is None or principal.runtime != receiver["runtime"]
+                    or request.get("project_id") not in registered.get("project_ids", ())
+                    or any(session.get(field) != value for field, value in {
+                        "agent_principal_id": principal_id,
+                        "runtime": receiver["runtime"], "project_id": request.get("project_id"),
+                        "human_principal_id": registered.get("human_principal_id"),
+                        "delegation_root_id": principal.delegation_root_id,
+                        "device_id": principal.device_id, "model": principal.model,
+                    }.items())
+                ):
+                    raise DeliveryError(
+                        "delivery_receiver_binding_mismatch",
+                        "runtime receiver does not match its registered principal and session",
+                    )
             result = self._delivery_outbox.request(
                 project_id=_required_string(request, "project_id"),
-                delivery_kind=_required_string(request, "delivery_kind"),
-                receiver=request.get("receiver"),
-                payload=request.get("payload"),
+                delivery_kind=kind,
+                receiver=receiver,
+                payload=payload,
                 sender=self._delivery_sender(request, actor),
                 now=now,
             )
@@ -1207,6 +1505,21 @@ class GovernanceCoordinationBackend:
         now: datetime,
     ) -> JsonObject:
         try:
+            if operation == "acknowledge":
+                try:
+                    obligation = self._assignment_obligations.for_delivery(request.get("delivery_id"))
+                except AssignmentDeliveryError:
+                    obligation = None
+                if obligation is None:
+                    raw = self._delivery_outbox.inspect(request.get("delivery_id"))
+                    if raw is not None and self._reserved_assignment_reference(raw):
+                        raise ApprovalError("assignment_delivery_unknown", "service reference has no obligation binding")
+                if obligation is not None:
+                    resolution = self._resolve_assignment_delivery(request, actor, now)
+                    if resolution["status"] != "resolved":
+                        raise ApprovalError(
+                            "assignment_work_pending", "acceptance alone cannot acknowledge assignment work"
+                        )
             function = getattr(self._delivery_outbox, operation)
             result = function(
                 delivery_id=request.get("delivery_id"),
@@ -1260,6 +1573,47 @@ class GovernanceCoordinationBackend:
             lambda req, actor, now: self._advance_delivery("retry", req, actor, now),
         )
 
+    def _delivery_recovery_sources(self, actor: AgentIdentity, now: datetime) -> frozenset[str]:
+        """Select ended predecessors using trusted session records, not client IDs."""
+        state = self._coordination.export_state()
+        sessions = state["sessions"]
+        current = sessions[actor.session_id]
+        if actor.credential_id != current["credential_id"]:
+            raise ApprovalError(
+                "delivery_polling_credential_required",
+                "session recovery requires the principal's polling credential",
+            )
+        fields = (
+            "project_id", "agent_principal_id", "human_principal_id", "delegation_root_id",
+            "device_id", "clone_id", "worktree_id", "runtime", "model", "roles",
+        )
+        if any(current.get(field) is None for field in fields):
+            raise ApprovalError("invalid_state", "receiver session binding is incomplete")
+        sources = set()
+        for session_id, prior in sessions.items():
+            if session_id == actor.session_id or any(
+                prior.get(field) != current[field] for field in fields
+            ):
+                continue
+            try:
+                prior_expiry = _parse_timestamp(str(prior["expires_at"]))
+                prior_started = _parse_timestamp(str(prior["started_at"]))
+                current_started = _parse_timestamp(str(current["started_at"]))
+            except (KeyError, TypeError, ValueError) as exc:
+                raise ApprovalError("invalid_state", "receiver session times are malformed") from exc
+            # Even a revoked bearer does not prove its process stopped. As in
+            # provisioning, wait for a stopped session or heartbeat expiry.
+            if prior.get("status") == "active" and now < prior_expiry:
+                raise ApprovalError(
+                    "delivery_session_ambiguous",
+                    "another live session has the same receiver binding",
+                )
+            if prior.get("status") not in {"active", "stopped"}:
+                raise ApprovalError("invalid_state", "receiver session status is malformed")
+            if prior_started <= current_started:
+                sources.add(session_id)
+        return frozenset(sources)
+
     def read_deliveries(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         with self._lock:
             now = self._now()
@@ -1274,16 +1628,16 @@ class GovernanceCoordinationBackend:
             try:
                 self._validate_request_fields("read_deliveries", request)
                 actor = self._trusted_actor(request)
-                # An authenticated receiver poll is the production watcher's
-                # liveness proof; the lease feeds the autonomous-merge gate.
-                self._runtime_watcher_polls[actor.runtime] = now
                 limit = request.get("limit", 100)
-                deliveries, newly_observed = self._delivery_outbox.read_for_receiver(
-                    project_id=_required_string(request, "project_id"),
-                    actor=self._delivery_sender(request, actor),
-                    now=now,
-                    limit=limit,
-                )
+                if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+                    raise DeliveryError("invalid_delivery_limit", "delivery limit must be 1 through 100")
+                recover = request.get("recover_previous_sessions", False)
+                if not isinstance(recover, bool):
+                    raise ApprovalError("invalid_request", "recover_previous_sessions must be boolean")
+                assignment_delivery = request.get("assignment_delivery", False)
+                if not isinstance(assignment_delivery, bool):
+                    raise ApprovalError("invalid_request", "assignment_delivery must be boolean")
+                # Validate the event cursor before changing receipt bindings.
                 events = self._delivery_outbox.tail_events(
                     project_id=_required_string(request, "project_id"),
                     after_event_id=(
@@ -1293,8 +1647,55 @@ class GovernanceCoordinationBackend:
                     ),
                     limit=limit,
                 )
+                recovered = self._delivery_outbox.recover_for_receiver(
+                    project_id=_required_string(request, "project_id"),
+                    actor=self._delivery_sender(request, actor),
+                    previous_session_ids=self._delivery_recovery_sources(actor, now),
+                    now=now,
+                    limit=limit,
+                ) if recover else []
+                if assignment_delivery:
+                    self._materialize_assignment_deliveries(request, actor, now, limit=limit)
+                eligible_ids = frozenset(
+                    delivery_id
+                    for record in self._assignment_obligations.records(
+                        project_id=request["project_id"], principal_id=actor.principal_id)
+                    if record["intent"]["runtime"] == actor.runtime
+                    and record["intent"]["role"] in self._actor_claims(request).get("roles", ())
+                    and (record["status"] == "resolved" or record["blocked_reason"] is None)
+                    for delivery_id in record["delivery_ids"]
+                ) if assignment_delivery else frozenset(
+                    delivery_id for delivery_id, record in self._delivery_outbox.export_state()["records"].items()
+                    if not self._reserved_assignment_reference(record)
+                )
+                deliveries, newly_observed = self._delivery_outbox.read_for_receiver(
+                    project_id=_required_string(request, "project_id"),
+                    actor=self._delivery_sender(request, actor),
+                    now=now,
+                    limit=limit,
+                    eligible_ids=eligible_ids,
+                )
+                # Only a fully validated poll establishes a proof. The snapshot
+                # adapter commits it atomically with this operation's effects.
+                proof_request = {
+                    "project_id": _required_string(request, "project_id"),
+                    "_authenticated_actor": copy.deepcopy(dict(self._actor_claims(request))),
+                    **{
+                        key: request[key]
+                        for key in ("credential_submission_id", "credential_assignment_id")
+                        if key in request
+                    },
+                }
+                self._watcher_polls[actor.session_id] = {
+                    "seen_at": _timestamp(now), "request": proof_request,
+                }
             except (ApprovalError, DeliveryError) as exc:
                 return self._response(_error(exc.code, str(exc)), now)
+            for recovery in recovered:
+                self._audit(
+                    "delivery.receiver_rebound", now,
+                    _required_string(request, "project_id"), self._actor_claims(request), recovery,
+                )
             for delivery_id in newly_observed:
                 self._audit(
                     "delivery.receiver_observed",
@@ -1307,12 +1708,192 @@ class GovernanceCoordinationBackend:
                 {
                     "ok": True,
                     "deliveries": deliveries,
+                    "recovered_deliveries": recovered,
                     "events": events,
                     "next_event_id": events[-1]["event_id"] if events else None,
                     "delivery_semantics": "at_least_once_until_durable_handled_receipt",
                 },
                 now,
             )
+
+    def _sync_assignment_obligations(self, now: datetime) -> None:
+        """Persist stage responsibility in the same transaction as approval state."""
+
+        intents = []
+        for submission_id in self._submission_ids:
+            submission = self._approval.submission(submission_id)
+            goal = dict(submission.trusted_context).get("goal_contract_sha256")
+            if not isinstance(goal, str):
+                continue
+            for assignment in self._approval.assignments(submission_id, current_only=True):
+                work = self._assignment_work(assignment, resume_merge=True)
+                if work is None or assignment.identity.runtime not in {"claude", "codex"}:
+                    continue
+                authorization = work.get("authorization", {})
+                expires = assignment.expires_at
+                if authorization:
+                    expires = min(expires, _parse_timestamp(authorization["expires_at"]))
+                intents.append({
+                    "schema_version": "1", "producer": "governance-assignment-stage",
+                    "project_id": submission.repository_id, "submission_id": submission_id,
+                    "assignment_id": assignment.assignment_id,
+                    "agent_principal_id": assignment.identity.principal_id,
+                    "runtime": assignment.identity.runtime, "role": assignment.role.value,
+                    "purpose": assignment.purpose.value,
+                    "input_bundle_sha256": assignment.input_bundle_hash,
+                    "goal_digest": goal.removeprefix("sha256:"),
+                    "operation": work["operation"],
+                    "authorization_id": authorization.get("authorization_id"),
+                    "expires_at": _timestamp(expires),
+                })
+        resolutions = {}
+        for identifier, record in self._assignment_obligations.export_state()["records"].items():
+            intent = record["intent"]
+            if record["status"] != "pending":
+                continue
+            if record["blocked_reason"] is not None:
+                resolutions[identifier] = record["blocked_reason"]
+            elif now >= _parse_timestamp(intent["expires_at"]):
+                resolutions[identifier] = "blocked_assignment_expired"
+            elif (intent["purpose"] == "integration"
+                  and self._approval.state(intent["submission_id"]) is SubmissionState.INTEGRATING):
+                resolutions[identifier] = "blocked_authorization_unavailable"
+        try:
+            self._assignment_obligations.synchronize(intents, _timestamp(now), resolutions)
+        except AssignmentDeliveryError as exc:
+            raise ApprovalError("invalid_state", str(exc)) from exc
+
+    @staticmethod
+    def _reserved_assignment_reference(delivery: Mapping[str, Any]) -> bool:
+        payload = delivery["payload"]
+        return (payload["artifact_id"].startswith("assignment-obligation-")
+                or payload["pointer"].startswith("agentic-artifact://assignment-obligations/"))
+
+    def _current_delivery_policy(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        evidence = request.get("_service_policy_evidence", {})
+        if not isinstance(evidence, Mapping):
+            raise ApprovalError("invalid_policy_evidence", "current service policy is missing")
+        return self._validate_policy_evidence(
+            request, project_id=request["project_id"],
+            target_branch=evidence.get("target_branch"), policy_version=evidence.get("policy_version"),
+        )
+
+    def _block_submission_deliveries(self, submission_id: str) -> None:
+        self._sync_assignment_obligations(self._now())
+        self._assignment_obligations.block_submission(submission_id)
+        submission = self._approval.submission(submission_id)
+        for record in self._assignment_obligations.records(project_id=submission.repository_id):
+            if record["intent"]["submission_id"] == submission_id:
+                self._assignment_obligations.mark_blocked(record["obligation_id"], "policy_moved")
+        self._revoke_submission_assignment_credentials(submission_id, self._now(), reason="policy_moved")
+
+    def _submission_delivery_blocked(self, submission_id: str) -> bool:
+        return self._assignment_obligations.submission_blocked(submission_id)
+
+    def _materialize_assignment_deliveries(
+        self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime, *, limit: int,
+    ) -> None:
+        # Only this validated receiver can request transport materialization.
+        # The immutable intent identifies the service as the work producer.
+        project = _required_string(request, "project_id")
+        self._delivery_recovery_sources(actor, now)
+        self._current_delivery_policy(request)
+        self._sync_assignment_obligations(now)
+        claims = self._actor_claims(request)
+        eligible = set()
+        for submission_id in self._submission_ids:
+            submission = self._approval.submission(submission_id)
+            if submission.repository_id != project:
+                continue
+            if not any(
+                item.identity.principal_id == actor.principal_id
+                and item.identity.runtime == actor.runtime and item.role.value in claims.get("roles", ())
+                for item in self._approval.assignments(submission_id, current_only=True)
+            ):
+                continue
+            try:
+                self._validate_policy_for_submission(request, submission)
+            except ApprovalError as exc:
+                # An unrelated or stale policy never grants delivery authority.
+                # A current eligible submission may still be processed.
+                if exc.code != "policy_binding_mismatch":
+                    raise
+                self._block_submission_deliveries(submission_id)
+                continue
+            eligible.add(submission_id)
+            self._reconcile_expired_assignments(
+                submission_id, submission, actor_claims=self._actor_claims(request), now=now,
+            )
+        self._sync_assignment_obligations(now)
+        sender = self._delivery_sender(request, actor)
+        created = 0
+        for obligation in self._assignment_obligations.records(
+            project_id=project, principal_id=actor.principal_id,
+        ):
+            if obligation["status"] != "pending" or obligation["blocked_reason"] is not None:
+                continue
+            intent = obligation["intent"]
+            if (intent["submission_id"] not in eligible or intent["role"] not in claims.get("roles", ())
+                    or intent["runtime"] != actor.runtime):
+                continue
+            # Recovery must preserve an existing live envelope, even across a
+            # session change. A new transport TTL never extends the work TTL.
+            existing = [self._delivery_outbox.inspect(did) for did in obligation["delivery_ids"]]
+            if any(record is not None and record["state"] not in {"dead_letter", "acknowledged"}
+                   and now < _parse_timestamp(record["expires_at"]) for record in existing):
+                continue
+            if created >= limit:
+                break
+            delivery = self._delivery_outbox.request(
+                project_id=project, delivery_kind="runtime_wakeup",
+                receiver={"type": "runtime", "runtime": actor.runtime,
+                          "runtime_principal": actor.principal_id, "runtime_session": actor.session_id},
+                payload=assignment_delivery_payload(intent), sender=sender, now=now, fresh_record=True,
+            )
+            self._assignment_obligations.attach(obligation["obligation_id"], delivery["delivery_id"])
+            self._delivery_outbox.submit(
+                delivery_id=delivery["delivery_id"], signature=delivery["signature"], actor=sender, now=now,
+            )
+            created += 1
+
+    def _resolve_assignment_delivery(
+        self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime,
+    ) -> JsonObject:
+        try:
+            delivery = self._delivery_outbox.resolve_for_receiver(
+                delivery_id=request.get("delivery_id"), signature=request.get("delivery_signature"),
+                actor=self._delivery_sender(request, actor), now=now,
+            )
+            obligation = self._assignment_obligations.for_delivery(delivery["delivery_id"])
+            intent = obligation["intent"]
+            if (
+                delivery["project_id"] != request.get("project_id")
+                or delivery["payload"] != assignment_delivery_payload(intent)
+                or intent["project_id"] != request.get("project_id")
+                or intent["agent_principal_id"] != actor.principal_id
+                or intent["runtime"] != actor.runtime
+            ):
+                raise ApprovalError("assignment_delivery_mismatch", "reference differs from service obligation")
+            self._require_actor_role(self._actor_claims(request), {intent["role"]})
+            submission = self._approval.submission(intent["submission_id"])
+            self._current_delivery_policy(request)
+            # A historical receipt grants no work authority. A policy movement
+            # permanently blocks old obligations until a new submission exists.
+            try:
+                self._validate_policy_for_submission(request, submission)
+            except ApprovalError as exc:
+                if exc.code != "policy_binding_mismatch":
+                    raise
+                self._block_submission_deliveries(intent["submission_id"])
+            else:
+                self._reconcile_expired_assignments(
+                    intent["submission_id"], submission, actor_claims=self._actor_claims(request), now=now,
+                )
+            self._sync_assignment_obligations(now)
+            obligation = self._assignment_obligations.for_delivery(delivery["delivery_id"])
+            return {**obligation, "delivery_id": delivery["delivery_id"]}
+        except (AssignmentDeliveryError, DeliveryError) as exc:
+            raise ApprovalError(getattr(exc, "code", "assignment_delivery_unknown"), str(exc)) from exc
 
     def set_available(self, available: bool) -> None:
         self._coordination.set_available(available)
@@ -1711,6 +2292,277 @@ class GovernanceCoordinationBackend:
             response["escalation_reasons"] = list(escalation_reasons)
         return response
 
+    def publication_sources(self, *, accepted_after: datetime | None = None,
+                            attestation_id: str | None = None) -> list[JsonObject]:
+        """Internal historical projection; never authenticates a worker or posts.
+
+        Persistence calls this inside its transaction. Historical review and
+        submission records retain provenance even after the worker exits.
+        """
+        sources = []
+        for submission_id in self._submission_ids:
+            for review in self._approval.review_attestations(submission_id, current_only=False):
+                if ((accepted_after is not None and review.timestamp < accepted_after)
+                        or (attestation_id is not None and review.attestation_id != attestation_id)):
+                    continue
+                if review.goal_sha256 is None:
+                    sources.append({"review": _jsonable(review),
+                                    "unsupported_reason": "legacy_review_without_goal"})
+                    continue
+                events = [event for event in self._governance_audit
+                          if event["event_type"] == "review.recorded"
+                          and event["details"].get("attestation_id") == review.attestation_id]
+                if len(events) != 1:
+                    raise RuntimeError("publication_source_audit_missing_or_ambiguous")
+                event = events[0]
+                assignment_id = event["details"]["assignment_id"]
+                bundle = self._approval.assignment_input_bundle(submission_id, assignment_id)
+                assignment = next(item for item in self._approval.assignments(submission_id)
+                                  if item.assignment_id == assignment_id)
+                if (event["agent_principal_id"] != review.reviewer.principal_id
+                        or event["session_id"] != review.reviewer.session_id
+                        or event["details"]["submission_id"] != submission_id
+                        or assignment.identity != review.reviewer
+                        or any(bundle["checkout"][key] != getattr(review, key)
+                               for key in ("head_sha", "base_sha", "target_sha", "target_branch"))
+                        or bundle["goal_contract"]["sha256"] != review.goal_sha256
+                        or any(bundle["policy"][key] != getattr(review, "policy_" + key)
+                               for key in ("version", "commit", "hash"))):
+                    raise RuntimeError("publication_source_assignment_mismatch")
+                target = bundle["goal_contract"]["pull_request"]
+                sources.append({
+                    "review": _jsonable(review),
+                    "human_principal_id": event["human_principal_id"],
+                    "assignment_id": assignment_id,
+                    "input_bundle_sha256": assignment.input_bundle_hash,
+                    "review_round": assignment.review_round,
+                    "pull_request_number": target["number"],
+                    "pull_request_node_id": target["node_id"],
+                })
+        return sources
+
+    def publication_is_current(self, source: Mapping[str, Any]) -> bool:
+        review = source["review"]
+        current = self._approval.submission(review["submission_id"])
+        return (current.review_round == source["review_round"]
+                and current.head_sha == review["head_sha"]
+                and current.policy_version == review["policy_version"]
+                and dict(current.trusted_context).get("goal_contract_sha256") == review["goal_sha256"]
+                and dict(current.trusted_context).get("policy_commit") == review["policy_commit"])
+
+    @staticmethod
+    def _merge_effect_source_sha256(source: Mapping[str, Any]) -> str:
+        encoded = json.dumps(
+            source,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+    def _capture_merge_effect_source(
+        self,
+        authorization_id: str,
+        assignment: Assignment,
+        event: Mapping[str, Any],
+    ) -> JsonObject:
+        """Seal mutable assignment data at the authorization boundary."""
+
+        metadata = self._merge_authorizations[authorization_id]
+        bundle = self._approval.assignment_input_bundle(
+            assignment.submission_id, assignment.assignment_id
+        )
+        task = bundle.get("task", {})
+        checkout = bundle.get("checkout", {})
+        policy = bundle.get("policy", {})
+        pull_request = bundle.get("goal_contract", {}).get("pull_request", {})
+        if (
+            metadata.get("head_sha") != checkout.get("head_sha")
+            or metadata.get("target_sha") != assignment.target_sha
+            or metadata.get("assignment_id") != assignment.assignment_id
+            or metadata.get("submission_id") != assignment.submission_id
+            or metadata.get("target_sha") != checkout.get("target_sha")
+            or metadata.get("policy_version") != policy.get("version")
+            or metadata.get("policy_commit") != policy.get("commit")
+            or metadata.get("policy_hash") != policy.get("hash")
+            or str(metadata.get("pull_request_number")) != str(pull_request.get("number"))
+            or metadata.get("pull_request_node_id") != pull_request.get("node_id")
+            or event.get("project_id") != task.get("repository_id")
+            or event.get("agent_principal_id") != assignment.identity.principal_id
+            or event.get("session_id") != assignment.identity.session_id
+            or event.get("details", {}).get("submission_id") != assignment.submission_id
+            or event.get("details", {}).get("assignment_id") != assignment.assignment_id
+            or event.get("details", {}).get("head_sha") != metadata.get("head_sha")
+            or event.get("details", {}).get("target_sha") != metadata.get("target_sha")
+            or event.get("details", {}).get("prospective_merge_sha")
+            != metadata.get("prospective_merge_sha")
+        ):
+            raise RuntimeError("merge_effect_source_binding_mismatch")
+        return {
+            "schema_version": "1",
+            "authorization_id": authorization_id,
+            "submission_id": assignment.submission_id,
+            "assignment_id": assignment.assignment_id,
+            "authorization": {
+                field: copy.deepcopy(metadata.get(field))
+                for field in _MERGE_EFFECT_AUTHORIZATION_FIELDS
+            },
+            "submission": {
+                "organization_id": task.get("organization_id"),
+                "repository_id": task.get("repository_id"),
+                "task_id": task.get("task_id"),
+                "target_branch": checkout.get("target_branch"),
+                "base_sha": checkout.get("base_sha"),
+                "head_sha": checkout.get("head_sha"),
+                "review_round": bundle.get("assignment", {}).get("review_round"),
+                "policy_version": policy.get("version"),
+            },
+            "integrator": _jsonable(assignment.identity),
+            "assignment_input_bundle": bundle,
+            "assignment_input_bundle_sha256": assignment.input_bundle_hash,
+            "authorized_audit": copy.deepcopy(event),
+        }
+
+    def merge_effect_sources(
+        self,
+        *,
+        authorized_after: datetime | None = None,
+        authorization_id: str | None = None,
+    ) -> list[JsonObject]:
+        """Project committed merge subjects; never permission to execute one."""
+
+        sources: list[JsonObject] = []
+        for current_id, metadata in self._merge_authorizations.items():
+            if authorization_id is not None and current_id != authorization_id:
+                continue
+            issued_at = _parse_timestamp(str(metadata.get("issued_at", "")))
+            if authorized_after is not None and issued_at < authorized_after:
+                continue
+            source = metadata.get("effect_source")
+            source_sha256 = metadata.get("effect_source_sha256")
+            if (
+                not isinstance(source, Mapping)
+                or not isinstance(source_sha256, str)
+                or self._merge_effect_source_sha256(source) != source_sha256
+                or source.get("authorization_id") != current_id
+                or source.get("submission_id") != metadata.get("submission_id")
+                or source.get("assignment_id") != metadata.get("assignment_id")
+                or source.get("authorization")
+                != {
+                    field: metadata.get(field)
+                    for field in _MERGE_EFFECT_AUTHORIZATION_FIELDS
+                }
+                or source.get("authorized_audit") not in self._governance_audit
+            ):
+                raise RuntimeError("merge_effect_source_missing_or_ambiguous")
+            sources.append(copy.deepcopy(dict(source)))
+        return sources
+
+    def reconcile_observed_merge(
+        self,
+        source: Mapping[str, Any],
+        observation: Any,
+        *,
+        service_identity: str,
+        settled_at: datetime,
+    ) -> JsonObject:
+        """Internal service settlement of one immutable external outcome."""
+
+        from agentic_task.github_integration import HistoricalMergeObservation
+
+        with self._lock:
+            if (
+                not isinstance(observation, HistoricalMergeObservation)
+                or not isinstance(service_identity, str)
+                or not service_identity
+                or settled_at.tzinfo is None
+                or settled_at.utcoffset() is None
+            ):
+                raise ApprovalError("invalid_merge_recovery", "merge recovery input is invalid")
+            authorization_id = str(source.get("authorization_id", ""))
+            committed = self.merge_effect_sources(authorization_id=authorization_id)
+            if len(committed) != 1 or committed[0] != source:
+                raise ApprovalError(
+                    "merge_effect_source_conflict",
+                    "saved merge source differs from committed governance history",
+                )
+            authorization = source["authorization"]
+            submission = source["submission"]
+            subject = observation.subject
+            if (
+                source.get("submission_id") != authorization.get("submission_id")
+                or source.get("assignment_id") != authorization.get("assignment_id")
+                or subject.head_sha != authorization.get("head_sha")
+                or subject.target_sha != authorization.get("target_sha")
+                or subject.merge_commit_sha != authorization.get("prospective_merge_sha")
+                or subject.merge_tree_sha != authorization.get("prospective_tree_sha")
+                or subject.pull_request_number != authorization.get("pull_request_number")
+                or subject.pull_request_node_id != authorization.get("pull_request_node_id")
+                or subject.target_branch != submission.get("target_branch")
+            ):
+                raise ApprovalError(
+                    "merge_effect_subject_conflict",
+                    "historical observation differs from its committed merge subject",
+                )
+            try:
+                merge = self._approval.reconcile_observed_merge(
+                    str(source["submission_id"]),
+                    authorization_id,
+                    str(source["assignment_id"]),
+                    review_round=int(submission["review_round"]),
+                    observed_head_sha=subject.head_sha,
+                    observed_target_sha=subject.target_sha,
+                    merge_commit_sha=subject.merge_commit_sha,
+                    merged_at=_parse_timestamp(observation.merged_at),
+                )
+            except ApprovalError as exc:
+                if exc.code == "historical_merge_conflict":
+                    return {
+                        "disposition": "historical",
+                        "reason": exc.code,
+                        "authorization_id": authorization_id,
+                        "submission_id": source["submission_id"],
+                    }
+                raise
+            metadata = self._merge_authorizations[authorization_id]
+            metadata["used_at"] = observation.merged_at
+            self._recorded_merges[str(source["submission_id"])] = merge.merge_id
+            self._rebuild_latest_merges()
+            settled_at = settled_at.astimezone(timezone.utc)
+            self._sync_assignment_obligations(settled_at)
+            if not any(
+                event["event_type"] == "merge.recovered"
+                and event["details"].get("authorization_id") == authorization_id
+                for event in self._governance_audit
+            ):
+                self._audit(
+                    "merge.recovered",
+                    settled_at,
+                    str(submission["repository_id"]),
+                    {
+                        "human_principal_id": None,
+                        "agent_principal_id": service_identity,
+                        "session_id": f"merge-recovery:{authorization_id}",
+                    },
+                    {
+                        "submission_id": source["submission_id"],
+                        "merge_id": merge.merge_id,
+                        "merge_commit_sha": merge.merge_commit_sha,
+                        "authorization_id": authorization_id,
+                        "merged_at": observation.merged_at,
+                        "observed_at": observation.observed_at,
+                    },
+                )
+            return {
+                "disposition": "settled",
+                "reason": None,
+                "authorization_id": authorization_id,
+                "submission_id": source["submission_id"],
+                "merge_id": merge.merge_id,
+                "state": self._approval.state(str(source["submission_id"])).value,
+            }
+
     def record_review(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         return self._mutate("record_review", request, self._record_review)
 
@@ -2072,7 +2924,7 @@ class GovernanceCoordinationBackend:
             prospective_merge_sha=head_sha,
         )
         policy = self._validate_policy_for_submission(request, submission)
-        self._require_deployed_autonomous_stack(now)
+        self._require_deployed_autonomous_stack(now, project_id=submission.repository_id)
         required_ci = self._require_autonomous_merge_contract(submission)
         candidate_state = self._merge_candidates.get(submission_id)
         if (
@@ -2341,20 +3193,95 @@ class GovernanceCoordinationBackend:
                 "worker_verification": _jsonable(worker_verification),
             },
         )
+        effect_source = self._capture_merge_effect_source(
+            authorization.authorization_id,
+            assignment,
+            self._governance_audit[-1],
+        )
+        self._merge_authorizations[authorization.authorization_id][
+            "effect_source"
+        ] = effect_source
+        self._merge_authorizations[authorization.authorization_id][
+            "effect_source_sha256"
+        ] = self._merge_effect_source_sha256(effect_source)
         return {
             "integration_attestation": _jsonable(integration),
             "authorization": _jsonable(authorization),
             "state": self._approval.state(submission_id).value,
         }
 
-    def _require_deployed_autonomous_stack(self, now: datetime) -> None:
+    def _live_watcher_sessions(
+        self,
+        now: datetime,
+        *,
+        verify_credential_authority: bool = True,
+        authorized_witnesses: frozenset[tuple[str, str, str]] | None = None,
+    ) -> list[JsonObject]:
+        """Revalidate the original authenticated session; never infer identity from runtime."""
+
+        live = []
+        for session_id, proof in self._watcher_polls.items():
+            seen = _parse_timestamp(proof["seen_at"])
+            if not 0 <= (now - seen).total_seconds() <= self._watcher_lease_seconds:
+                continue
+            claims = proof["request"].get("_authenticated_actor", {})
+            credential_id = (
+                claims.get("credential_id") if isinstance(claims, Mapping) else None
+            )
+            witness = (session_id, str(proof["seen_at"]), str(credential_id))
+            if authorized_witnesses is not None and witness not in authorized_witnesses:
+                continue
+            credential_expiry = (
+                claims.get("credential_expires_at") if isinstance(claims, Mapping) else None
+            )
+            if credential_expiry is not None and (
+                isinstance(credential_expiry, bool)
+                or not isinstance(credential_expiry, int)
+                or now.timestamp() >= credential_expiry
+            ):
+                continue
+            try:
+                actor = self._trusted_actor(proof["request"])
+            except ApprovalError:
+                continue
+            if actor.session_id != session_id:
+                continue
+            if verify_credential_authority and self._watcher_credential_revoked is not None:
+                try:
+                    if self._watcher_credential_revoked(actor.credential_id):
+                        continue
+                except Exception:
+                    continue  # A failed authority lookup cannot establish availability.
+            if verify_credential_authority and self._watcher_credential_current is not None:
+                try:
+                    if self._watcher_credential_current(claims) is not True:
+                        continue
+                except Exception:
+                    continue
+            live.append({
+                "project_id": proof["request"]["project_id"],
+                "agent_principal_id": actor.principal_id,
+                "session_id": actor.session_id,
+                "runtime": actor.runtime,
+                "seen_at": proof["seen_at"],
+            })
+        return sorted(live, key=lambda item: (item["agent_principal_id"], item["session_id"]))
+
+    def _require_deployed_autonomous_stack(
+        self,
+        now: datetime,
+        *,
+        project_id: str | None = None,
+        verify_credential_authority: bool = True,
+        authorized_witnesses: frozenset[tuple[str, str, str]] | None = None,
+    ) -> tuple[tuple[str, str, str], ...]:
         """Refuse autonomy until the production governance stack is live.
 
         Autonomous merge requires every deployed control at once: the Git-host
         merge gateway, the signed delivery outbox, its external-observation
         gateway, and a fresh authenticated receiver poll from every required
-        runtime watcher.  Legacy tell/inbox channels are invisible to this
-        gate by construction and can never satisfy it.
+        principal, in addition to runtime coverage. Legacy tell/inbox channels
+        are invisible to this gate by construction and can never satisfy it.
         """
 
         if self._merge_gateway is None:
@@ -2372,13 +3299,43 @@ class GovernanceCoordinationBackend:
                 "autonomous_stack_unavailable",
                 "autonomous merge requires the external-observation delivery gateway",
             )
+        live = [
+            item
+            for item in self._live_watcher_sessions(
+                now,
+                verify_credential_authority=verify_credential_authority,
+                authorized_witnesses=authorized_witnesses,
+            )
+            if project_id is None or item["project_id"] == project_id
+        ]
+        if not self._autonomous_watcher_principals:
+            raise ApprovalError(
+                "autonomous_stack_unavailable", "autonomous watcher principals are not configured",
+            )
+        for principal_id in self._autonomous_watcher_principals:
+            if not any(item["agent_principal_id"] == principal_id for item in live):
+                raise ApprovalError(
+                    "autonomous_stack_unavailable",
+                    f"autonomous merge requires a live watcher for principal {principal_id}",
+                )
         for runtime in self._autonomous_watcher_runtimes:
-            seen = self._runtime_watcher_polls.get(runtime)
-            if seen is None or (now - seen).total_seconds() > self._watcher_lease_seconds:
+            if not any(item["runtime"] == runtime for item in live):
                 raise ApprovalError(
                     "autonomous_stack_unavailable",
                     f"autonomous merge requires a live {runtime} runtime watcher lease",
                 )
+        return tuple(
+            sorted(
+                (
+                    item["session_id"],
+                    item["seen_at"],
+                    self._watcher_polls[item["session_id"]]["request"][
+                        "_authenticated_actor"
+                    ]["credential_id"],
+                )
+                for item in live
+            )
+        )
 
     @staticmethod
     def _require_autonomous_merge_contract(
@@ -2633,7 +3590,7 @@ class GovernanceCoordinationBackend:
         ):
             raise ApprovalError("authorization_invalid", "authorization scope does not match")
         policy = self._validate_policy_for_submission(request, submission)
-        self._require_deployed_autonomous_stack(now)
+        self._require_deployed_autonomous_stack(now, project_id=submission.repository_id)
         required_ci = self._require_autonomous_merge_contract(submission)
         context = dict(submission.trusted_context)
         claim_authority = self._require_current_claim_authority(submission)
@@ -2686,6 +3643,110 @@ class GovernanceCoordinationBackend:
             observed_target_sha=str(metadata["target_sha"]),
             prospective_merge_sha=str(metadata["prospective_merge_sha"]),
         )
+
+        def require_live_execution_authority() -> None:
+            fresh_evidence: Mapping[str, Any] = request["_service_policy_evidence"]
+            service_guard = getattr(self, "_service_pre_cas_guard", None)
+            service_evidence_refreshed = callable(service_guard)
+            if callable(service_guard):
+                try:
+                    resolved = service_guard()
+                except Exception as exc:
+                    raise ApprovalError(
+                        "pre_cas_authority_changed",
+                        "current credential or policy authority changed before CAS",
+                    ) from exc
+                if not isinstance(resolved, Mapping):
+                    raise ApprovalError(
+                        "service_policy_evidence_required",
+                        "pre-CAS authority did not return current policy evidence",
+                    )
+                fresh_evidence = resolved
+            fresh_request = {**request, "_service_policy_evidence": fresh_evidence}
+            fresh_actor = self._trusted_actor(fresh_request)
+            if fresh_actor != actor:
+                raise ApprovalError(
+                    "assignment_identity_mismatch",
+                    "pre-CAS actor differs from the authenticated integrator",
+                )
+            _, fresh_assignment, fresh_submission = self._governed_assignment(
+                fresh_request, fresh_actor
+            )
+            fresh_policy = self._validate_policy_for_submission(
+                fresh_request, fresh_submission
+            )
+            checked_watcher_witnesses = self._require_deployed_autonomous_stack(
+                self._now(), project_id=fresh_submission.repository_id
+            )
+            fresh_claim_authority = self._require_current_claim_authority(
+                fresh_submission
+            )
+            try:
+                fresh_claim_sha256 = claim_authority_digest(fresh_claim_authority)
+            except ClaimAuthorityError as exc:
+                raise ApprovalError(
+                    "claim_authority_mismatch",
+                    "pre-CAS claim authority is malformed",
+                ) from exc
+            if fresh_claim_sha256 != context["claim_authority_sha256"]:
+                raise ApprovalError(
+                    "claim_authority_mismatch",
+                    "pre-CAS claim authority changed",
+                )
+            final_service_guard = getattr(self, "_service_final_cas_guard", None)
+            if service_evidence_refreshed and not callable(final_service_guard):
+                raise ApprovalError(
+                    "pre_cas_authority_changed",
+                    "final credential authority is unavailable before CAS",
+                )
+            if callable(final_service_guard):
+                try:
+                    final_service_guard()
+                except Exception as exc:
+                    raise ApprovalError(
+                        "pre_cas_authority_changed",
+                        "current credential authority changed before CAS",
+                    ) from exc
+
+            # No authority I/O may follow this point. Re-evaluate every local
+            # lease against one time sampled after the final credential query.
+            final_now = self._now()
+            verified_at = fresh_policy.get("verified_at")
+            expires_at = fresh_policy.get("expires_at")
+            epoch = final_now.timestamp()
+            if service_evidence_refreshed and (
+                type(verified_at) is not int
+                or type(expires_at) is not int
+                or not 0 <= epoch - verified_at <= 300
+                or not verified_at < expires_at <= verified_at + 300
+                or epoch >= expires_at
+            ):
+                raise ApprovalError(
+                    "invalid_policy_evidence",
+                    "pre-CAS policy evidence is stale or expired",
+                )
+            final_actor = self._trusted_actor(fresh_request)
+            if final_actor != actor:
+                raise ApprovalError(
+                    "assignment_identity_mismatch",
+                    "pre-CAS actor differs from the authenticated integrator",
+                )
+            self._require_deployed_autonomous_stack(
+                final_now,
+                project_id=fresh_submission.repository_id,
+                verify_credential_authority=False,
+                authorized_witnesses=frozenset(checked_watcher_witnesses),
+            )
+            self._approval.preflight_merge(
+                submission_id,
+                authorization_id,
+                fresh_assignment.assignment_id,
+                acting=final_actor,
+                observed_head_sha=str(metadata["head_sha"]),
+                observed_target_sha=str(metadata["target_sha"]),
+                prospective_merge_sha=str(metadata["prospective_merge_sha"]),
+            )
+
         execution_request = MergeExecutionRequest(
             candidate_id=str(metadata["candidate_id"]),
             repository_id=submission.repository_id,
@@ -2714,6 +3775,7 @@ class GovernanceCoordinationBackend:
             claim_authority=claim_authority,
             claim_authority_sha256=context["claim_authority_sha256"],
             submission_kind=context["submission_kind"],
+            pre_cas_guard=require_live_execution_authority,
         )
         try:
             observed = self._merge_gateway.merge(execution_request)
@@ -2727,6 +3789,8 @@ class GovernanceCoordinationBackend:
                 now=now,
                 authorization_id=authorization_id,
             )
+        except ApprovalError:
+            raise
         except Exception as exc:
             raise ApprovalError("git_host_unavailable", "Git-host merge failed closed") from exc
         if not isinstance(observed, MergeExecutionResult):
@@ -3002,6 +4066,73 @@ class GovernanceCoordinationBackend:
 
     # -- Optional SPEC CLI extensions -----------------------------------
 
+    @staticmethod
+    def _supports_merge_resume(request: Mapping[str, Any]) -> bool:
+        value = request.get("resume_merge", False)
+        if not isinstance(value, bool):
+            raise ApprovalError("invalid_request", "resume_merge must be boolean")
+        return value
+
+    def _assignment_work(self, assignment: Assignment, *, resume_merge: bool) -> JsonObject | None:
+        if self._submission_delivery_blocked(assignment.submission_id):
+            return None
+        stage = self._approval.assignment_work_stage(
+            assignment.submission_id, assignment.assignment_id
+        )
+        if stage is None or (stage == "record_merge" and not resume_merge):
+            return None
+        if stage == "record_merge":
+            authorization = self._approval.merge_resume_authorization(
+                assignment.submission_id, assignment.assignment_id
+            )
+            metadata = self._merge_authorizations.get(authorization.authorization_id)
+            if not isinstance(metadata, Mapping) or (
+                metadata.get("assignment_id") != assignment.assignment_id
+                or metadata.get("submission_id") != assignment.submission_id
+                or metadata.get("used_at") is not None
+            ):
+                return None
+            return {"operation": stage, "authorization": _jsonable(authorization)}
+        return {"operation": stage}
+
+    def _acceptance_work(
+        self, request: Mapping[str, Any], actor: AgentIdentity,
+    ) -> tuple[Assignment, JsonObject]:
+        submission_id = _required_string(request, "submission_id")
+        assignment_id = _required_string(request, "assignment_id")
+        if self._has_assignment_delivery(request):
+            selected = self._resolve_assignment_delivery(request, actor, self._now())
+            if selected["status"] == "resolved":
+                raise ApprovalError("assignment_delivery_resolved", "delivery work is no longer actionable")
+            if (selected["intent"]["assignment_id"] != assignment_id
+                    or selected["intent"]["submission_id"] != submission_id):
+                raise ApprovalError("assignment_delivery_mismatch", "acceptance differs from delivery work")
+        self._validate_policy_for_submission(request, self._approval.submission(submission_id))
+        matches = [
+            item for item in self._approval.assignments(submission_id, current_only=True)
+            if item.assignment_id == assignment_id
+        ]
+        if not matches:
+            raise ApprovalError("unknown_or_stale_assignment", assignment_id)
+        assignment = matches[0]
+        self._assert_assignment_principal(assignment, actor)
+        self._require_actor_role(self._actor_claims(request), {assignment.role.value})
+        work = self._assignment_work(
+            assignment, resume_merge=self._supports_merge_resume(request)
+        )
+        if work is None:
+            raise ApprovalError("assignment_terminal", "no supported live assignment work remains")
+        return assignment, work
+
+    @staticmethod
+    def _has_assignment_delivery(request: Mapping[str, Any]) -> bool:
+        fields = {"delivery_id", "delivery_signature"}.intersection(request)
+        if fields and (len(fields) != 2 or any(
+            not isinstance(request[name], str) or not request[name] for name in fields
+        )):
+            raise ApprovalError("invalid_request", "delivery ID and original signature are both required")
+        return bool(fields)
+
     def assignment_next(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
         """Return a current service-selected assignment for the exact actor."""
 
@@ -3009,6 +4140,18 @@ class GovernanceCoordinationBackend:
             try:
                 self._validate_request_fields("assignment_next", request)
                 actor = self._trusted_actor(request)
+                resume_merge = self._supports_merge_resume(request)
+                selected_delivery = (
+                    self._resolve_assignment_delivery(request, actor, self._now())
+                    if self._has_assignment_delivery(request) else None
+                )
+                if selected_delivery is not None and selected_delivery["status"] == "resolved":
+                    return self._response({"ok": True, "delivery_resolution": {
+                        "delivery_id": selected_delivery["delivery_id"],
+                        "obligation_id": selected_delivery["obligation_id"],
+                        "outcome": "no_longer_actionable",
+                        "reason": selected_delivery["resolution_reason"],
+                    }})
                 requested_role = request.get("role")
                 if requested_role is not None and (
                     not isinstance(requested_role, str) or requested_role not in _CANONICAL_ROLES
@@ -3019,6 +4162,9 @@ class GovernanceCoordinationBackend:
                 submission_filter = request.get("submission_id")
                 candidates: list[Assignment] = []
                 for submission_id in self._submission_ids:
+                    if (selected_delivery is not None
+                            and submission_id != selected_delivery["intent"]["submission_id"]):
+                        continue
                     if submission_filter is not None and submission_id != submission_filter:
                         continue
                     submission = self._approval.submission(submission_id)
@@ -3035,11 +4181,16 @@ class GovernanceCoordinationBackend:
                         now=self._now(),
                     )
                     for assignment in self._approval.assignments(submission_id, current_only=True):
+                        if (selected_delivery is not None
+                                and assignment.assignment_id != selected_delivery["intent"]["assignment_id"]):
+                            continue
                         if assignment.identity.principal_id != actor.principal_id:
                             continue
                         if requested_role is not None and assignment.role.value != requested_role:
                             continue
                         self._assert_assignment_principal(assignment, actor)
+                        if self._assignment_work(assignment, resume_merge=resume_merge) is None:
+                            continue
                         accepted = self._accepted_assignments.get(assignment.assignment_id)
                         bound_to_live_session = isinstance(accepted, Mapping) and (
                             accepted.get("session_id") == actor.session_id
@@ -3058,6 +4209,7 @@ class GovernanceCoordinationBackend:
                             self._actor_claims(request), {assignment.role.value}
                         )
                         candidates.append(assignment)
+                self._sync_assignment_obligations(self._now())
                 if not candidates:
                     return self._response(
                         _error("assignment_not_found", "no current assignment matches the actor")
@@ -3079,6 +4231,7 @@ class GovernanceCoordinationBackend:
                         ),
                         "accepted": accepted is not None,
                         "rebind_required": rebind_required,
+                        "work": self._assignment_work(selected, resume_merge=resume_merge),
                     }
                 )
             except ApprovalError as exc:
@@ -3091,18 +4244,8 @@ class GovernanceCoordinationBackend:
         self, request: Mapping[str, Any], actor: AgentIdentity, now: datetime
     ) -> JsonObject:
         submission_id = _required_string(request, "submission_id")
-        assignment_id = _required_string(request, "assignment_id")
         submission = self._approval.submission(submission_id)
-        self._validate_policy_for_submission(request, submission)
-        matches = [
-            item
-            for item in self._approval.assignments(submission_id, current_only=True)
-            if item.assignment_id == assignment_id
-        ]
-        if not matches:
-            raise ApprovalError("unknown_or_stale_assignment", assignment_id)
-        assignment = matches[0]
-        self._require_actor_role(self._actor_claims(request), {assignment.role.value})
+        assignment, work = self._acceptance_work(request, actor)
         accepted = self._accepted_assignments.get(assignment.assignment_id)
         recovering = False
         rebinding = False
@@ -3177,6 +4320,31 @@ class GovernanceCoordinationBackend:
                     )
         if recovering:
             assert accepted is not None
+            replay_issuer = getattr(self._assignment_credential_issuer, "replay", None)
+            if callable(replay_issuer):
+                assert prior is not None and prior_credential_id is not None
+                if (not self._has_assignment_delivery(request)
+                        and accepted.get("accept_request_id") != request.get("request_id")):
+                    raise ApprovalError("assignment_already_accepted", "exact acceptance replay is required")
+                if not now < _parse_timestamp(str(prior["expires_at"])) <= assignment.expires_at:
+                    raise ApprovalError("credential_expired", "original assignment credential expired")
+                try:
+                    replayed = replay_issuer(assignment, actor, prior, prior_credential_id, now)
+                except Exception as exc:
+                    raise ApprovalError("credential_replay_failed", "original credential cannot be reconstructed") from exc
+                if (not isinstance(replayed, IssuedAssignmentCredential)
+                        or replayed.credential_id != prior_credential_id
+                        or replayed.expires_at != _parse_timestamp(str(prior["expires_at"]))
+                        or not hmac.compare_digest(hashlib.sha256(replayed.token.encode()).hexdigest(),
+                                                   str(prior["token_hash"]))):
+                    raise ApprovalError("credential_replay_failed", "reconstructed credential differs from authority")
+                return {
+                    "assignment": _jsonable(assignment),
+                    "input_bundle": _jsonable(self._approval.assignment_input_bundle(
+                        submission_id, assignment.assignment_id)),
+                    "credential": replayed.token, "credential_id": prior_credential_id,
+                    "expires_at": prior["expires_at"], "acceptance": copy.deepcopy(accepted), "work": work,
+                }
             if accepted.get("accept_request_id") != request.get("request_id"):
                 raise ApprovalError(
                     "assignment_already_accepted",
@@ -3376,6 +4544,7 @@ class GovernanceCoordinationBackend:
             "credential_id": issued.credential_id,
             "expires_at": _timestamp(issued.expires_at),
             "acceptance": copy.deepcopy(accepted),
+            "work": work,
         }
 
     def approval_status(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -3385,13 +4554,22 @@ class GovernanceCoordinationBackend:
                 self._trusted_actor(request)
                 submission_id = _required_string(request, "submission_id")
                 submission = self._approval.submission(submission_id)
-                self._validate_policy_for_submission(request, submission)
+                policy_current = True
+                try:
+                    self._validate_policy_for_submission(request, submission)
+                except ApprovalError as exc:
+                    if exc.code != "policy_binding_mismatch":
+                        raise
+                    self._current_delivery_policy(request)
+                    self._block_submission_deliveries(submission_id)
+                    policy_current = False
                 self._reconcile_expired_assignments(
                     submission_id,
                     submission,
                     actor_claims=self._actor_claims(request),
                     now=self._now(),
                 )
+                self._sync_assignment_obligations(self._now())
                 submission = self._approval.submission(submission_id)
                 state = self._approval.state(submission_id)
                 required_roles = (
@@ -3445,6 +4623,8 @@ class GovernanceCoordinationBackend:
                         "ok": True,
                         "submission_id": submission_id,
                         "state": state.value,
+                        "policy_binding_current": policy_current,
+                        "blocked_reason": "policy_moved" if not policy_current or self._submission_delivery_blocked(submission_id) else None,
                         "head_sha": submission.head_sha,
                         "base_sha": submission.base_sha,
                         "target_branch": submission.target_branch,
@@ -3465,6 +4645,11 @@ class GovernanceCoordinationBackend:
                         "required_ci_sha256": context.get("required_ci_sha256"),
                         "successful_ci": successful_ci,
                         "escalation_reasons": escalation_reasons,
+                        "assignment_obligations": [
+                            item for item in self._assignment_obligations.records(
+                                project_id=submission.repository_id
+                            ) if item["intent"]["submission_id"] == submission_id
+                        ],
                         "risk_tier": submission.risk_tier.value,
                         "review_round": submission.review_round,
                         "verification_evidence_sha256": self._verification_evidence.get(
@@ -3475,7 +4660,7 @@ class GovernanceCoordinationBackend:
                         "merge_id": self._recorded_merges.get(submission_id),
                         "merge_candidate": copy.deepcopy(self._merge_candidates.get(submission_id)),
                         "required_review_roles": [role.value for role in required_roles],
-                        "quorum_satisfied": state in quorum_states,
+                        "quorum_satisfied": policy_current and state in quorum_states and not self._submission_delivery_blocked(submission_id),
                         "reviews": [
                             {
                                 "attestation_id": review.attestation_id,
@@ -3532,6 +4717,62 @@ class GovernanceCoordinationBackend:
             except ApprovalError as exc:
                 return self._response(_error(exc.code, str(exc)))
 
+    def acceptance_snapshot(self, request: Mapping[str, Any]) -> Mapping[str, Any]:
+        """Return audit and terminal status from one locked service snapshot."""
+
+        with self._lock:
+            try:
+                self._validate_request_fields("acceptance_snapshot", request)
+                self._trusted_actor(request)
+                project_id = _required_string(request, "project_id")
+                submission_id = _required_string(request, "submission_id")
+                limit = request.get("limit")
+                if (
+                    isinstance(limit, bool)
+                    or not isinstance(limit, int)
+                    or not 1 <= limit <= 999
+                ):
+                    raise ApprovalError("invalid_request", "snapshot limit must be 1..999")
+                common = {
+                    key: value
+                    for key, value in request.items()
+                    if key in _COMMON_REQUEST_FIELDS
+                }
+                status = self.approval_status(
+                    {**common, "project_id": project_id, "submission_id": submission_id}
+                )
+                if status.get("ok") is not True:
+                    return status
+                audit = self.audit_query(
+                    {**common, "project_id": project_id, "limit": limit}
+                )
+                if audit.get("ok") is not True:
+                    return audit
+                canonical_status = copy.deepcopy(dict(status))
+                for field in ("protocol_version", "request_id", "server_time"):
+                    canonical_status.pop(field, None)
+                snapshot = {
+                    "schema_version": "1",
+                    "project_id": project_id,
+                    "submission_id": submission_id,
+                    "events": copy.deepcopy(audit.get("events", [])),
+                    "approval_status": canonical_status,
+                }
+                encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+                snapshot["snapshot_sha256"] = "sha256:" + hashlib.sha256(
+                    encoded.encode()
+                ).hexdigest()
+                return self._response(
+                    {"ok": True, "acceptance_snapshot": snapshot},
+                    request_id=(
+                        str(request["request_id"])
+                        if isinstance(request.get("request_id"), str)
+                        else None
+                    ),
+                )
+            except ApprovalError as exc:
+                return self._response(_error(exc.code, str(exc)))
+
     # -- Capabilities, audit and durable state ---------------------------
 
     def capabilities(self) -> Mapping[str, Any]:
@@ -3540,10 +4781,13 @@ class GovernanceCoordinationBackend:
         operations.update(_GOVERNANCE_OPERATIONS)
         operations.update(_EXTENSION_OPERATIONS)
         features = dict(core.get("features", {}))
+        with self._lock:
+            live_watchers = self._live_watcher_sessions(self._now())
         features.update(
             {
                 "autonomous_approval": True,
                 "assignment_extensions": True,
+                "assignment_delivery": True,
                 "scoped_assignment_credentials": self._assignment_credential_issuer is not None,
                 "trusted_submission_verification": (
                     self._submission_verification_gateway is not None
@@ -3556,17 +4800,21 @@ class GovernanceCoordinationBackend:
                 "principal_catalog_binding": True,
                 "constitutional_principal_catalog": True,
                 "restart_safe_assignment_rebinding": True,
+                "session_binding_receipts": True,
+                "legacy_session_heartbeat": True,
+                "receiver_session_recovery": True,
                 "service_policy_evidence": True,
                 "durable_delivery_outbox": self._delivery_outbox.available,
                 "observation_gated_delivery_ack": True,
                 "runtime_wakeup_polling": True,
                 "delivery_observation_gateway": self._delivery_outbox.gatewayed,
+                "github_delivery_kinds": sorted(self._delivery_outbox.supported_kinds),
                 "autonomous_watcher_runtimes": list(self._autonomous_watcher_runtimes),
+                "autonomous_watcher_principals": list(self._autonomous_watcher_principals),
+                "live_watcher_sessions": live_watchers,
                 "watcher_lease_seconds": self._watcher_lease_seconds,
                 "live_runtime_watchers": sorted(
-                    runtime
-                    for runtime, seen in self._runtime_watcher_polls.items()
-                    if (self._now() - seen).total_seconds() <= self._watcher_lease_seconds
+                    {item["runtime"] for item in live_watchers}
                 ),
             }
         )
@@ -3618,6 +4866,7 @@ class GovernanceCoordinationBackend:
                 "approval": self._approval.export_state(),
                 "idempotency": self._idempotency,
                 "submission_ids": self._submission_ids,
+                "assignment_obligations": self._assignment_obligations.export_state(),
                 "accepted_assignments": self._accepted_assignments,
                 "assignment_credentials": self._assignment_credentials,
                 "verification_evidence": self._verification_evidence,
@@ -3630,6 +4879,11 @@ class GovernanceCoordinationBackend:
                 "terminal_goal_escalations": self._terminal_goal_escalations,
                 "active_bindings": self._active_bindings,
                 "delivery_outbox": self._delivery_outbox.export_state(),
+                "watcher_liveness": {
+                    "schema_version": "2",
+                    "boot_id": self._watcher_boot_id,
+                    "polls": self._watcher_polls,
+                },
                 "governance_audit": self._governance_audit,
                 "audit_counter": self._audit_counter,
             }
@@ -3660,10 +4914,16 @@ class GovernanceCoordinationBackend:
         delivery_max_failures: int = 5,
         delivery_retry_base_seconds: int = 5,
         autonomous_watcher_runtimes: Sequence[str] = ("claude", "codex"),
+        autonomous_watcher_principals: Sequence[str] | None = None,
+        watcher_credential_revoked: Callable[[str], bool] | None = None,
+        watcher_credential_current: Callable[[Mapping[str, Any]], bool] | None = None,
         watcher_lease_seconds: int = 900,
+        watcher_boot_id: str | None = None,
     ) -> "GovernanceCoordinationBackend":
-        if state.get("state_version") != cls.STATE_VERSION:
+        if state.get("state_version") not in {"1", cls.STATE_VERSION}:
             raise ValueError("unsupported governance backend state version")
+        if state.get("state_version") == "1" and "assignment_obligations" in state:
+            raise ValueError("assignment obligation state cannot be downgraded")
         if state.get("protocol_version") != PROTOCOL_VERSION:
             raise ValueError("governance protocol version mismatch")
         coordination = InMemoryCoordinationBackend.from_state(
@@ -3696,11 +4956,56 @@ class GovernanceCoordinationBackend:
             delivery_max_failures=delivery_max_failures,
             delivery_retry_base_seconds=delivery_retry_base_seconds,
             autonomous_watcher_runtimes=autonomous_watcher_runtimes,
+            autonomous_watcher_principals=autonomous_watcher_principals,
+            watcher_credential_revoked=watcher_credential_revoked,
+            watcher_credential_current=watcher_credential_current,
             watcher_lease_seconds=watcher_lease_seconds,
+            watcher_boot_id=watcher_boot_id,
         )
         with backend._lock:
+            liveness = state.get("watcher_liveness")
+            if liveness is not None:
+                if not isinstance(liveness, Mapping):
+                    raise ApprovalError("invalid_state", "watcher liveness state is malformed")
+                if (
+                    liveness.get("boot_id") == backend._watcher_boot_id
+                    and liveness.get("schema_version") == "2"
+                ):
+                    polls = liveness.get("polls")
+                    if not isinstance(polls, Mapping):
+                        raise ApprovalError("invalid_state", "watcher poll state is malformed")
+                    for session_id, proof in polls.items():
+                        if (
+                            not isinstance(session_id, str)
+                            or not session_id
+                            or not isinstance(proof, Mapping)
+                            or not isinstance(proof.get("seen_at"), str)
+                            or not isinstance(proof.get("request"), Mapping)
+                        ):
+                            raise ApprovalError("invalid_state", "watcher poll state is malformed")
+                        try:
+                            timestamp = proof["seen_at"]
+                            seen = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
+                            if seen.tzinfo is None or seen.utcoffset() is None:
+                                raise ValueError("timezone required")
+                            seen = seen.astimezone(timezone.utc)
+                        except (ValueError, OverflowError) as exc:
+                            raise ApprovalError(
+                                "invalid_state", "watcher poll timestamp is malformed"
+                            ) from exc
+                        backend._watcher_polls[session_id] = {
+                            "seen_at": _timestamp(seen),
+                            "request": copy.deepcopy(dict(proof["request"])),
+                        }
             backend._idempotency = copy.deepcopy(dict(state["idempotency"]))
             backend._submission_ids = [str(item) for item in state["submission_ids"]]
+            if state["state_version"] == cls.STATE_VERSION:
+                try:
+                    backend._assignment_obligations = AssignmentObligations.from_state(
+                        state.get("assignment_obligations")
+                    )
+                except AssignmentDeliveryError as exc:
+                    raise ApprovalError("invalid_state", str(exc)) from exc
             backend._accepted_assignments = copy.deepcopy(dict(state["accepted_assignments"]))
             backend._assignment_credentials = copy.deepcopy(dict(state["assignment_credentials"]))
             backend._verification_evidence = copy.deepcopy(dict(state["verification_evidence"]))
@@ -3737,8 +5042,71 @@ class GovernanceCoordinationBackend:
             backend._governance_audit = copy.deepcopy(list(state["governance_audit"]))
             backend._audit_counter = int(state["audit_counter"])
             backend._validate_restored_assignment_bindings()
+            linked_ids = {
+                delivery_id for record in backend._assignment_obligations.export_state()["records"].values()
+                for delivery_id in record["delivery_ids"]
+            }
+            for delivery_id, delivery in backend._delivery_outbox.export_state()["records"].items():
+                if backend._reserved_assignment_reference(delivery) and delivery_id not in linked_ids:
+                    if state["state_version"] == "1":
+                        backend._delivery_outbox.quarantine(
+                            delivery_id, now=backend._now(), reason="unlinked_legacy_assignment_reference",
+                        )
+                    elif delivery["state"] not in {"acknowledged", "dead_letter"}:
+                        raise ApprovalError("invalid_state", "live service reference has no obligation binding")
+            backend._validate_restored_assignment_obligations()
             backend._validate_restored_active_bindings()
         return backend
+
+    def _validate_restored_assignment_obligations(self) -> None:
+        for submission_id in self._submission_ids:
+            submission = self._approval.submission(submission_id)
+            assignments = {item.assignment_id: item for item in self._approval.assignments(submission_id)}
+            for record in self._assignment_obligations.records(project_id=submission.repository_id):
+                intent = record["intent"]
+                if intent["submission_id"] != submission_id:
+                    continue
+                assignment = assignments.get(intent["assignment_id"])
+                if assignment is None:
+                    raise ApprovalError("invalid_state", "obligation assignment has no authority")
+                expected = {
+                    "agent_principal_id": assignment.identity.principal_id,
+                    "runtime": assignment.identity.runtime, "role": assignment.role.value,
+                    "purpose": assignment.purpose.value,
+                    "input_bundle_sha256": assignment.input_bundle_hash,
+                    "goal_digest": dict(submission.trusted_context).get("goal_contract_sha256", "").removeprefix("sha256:"),
+                }
+                expires = assignment.expires_at
+                if intent["operation"] == "record_merge":
+                    authorization = self._merge_authorizations.get(intent["authorization_id"])
+                    if (not isinstance(authorization, Mapping)
+                            or authorization.get("assignment_id") != assignment.assignment_id
+                            or authorization.get("submission_id") != submission_id):
+                        raise ApprovalError("invalid_state", "obligation merge authorization differs")
+                    expires = min(expires, _parse_timestamp(authorization["expires_at"]))
+                expected["expires_at"] = _timestamp(expires)
+                if any(intent[field] != value for field, value in expected.items()):
+                    raise ApprovalError("invalid_state", "obligation differs from assignment authority")
+                for delivery_id in record["delivery_ids"]:
+                    delivery = self._delivery_outbox.inspect(delivery_id)
+                    if delivery is None:
+                        # Compacted transport history does not erase the durable
+                        # obligation. Polling can create another bounded attempt.
+                        continue
+                    if (delivery["payload"] != assignment_delivery_payload(intent)
+                            or delivery["project_id"] != intent["project_id"]
+                            or delivery["delivery_kind"] != "runtime_wakeup"
+                            or delivery["receiver"]["runtime_principal"] != intent["agent_principal_id"]
+                            or delivery["receiver"]["runtime"] != intent["runtime"]
+                            or (record["status"] == "pending" and delivery["state"] == "acknowledged")):
+                        raise ApprovalError("invalid_state", "obligation delivery binding differs")
+        known = set(self._submission_ids)
+        if set(self._assignment_obligations.export_state()["blocked_submissions"]) - known:
+            raise ApprovalError("invalid_state", "blocked submission has no authority")
+        if any(record["intent"]["submission_id"] not in known
+               or self._approval.submission(record["intent"]["submission_id"]).repository_id != record["intent"]["project_id"]
+               for record in self._assignment_obligations.export_state()["records"].values()):
+            raise ApprovalError("invalid_state", "obligation submission has no authority")
 
     @staticmethod
     def _latest_merge_key(project_id: str, target_branch: str) -> str:
@@ -3981,10 +5349,33 @@ class GovernanceCoordinationBackend:
                     return self._response(_error(exc.code, str(exc)), now, request_id=request_id)
                 replay = copy.deepcopy(previous["response"])
                 if operation == "assignment_accept" and replay.get("ok") is True:
+                    # The cached response is not a grant of present authority.
+                    # Decisions can have sealed since acceptance, or a session
+                    # can now be bound to a different assignment credential.
+                    try:
+                        assignment, work = self._acceptance_work(request, actor)
+                        binding = self._accepted_assignments.get(assignment.assignment_id, {})
+                        if (
+                            binding.get("session_id") != actor.session_id
+                            or binding.get("parent_credential_id") != actor.credential_id
+                            or binding.get("credential_id") != replay.get("credential_id")
+                            or binding.get("credential_id") != assignment.identity.credential_id
+                            or binding.get("revoked_at") is not None
+                        ):
+                            raise ApprovalError(
+                                "credential_binding_conflict", "acceptance binding changed"
+                            )
+                        scoped = self._assignment_credentials.get(assignment.identity.credential_id)
+                        if not isinstance(scoped, Mapping) or scoped.get("revoked_at") is not None:
+                            raise ApprovalError("credential_revoked", "assignment credential revoked")
+                    except ApprovalError as exc:
+                        return self._response(_error(exc.code, str(exc)), now, request_id=request_id)
                     token = self._volatile_assignment_tokens.get(request_id)
-                    if token is not None:
+                    if token is not None and now < _parse_timestamp(str(scoped["expires_at"])):
                         replay["credential"] = token
                         replay["credential_replay_available"] = True
+                        replay["assignment"] = _jsonable(assignment)
+                        replay["work"] = work
                         return replay
                     # A successful acceptance committed before its one-time
                     # token response was lost (for example across restart).
@@ -3998,6 +5389,10 @@ class GovernanceCoordinationBackend:
                 result = {"ok": True, **function(request, actor, now)}
             except ApprovalError as exc:
                 result = _error(exc.code, str(exc))
+            if actor is not None:
+                # A rejected mutation can still seal or supersede work. Persist
+                # its successor/disposition before a transport ACK can succeed.
+                self._sync_assignment_obligations(now)
             response = self._response(result, now, request_id=request_id)
             stored_response = copy.deepcopy(response)
             if operation == "assignment_accept" and response.get("ok") is True:
@@ -4051,6 +5446,12 @@ class GovernanceCoordinationBackend:
             )
 
     def _trusted_actor(self, request: Mapping[str, Any]) -> AgentIdentity:
+        actor, _ = self._trusted_actor_session(request)
+        return actor
+
+    def _trusted_actor_session(
+        self, request: Mapping[str, Any],
+    ) -> tuple[AgentIdentity, Mapping[str, Any]]:
         forbidden = _find_forbidden_identity_key(request)
         if forbidden:
             raise ApprovalError(
@@ -4095,8 +5496,10 @@ class GovernanceCoordinationBackend:
                 "authenticated delegation_root_id does not match the trusted principal catalogue",
             )
         project_id = _required_string(request, "project_id")
-        state = self._coordination.export_state()
-        registered = state["identities"].get(constitutional.principal_id)
+        context = self._coordination.authorization_context(
+            constitutional.principal_id, values["session_id"],
+        )
+        registered = context["identity"]
         if not isinstance(registered, Mapping):
             raise ApprovalError("identity_not_registered", "principal is not registered")
         registration_checks = {
@@ -4121,7 +5524,7 @@ class GovernanceCoordinationBackend:
             )
         if not set(roles) <= registered_roles:
             raise ApprovalError("role_denied", "credential role exceeds registered authority")
-        session = state["sessions"].get(values["session_id"])
+        session = context["session"]
         if not isinstance(session, Mapping):
             raise ApprovalError("session_not_found", "authenticated session is not registered")
         polling_credential_id = session.get("credential_id")
@@ -4132,7 +5535,7 @@ class GovernanceCoordinationBackend:
                 "session_identity_mismatch",
                 "session credential differs from the current principal registration",
             )
-        if polling_credential_id in state["revoked_credentials"]:
+        if context["session_credential_revoked"]:
             raise ApprovalError("credential_revoked", "credential has been revoked")
         session_checks = {
             "agent_principal_id": constitutional.principal_id,
@@ -4233,9 +5636,7 @@ class GovernanceCoordinationBackend:
             session_id=values["session_id"],
             credential_id=presented_credential_id,
         )
-        if scoped_credential:
-            return live_identity
-        return live_identity
+        return live_identity, session
 
     @staticmethod
     def _require_actor_role(claims: Mapping[str, Any], allowed: set[str]) -> None:
@@ -5232,14 +6633,15 @@ class GovernanceCoordinationBackend:
                 "assignment_scope_mismatch", "trusted credential scope differs from operation"
             )
 
-    def _revoke_submission_assignment_credentials(self, submission_id: str, now: datetime) -> None:
+    def _revoke_submission_assignment_credentials(self, submission_id: str, now: datetime,
+                                                *, reason: str = "submission_revised") -> None:
         """Revoke every prior-round scoped credential before a revision starts."""
 
         revoked_at = _timestamp(now)
         for credential_id, record in self._assignment_credentials.items():
             if record.get("submission_id") == submission_id and record.get("revoked_at") is None:
                 record["revoked_at"] = revoked_at
-                record["revocation_reason"] = "submission_revised"
+                record["revocation_reason"] = reason
                 accepted = self._accepted_assignments.get(str(record.get("assignment_id")))
                 if isinstance(accepted, dict):
                     accepted["revoked_at"] = revoked_at
@@ -5496,6 +6898,8 @@ class GovernanceCoordinationBackend:
         actor_claims: Mapping[str, Any],
         now: datetime,
     ) -> None:
+        if self._submission_delivery_blocked(submission_id):
+            return
         for reconciliation in self._approval.reconcile_expired_assignments(submission_id):
             expired = reconciliation.expired_assignment
             credential = self._assignment_credentials.get(expired.identity.credential_id)
