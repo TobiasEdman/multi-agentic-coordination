@@ -14,7 +14,7 @@
   Read deploy/launchd/README.md before using it for anything that matters.
   In particular this development example does not pin a reviewed toolchain and
   does not confine the process.  A physical acceptance run must invoke the
-  verified launcher's explicit --environment-file contract from a reviewed
+  verified launcher's explicit environment-file option from a reviewed
   release.
 
   Replace every REPLACE- placeholder.  One file per receiver runtime.
