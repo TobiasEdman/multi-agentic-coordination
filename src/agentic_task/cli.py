@@ -38,6 +38,7 @@ import fcntl
 import typer
 from jsonschema import ValidationError
 
+from agentic_task.acceptance_cli import acceptance_app
 from agentic_task.authorship import authorship_app
 from agentic_task.coordination import paths_overlap
 from agentic_task.channels import load_inventory, render_inventory
@@ -205,6 +206,7 @@ receipt_app = typer.Typer(
 )
 app.add_typer(receipt_app, name="receipt")
 app.add_typer(authorship_app, name="author")
+app.add_typer(acceptance_app, name="acceptance")
 register_governance_cli(app)
 
 

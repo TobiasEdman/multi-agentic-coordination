@@ -6012,6 +6012,12 @@ def _require_bound_repo(
         command = arguments[0]
         direct_service = {"adjudicate", "submit", "submit-prepare"}
         grouped_service = {
+            "acceptance": {
+                "capture-session",
+                "record-provenance",
+                "capture-service",
+                "verify-online",
+            },
             "approval": {"status"},
             "assignment": {"accept", "next"},
             "governance": {
