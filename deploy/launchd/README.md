@@ -2,71 +2,59 @@
 
 ## Why this directory exists
 
-The watcher binds its identity once, in `build_watcher`, before the poll loop
-starts. There is no in-process path that re-authenticates. So when a session
-ends — expiry, revocation, a service restart that drops it — the process must be
-restarted.
+The watcher maintains one authenticated receiver session while it polls. It
+renews that session before the service lease expires, before every wake and
+while a long wake command runs. If the process restarts while the same session
+is still live, it reuses that exact session only after a strict heartbeat checks
+the bearer, person, agent principal, device, clone, worktree, role, runtime and
+model binding.
 
 On Linux `deploy/systemd/multi-agentic-runtime-watcher@.service` restarts it with
 `Restart=on-failure` / `RestartSec=5s`. Nothing did so on macOS: `.plist` and
 `launchctl` appeared nowhere in the repository, so a watcher started by hand
 stopped at its first lost session and stayed stopped. Because the governance
-backend refuses autonomous merge unless every required runtime holds a live
-watcher lease, that failure is silent — autonomy stops being available with no
-error at the point of use.
+backend refuses autonomous merge unless every required principal holds a live
+watcher lease, a stopped watcher makes the missing participant visible in the
+readiness result.
 
-### Restarting is necessary but, on this base, not sufficient
+## Current restart and recovery contract
 
-**A restart does not currently obtain a working session, on either platform.**
-This was reported against an earlier draft of this file, which claimed otherwise;
-verified on the base of this branch:
+The integrated task 0019 stack handles two different cases:
 
-- `service.py:609` injects `"session_id": claims.session_id`, so the session id is
-  **derived from the bearer credential** and is identical on every restart with
-  the same credential. `_session_bootstrap` varies only `request_id` and
-  `idempotency_key`.
-- `coordination.py:512-513` rejects a `session_id` already present in
-  `self._sessions` with `session_id_conflict`.
-- `self._sessions` is **never pruned** — assignment at `coordination.py:239`/`:528`
-  and reads at `:512`, `:873`, `:1136`, `:1170`, `:1248`; no `del`, no `pop`, no
-  expiry sweep. `stop_session` only sets `status = "stopped"` (`:558`).
+1. A process restart with the same live bearer receives
+   `session_id_conflict` from `start_session`, then adopts only that exact live
+   session through a bound heartbeat. A changed role, runtime, model, clone or
+   worktree is rejected.
+2. An expired or stopped session stays unusable. The watcher cannot create a
+   credential or reactivate it. An operator must provision a replacement
+   credential and session for the same persistent principal. The credential
+   provider rereads the owner-only token file on every request, and the running
+   supervisor retries bootstrap with bounded backoff. A launchd restart covers
+   the case where ten consecutive failures made the watcher exit.
 
-So `start_session` succeeds exactly once per credential, and a restarted watcher
-receives `session_id_conflict` and exits at startup — before expiry and after it
-alike. Under this supervisor that is a throttled restart loop, not recovery. The
-same is true of the systemd unit; this is not a macOS-specific gap.
+When assignment delivery is enabled, recovery reads outstanding service-owned
+obligations with `recover_previous_sessions=true`. The service can then rebind
+actionable work from a dead session to the authorized replacement without
+duplicating the assignment. Generic deliveries remain addressed to their
+original receiver session. A durable handled receipt prevents another wake
+after a lost acknowledgement response; every receiver effect must still be
+reconciled by delivery ID.
 
-Recovery therefore depends on work outside this PR, either:
+Renewal and launchd supervision serve different failure modes. Renewal keeps a
+healthy process alive across many session TTLs. launchd restarts a process that
+exits. Neither can mint the operator-authorized replacement needed after expiry,
+revocation or an explicit stop.
 
-- an authorized **replacement** session or credential provisioned for the restarted
-  receiver, which is an operator action and must not widen credential scope; or
-- the `session_id_conflict` → adopt-and-renew path in the task 0019 lineage
-  ([#57](https://github.com/TobiasEdman/multi-agentic/pull/57)), which is not
-  merged, and whose H2 blocker is that the same adoption fallback lets a
-  *superseded* session re-adopt itself.
-
-Until one of those lands, treat this directory as the supervisor half of a
-two-part fix whose other half is missing, and expect a restart to fail loudly at
-startup rather than resume. That is still better than the previous state, where
-nothing restarted at all and the failure was silent — but it is not recovery, and
-this file previously said it was.
-
-Session renewal (task 0019, also unmerged) reduces how often a session is lost in
-the first place. It does not remove the need for a supervisor: renewal can fail,
-credentials get revoked, and the supervisor exits non-zero by design so something
-restarts it. Renewal and supervision solve different halves; neither is present on
-macOS today.
-
-## This is not equivalent to the systemd unit
+## The development example is not equivalent to the systemd unit
 
 Use the example plist for development and local receiving. Do not read it as a
 production-parity deployment. Three differences matter:
 
-**No verified toolchain.** The systemd unit does not exec the watcher directly.
-It execs `verified_toolchain.py` with `--release-lock` and `--wheel`, which pins
-a reviewed source commit and a wheel digest before anything runs. The plist runs
-the installed console script. That trades away the supply-chain guarantee which
-is a substantial part of what the systemd unit is for.
+**No verified toolchain.** The systemd unit invokes `verified_toolchain.py` with
+the reviewed lock, wheel, repository and credential bindings. The development
+plist below invokes the installed console script directly. It is useful for
+local supervision tests, but it cannot contribute the toolchain evidence needed
+for physical acceptance.
 
 Note also that the systemd unit's `--wheel` names
 `multi_agentic-0.7.1-py3-none-any.whl`, and no 0.7.1 wheel has been published —
@@ -89,52 +77,30 @@ user is logged in, and stops when the Mac sleeps. A `LaunchDaemon` in
 receiver reachable while the laptop is closed" — that is a host-availability
 question, not a supervision one, and both participants run laptops.
 
-## Predecessor overlap: only for an authorized replacement session
+## Session replacement and authority
 
-A restart with the *same* credential does **not** start a new session, so it does
-not create a predecessor at all. It hits `session_id_conflict` at
-`coordination.py:512-513` and exits during bootstrap (see above). The ordinary
-supervised restart therefore leaves exactly one registered session — the one that
-already exists — not two.
+The same live session can be reused only by the same authenticated binding. A
+replacement is a new operator-issued session, and current credential authority
+fences the predecessor. The old expired, stopped or superseded bearer cannot
+poll, acknowledge, renew or establish readiness after rotation. Two agents on
+one computer therefore need distinct principals, credentials, environment files,
+journals and plist labels even when both use Claude or both use Codex.
 
-Overlap arises only in the other recovery path: an operator provisions an
-explicitly authorized **replacement** session or credential for the restarted
-receiver. `coordination.start_session` then registers the new session and touches
-nothing else — `status = "stopped"` is set only by an explicit `stop_session` — so
-the session the replacement supersedes stays `active` until its lease lapses.
+## Verified launcher boundary
 
-Today that overlap is bounded at one `session_ttl_seconds` (default 300 s), because
-nothing renews a session that no process is driving. It is worth knowing anyway:
-after a laptop wake with a replacement credential you can briefly have two sessions
-for one receiver, and deliveries are indexed by `session_id` while the autonomy gate
-matches only on principal and runtime.
+The verified launcher accepts exactly
+`agentic-pilot-watcher -- --environment-file ABSOLUTE_PATH`. It verifies that
+the environment file is a direct, owner-only child of the credential root and
+that its repository, author, origin and token path match the launcher bindings.
+The systemd unit demonstrates the complete release-bound invocation.
 
-**This becomes unbounded once session renewal lands.** A still-running predecessor
-that renews itself would survive as long as its bearer does, not as long as its
-lease — see the H2 blocker on
-[PR #57](https://github.com/TobiasEdman/multi-agentic/pull/57#issuecomment-5622313534).
-Safe adoption/supersession — where `start_session` supersedes the session it
-replaces — is a dependency this PR does not provide. Until it lands, do not pair
-renewal with a short `ThrottleInterval` here, and treat credential revocation as
-part of replacing a receiver rather than as an afterthought.
+The wrapper below deliberately bypasses that boundary for development. For a
+physical acceptance run, use the same verified launcher grammar from the
+reviewed release in the generated plist. That remains blocked until the 0.7
+release is built and its reserved governance origin is replaced by a separately
+reviewed activation change.
 
-## Open interface question
-
-The wrapper below sources `watcher.env` and then execs the console script
-directly. That works because it bypasses `verified_toolchain`, but it means the
-two platforms configure the watcher by different mechanisms, which will drift.
-
-`verified_toolchain` currently accepts **no** watcher arguments at all —
-`_require_bound_repo` raises "pilot watcher does not accept child command
-arguments" and states the watcher "is configured exclusively through its
-verified environment file" (`src/agentic_task/verified_toolchain.py:5817`). A
-proposal is open to add an explicit `--environment-file ABSOLUTE_PATH` under the
-private credential root and then execve. If that lands, this wrapper should pass
-the same flag instead of sourcing the file itself, so that macOS and Linux read
-one configuration path through one grammar. Revisit this section when that
-interface is settled rather than letting the two diverge silently.
-
-## Install (development)
+## Install (development only)
 
 Every input below is an explicit absolute path. Nothing is inherited from an
 interactive shell, because launchd does not provide one.
@@ -269,28 +235,14 @@ launchctl print gui/"$(id -u)"/com.multi-agentic.runtime-watcher.$RUNTIME.$INSTA
   | grep -E 'state|runs|last exit'
 ```
 
-A restart loop shows up as a climbing launch count — the `runs`/`last exit code`
-fields in that `launchctl print` output — together with repeated startup failures
-in `watcher.err.log`. It does **not** show up as repeated `watcher.started` events:
-with the same credential a restarted watcher is rejected with `session_id_conflict`
-during bootstrap and exits *before* it emits `watcher.started`, so the JSON event
-stream in `watcher.out.log` stays empty on each failed attempt.
-
-**Diagnostics actually emitted on this base** — `pilot_watcher.py` emits
-`watcher.started`, `watcher.acknowledged`, `watcher.poll_failed`,
-`watcher.giving_up` (with a `failures` count only) and `watcher.stopped`. An
-earlier draft of this file described `watcher.giving_up` carrying
-`reason=session_expired` or `reason=heartbeat_failed`; **those do not exist
-here.** They belonged to a renewal implementation drafted under task 0021 and
-withdrawn in favour of task 0019, and documenting them was my error.
-
-What that means in practice: the most likely failure — a lost session — is
-currently **not** reported as a structured event at all. `session_expired` arrives
-as `RemoteAPIError`, which is absent from the `except` tuples at
-`pilot_watcher.py:242` and `:272`, so it surfaces as an unhandled traceback on
-stderr and lands in `watcher.err.log` rather than the JSON event stream. Expect to
-diagnose a lost session from `watcher.err.log`, not from `watcher.out.log`, until
-the task 0019 renewal and error handling merge.
+A terminal restart loop shows up as a climbing launch count and nonzero last exit
+code, together with `watcher.startup_failed` or `watcher.giving_up` in the logs.
+The watcher emits `watcher.started`, `watcher.acknowledged`,
+`watcher.poll_failed`, `watcher.giving_up` and `watcher.stopped`. Remote response
+bodies and credential-provider details are never logged. A mid-run session or
+transport failure emits `watcher.poll_failed`, enters rebootstrap and leaves the
+delivery unacknowledged. A startup failure exits with status 2; ten consecutive
+supervision failures exit with status 1 so launchd can restart the process.
 
 ## Unload
 

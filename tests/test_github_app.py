@@ -11,6 +11,7 @@ from agentic_task.github_app import (
     GITHUB_API_ORIGIN,
     GITHUB_API_VERSION,
     INSTALLATION_PERMISSIONS,
+    MERGE_OBSERVER_PERMISSIONS,
     POLICY_VERIFIER_PERMISSIONS,
     GitHubAppTransport,
     HTTPResponse,
@@ -148,6 +149,60 @@ def test_policy_verifier_profile_is_read_only_and_permission_exact() -> None:
 
     with pytest.raises(GitHubError, match="github_request_not_allowed"):
         transport.request("POST", "/repos/TobiasEdman/example-consumer/git/refs", body={})
+    with pytest.raises(GitHubError, match="github_request_not_allowed"):
+        transport.compare_and_swap_protected_ref(before_sha=SHA, after_sha=MERGE_SHA)
+
+
+def test_merge_observer_profile_can_only_read_exact_historical_subject() -> None:
+    class ObserverSender(RecordingSender):
+        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+            response = super().__call__(*args, **kwargs)
+            call = self.calls[-1]
+            if call["url"].endswith("/access_tokens"):
+                payload = token_response(permissions=MERGE_OBSERVER_PERMISSIONS)
+                return HTTPResponse(201, {}, json.dumps(payload).encode(), call["url"])
+            if call["url"].endswith("/graphql"):
+                payload = {
+                    "data": {
+                        "repository": {
+                            "id": REPOSITORY_NODE_ID,
+                            "databaseId": 1_000_000_001,
+                            "pullRequest": {
+                                "number": 42,
+                                "id": "PR_node_42",
+                                "state": "MERGED",
+                                "headRefOid": SHA,
+                                "baseRefName": "main",
+                                "mergedAt": "2026-08-21T12:00:00Z",
+                                "mergeCommit": {"oid": MERGE_SHA},
+                            },
+                        }
+                    }
+                }
+                return HTTPResponse(200, {}, json.dumps(payload).encode(), call["url"])
+            return response
+
+    sender = ObserverSender()
+    transport = make_transport(sender, access_profile="merge-observer")
+    resolved = transport.resolve_merged_pull_request(
+        head_sha=SHA,
+        target_branch="main",
+        pull_request_number=42,
+        pull_request_node_id="PR_node_42",
+        merge_commit_sha=MERGE_SHA,
+    )
+    transport.request(
+        "GET", f"/repos/TobiasEdman/example-consumer/git/commits/{MERGE_SHA}"
+    )
+
+    assert resolved["merge_commit_sha"] == MERGE_SHA
+    assert json.loads(sender.calls[0]["body"])["permissions"] == dict(
+        MERGE_OBSERVER_PERMISSIONS
+    )
+    with pytest.raises(GitHubError, match="github_request_not_allowed"):
+        transport.request(
+            "GET", "/repos/TobiasEdman/example-consumer/git/ref/heads/main"
+        )
     with pytest.raises(GitHubError, match="github_request_not_allowed"):
         transport.compare_and_swap_protected_ref(before_sha=SHA, after_sha=MERGE_SHA)
 
@@ -386,6 +441,7 @@ def test_pull_request_resolution_binds_unique_open_exact_subject() -> None:
                 result = {
                     "data": {
                         "repository": {
+                            "id": REPOSITORY_NODE_ID,
                             "databaseId": 1_000_000_001,
                             "pullRequests": {
                                 "pageInfo": {"hasNextPage": False},
@@ -428,6 +484,7 @@ def test_merged_pull_request_resolution_binds_exact_post_cas_subject() -> None:
                 result = {
                     "data": {
                         "repository": {
+                            "id": REPOSITORY_NODE_ID,
                             "databaseId": 1_000_000_001,
                             "pullRequest": {
                                 "number": 42,
@@ -435,6 +492,7 @@ def test_merged_pull_request_resolution_binds_exact_post_cas_subject() -> None:
                                 "state": "MERGED",
                                 "headRefOid": SHA,
                                 "baseRefName": "main",
+                                "mergedAt": "2026-08-21T12:00:00Z",
                                 "mergeCommit": {"oid": MERGE_SHA},
                             },
                         }
@@ -457,6 +515,9 @@ def test_merged_pull_request_resolution_binds_exact_post_cas_subject() -> None:
         "head_sha": SHA,
         "target_branch": "main",
         "merge_commit_sha": MERGE_SHA,
+        "repository_id": 1_000_000_001,
+        "repository_node_id": REPOSITORY_NODE_ID,
+        "merged_at": "2026-08-21T12:00:00Z",
     }
 
 

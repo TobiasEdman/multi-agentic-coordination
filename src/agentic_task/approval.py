@@ -1231,6 +1231,62 @@ class ApprovalEngine:
         record.assignments[assignment_id] = scoped_assignment
         return scoped_assignment
 
+    def assignment_work_stage(self, submission_id: str, assignment_id: str) -> str | None:
+        """Project remaining work separately from the sealed decision history."""
+
+        record = self._record(submission_id)
+        current = {item.assignment_id for item in self.assignments(submission_id, current_only=True)}
+        if assignment_id not in current:
+            return None
+        assignment = record.assignments[assignment_id]
+        if (
+            self._now() >= assignment.expires_at
+            or assignment.review_round != record.submission.review_round
+            or assignment.head_sha != record.submission.head_sha
+            or record.human_escalation_reasons
+            or record.state in {
+                SubmissionState.HUMAN_ESCALATION_REQUIRED,
+                SubmissionState.SUPERSEDED,
+                SubmissionState.CLOSED,
+                SubmissionState.REVERTED,
+            }
+        ):
+            return None
+        if assignment_id not in record.terminal_assignments:
+            return "evaluate"
+        try:
+            self.merge_resume_authorization(submission_id, assignment_id)
+        except ApprovalError:
+            return None
+        return "record_merge"
+
+    def merge_resume_authorization(
+        self, submission_id: str, assignment_id: str,
+    ) -> MergeAuthorization:
+        """Read an existing live merge tail; never renew or issue authority."""
+
+        record = self._record(submission_id)
+        authorization = record.authorization
+        if (
+            record.state is not SubmissionState.MERGE_AUTHORIZED
+            or authorization is None
+            or assignment_id != record.integration_assignment_id
+            or assignment_id not in record.terminal_assignments
+            or record.merge is not None
+        ):
+            raise ApprovalError("assignment_terminal", "no authorized merge work remains")
+        return self.preflight_merge(
+            submission_id, authorization.authorization_id, assignment_id,
+            acting=record.assignments[assignment_id].identity,
+            observed_head_sha=record.submission.head_sha,
+            observed_target_sha=record.current_target_sha,
+            prospective_merge_sha=authorization.prospective_merge_sha,
+        )
+
+    def _assert_credential_work(self, submission_id: str, assignment_id: str) -> None:
+        if self.assignment_work_stage(submission_id, assignment_id) is None:
+            raise ApprovalError("assignment_terminal", "assignment has no live remaining work")
+
     def replace_assignment_credential(
         self,
         submission_id: str,
@@ -1279,10 +1335,7 @@ class ApprovalEngine:
                 "credential_not_scoped",
                 "replacement credential must be distinct from polling and prior credentials",
             )
-        if assignment_id in record.terminal_assignments:
-            raise ApprovalError(
-                "assignment_terminal", "terminal assignment cannot rotate credential"
-            )
+        self._assert_credential_work(submission_id, assignment_id)
         if (
             assignment.review_round != record.submission.review_round
             or assignment.head_sha != record.submission.head_sha
@@ -1341,10 +1394,7 @@ class ApprovalEngine:
                 "credential_not_scoped",
                 "rebound credential must be distinct from polling and prior credentials",
             )
-        if assignment_id in record.terminal_assignments:
-            raise ApprovalError(
-                "assignment_terminal", "terminal assignment cannot rebind credential"
-            )
+        self._assert_credential_work(submission_id, assignment_id)
         if (
             assignment.review_round != record.submission.review_round
             or assignment.head_sha != record.submission.head_sha
@@ -2669,7 +2719,7 @@ class ApprovalEngine:
             raise ApprovalError("quorum_incomplete", "required review roles are incomplete")
         now = self._now()
         if any(
-            review.head_sha != record.submission.head_sha or now > review.expires_at
+            review.head_sha != record.submission.head_sha or now >= review.expires_at
             for review in reviews
         ):
             raise ApprovalError("stale_approval", "review approval is stale or expired")
@@ -2813,6 +2863,35 @@ class ApprovalEngine:
         record.state = SubmissionState.INTEGRATION_PENDING
         return assignment
 
+    def _assert_live_integration(self, record: _SubmissionRecord, assignment_id: str) -> None:
+        """Credential recovery cannot extend a sealed integration's authority."""
+
+        assignment = record.assignments[assignment_id]
+        attestation = record.integration_attestation
+        now = self._now()
+        if now >= assignment.expires_at:
+            raise ApprovalError("assignment_expired", assignment_id)
+        if attestation is None:
+            raise ApprovalError("integration_missing", "sealed integration is missing")
+        if now >= attestation.expires_at:
+            raise ApprovalError("integration_expired", "sealed integration expired")
+        if (
+            attestation.submission_id != assignment.submission_id
+            or assignment_id != record.integration_assignment_id
+            or attestation.head_sha != record.submission.head_sha
+            or attestation.target_sha != record.current_target_sha
+            or not _same_constitutional_identity(attestation.integrator, assignment.identity)
+            or record.authorization is None
+            or attestation.prospective_merge_sha != record.authorization.prospective_merge_sha
+        ):
+            raise ApprovalError("merge_binding_mismatch", "sealed integration is not current")
+        for binding_field in (
+            "goal_sha256", "required_ci_sha256", "policy_commit", "policy_hash",
+            "reviewer_system_policy_version", "reviewer_system_policy_sha256",
+        ):
+            if getattr(attestation, binding_field) != getattr(record.authorization, binding_field):
+                raise ApprovalError("policy_binding_mismatch", "sealed integration binding changed")
+
     def preflight_merge(
         self,
         submission_id: str,
@@ -2837,9 +2916,10 @@ class ApprovalEngine:
                 "role_separation", "only the attesting integration assignment may merge"
             )
         self._assert_actor(record.assignments[assignment_id], acting)
-        if self._now() > authorization.expires_at:
+        if self._now() >= authorization.expires_at:
             raise ApprovalError("authorization_expired", authorization_id)
         self._assert_current_quorum(record)
+        self._assert_live_integration(record, assignment_id)
         context = dict(record.submission.trusted_context)
         if authorization.autonomous and (
             authorization.goal_sha256 != context.get("goal_contract_sha256")
@@ -2890,9 +2970,10 @@ class ApprovalEngine:
             )
         self._assert_actor(record.assignments[assignment_id], acting)
         now = self._now()
-        if now > authorization.expires_at:
+        if now >= authorization.expires_at:
             record.authorization = None
             raise ApprovalError("authorization_expired", authorization_id)
+        self._assert_live_integration(record, assignment_id)
         context = dict(record.submission.trusted_context)
         if authorization.autonomous and (
             authorization.goal_sha256 != context.get("goal_contract_sha256")
@@ -2958,6 +3039,89 @@ class ApprovalEngine:
         # The protected target now names the exact recorded merge.  Preserve
         # the immutable submission base/target snapshot, but bind every
         # post-merge monitor and rollback assignment to the live Git target.
+        record.current_target_sha = merge_sha
+        record.state = SubmissionState.MERGED
+        self._merge_to_submission[merge.merge_id] = submission_id
+        self._assign_monitor(record)
+        if record.submission.reverts_merge_id:
+            original_id = self._merge_to_submission.get(record.submission.reverts_merge_id)
+            if original_id:
+                self._record(original_id).state = SubmissionState.REVERTED
+        return merge
+
+    def reconcile_observed_merge(
+        self,
+        submission_id: str,
+        authorization_id: str,
+        assignment_id: str,
+        *,
+        review_round: int,
+        observed_head_sha: str,
+        observed_target_sha: str,
+        merge_commit_sha: str,
+        merged_at: datetime,
+    ) -> MergeRecord:
+        """Record an already applied exact merge without reviving authority."""
+
+        record = self._record(submission_id)
+        head = _require_sha(observed_head_sha, "observed_head_sha")
+        target = _require_sha(observed_target_sha, "observed_target_sha")
+        merge_sha = _require_sha(merge_commit_sha, "merge_commit_sha")
+        if merged_at.tzinfo is None or merged_at.utcoffset() is None:
+            raise ApprovalError("invalid_clock", "observed merge time must be timezone-aware")
+        merged_at = merged_at.astimezone(timezone.utc)
+        existing = record.merge
+        if existing is not None:
+            if (
+                existing.authorization_id == authorization_id
+                and existing.head_sha == head
+                and existing.previous_target_sha == target
+                and existing.merge_commit_sha == merge_sha
+            ):
+                return existing
+            raise ApprovalError(
+                "historical_merge_conflict", "another governed merge is already recorded"
+            )
+        authorization = record.authorization
+        assignment = record.assignments.get(assignment_id)
+        if (
+            record.state is not SubmissionState.MERGE_AUTHORIZED
+            or record.authorization_used
+            or record.integration_assignment_id != assignment_id
+            or assignment is None
+            or assignment.purpose is not AssignmentPurpose.INTEGRATION
+            or record.submission.review_round != review_round
+            or record.submission.head_sha != head
+            or record.current_target_sha != target
+            or (
+                authorization is not None
+                and (
+                    authorization.authorization_id != authorization_id
+                    or authorization.integration_assignment_id != assignment_id
+                    or (
+                        authorization.head_sha,
+                        authorization.target_sha,
+                        authorization.prospective_merge_sha,
+                    )
+                    != (head, target, merge_sha)
+                )
+            )
+        ):
+            raise ApprovalError(
+                "historical_merge_conflict",
+                "workflow advanced beyond the observed merge subject",
+            )
+        merge = MergeRecord(
+            merge_id=self._next_id("merge"),
+            submission_id=submission_id,
+            head_sha=head,
+            previous_target_sha=target,
+            merge_commit_sha=merge_sha,
+            authorization_id=authorization_id,
+            merged_at=merged_at,
+        )
+        record.authorization_used = True
+        record.merge = merge
         record.current_target_sha = merge_sha
         record.state = SubmissionState.MERGED
         self._merge_to_submission[merge.merge_id] = submission_id

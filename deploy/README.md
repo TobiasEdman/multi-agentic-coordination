@@ -476,24 +476,131 @@ of Tobias's operator key.
 ### Runtime watchers — a hard precondition for autonomy
 
 `deploy/systemd/multi-agentic-runtime-watcher@.service` supervises one
-`agentic-pilot-watcher` per receiver runtime (`claude`, `codex`). The watcher
+`agentic-pilot-watcher` per required receiver principal. Use a distinct instance
+name, OS user, credential directory and journal for each principal, including
+two principals using the same runtime. The runtime itself is set in that
+instance's environment. The watcher
 authenticates with its own bearer, polls the signed delivery outbox on a
 bounded cadence, invokes the host-configured wake command per delivery
 (fail-closed: a non-zero exit leaves the delivery unacknowledged for
 redelivery), and maintains the durable handled journal.
 
-Every authenticated poll refreshes that runtime's watcher lease in the
+The verified launcher takes `agentic-pilot-watcher -- --environment-file
+ABSOLUTE_PATH`. The configuration must be a direct child of the already verified
+credential root, owned by that watcher's OS user with mode 0600 and no links.
+`deploy/watcher.env.example` lists the exact accepted keys. It is parsed as data;
+unknown keys, duplicate entries, shell `export` syntax and mismatched launcher
+bindings are refused. Ambient watcher variables are discarded. The launcher
+executes the watcher in place after verification, so it retains the supervised
+PID and signal delivery without the short-command runner's 120-second limit.
+
+Create the journal and `TMPDIR` directories before starting the unit, both
+current-owner mode 0700. They must be disjoint from one another, the repository,
+Git metadata, credential root, release trust root and verified runtime. The wake
+adapter remains an operator-configured executable on a read-only path; parsing
+its absolute argv does not itself establish receiver acceptance or code trust.
+The same explicit environment-file interface is available to the macOS
+supervisor owned by task 0021; this launcher change does not install that service.
+
+The supervisor requires the service capability `bound_session_heartbeat`. It
+starts the bearer-bound session or resumes that exact live session only when
+clone, worktree, role, runtime and model match. It renews before polls and ACKs,
+during idle waits and while a wake command runs, at one third of the reported
+session lease or 60 seconds, whichever is shorter. A long polling interval
+therefore does not by itself expire the five-minute session.
+
+A failed renewal stops the active wake process group and leaves the delivery
+unacknowledged. A separate watchdog enforces the command deadline and shutdown
+while renewal I/O is blocked; the supervisor still waits for that I/O's transport
+timeout to unwind (10 seconds by default). Command children must remain in that
+process group. Remote errors are logged by type without response bodies, retried
+with bounded backoff, and stop the supervisor after ten consecutive failures.
+
+Session heartbeats do not extend bearer expiry or reactivate an expired/stopped
+session. After host sleep or credential failure, the watcher reloads its credential
+file and can start an externally provisioned replacement session. The supervised
+credential rotation procedure below remains required: the watcher has no signing
+key and cannot issue its own replacement. Generic deliveries stay addressed to
+their original receiver session. When assignment delivery is explicitly enabled,
+the watcher requests `recover_previous_sessions=true`; the service can then rebind
+an outstanding service-owned obligation from a dead session to the authorized
+replacement without creating another assignment. These recovery paths are tested
+locally; actual two-host operation and managed macOS startup remain unverified.
+
+### Physical two-host acceptance evidence
+
+Once the reviewed 0.7 release and task-0019 stack are installed, use
+`python -m agentic_task.two_host_acceptance` from the reviewed coordination
+profile to capture each host's redacted release/session/log digests, export the
+authenticated service audit and terminal status, and check the complete
+interruption/recovery workflow. The exact agent-operated sequence and evidence
+boundary are in
+[`docs/specs/two-host-acceptance.md`](../docs/specs/two-host-acceptance.md).
+
+A simulation can validate the schema but never sets `physical_acceptance`.
+Each physical host uses `record-provenance` with its live base-session bearer to
+store the redacted observation digest as an immutable PostgreSQL-backed service
+audit event. The service derives the device, clone, worktree, runtime, model and
+session binding; neither agent receives a signing key. The command reopens the
+reviewed installed release and accepts only its exact pinned project and HTTPS
+origin together with the verified credential root and owner-only token path.
+Environment variables, JSON configuration and the external origin-lock file only
+repeat the release pin; a local agent can rewrite them, so they are not a trust
+anchor. The command rejects a changed origin before reading the bearer and rejects
+a wrong live principal before the immutable mutation. Offline
+verification still remains non-physical. Only `verify-online`, after one fresh
+authenticated `acceptance_snapshot` binds the complete audit and terminal status
+inside the PostgreSQL project transaction, can set `physical_acceptance: true`.
+The source currently pins the reserved, non-routable
+`https://governance.tailnet.example` origin. A separate reviewed activation
+change must pin the provisioned service origin and build the installed release.
+That release step and the absence of a Tobias/Colleague B run remain explicit blockers;
+these commands do not activate the pilot.
+
+Handled receipts are written to a private temporary file, fsynced, and published
+with an exclusive hard link before syncing the directory. A process exit during
+writing therefore cannot expose a torn final receipt. Retries revalidate and sync
+an existing receipt before ACK; competing receipts are never overwritten. Orphaned
+temporary files are ignored. Existing malformed final receipts still fail closed
+and require reconciliation; the service must not silently treat them as handled.
+This protects the journal boundary. A wake followed by a crash or journal failure
+can still repeat, so receiver acceptance and effects must be reconciled by delivery
+ID. A successful wake command alone does not establish agent acceptance.
+
+Every authenticated poll refreshes that principal and session's watcher lease in the
 governance service. The backend refuses `authorize_merge` and `record_merge`
 with `autonomous_stack_unavailable` unless **all** of the following are live:
 the Git-host merge gateway, the signed delivery outbox, its
 external-observation gateway, and a fresh lease (default 900 s) for every
-required runtime. Leases are not persisted: after a service restart each
-watcher must poll again before autonomy resumes. Running both watcher units
-is therefore a deployment precondition for autonomous merge, not an optional
-convenience; without them every merge stays human-gated.
+required principal, plus the configured runtime coverage. The default required
+set is every principal in the operator-owned worker catalogue. The factory's
+`autonomous_watcher_principals` argument can select an explicit non-empty subset
+for a deployment with optional workers; unknown and duplicate IDs are rejected.
+The shipped entrypoint uses the full catalogue. An empty bootstrap catalogue
+permits setup but never autonomous readiness. Requests and stored snapshots
+cannot choose or reduce the required set.
+
+Proofs retain their project, principal, session and credential binding. An
+expired/stopped session, revoked credential or expired bearer no longer counts,
+even while the watcher lease remains fresh. Production reuses the credential
+verifier's revocation check on each readiness calculation and fails closed if
+that authority cannot be read. A different person's agent of the same runtime
+cannot satisfy the missing principal. `live_watcher_sessions` exposes the
+validated session proofs; `live_runtime_watchers` is only an aggregate diagnostic.
+This does not transfer deliveries addressed to an old session; obligation
+reconciliation remains a separate requirement of task 0019.
+
+Leases are persisted with the current service startup ID,
+so they survive separate database transactions. A new service factory generates
+a new ID independently of the stored snapshot: after restart each watcher must
+poll again before autonomy resumes. Run one active service process per project,
+as the shipped `workers=1` entrypoint does. Multiple overlapping instances are
+unsupported: their distinct startup IDs invalidate one another's leases.
+Running a watcher for every required principal is a deployment precondition for
+autonomous merge. Runtime-only snapshots require fresh participant polls.
 
 The watcher environment file
-(`/etc/multi-agentic/watchers/<runtime>/watcher.env`) sets
+(`/etc/multi-agentic/watchers/<principal-instance>/watcher.env`) sets
 `AGENTIC_WATCHER_PROJECT_ID`, `AGENTIC_WATCHER_JOURNAL_ROOT`,
 `AGENTIC_WATCHER_WAKE_COMMAND_JSON` (absolute-path argv on a read-only path),
 `AGENTIC_WATCHER_CLONE_ID`, `AGENTIC_WATCHER_WORKTREE_ID`,
@@ -857,3 +964,151 @@ protection, and protect a policy naming the new canonical remote. Until those
 external choices and checks exist, keep the pilot inactive. Never infer the
 owner from GitHub's redirect; immutable repository ID `1000000001` must match
 throughout.
+
+## Optional accepted-review comment publisher
+
+Task 0032 connects accepted goal-bound review records to a durable SQL queue.
+Both approval and rejection results are historical notices. They grant no
+native GitHub approval, quorum credit or merge authority. Legacy reviews
+without a goal are recorded as `excluded: legacy_review_without_goal` in
+authenticated `approval_status`; they do not block eligible publications.
+
+The default deployment does not run this process. After separate activation
+approval, an operator can include `compose.comments.yaml` from the reviewed
+release and enable its `comments` profile (Compose >=2.24.0). The release owner
+must include and verify this new overlay in the immutable release bundle;
+an existing release receipt does not cover it. Do not mount candidate source.
+
+Prepare an owner-controlled external copy of
+`deploy/comment-publication.example.json`. Its zero App/user IDs deliberately
+fail validation. Verify the numeric repository ID and GraphQL node ID, the
+separate publisher App and exact bot user ID/node/login, and the approved
+current repository owner. The App uses only `issues:write`,
+`pull_requests:read`, and `metadata:read`; it must use a different App and RSA
+key from the integration App. Configure the external file, key and installation
+ID paths in the private Compose env file. No token or private key belongs in
+the JSON configuration.
+
+Set `accepted_after` to an explicit UTC cutover and `ttl_seconds` to the
+maximum age at which a new notice may be posted (60–604800 seconds).
+The deadline is acceptance time plus that TTL, never restart time. Existing
+jobs retain their original target, publisher, content and deadline after
+configuration changes. `enabled:false` keeps publication paused while the
+producer records obligations. Migrator mode validates the optional
+`AGENTIC_COMMENT_PUBLICATION_FILE` and saves its protected configuration in
+`publication_projects`; the runtime role cannot change it. Migration without
+that file preserves existing configuration.
+
+Stop older service processes before this upgrade. Once a project publication
+configuration exists, the database rejects snapshot writes from older
+processes that cannot atomically create publication jobs. Both snapshot and
+indexed writers require the new code; a disabled publication configuration
+does not remove this fence. Start the reviewed governance service and, only
+after activation is approved, the separate `comment-publisher` service. It
+uses `AGENTIC_PROCESS_MODE=dispatch-comments`, publishes no TCP port, runs in
+the foreground, and has deployment-managed restart and SIGTERM handling.
+No model process is launched by this publisher.
+
+The dispatcher uses short database transactions, then releases locks before
+GitHub I/O. It configures libpq `connect_timeout=5`, `statement_timeout=10000`
+and `lock_timeout=3000` (the last two are milliseconds). HTTP is bounded and
+closed at process exit; stop is checked at publication request/page boundaries
+and before POST. An in-flight request can
+finish during shutdown, so any unknown outcome remains in the independent
+attempt journal. Restart performs GET reconciliation, never a second POST.
+After three consecutive cycle failures the process exits nonzero for the
+deployment restart/log surface. Per-job errors and retry dates remain visible
+in authenticated `approval_status.publications`; retries back off to one hour.
+
+Use the current registered policy for publication. Superseded rounds, changed
+policies and elapsed deadlines prevent new effects. Already armed historical
+attempts may be reconciled under current same-project read authority even
+after the worker credential or old policy expires. Disabled registration,
+emergency stop or a mismatched publisher prevents external calls. Such history
+stays visible and requires restoration of valid authority for reconciliation.
+Publisher startup verifies the immutable provisioning audit and exact catalog
+bytes, then restores committed source history without requiring active worker
+credentials. The normal API service retains its live-worker admission checks.
+
+Migration 0007 may be reversed only before any project publication
+configuration exists. It locks the affected tables before checking emptiness.
+Never delete publication or effect history to make a downgrade or retry work.
+Production activation, real GitHub posting and acceptance on Tobias's and
+Colleague B's physical machines remain separate from the simulated integration tests.
+
+## Optional durable merge observer
+
+Task 0033 closes the lost-merge-result gap described in
+[`docs/specs/merge-effect-recovery.md`](../docs/specs/merge-effect-recovery.md).
+The normal governance service remains the sole process that can advance the
+protected branch. Immediately before its exact CAS, it commits an immutable
+attempt on a separate database connection. A repeated or concurrent call with
+that attempt can only enter recovery; it receives no second CAS permission.
+
+The default deployment does not run recovery. Before a reviewed activation,
+create this file in the owner-controlled external configuration directory:
+
+```json
+{
+  "project_id": "example-consumer-pilot",
+  "service_identity": "github-app:example-consumer-governance",
+  "owner": "TobiasEdman",
+  "repository": "example-consumer",
+  "repository_id": 1000000001,
+  "repository_node_id": "REPLACE_WITH_VERIFIED_REPOSITORY_NODE_ID",
+  "target_branch": "main",
+  "integration_app_id": 0,
+  "authorized_after": "2026-09-11T00:00:00Z",
+  "enabled": false
+}
+```
+
+Replace the repository GraphQL node ID and integration App ID, set an explicit
+UTC `authorized_after` cutover, and review `enabled`. The JSON contains no
+private key. The migrator validates it through
+`AGENTIC_MERGE_RECOVERY_FILE` and stores it in PostgreSQL. First provisioning
+is refused if any merge authorization already exists. Repository, service,
+App and cutover fields are immutable afterwards; only `enabled` may change.
+
+Stop old governance processes before provisioning. Once a recovery project
+exists, migration 0008 rejects snapshot writes from binaries that do not set
+the new writer-generation marker. The current writer materializes every
+authorization subject before it inserts the marked snapshot in the same
+transaction. A disabled configuration keeps this compatibility fence while
+denying CAS admission and observation.
+
+After the release owner has included and verified the optional overlay, the
+operator sequence is:
+
+```sh
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" \
+  -f compose.yaml -f compose.merge-recovery.yaml run --rm migrate
+docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" \
+  -f compose.yaml -f compose.merge-recovery.yaml \
+  --profile merge-recovery up -d governance merge-observer
+```
+
+The `merge-observer` process publishes no port and launches no model. Although
+it uses the configured integration App installation, its installation token is
+requested with only `contents:read`, `metadata:read` and
+`pull_requests:read`. Its transport accepts only the exact merged-PR GraphQL
+query and exact commit GET. The CAS API remains unavailable in this process.
+
+The dispatcher checks current signed policy and repository registration before
+and during observation. GitHub I/O occurs outside the project transaction.
+It verifies the immutable PR plus commit SHA, tree and ordered parents; current
+branch state, current CI and staging refs cannot substitute. It then settles
+the result under the project lock. Expired worker credentials are irrelevant
+to this historical read and are never impersonated.
+
+Inspect authenticated `approval_status.merge_recovery`. `armed` or `returned`
+means the outcome is still uncertain and the next action is
+`observe_exact_merge`. `observed` waits for local settlement. `settled` creates
+the ordinary monitor responsibility. `historical` preserves exact evidence
+but reports that newer workflow state prevented settlement. Errors and retry
+times remain visible; never delete journal rows to force another merge attempt.
+
+Migration 0008 can be reversed only before any recovery configuration or
+history exists. The downgrade locks recovery and snapshot tables and refuses
+destructive removal. Production activation, real GitHub observation and
+two-computer acceptance remain separate from the local tests.

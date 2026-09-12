@@ -91,6 +91,8 @@ ROLE_SCOPES: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "start_session": CANONICAL_ROLES,
         "heartbeat": CANONICAL_ROLES,
+        "record_host_evidence": CANONICAL_ROLES,
+        "acceptance_snapshot": CANONICAL_ROLES,
         "stop_session": CANONICAL_ROLES,
         "claim": frozenset({"proposer", "rollback"}),
         "authorize_write": frozenset({"proposer", "rollback"}),
@@ -315,10 +317,24 @@ class CoordinationASGIApp:
             self._require_active_policy(policy_evidence)
             self._require_assignment_scope(operation, body, claims)
             trusted_request = self._bind_credential_claims(body, claims, policy_evidence)
+            if operation == "read_deliveries":
+                # Lease metadata belongs only to polls. Adding it to mutations
+                # changes their fingerprint and breaks pre-upgrade retries.
+                trusted_request["_authenticated_actor"]["credential_expires_at"] = claims.expires_at
             if operation == "start_session":
                 self._check_requested_roles(trusted_request, claims)
 
-            result = getattr(self._backend, operation)(trusted_request)
+            try:
+                invoke = getattr(self._backend, "invoke_authenticated", None)
+                result = (
+                    invoke(operation, trusted_request, claims)
+                    if callable(invoke)
+                    else getattr(self._backend, operation)(trusted_request)
+                )
+            except CredentialError as exc:
+                raise _ServiceError(
+                    401, "authentication_failed", "bearer credential is invalid or expired",
+                ) from exc
             status, envelope = self._backend_envelope(result, request_id)
             await self._send_json(send, status, envelope)
         except _ServiceError as exc:

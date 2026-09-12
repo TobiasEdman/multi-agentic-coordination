@@ -8,10 +8,12 @@ advances the protected ref with an exact-before-OID compare-and-swap.
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import hashlib
 import json
 import re
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 from urllib.parse import quote
 
 from jsonschema import ValidationError
@@ -187,6 +189,87 @@ class StagedMergeCandidate:
 
 
 @dataclass(frozen=True)
+class HistoricalMergeSubject:
+    """Immutable result subject selected from committed service state.
+
+    It carries no execution permission, worker credential, current policy or
+    requirement that staging refs and checks still exist.
+    """
+
+    repository: str
+    repository_id: int
+    repository_node_id: str
+    target_branch: str
+    head_sha: str
+    target_sha: str
+    merge_commit_sha: str
+    merge_tree_sha: str
+    pull_request_number: int
+    pull_request_node_id: str
+
+    def __post_init__(self) -> None:
+        for name in ("repository_id", "pull_request_number"):
+            if type(getattr(self, name)) is not int or not 0 < getattr(self, name) < 10**10:
+                raise GitHubError("invalid_historical_merge_subject")
+        for name in ("repository_node_id", "pull_request_node_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_=\-]{4,128}", value):
+                raise GitHubError("invalid_historical_merge_subject")
+        if not isinstance(self.repository, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}", self.repository
+        ):
+            raise GitHubError("invalid_historical_merge_subject")
+        if (
+            not isinstance(self.target_branch, str)
+            or not self.target_branch
+            or len(self.target_branch) > 255
+            or self.target_branch.startswith("/")
+            or self.target_branch.endswith("/")
+            or ".." in self.target_branch
+            or re.search(r"[\x00-\x20\x7f~^:?*\[\\]", self.target_branch)
+        ):
+            raise GitHubError("invalid_historical_merge_subject")
+        for name in ("head_sha", "target_sha", "merge_commit_sha", "merge_tree_sha"):
+            _require_sha(getattr(self, name), name)
+        if len({self.head_sha, self.target_sha, self.merge_commit_sha}) != 3:
+            raise GitHubError("invalid_historical_merge_subject")
+
+    @property
+    def sha256(self) -> str:
+        encoded = json.dumps(asdict(self), sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class HistoricalMergeObservation:
+    """Exact historical GitHub result, not proof of its actor or current tip."""
+
+    subject: HistoricalMergeSubject
+    merged_at: str
+    observed_at: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.subject, HistoricalMergeSubject):
+            raise GitHubError("invalid_historical_merge_subject")
+        times = []
+        for value in (self.merged_at, self.observed_at):
+            if not isinstance(value, str) or not re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z", value
+            ):
+                raise GitHubError("invalid_merge_observation_time")
+            try:
+                times.append(datetime.fromisoformat(value.replace("Z", "+00:00")))
+            except ValueError as exc:
+                raise GitHubError("invalid_merge_observation_time") from exc
+        if times[0] > times[1]:
+            raise GitHubError("invalid_merge_observation_time")
+
+    @property
+    def subject_sha256(self) -> str:
+        return self.subject.sha256
+
+
+@dataclass(frozen=True)
 class PostMergeSignalSpec:
     """Service-owned subject and claimed signal for live reconciliation."""
 
@@ -275,6 +358,7 @@ class GitHubIntegration:
         integration_app_id: int,
         governance_check: str = "agent-governance/quorum",
         isolated_verification_check: str | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._required_check_apps = _normalize_check_apps(required_check_apps)
         self._integration_app_id = _positive_app_id(integration_app_id, "integration_app_id")
@@ -291,6 +375,7 @@ class GitHubIntegration:
         self._transport = transport
         self._governance_check = governance_check
         self._isolated_verification_check = isolated_verification_check
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     @staticmethod
     def _repository(value: str) -> str:
@@ -723,6 +808,46 @@ class GitHubIntegration:
         owner_repo = self._repository(repository)
         self._ref_segment(target_branch)
         return self._current_target(owner_repo, target_branch)
+
+    def observe_merge(
+        self, subject: HistoricalMergeSubject, *, guard: Callable[[], None],
+    ) -> HistoricalMergeObservation:
+        """Read an exact past merge without staging, CI, status writes or CAS."""
+
+        if not isinstance(subject, HistoricalMergeSubject):
+            raise GitHubError("invalid_historical_merge_subject")
+        guard()
+        pull = self.resolve_merged_pull_request_subject(
+            head_sha=subject.head_sha,
+            target_branch=subject.target_branch,
+            pull_request_number=subject.pull_request_number,
+            pull_request_node_id=subject.pull_request_node_id,
+            merge_commit_sha=subject.merge_commit_sha,
+        )
+        if (
+            type(pull.get("repository_id")) is not int
+            or pull.get("repository_id") != subject.repository_id
+            or pull.get("repository_node_id") != subject.repository_node_id
+        ):
+            raise GitHubError("historical_merge_repository_mismatch")
+        guard()
+        commit = self._transport.request(
+            "GET", f"/repos/{subject.repository}/git/commits/{subject.merge_commit_sha}",
+        )
+        if _nested(commit, "sha") != subject.merge_commit_sha:
+            raise GitHubError("prospective_merge_identity_mismatch")
+        if _nested(commit, "tree", "sha") != subject.merge_tree_sha:
+            raise GitHubError("prospective_merge_tree_mismatch")
+        _require_exact_parents(commit, subject.target_sha, subject.head_sha)
+        guard()
+        observed_at = self._clock()
+        if not isinstance(observed_at, datetime) or observed_at.tzinfo is None:
+            raise GitHubError("invalid_merge_observation_time")
+        return HistoricalMergeObservation(
+            subject=subject,
+            merged_at=pull.get("merged_at"),
+            observed_at=observed_at.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        )
 
     def verify_task_coordination_metadata(
         self,
@@ -1168,6 +1293,7 @@ class GitHubIntegration:
         *,
         pull_request_number: int,
         pull_request_node_id: str,
+        before_cas: Callable[[], None] | None = None,
     ) -> str:
         """CAS the protected ref after the final live PR/check revalidation.
 
@@ -1219,6 +1345,8 @@ class GitHubIntegration:
             pull_request_number=pull_request_number,
             pull_request_node_id=pull_request_node_id,
         )
+        if before_cas is not None:
+            before_cas()
         updated = self._transport.compare_and_swap_protected_ref(
             before_sha=candidate.target_sha,
             after_sha=candidate.prospective_merge_sha,

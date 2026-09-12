@@ -372,6 +372,18 @@ def test_compose_example_requires_one_external_active_contract() -> None:
     assert ":-./deploy" not in compose
 
 
+def test_merge_recovery_overlay_is_private_and_explicit() -> None:
+    overlay = (ROOT / "compose.merge-recovery.yaml").read_text(encoding="utf-8")
+    environment = (ROOT / "deploy/compose.env.example").read_text(encoding="utf-8")
+
+    assert "AGENTIC_PROCESS_MODE: dispatch-merges" in overlay
+    assert 'profiles: ["merge-recovery"]' in overlay
+    assert "ports: !reset []" in overlay
+    assert "healthcheck:\n      disable: true" in overlay
+    assert "AGENTIC_MERGE_RECOVERY_FILE" in overlay
+    assert "AGENTIC_MERGE_RECOVERY_FILE=/absolute/operator/config/merge-recovery.json" in environment
+
+
 def test_service_image_release_profile_is_digest_and_attestation_bound() -> None:
     instructions = (ROOT / "deploy/README.md").read_text(encoding="utf-8")
     assert "--platform linux/arm64" in instructions
@@ -2809,13 +2821,17 @@ class _RevocationCursor:
         self.row = row
         self.parent_row = parent_row
         self.parent_query = False
+        self.head_query = False
 
     def execute(self, query: str, params: tuple[str]) -> None:
-        assert "FROM credentials" in query
+        assert "FROM credentials" in query or "FROM coordination_heads" in query
         assert params
         self.parent_query = "JOIN agent_principals" in query
+        self.head_query = "FROM coordination_heads" in query
 
     def fetchone(self) -> tuple[Any, ...] | None:
+        if self.head_query:
+            return None  # This fixture deliberately exercises legacy v2 state.
         return self.parent_row if self.parent_query else self.row
 
 
@@ -2931,8 +2947,30 @@ def test_runtime_database_grants_are_exactly_read_and_snapshot_append_only() -> 
             "sessions",
             "audit_events",
             "coordination_snapshots",
+            "publication_projects",
+            "merge_recovery_projects",
         )
-    ] + [("coordination_snapshots", "INSERT")]
+    ] + [("coordination_snapshots", "INSERT")] + [
+        (table, privilege)
+        for table in (
+            "coordination_heads",
+            "coordination_records",
+            "external_effect_attempts",
+            "publication_jobs",
+            "merge_effect_attempts",
+        )
+        for privilege in ("SELECT", "INSERT", "UPDATE")
+    ] + [
+        (table, privilege)
+        for table in (
+            "coordination_audit",
+            "coordination_replay",
+            "external_effect_deliveries",
+            "publication_exclusions",
+            "merge_effect_subjects",
+        )
+        for privilege in ("SELECT", "INSERT")
+    ]
     flags = (True, True, False, True, True, False, False, False, True)
 
     class Cursor:
@@ -3001,9 +3039,21 @@ class _SnapshotStore:
         assert project_id == pilot.EXPECTED_PROJECT_ID
         return self.snapshot
 
-    def mutate_snapshot(self, project_id: str, mutation: Any) -> Any:
+    def mutate_snapshot(self, project_id: str, mutation: Any, *, project_result: Any = None) -> Any:
         assert project_id == pilot.EXPECTED_PROJECT_ID
         self.snapshot, result = mutation(self.snapshot)
+        class Cursor:
+            def execute(self, query: str, params: Any = ()) -> None:
+                assert any(table in query for table in ("FROM publication_projects", "FROM publication_jobs", "FROM publication_exclusions"))
+
+            def fetchone(self) -> None:
+                return None
+
+            def fetchall(self) -> list[Any]:
+                return []
+
+        if project_result is not None:
+            project_result(Cursor(), self.snapshot, result)
         self.mutations += 1
         return result
 

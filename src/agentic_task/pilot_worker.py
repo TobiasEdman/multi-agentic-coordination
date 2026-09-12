@@ -1087,9 +1087,14 @@ def _successful_session(
 def _binding_request_id_factory(
     session_id: str,
     credential_id: str,
+    *,
+    delivery_attempt: str = "",
 ) -> Callable[[str, str], str]:
+    binding = f"{session_id}\0{credential_id}"
+    if delivery_attempt:
+        binding += f"\0{delivery_attempt}"
     namespace = hashlib.sha256(
-        f"{session_id}\0{credential_id}".encode("utf-8")
+        binding.encode("utf-8")
     ).hexdigest()[:32]
 
     def request_id(operation: str, subject: str) -> str:
@@ -1122,10 +1127,32 @@ def _confirm_live_session(backend: ServiceBoundRemoteBackend, session_id: str) -
         raise WorkerConfigurationError("started worker session is not live")
 
 
+def _attach_watcher_session(
+    bootstrap: RemoteCoordinationBackend, identity: WorkerIdentityConfig,
+) -> tuple[str, str]:
+    # Reuse the same strict receipt validator as the watcher, then bind
+    # every constitutional field to this worker's protected catalog.
+    from agentic_task.pilot_watcher import _SessionLease
+
+    lease = _SessionLease(bootstrap, {
+        "AGENTIC_WATCHER_PROJECT_ID": PROJECT_ID,
+        "AGENTIC_WATCHER_CLONE_ID": identity.clone_id,
+        "AGENTIC_WATCHER_WORKTREE_ID": identity.worktree_id,
+        "AGENTIC_WATCHER_ROLE": identity.role,
+        "AGENTIC_WATCHER_RUNTIME": identity.runtime,
+        "AGENTIC_WATCHER_MODEL": identity.model,
+    })
+    lease.renew()
+    return _successful_session(
+        {"ok": True, "session": {**lease.binding, **lease._identity, "status": "active"}}, identity
+    )
+
+
 def build_daemon(
     environment: Mapping[str, str],
     *,
     event_sink: Callable[[RuntimeEvent], None] | None = None,
+    delivery_id: str | None = None,
 ) -> tuple[WorkerDaemon, WorkerProcessLock]:
     principal_id = _required_string(environment, "AGENTIC_WORKER_PRINCIPAL_ID")
     role = _required_string(environment, "AGENTIC_WORKER_ROLE")
@@ -1253,6 +1280,7 @@ def build_daemon(
         )
 
     credential_provider = CredentialFileProvider(governance_token_path)
+    delivery_attempt = f"{delivery_id}:{uuid4()}" if delivery_id is not None else ""
 
     def binding_factory() -> WorkerBinding:
         repository_binding.recheck()
@@ -1267,8 +1295,7 @@ def build_daemon(
         bootstrap_credential = credential_provider.get_credential()
         request_id = _start_session_request_id(principal_id, bootstrap_credential.token)
         bootstrap = RemoteCoordinationBackend(governance_url, lambda: bootstrap_credential)
-        response = bootstrap.start_session(
-            {
+        session_request = {
                 "request_id": request_id,
                 "idempotency_key": request_id,
                 "clone_id": identity.clone_id,
@@ -1276,10 +1303,15 @@ def build_daemon(
                 "roles": [identity.role],
                 "runtime": identity.runtime,
                 "model": identity.model,
-            }
+        }
+        if delivery_id is None:
+            response = bootstrap.start_session(session_request)
+            session_id, credential_id = _successful_session(response, identity)
+        else:
+            session_id, credential_id = _attach_watcher_session(bootstrap, identity)
+        request_id_factory = _binding_request_id_factory(
+            session_id, credential_id, delivery_attempt=delivery_attempt
         )
-        session_id, credential_id = _successful_session(response, identity)
-        request_id_factory = _binding_request_id_factory(session_id, credential_id)
         polling = ServiceBoundRemoteBackend(
             RemoteCoordinationBackend(governance_url, credential_provider.get_credential),
             identity,
@@ -1324,6 +1356,7 @@ def build_daemon(
             controller=controller,
             heartbeat_backend=polling,
             session_id=session_id,
+            stop_session_on_shutdown=delivery_id is None,
         )
 
     process_lock = WorkerProcessLock(
@@ -1341,13 +1374,43 @@ def _stdout_event(event: RuntimeEvent) -> None:
 def main() -> int:
     process_lock: WorkerProcessLock | None = None
     try:
-        daemon, process_lock = build_daemon(os.environ, event_sink=_stdout_event)
-        signal.signal(signal.SIGTERM, lambda _signal, _frame: daemon.stop())
-        signal.signal(signal.SIGINT, lambda _signal, _frame: daemon.stop())
-        daemon.run()
+        if sys.argv[1:] not in ([], ["--delivery-stdin"]):
+            raise WorkerConfigurationError("worker accepts only --delivery-stdin")
+        delivery = None
+        if sys.argv[1:]:
+            raw = sys.stdin.buffer.read(65537)
+            if len(raw) > 65536:
+                raise WorkerConfigurationError("delivery input exceeds its bound")
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise WorkerConfigurationError("delivery input must be an object")
+            delivery = {name: payload.get(name) for name in ("delivery_id", "signature")}
+            if any(not isinstance(value, str) or not value or len(value) > 512
+                   for value in delivery.values()):
+                raise WorkerConfigurationError("delivery selector is malformed")
+        daemon, process_lock = build_daemon(
+            os.environ, event_sink=_stdout_event,
+            **({"delivery_id": delivery["delivery_id"]} if delivery is not None else {}),
+        )
+        def stop(signum: int, _frame: Any) -> None:
+            daemon.stop()
+            if delivery is not None:
+                # No handled receipt is claimed after operator cancellation.
+                raise SystemExit(128 + signum)
+        signal.signal(signal.SIGTERM, stop)
+        signal.signal(signal.SIGINT, stop)
+        if delivery is None:
+            daemon.run()
+        else:
+            daemon.run_delivery(delivery)
     except (WorkerConfigurationError, ValueError, OSError) as exc:
         print(f"pilot worker startup failed: {exc}", file=sys.stderr)
         return 2
+    except Exception:
+        # Runtime/API exceptions may contain credential-bearing input. The
+        # watcher needs a failure exit code, never an exception traceback.
+        print("pilot worker execution failed", file=sys.stderr)
+        return 1
     finally:
         if process_lock is not None:
             process_lock.close()

@@ -27,7 +27,7 @@ from urllib.parse import quote, urlsplit
 
 from agentic_task import pilot_service
 from agentic_task.auth import CredentialIssuer
-from agentic_task.postgres import PostgresStore
+from agentic_task.postgres import PostgresStore, lock_project
 from agentic_task.vendor_identity import require_canonical_vendor
 
 
@@ -1253,6 +1253,19 @@ def write_rotated_tokens(tokens: Mapping[str, str], token_directory: Path) -> No
 def _coordination_sessions(cursor: Any) -> Mapping[str, Any]:
     """Return the latest durable service sessions or fail on malformed state."""
 
+    from agentic_task.session_persistence import read_head, records
+
+    head = read_head(cursor, PROJECT_ID)
+    if head is not None:
+        cursor.execute(
+            "SELECT sequence FROM coordination_snapshots WHERE project_id=%s "
+            "ORDER BY sequence DESC LIMIT 1", (PROJECT_ID,),
+        )
+        row = cursor.fetchone()
+        if row is None or row[0] != head["sequence"]:
+            raise ProvisioningError("indexed coordination authority checkpoint diverged")
+        return records(cursor, PROJECT_ID, "sessions")
+
     cursor.execute(
         "SELECT state FROM coordination_snapshots WHERE project_id=%s "
         "ORDER BY sequence DESC LIMIT 1 FOR UPDATE",
@@ -1276,7 +1289,7 @@ def _coordination_sessions(cursor: Any) -> Mapping[str, Any]:
 
 
 def _require_prior_session_stopped(
-    sessions: Mapping[str, Any], session_id: str, *, now_epoch: int
+    sessions: Mapping[str, Any], session_id: str, *, now_epoch: float
 ) -> None:
     session = sessions.get(session_id)
     if session is None:
@@ -1293,7 +1306,7 @@ def _require_prior_session_stopped(
         raise ProvisioningError("prior coordination session expiry is malformed") from exc
     if expiry.tzinfo is None or expiry.utcoffset() is None:
         raise ProvisioningError("prior coordination session expiry is malformed")
-    if status == "active" and int(expiry.astimezone(timezone.utc).timestamp()) > now_epoch:
+    if status == "active" and expiry.astimezone(timezone.utc).timestamp() > now_epoch:
         raise ProvisioningError("prior coordination session must be stopped or expired")
     if status not in {"active", "stopped"}:
         raise ProvisioningError("prior coordination session status is invalid")
@@ -1332,13 +1345,14 @@ def rotate_credentials(
     prior_sessions: dict[str, str] = {}
     new_sessions: dict[str, str] = {}
     with store.transaction() as cursor:
-        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"rotate:{PROJECT_ID}",))
+        lock_project(cursor, PROJECT_ID)
         _consume_operator_authorization(cursor, authorization)
-        cursor.execute("SELECT extract(epoch from clock_timestamp())::bigint")
+        cursor.execute("SELECT clock_timestamp()")
         clock_row = cursor.fetchone()
-        if clock_row is None or not isinstance(clock_row[0], int):
+        if clock_row is None or not isinstance(clock_row[0], datetime):
             raise ProvisioningError("database rotation clock is unavailable")
-        issued_at = int(clock_row[0])
+        rotation_time = clock_row[0].timestamp()
+        issued_at = int(rotation_time)
         expires_at = issued_at + ttl_seconds
         coordination_sessions = _coordination_sessions(cursor)
         for principal in manifest["principals"]:
@@ -1388,7 +1402,7 @@ def rotate_credentials(
                     f"credential {credential_id} scope is inactive, revoked, or expired"
                 )
             _require_prior_session_stopped(
-                coordination_sessions, prior_session_id, now_epoch=issued_at
+                coordination_sessions, prior_session_id, now_epoch=rotation_time
             )
             new_session_id = _rotated_session_id(
                 authorization.authorization_hash, principal["agent_principal_id"]
