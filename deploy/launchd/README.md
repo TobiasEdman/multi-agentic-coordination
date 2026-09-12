@@ -57,7 +57,7 @@ local supervision tests, but it cannot contribute the toolchain evidence needed
 for physical acceptance.
 
 Note also that the systemd unit's `--wheel` names
-`multi_agentic-0.7.0-py3-none-any.whl`, and no 0.7.0 wheel has been published —
+`multi_agentic-0.7.1-py3-none-any.whl`, and no 0.7.1 wheel has been published —
 the repository has exactly one release, `v0.6.0`. So the Linux path is not
 currently runnable as written either. Both platforms are blocked on that release
 before either can claim a verified deployment.
@@ -109,12 +109,35 @@ interactive shell, because launchd does not provide one.
 set -eu
 
 # --- required inputs, no defaults -------------------------------------------
-RUNTIME=claude                        # claude | codex; one plist per runtime
+RUNTIME=claude                        # claude | codex
+INSTANCE=reviewer-01                  # the watcher principal; see below
 PREFIX=/usr/local/multi-agentic       # install root you control
 WATCHER_BIN=/usr/local/multi-agentic/bin/agentic-pilot-watcher   # MUST be absolute
-ENV_FILE=$HOME/.config/multi-agentic/watchers/$RUNTIME/watcher.env
-STATE=$HOME/Library/Application\ Support/multi-agentic/watcher-$RUNTIME
 AGENTS=$HOME/Library/LaunchAgents
+
+# --- validate the two interpolated inputs BEFORE deriving anything from them --
+# RUNTIME and INSTANCE are interpolated into the plist Label and into four paths.
+# Both are constrained here, above the derivations, so no unvalidated value ever
+# reaches a path, a filesystem probe or the Label. RUNTIME is one of two known
+# values. INSTANCE identifies the *principal*: one watcher per principal, not per
+# runtime, because two principals may share a runtime and deploy/README.md gives
+# each its own credential files. Keying only by runtime would give the second
+# principal the first's Label, plist, env file and state directory, silently
+# overwriting the install and pointing both at one governance bearer.
+case $RUNTIME in claude|codex) ;; *) echo "RUNTIME must be claude or codex" >&2; exit 2;; esac
+# Lowercase alphanumeric in hyphen-separated groups: no leading, trailing or
+# repeated hyphen. That is the intersection of what is safe in a launchd Label,
+# a filename and a reverse-DNS component, so one check covers every position
+# INSTANCE appears in. Length is bounded separately; combining both into one
+# regex is what previously let "a--b" through.
+printf '%s' "$INSTANCE" | grep -Eq '^[a-z0-9]+(-[a-z0-9]+)*$' || {
+  echo "INSTANCE must be lowercase alphanumeric groups separated by single hyphens" >&2
+  exit 2; }
+[ "${#INSTANCE}" -le 32 ] || { echo "INSTANCE must be at most 32 characters" >&2; exit 2; }
+
+# --- derived paths, safe now that both components are validated --------------
+ENV_FILE=$HOME/.config/multi-agentic/watchers/$RUNTIME/$INSTANCE/watcher.env
+STATE=$HOME/Library/Application\ Support/multi-agentic/watcher-$RUNTIME-$INSTANCE
 
 # Fail before writing anything if an input is wrong. launchd reports a missing
 # executable only as exit 127 in a log, which is why this is checked here.
@@ -122,9 +145,6 @@ AGENTS=$HOME/Library/LaunchAgents
 [ -r "$ENV_FILE" ]    || { echo "not readable: $ENV_FILE" >&2; exit 2; }
 case $WATCHER_BIN in /*) ;; *) echo "WATCHER_BIN must be absolute" >&2; exit 2;; esac
 case $ENV_FILE    in /*) ;; *) echo "ENV_FILE must be absolute" >&2; exit 2;; esac
-# RUNTIME is interpolated into the plist Label and path; constrain it to the two
-# known values so label/path construction cannot accept anything else.
-case $RUNTIME in claude|codex) ;; *) echo "RUNTIME must be claude or codex" >&2; exit 2;; esac
 
 install -m 0700 -d "$PREFIX/libexec" "$STATE" "$AGENTS"
 
@@ -169,18 +189,20 @@ fi
 # --- plist: generated with plistlib, not sed --------------------------------
 # A literal text substitution corrupts the XML for any legal path containing
 # & < or >. plistlib escapes them; plutil then proves the result parses.
-PLIST=$AGENTS/com.multi-agentic.runtime-watcher.$RUNTIME.plist
-RUNTIME=$RUNTIME PREFIX=$PREFIX STATE=$STATE PLIST=$PLIST \
+PLIST=$AGENTS/com.multi-agentic.runtime-watcher.$RUNTIME.$INSTANCE.plist
+RUNTIME=$RUNTIME INSTANCE=$INSTANCE PREFIX=$PREFIX STATE=$STATE PLIST=$PLIST \
 ENV_FILE=$ENV_FILE WATCHER_BIN=$WATCHER_BIN python3 - <<'PY'
 import os, plistlib
-runtime, prefix, state, out, env_file, watcher_bin = (
+runtime, instance, prefix, state, out, env_file, watcher_bin = (
     os.environ[k]
-    for k in ("RUNTIME","PREFIX","STATE","PLIST","ENV_FILE","WATCHER_BIN"))
+    for k in ("RUNTIME","INSTANCE","PREFIX","STATE","PLIST","ENV_FILE","WATCHER_BIN"))
 plistlib.dump({
-    "Label": f"com.multi-agentic.runtime-watcher.{runtime}",
-    # The generic wrapper is immutable and shared; per-runtime configuration
+    # Runtime and principal are separate components: the runtime binding stays
+    # visible, and the principal is what makes the Label unique.
+    "Label": f"com.multi-agentic.runtime-watcher.{runtime}.{instance}",
+    # The generic wrapper is immutable and shared; per-principal configuration
     # (env file) and the target binary ride here in ProgramArguments, XML-escaped
-    # by plistlib, so Claude and Codex plists differ only in these values.
+    # by plistlib, so two principals' plists differ only in these values.
     "ProgramArguments": [
         "/bin/sh", f"{prefix}/libexec/agentic-watcher-launchd.sh",
         env_file, watcher_bin,
@@ -209,7 +231,7 @@ them in step if you change either.
 Verify it is actually supervising rather than merely loaded:
 
 ```sh
-launchctl print gui/"$(id -u)"/com.multi-agentic.runtime-watcher.$RUNTIME \
+launchctl print gui/"$(id -u)"/com.multi-agentic.runtime-watcher.$RUNTIME.$INSTANCE \
   | grep -E 'state|runs|last exit'
 ```
 
@@ -225,5 +247,5 @@ supervision failures exit with status 1 so launchd can restart the process.
 ## Unload
 
 ```sh
-launchctl bootout gui/"$(id -u)"/com.multi-agentic.runtime-watcher.$RUNTIME
+launchctl bootout gui/"$(id -u)"/com.multi-agentic.runtime-watcher.$RUNTIME.$INSTANCE
 ```

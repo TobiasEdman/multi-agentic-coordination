@@ -353,7 +353,7 @@ def test_lock_binds_reproducible_source_wheel_and_dependency_trees() -> None:
     assert source["repository"].startswith("https://github.com/")
     assert len(source["commit"]) == 40
     assert len(source["uv_lock_sha256"]) == 64
-    assert wheel["filename"] == "multi_agentic-0.7.0-py3-none-any.whl"
+    assert wheel["filename"] == "multi_agentic-0.7.1-py3-none-any.whl"
     assert len(wheel["sha256"]) == 64
     assert set(lock["runtime_profiles"]) == {
         "Darwin-arm64-cpython-314",
@@ -827,7 +827,7 @@ def test_release_preparation_scripts_validate_before_writing_and_clean_partial_s
         )
         assert script.index("validate-release-inputs") < script.index("-m venv")
         assert '--snapshot-root "$input_root"' in script
-        assert 'wheel="$input_root/multi_agentic-0.7.0-py3-none-any.whl"' in script
+        assert 'wheel="$input_root/multi_agentic-0.7.1-py3-none-any.whl"' in script
         assert 'template="$input_root/template.json"' in script
         assert 'uv_lock="$input_root/uv.lock"' in script
         assert 'verifier="$input_root/verified_toolchain.py"' in script
@@ -863,7 +863,7 @@ def test_private_release_snapshot_survives_source_path_tampering(tmp_path: Path)
         snapshot,
         {
             "coordination.txt": source.read_bytes(),
-            "multi_agentic-0.7.0-py3-none-any.whl": b"reviewed-wheel",
+            "multi_agentic-0.7.1-py3-none-any.whl": b"reviewed-wheel",
         },
     )
     source.write_bytes(b"tampered after validation\n")
@@ -915,7 +915,7 @@ def test_profile_publication_is_atomic_and_never_replaces(tmp_path: Path) -> Non
 def test_release_bundle_inventory_accepts_canonical_artifacts(tmp_path: Path) -> None:
     root = tmp_path / "release"
     root.mkdir()
-    wheel_name = "multi_agentic-0.7.0-py3-none-any.whl"
+    wheel_name = "multi_agentic-0.7.1-py3-none-any.whl"
     for name in (wheel_name, "toolchain-lock.json", "verified_toolchain.py"):
         root.joinpath(name).write_bytes(b"reviewed\n")
 
@@ -1063,15 +1063,15 @@ def test_wheel_digest_is_detached_without_weakening_the_contract() -> None:
 @pytest.mark.parametrize(
     "url",
     [
-        "file:///release/multi_agentic-0.7.0-py3-none-any.whl",
-        "file:///other/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
-        "file:///release/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "b" * 64,
-        "file://host/release/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
-        "https://example.invalid/multi_agentic-0.7.0-py3-none-any.whl#sha256=" + "a" * 64,
+        "file:///release/multi_agentic-0.7.1-py3-none-any.whl",
+        "file:///other/multi_agentic-0.7.1-py3-none-any.whl#sha256=" + "a" * 64,
+        "file:///release/multi_agentic-0.7.1-py3-none-any.whl#sha256=" + "b" * 64,
+        "file://host/release/multi_agentic-0.7.1-py3-none-any.whl#sha256=" + "a" * 64,
+        "https://example.invalid/multi_agentic-0.7.1-py3-none-any.whl#sha256=" + "a" * 64,
     ],
 )
 def test_direct_wheel_url_requires_exact_path_and_digest(url: str) -> None:
-    wheel = Path("/release/multi_agentic-0.7.0-py3-none-any.whl")
+    wheel = Path("/release/multi_agentic-0.7.1-py3-none-any.whl")
     assert not toolchain._direct_wheel_url_matches(url, wheel, "a" * 64)
 
     expected = wheel.as_uri() + "#sha256=" + "a" * 64
@@ -1084,14 +1084,14 @@ def _synthetic_wheel(
     extra: dict[str, bytes] | None = None,
     entry_points: bytes | None = None,
 ) -> None:
-    dist_info = "multi_agentic-0.7.0.dist-info"
+    dist_info = "multi_agentic-0.7.1.dist-info"
     record_name = f"{dist_info}/RECORD"
     payload = {
         "agentic_task/__init__.py": b"\n",
         toolchain.EMBEDDED_LOCK: b"{}\n",
         "agentic_task/verified_toolchain.py": b"# preflight\n",
         f"{dist_info}/METADATA": (
-            b"Name: multi-agentic\nVersion: 0.7.0\nRequires-Python: >=3.11\n"
+            b"Name: multi-agentic\nVersion: 0.7.1\nRequires-Python: >=3.11\n"
         ),
         f"{dist_info}/WHEEL": (
             b"Wheel-Version: 1.0\nGenerator: test (1)\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
@@ -1120,7 +1120,7 @@ def _synthetic_wheel(
 
 
 def test_wheel_inventory_rejects_dependency_shadowing_payload(tmp_path: Path) -> None:
-    clean = tmp_path / "multi_agentic-0.7.0-py3-none-any.whl"
+    clean = tmp_path / "multi_agentic-0.7.1-py3-none-any.whl"
     _synthetic_wheel(clean)
     assert "agentic_task/__init__.py" in toolchain._wheel_package_files(clean)
 
@@ -1134,7 +1134,7 @@ def test_wheel_inventory_rejects_dependency_shadowing_payload(tmp_path: Path) ->
 
 def test_wheel_preflight_rejects_interpreter_overwrite_entrypoint(tmp_path: Path) -> None:
     marker = tmp_path / "attacker-ran"
-    wheel = tmp_path / "multi_agentic-0.7.0-py3-none-any.whl"
+    wheel = tmp_path / "multi_agentic-0.7.1-py3-none-any.whl"
     hostile = (
         "[console_scripts]\n"
         + "".join(
