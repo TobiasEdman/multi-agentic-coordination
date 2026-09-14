@@ -136,6 +136,10 @@ def test_legacy_approval_order_history_upgrades_once(
     from agentic_task.approval import ApprovalEngine
 
     p = indexed
+    # Keep the authenticated request identical across the format transition.
+    app = p.old._transport.app
+    evidence = dict(app._policy_evidence_resolver())
+    monkeypatch.setattr(app, "_policy_evidence_resolver", lambda: dict(evidence))
     current_export = ApprovalEngine.export_state
     request = {**p.start, "request_id": "canonical-start", "idempotency_key": "canonical-start"}
 
