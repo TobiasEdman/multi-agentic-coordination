@@ -8,6 +8,9 @@ package publication from operator activation, and records that reductions of
 task0019's acceptance criteria need a decision from you. The recommendation is
 unchanged.
 
+**Revised 2026-09-14:** one item added under "What stays blocked" — merge queue is
+also organisation-only, verified against this repository. Nothing else changed.
+
 ## The short version
 
 **This is not an engineering decision. It is an organisational one.**
@@ -92,6 +95,12 @@ merged `6294ce7`:
   assignment through the service, and his install is separately blocked on the
   unpublished 0.7.1 wheel — a package gate, not a code gate, and one that a
   publication decision alone would clear.
+- A forge-side merge queue. It is the platform mechanism that would handle base
+  advancement and shared heads for any published check, and it is organisation-only
+  too: "available in any public repository owned by an organization, or in private
+  repositories owned by organizations using GitHub Enterprise Cloud". Verified
+  2026-09-14 for this `User`-owned private repository. A second, independent reason
+  the organisation question dominates.
 - Autonomous merge end to end. The two preconditions I found (#57 H1/H2) are being
   fixed in the stack, but they can only be *acceptance-tested* against a running
   service.
