@@ -18,7 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from agentic_task.github_integration import GitHubError
+from agentic_task.github_integration import GitHubError, GitHubTargetMoved
 
 
 GITHUB_API_ORIGIN = "https://api.github.com"
@@ -369,7 +369,7 @@ class GitHubAppTransport:
                     "query AgenticPullRequest($owner:String!,$name:String!,$base:String!){"
                     "repository(owner:$owner,name:$name){databaseId pullRequests("
                     "first:50,states:OPEN,baseRefName:$base){pageInfo{hasNextPage}nodes{"
-                    "number id state headRefOid baseRefOid baseRefName}}}}"
+                    "number id state headRefOid baseRefName}}}}"
                 ),
                 "variables": {
                     "owner": self._owner,
@@ -399,7 +399,6 @@ class GitHubAppTransport:
             if isinstance(node, Mapping)
             and node.get("state") == "OPEN"
             and node.get("headRefOid") == head_sha
-            and node.get("baseRefOid") == base_sha
             and node.get("baseRefName") == target_branch
         ]
         if len(matches) != 1:
@@ -415,6 +414,26 @@ class GitHubAppTransport:
             or not node_id
         ):
             raise GitHubError("invalid_pull_request_subject")
+        # baseRefOid can retain a PR's historical base after its target moves.
+        # Resolve identity by head and branch, then validate the live base via
+        # the existing exact-ref allowlist. A move must reach the service's
+        # typed recovery path rather than masquerade as a missing PR.
+        target = quote(target_branch, safe="")
+        observed = self.request(
+            "GET", f"/repos/{self._owner}/{self._repository}/git/ref/heads/{target}"
+        )
+        ref_object = observed.get("object")
+        observed_sha = ref_object.get("sha") if isinstance(ref_object, Mapping) else None
+        if (
+            observed.get("ref") != f"refs/heads/{target_branch}"
+            or not isinstance(ref_object, Mapping)
+            or ref_object.get("type") != "commit"
+            or not isinstance(observed_sha, str)
+            or re.fullmatch(_SHA_PATTERN, observed_sha) is None
+        ):
+            raise GitHubError("invalid_pull_request_subject")
+        if observed_sha != base_sha:
+            raise GitHubTargetMoved(observed_sha)
         return {
             "number": number,
             "node_id": node_id,
