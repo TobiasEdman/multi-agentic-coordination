@@ -846,7 +846,9 @@ class ApprovalEngine:
     def export_state(self) -> dict[str, object]:
         """Export durable JSON state without exporting the service signing secret."""
         return {
-            "state_version": "1",
+            # Canonical unordered collections must not reuse historical v1
+            # snapshot hashes when a legacy export used another item order.
+            "state_version": "2",
             "workers": _encode_state(tuple(self._workers.values())),
             "allowed_model_families": sorted(self._allowed_model_families),
             "assignment_ttl_seconds": self._assignment_ttl.total_seconds(),
@@ -868,7 +870,7 @@ class ApprovalEngine:
         nonce_source: Callable[[], bytes] = _random_nonce,
     ) -> "ApprovalEngine":
         """Restore state while requiring the service secret from its secret store."""
-        if state.get("state_version") != "1":
+        if state.get("state_version") not in ("1", "2"):
             raise ApprovalError("state_version_mismatch", "unsupported approval state")
         workers = _decode_state(state["workers"])
         if not isinstance(workers, tuple) or not all(
@@ -3299,10 +3301,11 @@ def _encode_state(value: object) -> object:
         return {"__bytes__": value.hex()}
     if isinstance(value, tuple):
         return {"__tuple__": [_encode_state(item) for item in value]}
-    if isinstance(value, frozenset):
-        return {"__frozenset__": [_encode_state(item) for item in value]}
-    if isinstance(value, set):
-        return {"__set__": [_encode_state(item) for item in value]}
+    if isinstance(value, (set, frozenset)):
+        marker = "__frozenset__" if isinstance(value, frozenset) else "__set__"
+        items = [_encode_state(item) for item in value]
+        items.sort(key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":")))
+        return {marker: items}
     if isinstance(value, Mapping):
         return {
             "__mapping__": [
