@@ -59,6 +59,7 @@ import shlex
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 SCHEMA_VERSION = "1"
 
@@ -1585,7 +1586,7 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
             "--repo",
             repo,
             "--json",
-            "state,mergeable,headRefOid,baseRefName,baseRefOid,reviewDecision",
+            "state,mergeable,headRefOid,baseRefName,reviewDecision",
         ]
     )
     checks = _gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,bucket"])
@@ -1603,10 +1604,31 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         and verdict["head_sha"] in comment.get("body", "")
         and int(comment.get("id", 0)) > carrier_id
     )
+    # A PR's baseRefOid can remain frozen after its target branch advances.
+    # Bind approval to the live branch tip, read last to reduce staleness.
+    # These separate reads still do not make evaluation and merge atomic.
+    base_ref_name = view.get("baseRefName")
+    _require(
+        isinstance(base_ref_name, str) and bool(base_ref_name),
+        "PR base branch name is missing or invalid",
+    )
+    base_ref = _gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(base_ref_name, safe='')}"])
+    _require(
+        isinstance(base_ref, dict) and base_ref.get("ref") == f"refs/heads/{base_ref_name}",
+        "live base branch response does not identify the exact requested ref",
+    )
+    base_object = base_ref.get("object")
+    _require(
+        isinstance(base_object, dict)
+        and base_object.get("type") == "commit"
+        and isinstance(base_object.get("sha"), str)
+        and bool(COMMIT_SHA_RE.fullmatch(base_object["sha"])),
+        "live base branch response must contain a full commit SHA",
+    )
     return {
         "head_sha": view.get("headRefOid"),
-        "base_ref_name": view.get("baseRefName"),
-        "base_sha": view.get("baseRefOid"),
+        "base_ref_name": base_ref_name,
+        "base_sha": base_object["sha"],
         "mergeable": view.get("mergeable") if view.get("state") == "OPEN" else "CLOSED",
         "review_decision": view.get("reviewDecision"),
         "later_blocks": later_blocks,

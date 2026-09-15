@@ -156,6 +156,14 @@ Granskningens och mergens subjekt är **den kanoniska tupeln
 komponerade (rev-parse-injektion, aldrig avskrivna prefix). Ett verdikt
 utan fullständig tupel binder ingenting.
 
+Bas-SHA avser den aktuella spetsen på PR:ens målgren. Läs först målgrenens
+namn och därefter dess exakta Git-referens via
+`GET /repos/{owner}/{repo}/git/ref/heads/{branch}` (URL-koda grennamnet).
+PR-fältet `baseRefOid` kan fortfarande ange en äldre bas efter att målgrenen
+har flyttats. En misslyckad referensläsning får därför aldrig ersättas med
+det värdet. API-anropet kräver `Contents: read` för finfördelade behörigheter
+i privata repon. De separata läsningarna gör inte kontroll och merge atomiska.
+
 Rutinfallet: cross-review-PASS på kanonisk tupel + grön CI ⇒
 **granskaren mergar** [user-stated 2026-09-02, återbekräftad 2026-09-07].
 Author mergar aldrig själv. Tillägg [user-stated 2026-09-07]:
@@ -195,6 +203,8 @@ ingenting (se trust-modellen i modulens docstring).
 principal-tur i loggen; varje slutkontrollpunkt har ett eget
 fail-closed-testfall — `test_comms_protocol.py::test_merge_gate_*`,
 inkl. `test_merge_gate_missing_fields_fail_closed`.
+`test_jit_verdict_binds_live_target_branch` verifierar att flyttad målgren
+ogiltigförklarar ett äldre PASS även när PR:ens basfält är oförändrat.
 
 ### (b) Icke-rutinfall — principalbeslut krävs alltid
 
