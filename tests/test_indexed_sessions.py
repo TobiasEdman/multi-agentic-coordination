@@ -843,13 +843,13 @@ def test_v2_replay_uses_raw_fingerprint_after_policy_observation_refresh(product
     ],
 )
 def test_heartbeat_replay_preserves_nonfreshness_json_distinctions(left: Any, right: Any) -> None:
-    from agentic_task.coordination import _same_heartbeat_request
+    from agentic_task.coordination import _same_core_request
 
-    assert not _same_heartbeat_request(encoded(left), encoded(right))
+    assert not _same_core_request(encoded(left), encoded(right))
 
 
 @pytest.mark.parametrize("bad", ["{", "null", "[]", '"value"'])
 def test_malformed_heartbeat_fingerprint_remains_a_conflict(bad: str) -> None:
-    from agentic_task.coordination import _same_heartbeat_request
+    from agentic_task.coordination import _same_core_request
 
-    assert not _same_heartbeat_request(bad, "{}")
+    assert not _same_core_request(bad, "{}")

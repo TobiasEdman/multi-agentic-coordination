@@ -36,7 +36,7 @@ class CoordinationHistory(Protocol):
     ) -> list[JsonObject]: ...
 
 
-def _same_heartbeat_request(previous: str, current: str) -> bool:
+def _same_core_request(previous: str, current: str) -> bool:
     """Ignore only refreshed service policy observation times during replay.
 
     Keep raw fingerprints in durable history, including legacy entries. The
@@ -46,7 +46,7 @@ def _same_heartbeat_request(previous: str, current: str) -> bool:
     def stable(value: str) -> str:
         request = json.loads(value)
         if not isinstance(request, dict):
-            raise ValueError("heartbeat fingerprint must be a JSON object")
+            raise ValueError("core fingerprint must be a JSON object")
         evidence = request.get("_service_policy_evidence")
         if isinstance(evidence, dict):
             evidence.pop("verified_at", None)
@@ -1284,8 +1284,8 @@ class InMemoryCoordinationBackend:
                 previous = self._history.replay(request_id)
             if previous:
                 same_payload = previous["fingerprint"] == fingerprint
-                if not same_payload and name == "heartbeat" and previous["operation"] == name:
-                    same_payload = _same_heartbeat_request(previous["fingerprint"], fingerprint)
+                if not same_payload and previous["operation"] == name:
+                    same_payload = _same_core_request(previous["fingerprint"], fingerprint)
                 if previous["operation"] != name or not same_payload:
                     return self._with_time(
                         _error(
