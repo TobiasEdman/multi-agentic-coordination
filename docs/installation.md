@@ -119,6 +119,28 @@ retained as byte-exact package snapshots. Upgrade and refresh replace only
 managed content, atomically advance the manifest and receipt, and preserve the
 original pre-install rollback boundary. A second invocation is unchanged.
 
+### Migrating an installer-v4 placeholder lock
+
+A repository bootstrapped by the installer-v4 generation carries an
+`.agents/toolchain-lock.json` whose runtime profiles predate
+`platform.compatibility_tag`. Every release before `v0.7.1` refuses it with
+`toolchain runtime profile is invalid`, before the installer can run, because the
+lock fails `_load_lock` and the template contract independently.
+
+Since `v0.7.1` (#79), `verify --bootstrap` accepts that lock as a one-time
+migration **only** when the repository's raw bytes are identical to the packaged
+`toolchain-lock-installer-v4.json` (SHA-256
+`f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3`). The comparand
+is read from the authenticated operator package, never from the repository, and a
+single altered byte falls through to the ordinary full-contract rejection.
+
+To migrate: install a verified build that contains #79, then run the same
+`agentic-task init /absolute/path/to/repo --apply`; the placeholder is accepted and
+replaced. Do not hand-fill `compatibility_tag`, delete the lock, patch the installed
+verifier, or install an unverified local build — each defeats the verification
+path by design. A build that predates #79 cannot perform this migration, whatever
+its version string says.
+
 The optional review profile is explicit because CI configuration can affect
 repository policy:
 

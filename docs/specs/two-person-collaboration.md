@@ -84,9 +84,13 @@ Interrupted sessions must recover without duplicate work or reuse of obsolete ap
   GitHub carries code and published evidence, not a replacement coordination database.
 - Colleague B reports runtime availability,
   write access to both repositories, cloned checkouts and HTTPS remotes (issue 4 below).
-- Release v0.6.0 still distributes `agentic-task-colleague_b-0.6.0-ea0d979.zip`; example-consumer's
-  local toolchain is 0.7.0. Verify compatibility and prepare a reviewed matching release
-  before recommending mutating CLI operations. His installation outcome is still pending.
+- Release v0.6.0 distributed `agentic-task-colleague_b-0.6.0-ea0d979.zip`; example-consumer's
+  local toolchain was an unpublished 0.7.0. **Superseded 2026-09-15:** the reviewed
+  matching release exists — `v0.7.1` at `ce102a6e0868e89d9824eb6ef7becb123d33131d`,
+  wheel `1f23d1b32e34d39c80a8d32cdc846af76dcf37d8f1b612c05f50dbd6f702e007`, with a
+  detached receipt and standalone verifier, verified in sixteen fresh prefixes on
+  both platforms. Colleague B's onboarding step 4 (install the reviewed wheel under a
+  wheel-SHA-named prefix) is now possible; his installation outcome is still pending.
 
 ## Confirmed gaps and constraints
 
@@ -192,6 +196,18 @@ waive this gate. Combining Claude and Codex code authorship in one candidate can
 available reviewer vendors. Human ownership, device identity and vendor checks stay distinct.
 
 ## Acceptance checks
+
+**Scope decision 2026-09-15** [user-stated]: the repository stays on the private
+account and the pilot service is parked
+([decision record](../decisions/repository-hosting-private-account-2026-09-15.md)).
+Rows that presuppose the active service — the first seven and "Service/network
+restarts" — are **out of scope** with it. "Head or target changes after review" is
+**kept** (enforced by the merge gate). "Both hosts restart during a task" is **kept,
+narrowed** to reconciliation through the GitHub durable record and the verified
+toolkit. **Added:** a physical two-host round-trip — Tobias and Colleague B each on their
+own machine with the verified `v0.7.1` toolkit — completing claim → write → publish
+through the gate, which is the operational completion criterion. The table below is
+retained unchanged as the record of the original design.
 
 | Scenario | Required observation |
 |---|---|
