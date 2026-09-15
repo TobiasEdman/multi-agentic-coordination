@@ -710,12 +710,16 @@ supported rollback; recovery requires a coordinated storage migration.
 
 The tests exposed a pre-existing replay problem: fresh service policy
 observations change `verified_at` and `expires_at` even for an identical client
-heartbeat. Heartbeat comparison now ignores only these two immediate fields
-inside service-owned policy evidence. Stored fingerprints are unchanged,
+request. Core coordination replay now ignores only these two immediate fields
+inside service-owned policy evidence, including session startup, claims and
+messages. The operation name must still match. Stored fingerprints are unchanged,
 including migrated records. All other policy, actor and request fields retain
 canonical JSON comparison, including boolean/number distinctions. Current policy
-validation and locked credential checks still run before replay; governance and
-other core operation comparisons are unchanged.
+validation and locked credential checks still run before replay. Governance
+approval replay uses a separate ledger and retains its existing comparisons.
+An old response remains historical: replay does not extend a lease or recreate
+effects. Workers must confirm a recovered session through a fresh heartbeat;
+write authorization still checks the current claim expiry and fencing token.
 
 Verification covers zero business snapshot reads/writes/exports, 10,000 archived
 responses with unchanged query count and bounded serialized fetched-row size,
