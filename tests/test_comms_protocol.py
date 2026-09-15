@@ -1702,7 +1702,110 @@ def test_r9_mixed_owner_ledger_fails_closed(tmp_path, monkeypatch, bless_gates):
         cp.canonical_ledger_records(WO)
 
 
-def test_r9_same_second_later_block_is_seen(monkeypatch):
+@pytest.fixture
+def jit_sources(monkeypatch):
+    sources = {
+        "view": {
+            "headRefOid": HEAD,
+            "baseRefName": "main",
+            "baseRefOid": BASE,
+            "state": "OPEN",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": "",
+        },
+        "ref": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}},
+        "calls": [],
+    }
+
+    def gh_json(args):
+        sources["calls"].append(args)
+        if args[:2] == ["pr", "view"]:
+            return sources["view"]
+        if args[:2] == ["pr", "checks"]:
+            return [{"name": "t", "bucket": "pass"}]
+        if args[0] == "api":
+            if isinstance(sources["ref"], Exception):
+                raise sources["ref"]
+            return sources["ref"]
+        raise AssertionError(f"unexpected GitHub call: {args}")
+
+    monkeypatch.setattr(cp, "_gh_json", gh_json)
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [])
+    return sources
+
+
+@pytest.mark.parametrize(
+    "live_sha,approved_sha,expected",
+    [(BASE, BASE, True), ("f" * 40, BASE, False), ("f" * 40, "f" * 40, True)],
+)
+def test_jit_verdict_binds_live_target_branch(jit_sources, live_sha, approved_sha, expected):
+    """A base push must invalidate old approval even if the PR base stays frozen;
+    a fresh review of the new target must not be rejected for that frozen value."""
+    jit_sources["ref"]["object"]["sha"] = live_sha
+    verdict = _verdict(base_sha=approved_sha)
+    jit = cp.gh_jit_snapshot(verdict, "codex", [])
+    assert cp.evaluate_gate_readings(verdict, jit, cp.parse_ts(jit["read_at"])) == (
+        expected,
+        [] if expected else ["tuple-unchanged"],
+    )
+    assert jit["base_sha"] == live_sha
+
+
+@pytest.mark.parametrize(
+    "name,encoded",
+    [("release/0.7", "release%2F0.7"), ("fix/café#%2F", "fix%2Fcaf%C3%A9%23%252F")],
+)
+def test_jit_reads_current_target_name_and_encodes_it(jit_sources, name, encoded):
+    jit_sources["view"]["baseRefName"] = name
+    jit_sources["ref"]["ref"] = f"refs/heads/{name}"
+    verdict = _verdict()
+    jit = cp.gh_jit_snapshot(verdict, "codex", [])
+    assert ["api", f"repos/TobiasEdman/multi-agentic/git/ref/heads/{encoded}"] in (
+        jit_sources["calls"]
+    )
+    # Retargeting invalidates the verdict even when both branches point at BASE.
+    assert cp.evaluate_gate_readings(verdict, jit, cp.parse_ts(jit["read_at"])) == (
+        False,
+        ["tuple-unchanged"],
+    )
+
+
+@pytest.mark.parametrize("name", [None, "", 123])
+def test_jit_missing_or_invalid_target_name_fails_closed(jit_sources, name):
+    jit_sources["view"]["baseRefName"] = name
+    with pytest.raises(cp.ProtocolError, match="base branch"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert not any(call[0] == "api" for call in jit_sources["calls"])
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        [],
+        {"message": "Not Found"},
+        {"ref": "refs/heads/main-other", "object": {"type": "commit", "sha": BASE}},
+        {"ref": "refs/tags/main", "object": {"type": "commit", "sha": BASE}},
+        {"ref": "refs/heads/main"},
+        {"ref": "refs/heads/main", "object": None},
+        {"ref": "refs/heads/main", "object": {"type": "tag", "sha": BASE}},
+        {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "short"}},
+        {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE + "\n"}},
+    ],
+)
+def test_jit_unusable_live_ref_fails_closed(jit_sources, response):
+    jit_sources["ref"] = response
+    with pytest.raises(cp.ProtocolError, match="base branch"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
+def test_jit_live_ref_read_failure_has_no_pr_base_fallback(jit_sources):
+    jit_sources["ref"] = cp.ProtocolError("live ref read failed")
+    with pytest.raises(cp.ProtocolError, match="live ref read failed"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
+def test_r9_same_second_later_block_is_seen(monkeypatch, jit_sources):
     """Second-resolution timestamps hid a BLOCK posted in the carrier's own
     second; immutable comment ids do not."""
     carrier_ts = _iso(NOW - timedelta(minutes=5))
@@ -1721,27 +1824,11 @@ def test_r9_same_second_later_block_is_seen(monkeypatch):
         "created_at": carrier_ts,
     }
     monkeypatch.setattr(cp, "_gh_json_all", lambda path: [carrier_echo, later_block])
-    monkeypatch.setattr(
-        cp,
-        "_gh_json",
-        lambda args: (
-            {
-                "headRefOid": HEAD,
-                "baseRefName": "main",
-                "baseRefOid": BASE,
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "reviewDecision": "",
-            }
-            if "view" in args
-            else [{"name": "t", "bucket": "pass"}]
-        ),
-    )
     jit = cp.gh_jit_snapshot(verdict, "codex", [])
     assert jit["later_blocks"] == 1  # the same-second BLOCK is counted
 
 
-def test_r9_carrier_itself_is_not_a_later_block(monkeypatch):
+def test_r9_carrier_itself_is_not_a_later_block(monkeypatch, jit_sources):
     carrier_ts = _iso(NOW - timedelta(minutes=5))
     verdict = _verdict(
         durable_ref="https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-100",
@@ -1749,22 +1836,6 @@ def test_r9_carrier_itself_is_not_a_later_block(monkeypatch):
     )
     carrier = {"id": 100, "body": f"VERDICT BLOCK {WO} head={HEAD}", "created_at": carrier_ts}
     monkeypatch.setattr(cp, "_gh_json_all", lambda path: [carrier])
-    monkeypatch.setattr(
-        cp,
-        "_gh_json",
-        lambda args: (
-            {
-                "headRefOid": HEAD,
-                "baseRefName": "main",
-                "baseRefOid": BASE,
-                "state": "OPEN",
-                "mergeable": "MERGEABLE",
-                "reviewDecision": "",
-            }
-            if "view" in args
-            else [{"name": "t", "bucket": "pass"}]
-        ),
-    )
     assert cp.gh_jit_snapshot(verdict, "codex", [])["later_blocks"] == 0
 
 

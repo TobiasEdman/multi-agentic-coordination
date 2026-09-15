@@ -2042,9 +2042,9 @@ class _PhaseAGitHubAppSender:
                                             if self.phase_b
                                             else self.head_sha
                                         ),
-                                        "baseRefOid": (
-                                            self.merge_sha if self.phase_b else self.base_sha
-                                        ),
+                                        # A PR's historical base can stay frozen
+                                        # while phase A advances the target.
+                                        "baseRefOid": self.base_sha,
                                         "baseRefName": "main",
                                     }
                                 ],
@@ -2054,7 +2054,10 @@ class _PhaseAGitHubAppSender:
                 },
             )
         if url.endswith("/git/ref/heads/main"):
-            return self._response(url, {"object": {"sha": self.target_sha}})
+            return self._response(
+                url,
+                {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.target_sha}},
+            )
         if "/git/ref/heads/agentic-integration%2F" in url:
             if self.staging_sha is None:
                 return self._response(url, {"message": "Not Found"}, status=404)
@@ -2211,6 +2214,8 @@ class _GitHubIntegration:
         )
 
     def resolve_pull_request_subject(self, **subject: str) -> dict[str, object]:
+        if self.raise_target_moved_in == "resolve":
+            raise GitHubTargetMoved(self.observed_moved_target)
         return {
             "number": 42,
             "node_id": "PR_node_42",
@@ -2636,7 +2641,7 @@ def test_github_merge_gateway_executes_without_forwarding_service_token() -> Non
     assert not hasattr(integration.merged[0], "authorization_token")
 
 
-@pytest.mark.parametrize("phase", ["construct", "verify", "merge"])
+@pytest.mark.parametrize("phase", ["construct", "verify", "resolve", "merge"])
 def test_pilot_gateway_translates_typed_target_move_from_each_phase(phase: str) -> None:
     gateway, integration = _pilot_merge_gateway()
     integration.raise_target_moved_in = phase
@@ -2673,6 +2678,8 @@ def test_pilot_gateway_translates_typed_target_move_from_each_phase(phase: str) 
         else:
             gateway.merge(_merge_execution_request())
     assert raised.value.observed_target_sha == integration.observed_moved_target
+    if phase == "resolve":
+        assert integration.merged == []
 
 
 def test_pilot_gateway_reconciles_already_applied_merge_after_lost_response() -> None:

@@ -16,7 +16,7 @@ from agentic_task.github_app import (
     GitHubAppTransport,
     HTTPResponse,
 )
-from agentic_task.github_integration import GitHubError
+from agentic_task.github_integration import GitHubError, GitHubTargetMoved
 
 
 SHA = "a" * 40
@@ -106,12 +106,13 @@ def make_transport(
     max_response_bytes: int = 1024 * 1024,
     isolated_verification_check: str | None = None,
     access_profile: str = "integration",
+    protected_branch: str = "main",
 ) -> GitHubAppTransport:
     return GitHubAppTransport(
         owner="TobiasEdman",
         repository="example-consumer",
         repository_id=1_000_000_001,
-        protected_branch="main",
+        protected_branch=protected_branch,
         app_id=17,
         installation_id=23,
         private_key_pem="private-key-value",
@@ -432,47 +433,123 @@ def test_cas_errors_are_redacted_and_never_report_success() -> None:
     assert "private-key-value" not in rendered
 
 
-def test_pull_request_resolution_binds_unique_open_exact_subject() -> None:
-    class PullSender(RecordingSender):
-        def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
-            response = super().__call__(*args, **kwargs)
-            call = self.calls[-1]
-            if call["url"].endswith("/graphql"):
-                result = {
-                    "data": {
-                        "repository": {
-                            "id": REPOSITORY_NODE_ID,
-                            "databaseId": 1_000_000_001,
-                            "pullRequests": {
-                                "pageInfo": {"hasNextPage": False},
-                                "nodes": [
-                                    {
-                                        "number": 42,
-                                        "id": "PR_node_42",
-                                        "state": "OPEN",
-                                        "headRefOid": MERGE_SHA,
-                                        "baseRefOid": SHA,
-                                        "baseRefName": "main",
-                                    }
-                                ],
-                            },
-                        }
+class PullSubjectSender(RecordingSender):
+    """Keep the PR's frozen base independent of the live target reference."""
+
+    def __init__(self, *, live_base: str = SHA, branch: str = "main") -> None:
+        super().__init__()
+        self.branch = branch
+        self.ref_status = 200
+        self.ref_body: Any = {
+            "ref": f"refs/heads/{branch}",
+            "object": {"type": "commit", "sha": live_base},
+        }
+
+    def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:
+        response = super().__call__(*args, **kwargs)
+        call = self.calls[-1]
+        if call["url"].endswith("/graphql"):
+            result = {
+                "data": {
+                    "repository": {
+                        "id": REPOSITORY_NODE_ID,
+                        "databaseId": 1_000_000_001,
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False},
+                            "nodes": [
+                                {
+                                    "number": 42,
+                                    "id": "PR_node_42",
+                                    "state": "OPEN",
+                                    "headRefOid": MERGE_SHA,
+                                    "baseRefOid": SHA,
+                                    "baseRefName": self.branch,
+                                }
+                            ],
+                        },
                     }
                 }
-                return HTTPResponse(200, {}, json.dumps(result).encode(), call["url"])
-            return response
+            }
+            return HTTPResponse(200, {}, json.dumps(result).encode(), call["url"])
+        if "/git/ref/heads/" in call["url"]:
+            return HTTPResponse(
+                self.ref_status, {}, json.dumps(self.ref_body).encode(), call["url"]
+            )
+        return response
 
-    resolved = make_transport(PullSender()).resolve_pull_request(
-        head_sha=MERGE_SHA, base_sha=SHA, target_branch="main"
+
+@pytest.mark.parametrize("live_base", [SHA, "c" * 40])
+def test_pull_request_resolution_binds_unique_open_exact_subject(live_base: str) -> None:
+    sender = PullSubjectSender(live_base=live_base)
+
+    resolved = make_transport(sender).resolve_pull_request(
+        head_sha=MERGE_SHA, base_sha=live_base, target_branch="main"
     )
     assert resolved == {
         "number": 42,
         "node_id": "PR_node_42",
         "state": "OPEN",
         "head_sha": MERGE_SHA,
-        "base_sha": SHA,
+        "base_sha": live_base,
         "target_branch": "main",
     }
+
+
+def test_pull_request_resolution_reports_live_target_move() -> None:
+    sender = PullSubjectSender(live_base="c" * 40)
+    with pytest.raises(GitHubTargetMoved) as raised:
+        make_transport(sender).resolve_pull_request(
+            head_sha=MERGE_SHA, base_sha=SHA, target_branch="main"
+        )
+    assert raised.value.observed_target_sha == "c" * 40
+    assert raised.value.code == "target_moved"
+
+
+@pytest.mark.parametrize(
+    "branch,encoded",
+    [("release/0.7", "release%2F0.7"), ("fix/café#%2F", "fix%2Fcaf%C3%A9%23%252F")],
+)
+def test_pull_request_resolution_reads_exact_encoded_target(branch: str, encoded: str) -> None:
+    sender = PullSubjectSender(branch=branch)
+    result = make_transport(sender, protected_branch=branch).resolve_pull_request(
+        head_sha=MERGE_SHA, base_sha=SHA, target_branch=branch
+    )
+    assert result["target_branch"] == branch
+    assert sender.calls[-1]["method"] == "GET"
+    assert sender.calls[-1]["url"].endswith(f"/git/ref/heads/{encoded}")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        [],
+        {},
+        {"ref": "refs/heads/other", "object": {"type": "commit", "sha": SHA}},
+        {"ref": "refs/tags/main", "object": {"type": "commit", "sha": SHA}},
+        {"ref": "refs/heads/main", "object": None},
+        {"ref": "refs/heads/main", "object": {"type": "tag", "sha": SHA}},
+        {"ref": "refs/heads/main", "object": {"type": "commit", "sha": "short"}},
+        {"ref": "refs/heads/main", "object": {"type": "commit", "sha": SHA + "\n"}},
+    ],
+)
+def test_pull_request_resolution_rejects_unusable_live_target(response: Any) -> None:
+    sender = PullSubjectSender()
+    sender.ref_body = response
+    with pytest.raises(GitHubError) as raised:
+        make_transport(sender).resolve_pull_request(
+            head_sha=MERGE_SHA, base_sha=SHA, target_branch="main"
+        )
+    assert not isinstance(raised.value, GitHubTargetMoved)
+
+
+def test_pull_request_resolution_does_not_fall_back_on_ref_read_failure() -> None:
+    sender = PullSubjectSender()
+    sender.ref_status = 404
+    sender.ref_body = {"message": "Not Found"}
+    with pytest.raises(GitHubError):
+        make_transport(sender).resolve_pull_request(
+            head_sha=MERGE_SHA, base_sha=SHA, target_branch="main"
+        )
 
 
 def test_merged_pull_request_resolution_binds_exact_post_cas_subject() -> None:
@@ -521,7 +598,9 @@ def test_merged_pull_request_resolution_binds_exact_post_cas_subject() -> None:
     }
 
 
-@pytest.mark.parametrize("mutation", ["pagination", "duplicate", "repository", "errors"])
+@pytest.mark.parametrize(
+    "mutation", ["pagination", "duplicate", "duplicate-frozen-base", "repository", "errors"]
+)
 def test_pull_request_resolution_fails_closed_on_ambiguous_graph_state(
     mutation: str,
 ) -> None:
@@ -545,25 +624,32 @@ def test_pull_request_resolution_fails_closed_on_ambiguous_graph_state(
                         "databaseId": 1_000_000_001,
                         "pullRequests": {
                             "pageInfo": {"hasNextPage": mutation == "pagination"},
-                            "nodes": [node, dict(node)] if mutation == "duplicate" else [node],
+                            "nodes": [node, dict(node)]
+                            if mutation.startswith("duplicate")
+                            else [node],
                         },
                     }
                 }
             }
             if mutation == "repository":
                 result["data"]["repository"]["databaseId"] = 99
+            if mutation == "duplicate-frozen-base":
+                result["data"]["repository"]["pullRequests"]["nodes"][1]["baseRefOid"] = MERGE_SHA
             if mutation == "errors":
                 result["errors"] = [{"message": "partial response"}]
             return HTTPResponse(200, {}, json.dumps(result).encode(), call["url"])
 
+    sender = PullSender()
     with pytest.raises(GitHubError) as raised:
-        make_transport(PullSender()).resolve_pull_request(
+        make_transport(sender).resolve_pull_request(
             head_sha=MERGE_SHA, base_sha=SHA, target_branch="main"
         )
-    assert raised.value.code in {
-        "invalid_pull_request_subject",
-        "pull_request_subject_not_unique",
-    }
+    assert raised.value.code == (
+        "pull_request_subject_not_unique"
+        if mutation.startswith("duplicate")
+        else "invalid_pull_request_subject"
+    )
+    assert not any("/git/ref/heads/" in call["url"] for call in sender.calls)
 
 
 @pytest.mark.parametrize(
