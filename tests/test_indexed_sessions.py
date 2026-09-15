@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import copy
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -125,6 +126,99 @@ def test_heartbeat_has_no_business_snapshot_io_or_export(indexed: Any, monkeypat
     assert response["session_binding"]["session_id"] == claims(p.token).session_id
     assert counts(p) == (before[0], before[1] + 1, before[2] + 1)
     assert len(queries) < 30
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_legacy_approval_order_history_upgrades_once(
+    indexed: Any, monkeypatch: Any, reverse: bool,
+) -> None:
+    """Keep both old hashes immutable while advancing to canonical state."""
+    from agentic_task.approval import ApprovalEngine
+
+    p = indexed
+    # Keep the authenticated request identical across the format transition.
+    app = p.old._transport.app
+    evidence = dict(app._policy_evidence_resolver())
+    monkeypatch.setattr(app, "_policy_evidence_resolver", lambda: dict(evidence))
+    current_export = ApprovalEngine.export_state
+    request = {**p.start, "request_id": "canonical-start", "idempotency_key": "canonical-start"}
+
+    def legacy_export(engine: Any) -> dict[str, Any]:
+        state = current_export(engine)
+        state["state_version"] = "1"
+        for worker in state["workers"]["__tuple__"]:
+            worker["fields"]["roles"]["__frozenset__"].sort(
+                key=lambda item: item["value"], reverse=reverse,
+            )
+        return state
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(ApprovalEngine, "export_state", legacy_export)
+        original = p.old.start_session(request)
+        assert original["ok"]
+
+    # Model a prior binary which emitted the same roles in the other order.
+    # Append history through the writer fence, then advance its current head.
+    with p.store.transaction() as cursor:
+        head = read_head(cursor, PROJECT)
+        assert head is not None
+        cursor.execute(
+            "SELECT state FROM coordination_snapshots WHERE sequence=%s",
+            (head["sequence"],),
+        )
+        older = cursor.fetchone()[0]
+        if isinstance(older, str):
+            older = json.loads(older)
+        changed = copy.deepcopy(older)
+        assert changed["backend"]["approval"]["state_version"] == "1"
+        roles = next(
+            worker["fields"]["roles"]["__frozenset__"]
+            for worker in changed["backend"]["approval"]["workers"]["__tuple__"]
+            if len(worker["fields"]["roles"]["__frozenset__"]) > 1
+        )
+        roles.reverse()
+        body = encoded(changed)
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        assert digest != head["hash"]
+        cursor.execute(
+            "INSERT INTO coordination_snapshots(project_id,state,state_hash,storage_version,"
+            "publication_writer,merge_recovery_writer) VALUES (%s,%s::json,%s,3,1,1) "
+            "RETURNING sequence",
+            (PROJECT, body, digest),
+        )
+        legacy_sequence = cursor.fetchone()[0]
+        cursor.execute(
+            "UPDATE coordination_heads SET snapshot_sequence=%s,snapshot_hash=%s "
+            "WHERE project_id=%s",
+            (legacy_sequence, digest, PROJECT),
+        )
+        cursor.execute(
+            "SELECT sequence,state::text,state_hash FROM coordination_snapshots "
+            "ORDER BY sequence"
+        )
+        old_rows = cursor.fetchall()
+
+    first = p.old.start_session(request)
+    assert first == original
+    with p.store.transaction() as cursor:
+        upgraded = read_head(cursor, PROJECT)
+        assert upgraded["sequence"] > legacy_sequence
+        assert upgraded["hash"] not in {row[2] for row in old_rows}
+        cursor.execute(
+            "SELECT sequence,state::text,state_hash FROM coordination_snapshots "
+            "ORDER BY sequence"
+        )
+        new_rows = cursor.fetchall()
+    assert new_rows[:-1] == old_rows
+    assert len(new_rows) == len(old_rows) + 1
+    assert json.loads(new_rows[-1][1])["backend"]["approval"]["state_version"] == "2"
+
+    p.backend._indexed_sessions = IndexedSessionPersistence(p.backend)
+    assert p.old.start_session(request) == first
+    assert heartbeat(p, "after-upgrade-restart")["ok"]
+    assert counts(p)[0] == len(new_rows)
+    with p.store.transaction() as cursor:
+        assert read_head(cursor, PROJECT)["sequence"] == upgraded["sequence"]
 
 
 def test_replay_and_cross_operation_conflict_survive_restart(indexed: Any) -> None:
