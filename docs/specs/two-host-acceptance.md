@@ -1,6 +1,11 @@
 # Two-host acceptance evidence
 
-Status: authenticated provenance implemented for task 0035; no physical run has passed.
+Status, 2026-09-15: authenticated provenance is included in the reviewed
+[0.7.1 release](https://github.com/TobiasEdman/multi-agentic/releases/tag/v0.7.1).
+No physical run has passed. The release still pins the non-routable service
+origin described below; publication alone does not enable this run. Current
+release evidence and outstanding operator inputs are recorded in
+[`two-host-readiness-2026-09-15.md`](two-host-readiness-2026-09-15.md).
 
 This contract turns task 0019's physical Tobias/Colleague B acceptance requirement
 into work that host and coordinator agents can execute. It does not deploy the
@@ -85,10 +90,13 @@ file is never overwritten.
 
 Do not start the physical run until all of these are true:
 
-1. The stacked task-0019 implementation, including macOS supervision, has been
-   reviewed and included in a non-placeholder 0.7 release. The current repository
-   template still contains zero source/wheel digests, so it cannot satisfy host
-   capture.
+1. The task-0019 implementation, including macOS supervision, must come from a
+   reviewed release with a matching wheel, detached receipt and standalone
+   verifier. Release 0.7.1 supplies those artifacts. Its embedded source template
+   intentionally retains zero provenance fields; the detached receipt binds the
+   actual source and wheel. Use that receipt, never the source template alone.
+   Before authenticated physical capture, a separate reviewed activation release
+   must also bind the provisioned HTTPS origin as described below.
 2. Tobias's and Colleague B's devices, clones, principals and current sessions have
    been constitutionally provisioned. Neither worker holds the operator key.
 3. Both host watchers run through the same verified release and use assignment
@@ -99,7 +107,7 @@ Do not start the physical run until all of these are true:
    reviewed after deliberate movement, and the recorded merge commit that is
    current after the effect.
 
-The unreleased v1 host-capture contract now requires an explicit provenance
+The v1 host-capture contract requires an explicit provenance
 agent selection. Earlier rehearsal observations without it must be recaptured;
 the verifier does not infer the selection from array order or the first journal
 writer. This does not migrate or certify earlier physical evidence.
@@ -217,7 +225,7 @@ completed, rebound assignment.
   "toolchain": {
     "lock_file": "/absolute/release/toolchain-lock.json",
     "install_manifest_file": "/absolute/checkout/.agents/install-manifest.json",
-    "wheel_file": "/absolute/release/multi_agentic-0.7.0-py3-none-any.whl"
+    "wheel_file": "/absolute/release/REPLACE_WITH_ACTIVATION_RELEASE_WHEEL.whl"
   },
   "agents": [
     {
