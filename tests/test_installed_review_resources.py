@@ -1838,7 +1838,9 @@ def test_descriptor_acl_policy_rejects_single_allow_write_entry(tmp_path: Path) 
 def test_bound_dispatch_refuses_cross_repo_dryrun_and_prewrite(tmp_path: Path) -> None:
     repo = _repository(tmp_path / "repo")
     other = _repository(tmp_path / "other")
-    with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+    # A local claim is now inside verified dispatch, so a cross-repo claim fails
+    # on the repository binding rather than on the grammar.
+    with pytest.raises(toolchain.VerificationError, match="must equal"):
         toolchain._require_bound_repo("agentic-task", ["claim", str(other)], repo)
     with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
         toolchain._require_bound_repo("agentic-task", ["dryrun", str(repo)], repo)
@@ -1862,9 +1864,38 @@ def test_verified_dispatch_allows_only_repo_bound_service_commands(tmp_path: Pat
     )
     with pytest.raises(toolchain.VerificationError, match="must equal"):
         toolchain._require_bound_repo("agentic-task", ["governance", "claim", str(other)], repo)
-    for legacy in ("authority", "claim", "complete"):
+
+
+def test_verified_dispatch_allows_repo_bound_local_coordination_commands(
+    tmp_path: Path,
+) -> None:
+    """The local task-claim protocol runs through the verified runtime.
+
+    Added 2026-09-16 [user-stated]: with the pilot service parked, `authority`,
+    `claim`, `complete` and `doctor` are the only supported claim path. They are
+    non-service commands (the launcher must not configure service bindings for
+    them), they bind to the verified repository exactly like `init` and `list`,
+    and the grammar still refuses every other local command.
+    """
+    repo = _repository(tmp_path / "repo")
+    other = _repository(tmp_path / "other")
+    for local in ("authority", "claim", "complete", "doctor"):
+        assert (
+            toolchain._require_bound_repo("agentic-task", [local, str(repo)], repo) is False
+        )
+        assert (
+            toolchain._require_bound_repo(
+                "agentic-task", [local, str(repo), "--remote", "origin"], repo
+            )
+            is False
+        )
+        with pytest.raises(toolchain.VerificationError, match="must equal"):
+            toolchain._require_bound_repo("agentic-task", [local, str(other)], repo)
         with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
-            toolchain._require_bound_repo("agentic-task", [legacy, str(repo)], repo)
+            toolchain._require_bound_repo("agentic-task", [local], repo)
+    assert toolchain._require_bound_repo("agentic-task", ["complete", str(repo), "0001"], repo) is False
+    with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+        toolchain._require_bound_repo("agentic-task", ["dryrun", str(repo)], repo)
 
 
 def _active_binding_arguments(root: Path) -> list[str]:

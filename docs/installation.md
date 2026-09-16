@@ -167,10 +167,38 @@ rollback aborts without modifying it.
   rollback proves they contain no unmanaged entries.
 - The installer makes no Git commit. Review and commit the resulting diff as a
   distinct logical change.
+- The verified launcher forwards an explicit `agentic-task` grammar and nothing
+  else, and every forwarded command must name the verified repository as its
+  repository argument. Forwarded without service bindings: `init`, `list`,
+  `uninit`, `receipt materialize`, and — since 0.7.2 — the local task-claim
+  protocol `authority`, `claim`, `complete` and the `doctor` diagnostic. Forwarded
+  with service bindings: the `governance`, `assignment`, `approval`,
+  `acceptance`, `merge`, `review`, `revert`, `submit`, `submit-prepare` and
+  `adjudicate` families. Refused: `dryrun` (it executes a caller-supplied test
+  command) and every command not listed. The child runs with a trusted-tools-only
+  `PATH` and no global Git configuration, so a forwarded command that must reach
+  a remote has no credential helper available; see the note on the coordination
+  remote below.
 
 The receipt is intentionally local and is not part of a clone. Run rollback on
 the machine/worktree that performed installation. If that receipt is missing,
 the installer refuses destructive rollback and requires a manual audit.
+
+### Coordination remote under the verified launcher
+
+The launcher's child environment allows only the `https` Git protocol, sets
+`credential.helper` to empty, disables the global and system Git configuration,
+and forbids terminal prompts. A forwarded local `claim`, `authority` or
+`complete` therefore has **no way to authenticate** to a private HTTPS
+coordination remote: the remote read fails closed with "could not read canonical
+coordination remote; no mutation performed", and no claim is arbitrated. Without
+a remote, a claim is local-only and provides no cross-machine arbitration. As of
+0.7.2 this is a documented limitation, not a supported configuration: making the
+verified claim path reach a private remote requires a reviewed credential design
+(an App-backed compare-and-swap on the authority refs, or a trusted credential
+helper bound by the launcher), which this section will describe once decided.
+Do not work around it by re-enabling credential helpers or running the claim
+outside the launcher.
 
 Profiles are immutable for one installation. To move from `coordination` to
 `review`, run a verified `uninit --apply` and then a new `init --profile review

@@ -6050,7 +6050,20 @@ def _require_bound_repo(
             service_command = True
         else:
             service_command = False
+        # Repository-bound commands that never contact the governance service.
+        # The local task-claim protocol (authority, claim, complete) and the
+        # channel diagnostic (doctor) were added on 2026-09-16 [user-stated]:
+        # with the pilot service parked, they are the only supported claim
+        # path, and they must run through the verified runtime rather than a
+        # caller-PATH tool. Each takes the repository as its first positional
+        # argument, so the binding check below applies unchanged. `dryrun`
+        # stays outside verified dispatch: it executes a caller-supplied test
+        # command and is not a coordination operation.
         positions: dict[str, int] = {
+            "authority": 1,
+            "claim": 1,
+            "complete": 1,
+            "doctor": 1,
             "init": 1,
             "list": 1,
             "uninit": 1,
