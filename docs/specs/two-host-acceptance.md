@@ -1,18 +1,26 @@
-# Two-host acceptance evidence
+# Two-host acceptance evidence — parked service contract
 
-Status, 2026-09-15: authenticated provenance is included in the reviewed
-[0.7.1 release](https://github.com/TobiasEdman/multi-agentic/releases/tag/v0.7.1).
-No physical run has passed. The release still pins the non-routable service
-origin described below; publication alone does not enable this run. Current
-release evidence and outstanding operator inputs are recorded in
-[`two-host-readiness-2026-09-15.md`](two-host-readiness-2026-09-15.md).
+Status updated 2026-09-16: **this service-based contract is parked**, following
+Tobias's decision of 2026-09-15 to keep the private-account target and narrow
+task 0019. The decision and proposed ledger revision are recorded in
+[PR #91](https://github.com/TobiasEdman/multi-agentic/pull/91), under review.
+The retained GitHub/toolkit two-host run is described in
+[`two-host-readiness-2026-09-15.md`](two-host-readiness-2026-09-15.md);
+it does not require this contract's service snapshots or `verify-online`.
 
-This contract turns task 0019's physical Tobias/Colleague B acceptance requirement
-into work that host and coordinator agents can execute. It does not deploy the
-pilot, issue credentials, publish a release, run a model, merge a pull request,
-or authenticate facts by itself. PostgreSQL-backed service records, existing
-delivery signatures, repository protection and the reviewed release remain the
-authority.
+The rest of this document preserves the original service acceptance procedure
+as reference for a separately authorized future reopening. **Do not execute it
+as the current onboarding plan.** Authenticated provenance is included in the
+reviewed [0.7.1 release](https://github.com/TobiasEdman/multi-agentic/releases/tag/v0.7.1),
+but no physical service run has passed. That release still pins the non-routable
+origin described below. Publication neither activates the service nor proves
+successful non-service claims.
+
+For the parked contract only, PostgreSQL-backed service records, existing
+delivery signatures, repository protection and the reviewed release remain
+the authority. The procedure itself does not deploy the pilot, issue
+credentials, publish a release, run a model, merge a pull request, or
+authenticate facts.
 
 The verifier has three separate outcomes:
 
@@ -364,5 +372,7 @@ event, and a later healthy monitor ending in `closed`.
 No existing test or generated example is evidence that this run happened. The
 first consistent physical bundle from Tobias's and Colleague B's machines, together
 with its successful online verification report, must be retained and reviewed
-as immutable run evidence. Task 0019 remains operationally incomplete until
-that run has occurred against the reviewed release and deployed service.
+as immutable run evidence if this service contract is reopened. Those criteria
+complete the service contract only; they are not the narrowed task 0019's
+current operational gate. Its retained two-host evidence requirements are in
+the [readiness record](two-host-readiness-2026-09-15.md).

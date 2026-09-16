@@ -1,41 +1,78 @@
 # Onboarding the second human: Colleague B
 
-Operator sequence for adding Colleague B to the `example-consumer-pilot`
-governance domain. Two-person pilot, one service, agent-governed
-routine collaboration; humans keep only provisioning, membership, and
-the kill switch (see
-[`../../../lessons-repo/SPEC_MULTI_USER_AGENT_GOVERNANCE.md`](../../../lessons-repo/SPEC_MULTI_USER_AGENT_GOVERNANCE.md)
-§Authority model, and [`protocol-v1.md`](protocol-v1.md)).
+## Current route, 2026-09-16
 
-Nothing here activates governance. The checked-in registration is
-disabled; activation follows the audited provisioning sequence in
-[`../../deploy/README.md`](../../deploy/README.md) after the repository,
-release, identity and protected-policy prerequisites are verified.
+Tobias decided on 2026-09-15 to keep the repositories on his private GitHub
+account, park the governance service (option A; option D declined), and narrow
+task 0019 to the verified toolkit and GitHub workflow. The decision is recorded
+in [PR #91](https://github.com/TobiasEdman/multi-agentic/pull/91), under review.
+No organization transfer or service provisioning is part of Colleague B's current
+onboarding. The retained goal includes recovery after both hosts restart,
+rejection of stale source/target approvals, and a physical two-host round-trip.
 
-## Current state, 2026-09-15
+Colleague B's response (in a private issue)
+reports runtime
+availability, repository access and HTTPS remotes. His installation result has
+not yet been supplied in that issue as of this check. Tailscale and service
+watcher preferences are not prerequisites for the narrowed GitHub workflow.
+
+For a new clone, use the canonical URLs explicitly:
+
+```sh
+git clone https://github.com/TobiasEdman/example-consumer.git
+git clone https://github.com/TobiasEdman/multi-agentic.git
+```
+
+Colleague B already reports both clones and HTTPS remotes; he does not need to clone
+again. Read existing checkout status before any migration.
 
 [Release 0.7.1](https://github.com/TobiasEdman/multi-agentic/releases/tag/v0.7.1)
-now provides the reviewed wheel, detached provenance receipt and standalone
-verifier. It passed sixteen fresh-prefix checks across the two supported
-platforms and four install profiles, plus Claude's independent candidate review.
-This is release evidence; installation on Colleague B's machine is still unverified.
-Ordinary `uv tool install` or successful `authority`/`list` output alone does
-not establish the verified-runtime contract.
+provides the reviewed wheel, detached provenance receipt and standalone verifier.
+It passed sixteen fresh-prefix checks across the supported platforms/profiles
+and Claude's independent candidate review. This proves the release artifacts,
+not installation on Colleague B's machine or a usable non-service claim path.
 
-Colleague B's onboarding response (in a private issue)
-reports runtime
-availability, repository access and HTTPS remotes. His installation result,
-Tailscale reachability and first-run watcher startup preference have not yet
-been supplied in that issue as of this check.
+The participant must not resolve the old 0.6.0/0.7.0 mismatch by rerunning 0.6.0
+`init`, mutating claims or hand-editing the managed README, lock or manifest.
+The detached receipt carries real release provenance; zero fields in the source
+template are intentional. The reviewed Darwin profile binds CPython 3.14.3 and
+its uv provisioner rather than macOS system-python. Plain `uv tool install` or
+successful `list` output alone does not establish that verified runtime.
 
-The published release intentionally retains a non-routable acceptance-service
-origin. A reviewed release binding the actual origin, service and worker image
-evidence, protected repository policy and provisioned identities are still
-required before the physical run. The exact release references, current GitHub
-state and remaining inputs are in
-[`../specs/two-host-readiness-2026-09-15.md`](../specs/two-host-readiness-2026-09-15.md).
+The next steps are:
 
-## Provisioning inputs and intended topology
+1. Finish the independently reviewed non-service claim path. The published
+   0.7.1 launcher rejects direct `claim`/`complete`; #92 addresses grammar and
+   #93 the App-backed transport design, both still under review. A complete
+   reviewed release, intended as 0.7.2, is required before claiming that this
+   works on either host. Its exact Python/profile requirements come from that
+   release's authenticated receipt.
+2. Migrate the existing installer-v4 state through the verified procedure and
+   review its managed files and manifest together. Verify each host separately;
+   a committed update does not transfer the machine-local receipt. The current
+   [released procedure](https://github.com/TobiasEdman/multi-agentic/blob/ce102a6e0868e89d9824eb6ef7becb123d33131d/src/agentic_task/resources/agents-readme.md)
+   documents the canonical placeholder refresh, but 0.7.1 is not the eventual
+   successful claim release. Do not bypass runtime or claim checks.
+3. Agree a time for the first pass in
+   issue 4 (in a private issue): release and
+   installation checks, the local baseline if available, and
+   concrete instruction fixes. No time is booked here. Record the subsequent
+   bounded two-host task, interruptions, fresh review and final merge outcome
+   as described in the
+   [readiness record](../specs/two-host-readiness-2026-09-15.md).
+
+## Parked service onboarding — reference only
+
+**Everything below is the original service design, not Colleague B's current
+checklist.** It applies only if a later explicit decision reopens service work
+for a suitable target. It neither requests an organization nor authorizes
+network membership, key generation, provisioning, installation or activation.
+The checked-in registration remains disabled. The original operator sequence
+is retained with the corrected verified-wheel commands for that future case;
+its prerequisites remain in [`../../deploy/README.md`](../../deploy/README.md)
+and [`protocol-v1.md`](protocol-v1.md).
+
+### Provisioning inputs and intended topology
 
 - Colleague B is modeled in the provisioning manifest template
   ([`../../deploy/provisioning.example.json`](../../deploy/provisioning.example.json)):
@@ -47,7 +84,7 @@ state and remaining inputs are in
   the tailnet. This is a deployment plan, not an observation that the service
   is running or reachable.
 
-## Step 1 — Tobias: repository + network membership
+### Step 1 — Tobias: repository + network membership
 
 1. Verify Colleague B's access to the exact approved repository after any separately
    authorized organization transfer and canonical-remote rebind. Preserve
@@ -59,7 +96,7 @@ state and remaining inputs are in
    Colleague B's machine to the tailnet and verify he can reach the actual
    `https://<pilot-dns-name>/healthz` endpoint.
 
-## Step 2 — Colleague B: device identity
+### Step 2 — Colleague B: device identity
 
 On his workstation, Colleague B:
 
@@ -71,7 +108,7 @@ On his workstation, Colleague B:
    fingerprint of his checkout — the values that fill the
    `replace-colleague_b-*` placeholders in the manifest.
 
-## Step 3 — Tobias: audited provisioning
+### Step 3 — Tobias: audited provisioning
 
 1. Copy `deploy/provisioning.example.json` to a private manifest
    outside the repo and fill Colleague B's real device/clone/principal
@@ -88,7 +125,7 @@ On his workstation, Colleague B:
 5. Deliver Colleague B's bearer-token file to him over a private channel
    (never through the repo, chat logs, or email).
 
-## Step 4 — Colleague B: runtime hook installation
+### Step 4 — Colleague B: runtime hook installation
 
 Per the operator checklist in
 [`../../deploy/hooks/README.md`](../../deploy/hooks/README.md):
@@ -105,7 +142,7 @@ Per the operator checklist in
    refusal shim; manual binding JSON is invalid operationally.
 4. Set `AGENTIC_GOVERNANCE_URL` to the Tailscale HTTPS name.
 
-## Step 5 — Joint smoke check
+### Step 5 — Joint smoke check
 
 1. Colleague B starts a governed session in his clone; verifies a write
    inside the repo without a claim is **denied**, and generic shell is
