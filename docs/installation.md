@@ -170,15 +170,16 @@ rollback aborts without modifying it.
 - The verified launcher forwards an explicit `agentic-task` grammar and nothing
   else, and every forwarded command must name the verified repository as its
   repository argument. Forwarded without service bindings: `init`, `list`,
-  `uninit`, `receipt materialize`, and — since 0.7.2 — the local task-claim
-  protocol `authority`, `claim`, `complete` and the `doctor` diagnostic. Forwarded
-  with service bindings: the `governance`, `assignment`, `approval`,
-  `acceptance`, `merge`, `review`, `revert`, `submit`, `submit-prepare` and
-  `adjudicate` families. Refused: `dryrun` (it executes a caller-supplied test
-  command) and every command not listed. The child runs with a trusted-tools-only
-  `PATH` and no global Git configuration, so a forwarded command that must reach
-  a remote has no credential helper available; see the note on the coordination
-  remote below.
+  `uninit`, `receipt materialize`, and — planned for 0.7.2, unreleased as of this
+  writing — the local task-claim protocol `authority`, `claim`, `complete` and the
+  `doctor` diagnostic. Forwarded with service bindings: the `governance`,
+  `assignment`, `approval`, `acceptance`, `merge`, `review`, `revert`, `submit`,
+  `submit-prepare` and `adjudicate` families. Refused: `dryrun` (it executes a
+  caller-supplied test command) and every command not listed. The child carries
+  `AGENT_ID`, `AGENT_RUNTIME` and a validated `AGENT_MODEL`, runs with a
+  trusted-tools-only `PATH` and no global Git configuration, and has no credential
+  helper; a forwarded command that must reach a remote therefore needs the
+  separately specified App-backed authority transport — see the note below.
 
 The receipt is intentionally local and is not part of a clone. Run rollback on
 the machine/worktree that performed installation. If that receipt is missing,
@@ -188,17 +189,24 @@ the installer refuses destructive rollback and requires a manual audit.
 
 The launcher's child environment allows only the `https` Git protocol, sets
 `credential.helper` to empty, disables the global and system Git configuration,
-and forbids terminal prompts. A forwarded local `claim`, `authority` or
-`complete` therefore has **no way to authenticate** to a private HTTPS
-coordination remote: the remote read fails closed with "could not read canonical
-coordination remote; no mutation performed", and no claim is arbitrated. Without
-a remote, a claim is local-only and provides no cross-machine arbitration. As of
-0.7.2 this is a documented limitation, not a supported configuration: making the
-verified claim path reach a private remote requires a reviewed credential design
-(an App-backed compare-and-swap on the authority refs, or a trusted credential
-helper bound by the launcher), which this section will describe once decided.
-Do not work around it by re-enabling credential helpers or running the claim
-outside the launcher.
+and forbids terminal prompts. Grammar admission of the local claim commands
+(planned for 0.7.2) is therefore not an operational claim path on its own:
+
+- `authority` is unaffected — it prints the credential-free remote discriminator
+  from the configured remote URL and performs no network access.
+- `claim` and `complete` must read and update the remote authority ref. Against a
+  private HTTPS coordination remote the read fails closed with "could not read
+  canonical coordination remote; no mutation performed", and nothing is
+  arbitrated. Without a remote a claim is local-only and provides no
+  cross-machine arbitration.
+
+The prerequisite, decided 2026-09-16 and specified separately, is an App-backed
+compare-and-swap on the authority refs through a narrow Coordinator App
+transport profile, with the launcher supplying the child a fixed narrowed token
+and never the App key. Until that ships in a reviewed release, the 2026-08-31
+interim rule remains the only claim route, and this section describes a
+documented limitation. Do not work around it by re-enabling credential helpers,
+patching the launcher, or running the claim outside it.
 
 Profiles are immutable for one installation. To move from `coordination` to
 `review`, run a verified `uninit --apply` and then a new `init --profile review

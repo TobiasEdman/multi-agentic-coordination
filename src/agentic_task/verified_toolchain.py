@@ -3042,6 +3042,52 @@ def _validate_executable_chain(path: Path, label: str) -> Path:
     raise VerificationError(f"too many symlink hops in {label}")
 
 
+# Mirrors cli._require_agent_model exactly; the launcher is a stdlib bootstrap
+# and cannot import the CLI. A forwarded `claim` or `complete` calls that check
+# first, so a model the launcher dropped or would not accept exits the child
+# before any remote read (#92 review finding).
+_AGENT_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
+_MODEL_FAMILY_RUNTIMES = {
+    "claude": "claude",
+    "opus": "claude",
+    "sonnet": "claude",
+    "haiku": "claude",
+    "fable": "claude",
+    "mythos": "claude",
+    "gpt": "codex",
+    "codex": "codex",
+    "chatgpt": "codex",
+    "mistral": "mistral",
+    "mixtral": "mistral",
+    "codestral": "mistral",
+    "devstral": "mistral",
+    "magistral": "mistral",
+}
+
+
+def _validate_agent_model(environment: dict[str, str]) -> None:
+    """Carry AGENT_MODEL through the reviewed boundary only in the exact form the
+    CLI accepts. Absent stays absent: the CLI rejects a claim or completion
+    without it, and commands that never attribute a commit do not need it."""
+    if "AGENT_MODEL" not in environment:
+        return
+    model = environment["AGENT_MODEL"].strip()
+    if _AGENT_MODEL_PATTERN.fullmatch(model) is None:
+        raise VerificationError(
+            "AGENT_MODEL must name the exact running model "
+            "(1-64 chars: letters, digits, space, . _ / -)"
+        )
+    runtime = environment.get("AGENT_RUNTIME", "")
+    for token in re.split(r"[^a-z0-9]+", model.lower()):
+        expected = _MODEL_FAMILY_RUNTIMES.get(token)
+        if expected is not None and expected != runtime:
+            raise VerificationError(
+                f"AGENT_MODEL names a {expected} model family but AGENT_RUNTIME is "
+                f"{runtime or 'unset'}"
+            )
+    environment["AGENT_MODEL"] = model
+
+
 def _trusted_environment(
     repo: Path,
     git: Path,
@@ -3051,6 +3097,7 @@ def _trusted_environment(
     allowed = {
         "AGENT_CONTINUITY_HOME",
         "AGENT_ID",
+        "AGENT_MODEL",
         "AGENT_RUNTIME",
         "HOME",
         "LANG",
@@ -3059,6 +3106,7 @@ def _trusted_environment(
         "TMPDIR",
     }
     environment = {key: value for key, value in os.environ.items() if key in allowed}
+    _validate_agent_model(environment)
     trusted_path = [git.parent, Path("/usr/bin"), Path("/bin")]
     environment["PATH"] = os.pathsep.join(dict.fromkeys(os.fspath(path) for path in trusted_path))
     environment["PYTHONNOUSERSITE"] = "1"
@@ -6053,12 +6101,15 @@ def _require_bound_repo(
         # Repository-bound commands that never contact the governance service.
         # The local task-claim protocol (authority, claim, complete) and the
         # channel diagnostic (doctor) were added on 2026-09-16 [user-stated]:
-        # with the pilot service parked, they are the only supported claim
-        # path, and they must run through the verified runtime rather than a
-        # caller-PATH tool. Each takes the repository as its first positional
-        # argument, so the binding check below applies unchanged. `dryrun`
-        # stays outside verified dispatch: it executes a caller-supplied test
-        # command and is not a coordination operation.
+        # with the pilot service parked they are the intended claim path, and
+        # they must run through the verified runtime rather than a caller-PATH
+        # tool. Admission here is the grammar only: a forwarded claim against a
+        # private remote still needs the App-backed authority transport
+        # specified separately, and until that ships it is local-only. Each
+        # takes the repository as its first positional argument, so the
+        # binding check below applies unchanged. `dryrun` stays outside
+        # verified dispatch: it executes a caller-supplied test command and is
+        # not a coordination operation.
         positions: dict[str, int] = {
             "authority": 1,
             "claim": 1,
