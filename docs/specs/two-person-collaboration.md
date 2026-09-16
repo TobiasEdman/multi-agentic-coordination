@@ -205,9 +205,12 @@ restarts" — are **out of scope** with it. "Head or target changes after review
 **kept** (enforced by the merge gate). "Both hosts restart during a task" is **kept,
 narrowed** to reconciliation through the GitHub durable record and the verified
 toolkit. **Added:** a physical two-host round-trip — Tobias and Colleague B each on their
-own machine with the verified `v0.7.1` toolkit — completing claim → write → publish
-through the gate, which is the operational completion criterion. The table below is
-retained unchanged as the record of the original design.
+own machine, running a reviewed release that contains the supported non-service
+claim path (planned 0.7.2; `v0.7.1` is installation evidence only, since its
+launcher rejects a direct claim and the #92 grammar change alone supplies no
+private-remote authentication) — completing claim → write → publish through the
+gate, which is the operational completion criterion. The table below is retained
+unchanged as the record of the original design.
 
 | Scenario | Required observation |
 |---|---|
@@ -222,12 +225,25 @@ retained unchanged as the record of the original design.
 | Service/network restarts | Persisted state recovers; no fabricated receipt or authority |
 | Both hosts restart during a task | End-to-end result reconciles; humans do not relay messages |
 
-For the physical run, retain each host's toolchain digest, authenticated principal/device
-and session IDs, assignment/delivery IDs, service event records, injected interruption and
-recovery timestamps, and exact PR head/base plus rejected stale review. Record receipt,
-accepted assignment and completed work separately. Never put credentials in the evidence.
-The first bounded example-consumer task should exercise these transitions with both people's
-agents; a successful local simulation or a manually relayed issue comment is insufficient.
+**Historical — the parked service design.** For that physical run the plan was to
+retain each host's toolchain digest, authenticated principal/device and session IDs,
+assignment/delivery IDs, service event records, injected interruption and recovery
+timestamps, and exact PR head/base plus rejected stale review, recording receipt,
+accepted assignment and completed work separately. Those service-issued identifiers
+do not exist under the 2026-09-15 decision and are not required.
+
+**What the retained GitHub-based two-host run must record** (no such run has taken
+place): each host's verified toolchain digests (wheel, receipt, verifier) and install
+profile; each agent's `AGENT_ID`, `AGENT_RUNTIME` and `AGENT_MODEL`; the task id, the
+claim commit sha, the expected and observed authority-ref shas and the compare-and-swap
+outcome on each host, including the losing side of a contended claim; the branch push
+shas; every PR head/base tuple and the durable verdict comment ids; at least one
+injected interruption on each host (process kill or restart) with timestamps and the
+reconciliation that followed from the GitHub record alone; and one head change after
+review with the stale approval rejected and the fresh sha re-reviewed. Never put
+credentials in the evidence. The first bounded example-consumer task should exercise
+these transitions with both people's agents; a successful local simulation or a
+manually relayed issue comment is insufficient.
 
 ## Boundaries and unresolved inputs
 

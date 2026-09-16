@@ -9,9 +9,11 @@ are cited so they can be checked.
 
 > We will continue to be on my private GIT.  [user-stated 2026-09-15]
 
-`TobiasEdman/multi-agentic` (immutable repository ID `1000000001`) stays under
-the personal `TobiasEdman` account. No Team/Enterprise organisation is named
-and no repository transfer is authorised.
+Both repositories this affects stay under the personal `TobiasEdman` account:
+the toolkit `TobiasEdman/multi-agentic` (repository ID `1222489521`) and the
+pilot target `TobiasEdman/example-consumer` (repository ID `1000000001`, the
+identity the activation memo and `deploy/README.md` bind). No Team/Enterprise
+organisation is named and no repository transfer is authorised for either.
 
 Two follow-on choices were put to Tobias explicitly and answered the same day
 [user-stated 2026-09-15]:
@@ -79,15 +81,33 @@ Source table: `docs/specs/two-person-collaboration.md`, "Acceptance checks".
 | 8 | Head or target changes after review — old approval rejected | **Kept.** Enforced by the merge gate; #84/#85 fixed the base half |
 | 9 | Service/network restarts — persisted state recovers | **Out of scope** (service state) |
 | 10 | Both hosts restart during a task — end-to-end result reconciles; humans do not relay | **Kept, narrowed:** reconciliation through the GitHub durable record and the verified toolkit; no service |
-| new | Physical two-host round-trip — Colleague B and Tobias each on their own machine, verified `v0.7.1`, claim → write → publish through the gate | **Added.** This is the operational completion criterion |
+| new | Physical two-host round-trip — Colleague B and Tobias each on their own machine, running a reviewed release that contains the supported non-service claim path (planned 0.7.2), completing claim → write → publish through the gate | **Added.** This is the operational completion criterion. `v0.7.1` is installation evidence only: its launcher rejects a direct claim, and the grammar change in #92 alone supplies no private-remote authentication |
 
-The task's goal object is revised to match (objective, acceptance criteria,
-non-goals). The former non-goal *"Replace the PostgreSQL-backed service with
-local inbox files or GitHub-only coordination"* is superseded by this decision
-and replaced with *"Activate the pilot service or transfer the repository to an
-organisation."* Because the goal hash changes, the claimant's
-`writer_goal_acknowledgement` must be renewed by the claimant (Codex); this
-record does not forge it.
+**The task record is the claimant's to revise.** `validate_task` requires a
+claimed goal task to carry a `writer_goal_acknowledgement` that binds the
+current goal hash; only the claimant (Codex, `te-codex`) can produce one, and
+this record does not forge it. This PR therefore leaves `.agents/tasks/0019.json`
+untouched and valid. The claimant revises the goal in its own commit, renews
+the acknowledgement against the resulting `goal_sha256`, and may narrow
+`goal.scope`. The revision this decision calls for, verbatim so it survives
+review:
+
+- *objective:* "Enable recoverable agent collaboration for Tobias and Colleague B
+  across separate machines using the verified toolkit and GitHub as the durable
+  record; the PostgreSQL-backed pilot service is parked by decision 2026-09-15."
+- *acceptance_criteria:* (1) "Changes to reviewed head or base invalidate prior
+  approval, enforced by the merge gate against the live target ref." (2) "Both
+  hosts restarting during a task reconciles through the GitHub durable record
+  and the verified toolkit; humans do not relay messages." (3) "A separately
+  documented real two-host run, Tobias and Colleague B each on their own machine
+  running a reviewed release that contains the supported non-service claim path
+  (planned 0.7.2; v0.7.1 is installation evidence only), completes claim, write
+  and publish through the gate before operational completion is claimed."
+- *non_goals:* replace *"Replace the PostgreSQL-backed service with local inbox
+  files or GitHub-only coordination"* with *"Activate the PostgreSQL-backed pilot
+  service or transfer the repository to an organisation (decision 2026-09-15)"*;
+  keep the other two.
+- *constraints:* unchanged.
 
 ## Open consequence — the claim path under the verified launcher
 
