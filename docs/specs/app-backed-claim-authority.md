@@ -1,7 +1,7 @@
 # Spec — App-backed compare-and-swap for the task authority refs
 
-Status: **draft for review, 2026-09-16; revised 2026-09-17 after round-2
-review (§12).** Design only; nothing implemented.
+Status: **draft for review, 2026-09-16; revised 2026-09-17 after round-2 and
+round-3 review (§12).** Design only; nothing implemented.
 Decided by Tobias on 2026-09-16 [user-stated] after the private-account
 decision ([decision record](../decisions/repository-hosting-private-account-2026-09-15.md))
 parked the governance service. Step one — forwarding the local claim commands
@@ -257,34 +257,49 @@ local compare-and-swap).
    claimed on the remote; `complete`: the task this actor holds), and read the
    authority ref through the App transport. The value read — a sha, or absent —
    is `expected_authority_sha` and is never read again for this operation.
-2. **Reserve, exclusively.** Create
-   `<common-dir>/agentic-task/prepared/<task-id>.json` with
-   `O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600 in a 0700 directory opened and
-   checked the way the lock directory is (`_open_coordination_lock_directory`;
-   ownership, no ACLs, no symlink components). The record carries `phase:
-   "reserved"`, a random 128-bit `operation_id`, `repository_identity`
-   (`st_dev:st_ino` of the verified repo plus the canonical remote
-   discriminator), `task_id`, `operation` (`claim` | `complete`),
-   `expected_authority_sha` (sha or `null`), `branch` (the symbolic HEAD),
-   `base_head` (the branch tip at reservation), `actor` (`AGENT_ID`,
-   `AGENT_RUNTIME`, `AGENT_MODEL`) and `prepared_at`. `fsync` the file and the
-   directory. **`EEXIST` refuses the whole operation before any other change**:
-   "task `<id>` is already prepared (operation `<operation_id>`, actor, branch,
-   `prepared_at`); run `--resume <id>` from that worktree or reconcile it".
-   Because the common directory is shared by every linked worktree, this is
-   also the cross-worktree exclusion: two worktrees selecting the same pending
-   task while the remote has no ref race on one `O_EXCL` create, and exactly
-   one proceeds. The per-invocation lock serialises the *attempt*; the record
-   is what reserves the task *between* invocations.
+2. **Reserve, exclusively and atomically.** The record lives at
+   `<common-dir>/agentic-task/prepared/<task-id>.json`, mode 0600 in a 0700
+   directory opened and checked the way the lock directory is
+   (`_open_coordination_lock_directory`; ownership, no ACLs, no symlink
+   components). It carries `phase: "reserved"`, a random 128-bit
+   `operation_id`, `repository_identity` (`st_dev:st_ino` of the verified repo
+   plus the canonical remote discriminator), `task_id`, `operation` (`claim` |
+   `complete`), `expected_authority_sha` (sha or `null`), `branch` (the
+   symbolic HEAD), `base_head` (the branch tip at reservation), `actor`
+   (`AGENT_ID`, `AGENT_RUNTIME`, `AGENT_MODEL`) and `prepared_at`. **The final
+   name only ever appears complete.** Creating the final name with `O_EXCL`
+   and then writing into it is not atomic publication: an interruption after
+   the create leaves `EEXIST` for every later prepare and nothing parseable
+   for `--resume`. Publication is therefore: write the complete record to a
+   temporary name in the same directory
+   (`.<task-id>.<operation_id>.tmp`, `O_CREAT|O_EXCL|O_NOFOLLOW`, 0600),
+   `fsync` it, then **`link(2)` the temporary name to the final name** — a
+   hard link is atomic and fails with `EEXIST` if the final name exists, so it
+   is both no-replace and all-or-nothing, which a replacing `rename` is not —
+   then `unlink` the temporary name and `fsync` the directory. Any stale
+   `.*.tmp` left by an earlier interruption is removed by the next prepare
+   under the lock before it publishes its own (a temporary name is by
+   construction never the reservation). **`EEXIST` on the `link` refuses the
+   whole operation before any other change**: "task `<id>` is already prepared
+   (operation `<operation_id>`, actor, branch, `prepared_at`); run
+   `--resume <id>` from that worktree or reconcile it". Because the common
+   directory is shared by every linked worktree, this is also the
+   cross-worktree exclusion: two worktrees selecting the same pending task
+   while the remote has no ref race on one `link`, and exactly one proceeds.
+   The per-invocation lock serialises the *attempt*; the record is what
+   reserves the task *between* invocations.
 3. **Commit, without moving the branch.** Write the task record in the
    worktree and create the commit object with `commit-tree` (parent
    `base_head`). Pin it against garbage collection with a create-only
    `update-ref refs/agentic-task/prepared/<task-id> <new_sha> ""` (shared in
    the common directory, never pushed, deleted at publication). Then rewrite
    the prepared record atomically (temporary file in the same directory,
-   `fsync`, `rename` over, `fsync` the directory) with `phase: "committed"` and
-   `new_sha`. The `operation_id`, `expected_authority_sha` and `base_head` are
-   copied, never recomputed.
+   `fsync`, `rename` over the existing final name — replacement is intended
+   here, the reservation already exists — `fsync` the directory) with
+   `phase: "committed"` and `new_sha`. The `operation_id`,
+   `expected_authority_sha` and `base_head` are copied, never recomputed. The
+   gap between `commit-tree` and the pin is harmless: an unreferenced object
+   is simply recreated on retry.
 4. **Advance the branch.** `update-ref <branch> <new_sha> <base_head>`. If the
    branch is no longer at `base_head`, refuse; the record stays `committed`,
    the branch is untouched, and `--resume` can retry the advance once the
@@ -299,12 +314,13 @@ from HEAD or the remote:
 
 | Record state on `--resume` | Meaning | Action |
 |---|---|---|
-| `reserved`, no `new_sha` | crash after step 2 | restore the task path from `base_head` if the worktree copy differs, then re-run steps 3–5 with the recorded `expected_authority_sha`; `base_head` must still be the branch tip, else refuse |
+| `reserved`, no `new_sha`, **no pin ref** | crash after step 2, or in step 3 before the pin | restore the task path from `base_head` if the worktree copy differs, then re-run steps 3–5 with the recorded `expected_authority_sha`; `base_head` must still be the branch tip, else refuse |
+| `reserved`, no `new_sha`, **pin ref present** | crash in step 3 after the create-only pin, before the record rewrite | the pin is the evidence and the retry must **adopt** it, not recreate it (a second create-only `update-ref` fails with "reference already exists" even for the same sha): read the pinned sha; require its parent to be `base_head`, its diff against `base_head` to touch exactly `.agents/tasks/<task-id>.json`, the decoded record to carry `id == task_id` and the status the operation writes, `claimed_by`/`runtime` equal to the reserved `actor`, and the commit author to be the runtime identity; on match, rewrite the record to `committed` with `new_sha = pinned sha` and continue with steps 4–5; on mismatch, refuse, keep pin and record as evidence, and report both — never replace the pin, never re-read `expected_authority_sha` |
 | `committed`, branch at `base_head` | crash after step 3 | verify `new_sha` exists (the pin ref guarantees it), its parent is `base_head` and its tree carries the record the operation wrote; run steps 4–5 |
 | `committed`, branch at or past `new_sha` | crash after step 4 | step 5, then publish |
 | `committed`, branch elsewhere | worktree owner moved the branch | refuse with both shas; record and pin kept for explicit reconciliation |
 | `prepared` | ready | publish, below |
-| no record, tombstone present | replayed publication | see *replay* below |
+| no record, tombstone present for the requested operation | replayed publication | see *replay* below |
 | no record, no tombstone | never prepared | exit 2, "no prepared operation for task `<id>`"; a fresh `claim` that finds the task `claimed` on the branch but has no record reports exactly this |
 
 *Publish* (`--resume <task-id>`, explicit grammar; also the only path a
@@ -317,9 +333,11 @@ operation wrote, then require `new_sha` to exist on the remote
 is `null`, else the exact CAS with `beforeOid = expected_authority_sha`.
 Read back. On success, acknowledge **only the recorded `new_sha`**, update
 the local authority ref, delete the pin ref, and **rename the record to a
-tombstone** `<common-dir>/agentic-task/published/<task-id>.<operation_id>.json`
+tombstone**
+`<common-dir>/agentic-task/published/<task-id>.<operation>.<operation_id>.json`
 with `phase: "published"`, `published_at` and the confirmed authority sha —
-the operation's identity outlives its completion. The expectation is never
+the operation's identity outlives its completion. A task that is claimed and
+later completed therefore leaves two tombstones, one per operation. The expectation is never
 rebased onto a new winner: if the authority ref now holds a different sha,
 report that sha as the winner, keep the prepared record, the pin and the
 local commit for explicit reconciliation, and exit non-zero. The prepared sha
@@ -327,32 +345,55 @@ is never re-derived from HEAD: if HEAD has moved past `new_sha`, publication
 still targets `new_sha` (it is on the branch's history) and says so; if
 `new_sha` is no longer reachable from the branch, publication refuses.
 
-*Replay.* A `--resume` that finds no prepared record but a tombstone for the
-task re-reads the authority ref through the transport: equal to the
-tombstone's confirmed sha → "operation `<operation_id>` already published at
-`<sha>`", exit 0, no mutation; different → report both shas, exit non-zero.
-This is what distinguishes a completed replay from a never-prepared resume,
-which exits 2 as above. Tombstones are tiny, machine-local and retained; a
-pruning command is out of scope.
+*Replay.* The operation is fixed by the command (`claim --resume` replays a
+claim, `complete --resume` a completion). A `--resume` that finds no prepared
+record selects the tombstone whose `operation` equals the command's, whose
+`repository_identity` equals the verified repository's and whose `actor`
+equals the child's; another actor's tombstone is reported, not adopted. With
+the tombstone selected it re-reads the authority ref through the transport:
+equal to the tombstone's confirmed sha → "operation `<operation_id>` already
+published at `<sha>`", exit 0, no mutation; different, but equal to the
+confirmed sha of this actor's *later* completion tombstone → "claim
+`<operation_id>` published at `<sha>` and since superseded by completion
+`<sha>`", exit 0, no mutation; different and unexplained → report both shas,
+exit non-zero. No tombstone for the requested operation and no prepared
+record is the never-prepared case, exit 2 — a stale `claim --resume` after a
+completion is therefore never mistaken for one. Tombstones are tiny,
+machine-local and retained; a pruning command is out of scope.
 
 Cases the tests must drive, each asserting the remote, the branch, the pin
-ref and the record afterwards: `EEXIST` on reservation from a second linked
-worktree (nothing else changed; the first record intact byte-for-byte); crash
-after reservation (resume re-runs from the record, the recorded
+ref and the record afterwards, with **failure injection at every boundary
+named here** (a hook between primitives that raises after the primitive has
+taken effect): `EEXIST` on the reservation `link` from a second linked
+worktree (nothing else changed; the first record intact byte-for-byte);
+interruption after the temporary reservation file is written but before the
+`link` (no reservation exists; the next prepare removes the stale temporary
+and proceeds; `--resume` exits 2); interruption after `link`, before `unlink`
+of the temporary (the reservation is complete and parseable; the temporary is
+swept); crash after reservation (resume re-runs from the record, the recorded
 `expected_authority_sha` is used even if the remote now differs); crash after
-commit, before the branch advance (pin keeps the object; resume advances
-exactly once); crash after the advance, before the mark (resume marks and
-publishes); branch moved by the owner between commit and advance (refusal,
-nothing moved); crash after the record, before publication (resume publishes);
-CAS accepted but the process dies before read-back (resume reads back, finds
-the ref already at `new_sha`, completes without a second mutation);
-contention (another host won; resume reports the winner, no retry, the
-recorded expectation unchanged); replay of a successful publication (tombstone
-path, exit 0, no mutation); `--resume` on a never-prepared task (exit 2); HEAD
-moved after prepare (publication targets the recorded sha). "No partial
-state" was the first draft's claim; the real state between the phases is
-*reserved*, *committed*, *prepared* or *published*, and each is recorded so
-that it can be finished or reconciled, never guessed.
+`commit-tree`, before the pin (object unreferenced; retry recreates it); crash
+after the pin, before the `committed` rewrite (resume adopts the pinned sha
+after validating it against the reserved record; a second create-only pin is
+never attempted; a pinned commit whose parent, path set, record or author
+mismatch is refused with pin and record kept); crash after commit, before the
+branch advance (pin keeps the object; resume advances exactly once); crash
+after the advance, before the mark (resume marks and publishes); branch moved
+by the owner between commit and advance (refusal, nothing moved); crash after
+the record, before publication (resume publishes); CAS accepted but the
+process dies before read-back (resume reads back, finds the ref already at
+`new_sha`, completes without a second mutation); contention (another host
+won; resume reports the winner, no retry, the recorded expectation
+unchanged); replay of a successful publication (tombstone path, exit 0, no
+mutation); completion replay with both the claim and the completion tombstone
+present (the completion tombstone is selected, exit 0); stale claim replay
+after the completion has published (the claim tombstone is selected, the ref
+equals the completion tombstone's sha, reported as superseded, exit 0);
+`--resume` on a never-prepared task (exit 2); HEAD moved after prepare
+(publication targets the recorded sha). "No partial state" was the first
+draft's claim; the real state between the phases is *reserved*, *committed*,
+*prepared* or *published*, and each is recorded so that it can be finished or
+reconciled, never guessed.
 
 `authority` is unchanged (it prints the discriminator and performs no remote
 write). `complete` uses the same CAS to move the ref from the claim sha to the
@@ -470,7 +511,9 @@ moves the ref.
   from a process running as the same user. Hiding a pathname is not a
   boundary; the verification of the child's bytes is.
 
-## 12. Questions resolved in review, round 2 (2026-09-17)
+## 12. Questions resolved in review, rounds 2 and 3 (2026-09-17)
+
+### Round 2
 
 - **Which runtime mints (§5).** The round-1 text required "the verified
   operator runtime" while `agentic-task` dispatches only under `coordination`
@@ -497,3 +540,27 @@ moves the ref.
   key. Provisioning that key to a second person is an owner step outside this
   design, like every other credential provisioning; the design does not make
   it necessary for reading, reviewing or human commits.
+
+### Round 3 (2026-09-17)
+
+- **Pin present while the record is still `reserved` (§6).** Reproduced by
+  the reviewer: a retried create-only `update-ref` fails with "reference
+  already exists" even for the identical sha. Resolved with a dedicated
+  recovery row: the retry adopts the pinned commit after validating parent,
+  path set, decoded record, actor and author against the reserved record;
+  mismatch refuses and keeps the evidence; the pin is never replaced and the
+  expected authority sha is never re-read.
+- **Reservation created but incomplete (§6).** `O_EXCL` create followed by a
+  write is not atomic publication. Resolved by writing the complete record to
+  a temporary name, `fsync`, then `link(2)` to the final name — atomic and
+  no-replace, unlike a replacing `rename` — then `unlink` the temporary and
+  `fsync` the directory; stale temporaries are swept under the lock. The final
+  name therefore never exists incomplete, so no recovery for that state is
+  needed; the temporary-only state is tested.
+- **Failure injection** at every named boundary is now a stated test
+  requirement (§6), including the two above and the harmless
+  `commit-tree`-before-pin gap.
+- **Two tombstones per task (§6, non-blocking).** Tombstones are named by
+  operation; `--resume` selects by the command's operation plus repository
+  identity and actor; completion replay with both present and stale claim
+  replay after completion are defined and tested.
