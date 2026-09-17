@@ -529,10 +529,14 @@ locally; actual two-host operation and managed macOS startup remain unverified.
 
 ### Physical two-host acceptance evidence
 
-Once the reviewed 0.7 release and task-0019 stack are installed, use
-`python -m agentic_task.two_host_acceptance` from the reviewed coordination
-profile to capture each host's redacted release/session/log digests, export the
-authenticated service audit and terminal status, and check the complete
+Once the reviewed 0.7 release and task-0019 stack are installed, run
+`agentic-task acceptance <command> <absolute-repository> ...` through the verified
+coordination launcher for `capture-session`, `record-provenance`, `capture-service`
+and `verify-online`. This supplies the checked repository, runtime, origin and
+credential bindings. Local `capture-host`, `assemble` and `verify` still use
+`python -m agentic_task.two_host_acceptance` from that coordination profile.
+Together these commands capture each host's redacted release/session/log digests,
+export the authenticated service audit and terminal status, and check the complete
 interruption/recovery workflow. The exact agent-operated sequence and evidence
 boundary are in
 [`docs/specs/two-host-acceptance.md`](../docs/specs/two-host-acceptance.md).

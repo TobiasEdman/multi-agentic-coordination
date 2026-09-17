@@ -4,7 +4,7 @@
     "name": "multi-agentic",
     "preflight": {
       "filename": "verified_toolchain.py",
-      "sha256": "8b66d64ae5481ce3cfb64492f44e5cbfd92b163f457d328dfd03f72ad3164749"
+      "sha256": "5d4302a4d1a0d67fef6dddd873af77295cc39eb896ce11faf6537bb8fbc88080"
     },
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",
@@ -24,8 +24,8 @@
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
-  "package_file_count": 88,
-  "package_tree_sha256": "7f322780a5302435d713a1c71d61a2c3b8df265f391d26dafac45b15d78d22e6",
+  "package_file_count": 100,
+  "package_tree_sha256": "dd44412fc64af528bfa0c3f20f16f80f55cc7cc663ee9fbcbdd108300ce41d3b",
   "runtime_profiles": {
     "Darwin-arm64-cpython-314": {
       "authentication": {
@@ -262,9 +262,9 @@
         "base_executable_sha256": "fe027e1504df20b6b93b1c9dbc2695a3dc592cd0dc7916b1a3349c97d9104527",
         "implementation": "cpython",
         "runtime_library_relative_path": "lib/libpython3.14.dylib",
-        "runtime_library_sha256": "83510b4092a4b3fa79e2c7cbb5342da229c403f827911b9202d265f755531598",
+        "runtime_library_sha256": "76fbb7f221d4d14be99f5fde9160dc40a1ad0b23f8ccac82e0e0ec1f76d845de",
         "stdlib_file_count": 704,
-        "stdlib_tree_sha256": "b3c3a689d845dd4347ab8808a9d717fc8b9fdd49d3df7cac487d8af7c34da16a",
+        "stdlib_tree_sha256": "f83d34b2010022c40669132564dbf34dfee01fe947f6c95ab4fd371094bb9933",
         "venv_python_names": [
           "python",
           "python3",
@@ -353,7 +353,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "version": "0.7.1",
-          "tree_sha256": "cddc96453443f334942d8348dd00994c19aee4eebf721143764e00d964a18002"
+          "tree_sha256": "88b711992d2ba89b2d99c11356b0f1031e79a7f1a0e2c67bb30f5d9cca0b148b"
         },
         "pygments": {
           "artifact": {
@@ -731,7 +731,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "version": "0.7.1",
-          "tree_sha256": "cddc96453443f334942d8348dd00994c19aee4eebf721143764e00d964a18002"
+          "tree_sha256": "88b711992d2ba89b2d99c11356b0f1031e79a7f1a0e2c67bb30f5d9cca0b148b"
         },
         "pygments": {
           "artifact": {

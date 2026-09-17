@@ -84,9 +84,13 @@ Interrupted sessions must recover without duplicate work or reuse of obsolete ap
   GitHub carries code and published evidence, not a replacement coordination database.
 - Colleague B reports runtime availability,
   write access to both repositories, cloned checkouts and HTTPS remotes (issue 4 below).
-- Release v0.6.0 still distributes `agentic-task-colleague_b-0.6.0-ea0d979.zip`; example-consumer's
-  local toolchain is 0.7.0. Verify compatibility and prepare a reviewed matching release
-  before recommending mutating CLI operations. His installation outcome is still pending.
+- Release v0.6.0 distributed `agentic-task-colleague_b-0.6.0-ea0d979.zip`; example-consumer's
+  local toolchain was an unpublished 0.7.0. **Superseded 2026-09-15:** the reviewed
+  matching release exists — `v0.7.1` at `ce102a6e0868e89d9824eb6ef7becb123d33131d`,
+  wheel `1f23d1b32e34d39c80a8d32cdc846af76dcf37d8f1b612c05f50dbd6f702e007`, with a
+  detached receipt and standalone verifier, verified in sixteen fresh prefixes on
+  both platforms. Colleague B's onboarding step 4 (install the reviewed wheel under a
+  wheel-SHA-named prefix) is now possible; his installation outcome is still pending.
 
 ## Confirmed gaps and constraints
 
@@ -193,6 +197,21 @@ available reviewer vendors. Human ownership, device identity and vendor checks s
 
 ## Acceptance checks
 
+**Scope decision 2026-09-15** [user-stated]: the repository stays on the private
+account and the pilot service is parked
+([decision record](../decisions/repository-hosting-private-account-2026-09-15.md)).
+Rows that presuppose the active service — the first seven and "Service/network
+restarts" — are **out of scope** with it. "Head or target changes after review" is
+**kept** (enforced by the merge gate). "Both hosts restart during a task" is **kept,
+narrowed** to reconciliation through the GitHub durable record and the verified
+toolkit. **Added:** a physical two-host round-trip — Tobias and Colleague B each on their
+own machine, running a reviewed release that contains the supported non-service
+claim path (planned 0.7.2; `v0.7.1` is installation evidence only, since its
+launcher rejects a direct claim and the #92 grammar change alone supplies no
+private-remote authentication) — completing claim → write → publish through the
+gate, which is the operational completion criterion. The table below is retained
+unchanged as the record of the original design.
+
 | Scenario | Required observation |
 |---|---|
 | Two people both run Claude and Codex | Correct principal receives each task; no runtime-wide impersonation |
@@ -206,12 +225,25 @@ available reviewer vendors. Human ownership, device identity and vendor checks s
 | Service/network restarts | Persisted state recovers; no fabricated receipt or authority |
 | Both hosts restart during a task | End-to-end result reconciles; humans do not relay messages |
 
-For the physical run, retain each host's toolchain digest, authenticated principal/device
-and session IDs, assignment/delivery IDs, service event records, injected interruption and
-recovery timestamps, and exact PR head/base plus rejected stale review. Record receipt,
-accepted assignment and completed work separately. Never put credentials in the evidence.
-The first bounded example-consumer task should exercise these transitions with both people's
-agents; a successful local simulation or a manually relayed issue comment is insufficient.
+**Historical — the parked service design.** For that physical run the plan was to
+retain each host's toolchain digest, authenticated principal/device and session IDs,
+assignment/delivery IDs, service event records, injected interruption and recovery
+timestamps, and exact PR head/base plus rejected stale review, recording receipt,
+accepted assignment and completed work separately. Those service-issued identifiers
+do not exist under the 2026-09-15 decision and are not required.
+
+**What the retained GitHub-based two-host run must record** (no such run has taken
+place): each host's verified toolchain digests (wheel, receipt, verifier) and install
+profile; each agent's `AGENT_ID`, `AGENT_RUNTIME` and `AGENT_MODEL`; the task id, the
+claim commit sha, the expected and observed authority-ref shas and the compare-and-swap
+outcome on each host, including the losing side of a contended claim; the branch push
+shas; every PR head/base tuple and the durable verdict comment ids; at least one
+injected interruption on each host (process kill or restart) with timestamps and the
+reconciliation that followed from the GitHub record alone; and one head change after
+review with the stale approval rejected and the fresh sha re-reviewed. Never put
+credentials in the evidence. The first bounded example-consumer task should exercise
+these transitions with both people's agents; a successful local simulation or a
+manually relayed issue comment is insufficient.
 
 ## Boundaries and unresolved inputs
 
@@ -710,12 +742,16 @@ supported rollback; recovery requires a coordinated storage migration.
 
 The tests exposed a pre-existing replay problem: fresh service policy
 observations change `verified_at` and `expires_at` even for an identical client
-heartbeat. Heartbeat comparison now ignores only these two immediate fields
-inside service-owned policy evidence. Stored fingerprints are unchanged,
+request. Core coordination replay now ignores only these two immediate fields
+inside service-owned policy evidence, including session startup, claims and
+messages. The operation name must still match. Stored fingerprints are unchanged,
 including migrated records. All other policy, actor and request fields retain
 canonical JSON comparison, including boolean/number distinctions. Current policy
-validation and locked credential checks still run before replay; governance and
-other core operation comparisons are unchanged.
+validation and locked credential checks still run before replay. Governance
+approval replay uses a separate ledger and retains its existing comparisons.
+An old response remains historical: replay does not extend a lease or recreate
+effects. Workers must confirm a recovered session through a fresh heartbeat;
+write authorization still checks the current claim expiry and fencing token.
 
 Verification covers zero business snapshot reads/writes/exports, 10,000 archived
 responses with unchanged query count and bounded serialized fetched-row size,

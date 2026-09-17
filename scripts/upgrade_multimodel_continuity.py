@@ -66,7 +66,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/security-reviewer-installer-v3.md": "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20",
     "agentic_task/resources/security-reviewer.md": "8c942781f06dac69f1b27fdaa5a2c1f7b72aaf097144f18b722e5cb0645b20c0",
     "agentic_task/resources/tasks.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    "agentic_task/resources/toolchain-lock.json": "8cfefdb39582f35c6ea8eb1a8062cb8d2996eebf2df13c2b4e0c7ccd82111df2",
+    "agentic_task/resources/toolchain-lock.json": "fe895cca70ad008b4fe91bf9dc503fd9f6e5571330e173f8815e25a31d177073",
     "agentic_task/resources/toolchain-lock-installer-v4.json": "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3",
     "agentic_task/verified_context.py": "1db203e91f37064a7234f63c853ccef796507c47f1f5c245798de79a6ca16d1a",
 }

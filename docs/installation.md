@@ -119,6 +119,28 @@ retained as byte-exact package snapshots. Upgrade and refresh replace only
 managed content, atomically advance the manifest and receipt, and preserve the
 original pre-install rollback boundary. A second invocation is unchanged.
 
+### Migrating an installer-v4 placeholder lock
+
+A repository bootstrapped by the installer-v4 generation carries an
+`.agents/toolchain-lock.json` whose runtime profiles predate
+`platform.compatibility_tag`. Every release before `v0.7.1` refuses it with
+`toolchain runtime profile is invalid`, before the installer can run, because the
+lock fails `_load_lock` and the template contract independently.
+
+Since `v0.7.1` (#79), `verify --bootstrap` accepts that lock as a one-time
+migration **only** when the repository's raw bytes are identical to the packaged
+`toolchain-lock-installer-v4.json` (SHA-256
+`f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3`). The comparand
+is read from the authenticated operator package, never from the repository, and a
+single altered byte falls through to the ordinary full-contract rejection.
+
+To migrate: install a verified build that contains #79, then run the same
+`agentic-task init /absolute/path/to/repo --apply`; the placeholder is accepted and
+replaced. Do not hand-fill `compatibility_tag`, delete the lock, patch the installed
+verifier, or install an unverified local build — each defeats the verification
+path by design. A build that predates #79 cannot perform this migration, whatever
+its version string says.
+
 The optional review profile is explicit because CI configuration can affect
 repository policy:
 
@@ -167,10 +189,46 @@ rollback aborts without modifying it.
   rollback proves they contain no unmanaged entries.
 - The installer makes no Git commit. Review and commit the resulting diff as a
   distinct logical change.
+- The verified launcher forwards an explicit `agentic-task` grammar and nothing
+  else, and every forwarded command must name the verified repository as its
+  repository argument. Forwarded without service bindings: `init`, `list`,
+  `uninit`, `receipt materialize`, and — planned for 0.7.2, unreleased as of this
+  writing — the local task-claim protocol `authority`, `claim`, `complete` and the
+  `doctor` diagnostic. Forwarded with service bindings: the `governance`,
+  `assignment`, `approval`, `acceptance`, `merge`, `review`, `revert`, `submit`,
+  `submit-prepare` and `adjudicate` families. Refused: `dryrun` (it executes a
+  caller-supplied test command) and every command not listed. The child carries
+  `AGENT_ID`, `AGENT_RUNTIME` and a validated `AGENT_MODEL`, runs with a
+  trusted-tools-only `PATH` and no global Git configuration, and has no credential
+  helper; a forwarded command that must reach a remote therefore needs the
+  separately specified App-backed authority transport — see the note below.
 
 The receipt is intentionally local and is not part of a clone. Run rollback on
 the machine/worktree that performed installation. If that receipt is missing,
 the installer refuses destructive rollback and requires a manual audit.
+
+### Coordination remote under the verified launcher
+
+The launcher's child environment allows only the `https` Git protocol, sets
+`credential.helper` to empty, disables the global and system Git configuration,
+and forbids terminal prompts. Grammar admission of the local claim commands
+(planned for 0.7.2) is therefore not an operational claim path on its own:
+
+- `authority` is unaffected — it prints the credential-free remote discriminator
+  from the configured remote URL and performs no network access.
+- `claim` and `complete` must read and update the remote authority ref. Against a
+  private HTTPS coordination remote the read fails closed with "could not read
+  canonical coordination remote; no mutation performed", and nothing is
+  arbitrated. Without a remote a claim is local-only and provides no
+  cross-machine arbitration.
+
+The prerequisite, decided 2026-09-16 and specified separately, is an App-backed
+compare-and-swap on the authority refs through a narrow Coordinator App
+transport profile, with the launcher supplying the child a fixed narrowed token
+and never the App key. Until that ships in a reviewed release, the 2026-08-31
+interim rule remains the only claim route, and this section describes a
+documented limitation. Do not work around it by re-enabling credential helpers,
+patching the launcher, or running the claim outside it.
 
 Profiles are immutable for one installation. To move from `coordination` to
 `review`, run a verified `uninit --apply` and then a new `init --profile review
