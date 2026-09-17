@@ -1,13 +1,26 @@
-# Two-host acceptance evidence
+# Two-host acceptance evidence — parked service contract
 
-Status: authenticated provenance implemented for task 0035; no physical run has passed.
+Status updated 2026-09-16: **this service-based contract is parked**, following
+Tobias's decision of 2026-09-15 to keep the private-account target and narrow
+task 0019. The decision and proposed ledger revision are recorded in
+[PR #91](https://github.com/TobiasEdman/multi-agentic/pull/91), under review.
+The retained GitHub/toolkit two-host run is described in
+[`two-host-readiness-2026-09-15.md`](two-host-readiness-2026-09-15.md);
+it does not require this contract's service snapshots or `verify-online`.
 
-This contract turns task 0019's physical Tobias/Colleague B acceptance requirement
-into work that host and coordinator agents can execute. It does not deploy the
-pilot, issue credentials, publish a release, run a model, merge a pull request,
-or authenticate facts by itself. PostgreSQL-backed service records, existing
-delivery signatures, repository protection and the reviewed release remain the
-authority.
+The rest of this document preserves the original service acceptance procedure
+as reference for a separately authorized future reopening. **Do not execute it
+as the current onboarding plan.** Authenticated provenance is included in the
+reviewed [0.7.1 release](https://github.com/TobiasEdman/multi-agentic/releases/tag/v0.7.1),
+but no physical service run has passed. That release still pins the non-routable
+origin described below. Publication neither activates the service nor proves
+successful non-service claims.
+
+For the parked contract only, PostgreSQL-backed service records, existing
+delivery signatures, repository protection and the reviewed release remain
+the authority. The procedure itself does not deploy the pilot, issue
+credentials, publish a release, run a model, merge a pull request, or
+authenticate facts.
 
 The verifier has three separate outcomes:
 
@@ -85,10 +98,13 @@ file is never overwritten.
 
 Do not start the physical run until all of these are true:
 
-1. The stacked task-0019 implementation, including macOS supervision, has been
-   reviewed and included in a non-placeholder 0.7 release. The current repository
-   template still contains zero source/wheel digests, so it cannot satisfy host
-   capture.
+1. The task-0019 implementation, including macOS supervision, must come from a
+   reviewed release with a matching wheel, detached receipt and standalone
+   verifier. Release 0.7.1 supplies those artifacts. Its embedded source template
+   intentionally retains zero provenance fields; the detached receipt binds the
+   actual source and wheel. Use that receipt, never the source template alone.
+   Before authenticated physical capture, a separate reviewed activation release
+   must also bind the provisioned HTTPS origin as described below.
 2. Tobias's and Colleague B's devices, clones, principals and current sessions have
    been constitutionally provisioned. Neither worker holds the operator key.
 3. Both host watchers run through the same verified release and use assignment
@@ -99,7 +115,7 @@ Do not start the physical run until all of these are true:
    reviewed after deliberate movement, and the recorded merge commit that is
    current after the effect.
 
-The unreleased v1 host-capture contract now requires an explicit provenance
+The v1 host-capture contract requires an explicit provenance
 agent selection. Earlier rehearsal observations without it must be recaptured;
 the verifier does not infer the selection from array order or the first journal
 writer. This does not migrate or certify earlier physical evidence.
@@ -217,7 +233,7 @@ completed, rebound assignment.
   "toolchain": {
     "lock_file": "/absolute/release/toolchain-lock.json",
     "install_manifest_file": "/absolute/checkout/.agents/install-manifest.json",
-    "wheel_file": "/absolute/release/multi_agentic-0.7.0-py3-none-any.whl"
+    "wheel_file": "/absolute/release/REPLACE_WITH_ACTIVATION_RELEASE_WHEEL.whl"
   },
   "agents": [
     {
@@ -356,5 +372,7 @@ event, and a later healthy monitor ending in `closed`.
 No existing test or generated example is evidence that this run happened. The
 first consistent physical bundle from Tobias's and Colleague B's machines, together
 with its successful online verification report, must be retained and reviewed
-as immutable run evidence. Task 0019 remains operationally incomplete until
-that run has occurred against the reviewed release and deployed service.
+as immutable run evidence if this service contract is reopened. Those criteria
+complete the service contract only; they are not the narrowed task 0019's
+current operational gate. Its retained two-host evidence requirements are in
+the [readiness record](two-host-readiness-2026-09-15.md).
