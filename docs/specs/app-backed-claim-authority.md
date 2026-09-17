@@ -1,6 +1,7 @@
 # Spec — App-backed compare-and-swap for the task authority refs
 
-Status: **draft for review, 2026-09-16.** Design only; nothing implemented.
+Status: **draft for review, 2026-09-16; revised 2026-09-17 after round-2
+review (§12).** Design only; nothing implemented.
 Decided by Tobias on 2026-09-16 [user-stated] after the private-account
 decision ([decision record](../decisions/repository-hosting-private-account-2026-09-15.md))
 parked the governance service. Step one — forwarding the local claim commands
@@ -122,12 +123,14 @@ launcher has already hash-verified.
 
 ## 5. The launcher binding and the parent/child transport contract
 
-The launcher gains three optional arguments, accepted only together and only
-for `claim`, `complete` and `list`. `authority` and `doctor` never mint and
-never contact the network: `authority` prints the discriminator computed from
-the configured remote URL, and `doctor` verifies the binding by file checks
-only (existence, ownership, mode, disjointness) and reports whether it is
-present. Supplying the binding with a service command or with `init` is a
+The launcher gains four optional arguments, accepted only together and only
+for the four commands `claim`, `complete`, `list` and `doctor`. `authority`
+never accepts them: it prints the discriminator computed from the configured
+remote URL and nothing else. `doctor` accepts them but never mints and never
+contacts the network: it verifies the binding by file checks only (existence,
+ownership, mode, disjointness of the key file; receipt profile of the operator
+prefix) and reports whether it is present and well-formed. Supplying the
+binding with a service command, with `init`, or with `authority` is a
 `VerificationError`, exactly as the governance bindings are refused for
 non-service commands:
 
@@ -136,15 +139,46 @@ non-service commands:
 - `--claim-authority-key-file` — under the operator credential root, mode
   0600 in a 0700 directory, disjoint from every trust root (the same checks
   `_configure_governance_service` applies to the governance token file).
+- `--claim-authority-operator-prefix` — the installed prefix whose receipt
+  carries the `operator` install profile; the mint runs there (below).
 
-**Who signs the JWT.** The stdlib bootstrap launcher cannot import ambient
-`jwt` or `cryptography`, and must not. Minting runs in the *verified operator
-runtime* — the installed prefix whose `operator` install profile carries
-hash-verified `pyjwt` and `cryptography` distributions — through the reviewed
-`agentic_task.github_app` mint path, invoked by the launcher after runtime
-verification and before the child starts. A launcher that verifies a
-`coordination` profile without those distributions fails closed before mint:
-"claim-authority binding requires the operator profile".
+**Who signs the JWT, and in which verified runtime.** The stdlib bootstrap
+launcher cannot import ambient `jwt` or `cryptography`, and must not. The
+`coordination` profile — the only profile that dispatches `agentic-task`
+(`_LAUNCHER_TOOL_PROFILES`, `_require_tool_install_profile`) — carries neither
+distribution by design, and the release lock binds every console script to
+exactly one profile (`verify`, "toolchain entrypoint profile matrix is
+invalid"). Two consequences the earlier draft left implicit are now the
+contract:
+
+- **Dispatch is unchanged.** `agentic-task` stays a `coordination` entrypoint;
+  the child is the coordination prefix's `agentic-task`, verified as today.
+  The operator profile's entrypoint matrix does *not* gain `agentic-task`, and
+  `_require_tool_install_profile` keeps rejecting `agentic-task` under
+  `operator`. (Rejected alternative: assigning `agentic-task` to both
+  profiles. It would need the one-profile-per-entrypoint invariant relaxed and
+  would pull `cryptography`/`pyjwt` into the claiming child, which §5's key
+  boundary exists to avoid.)
+- **Minting is a separate verified operator invocation, in the parent.** A new
+  operator-profile console script, `agentic-claim-authority-mint`
+  (`agentic_task.claim_authority:main`), is added to `_EXPECTED_CONSOLE_SCRIPTS`
+  and to `_INSTALL_PROFILE_ENTRYPOINTS["operator"]`, so the matrix stays
+  one-to-one and the 0.7.2 lock records it. When the binding is supplied, the
+  launcher (1) verifies the coordination prefix for the child exactly as
+  today, (2) verifies `--claim-authority-operator-prefix` against its own
+  receipt with `install_profile="operator"` through the same `verify()` and
+  fails closed before any mint if that receipt names another profile or the
+  hash-verified `pyjwt`/`cryptography` import probes fail ("claim-authority
+  binding requires a verified operator prefix"), (3) runs
+  `agentic-claim-authority-mint mint` in the verified operator runtime with
+  the key path, app id, installation id and the canonical remote's
+  `owner/repo`, reading one JSON object from its stdout pipe — the token never
+  touches disk — and (4) after the child exits runs
+  `agentic-claim-authority-mint revoke` in the same operator runtime with the
+  token on stdin (the `finally` below). Both mint and revoke go through the
+  reviewed `agentic_task.github_app` code path. Order is fixed: profile and
+  receipt checks, then mint, then child; an invalid or mismatched profile is
+  therefore refused before a JWT is ever signed.
 
 **The private key never enters the child.** The parent mints one installation
 token for the single bound repository, narrowed at mint to
@@ -175,8 +209,9 @@ reader rejects arrays by design.
 **Lifetime and revocation.** GitHub installation tokens expire after one hour;
 the lifetime is not caller-selectable. The parent revokes the token
 (`DELETE /installation/token`, outside the child's allowlist, executed with the
-token itself) in a `finally` on success, failure and timeout; expiry covers a
-parent crash. A revoked or expired token makes every later child request fail
+token itself through `agentic-claim-authority-mint revoke` in the verified
+operator runtime) in a `finally` on success, failure and timeout; expiry
+covers a parent crash. A revoked or expired token makes every later child request fail
 closed with `github_request_not_allowed`-class errors, never a silent retry.
 
 The existing `coordination_authority` discriminator — a sha256 of the
@@ -204,19 +239,73 @@ selects only *pending* tasks, so after local preparation the record reads
 record that is already locally `completed`; and a successful completion's
 replay fails its authoritative-status check.
 
-*Prepare* (verified mode): select the task exactly as today, create the local
-claim (or completion) commit with `_commit_task`, and write a **prepared
-record** under the repository's Git common directory
-(`.git/agentic-task/prepared/<task-id>.json`, mode 0600, machine-local like the
-installer receipt, never committed): `repository_identity`
-(`st_dev:st_ino` of the verified repo plus the canonical remote
-discriminator), `task_id`, `operation` (`claim` | `complete`),
-`expected_authority_sha` (the authority ref value observed at prepare, or
-`null` for create-if-absent), `new_sha` (the exact local commit created),
-`branch`, `actor` (`AGENT_ID`, `AGENT_RUNTIME`, `AGENT_MODEL`), and
-`prepared_at`. Exit with a distinct status and the message "claim prepared on
-branch `<name>` at `<new_sha>`; push the branch, then run
-`agentic-task claim <repo> --resume <task-id>`".
+**The recovery record exists before anything it must recover.** The earlier
+draft wrote the prepared record *after* `_commit_task` had advanced the
+branch, so a crash in that gap left a `claimed` record on the branch, no
+prepared record, and no copy of the authority sha the operation had observed —
+the one value `--resume` cannot re-derive without reading a later winner. The
+order is therefore inverted and made durable at every boundary. All of
+*prepare* runs under the existing common-directory lock (`_coordination_lock`,
+`<common-dir>/agentic-task.lock`), and `_commit_task` is split into two
+primitives it already contains: *create the commit object* (`commit-tree`, no
+ref moved) and *advance the branch* (`update-ref <branch> <new> <old>`, a
+local compare-and-swap).
+
+*Prepare* (verified mode), in this order:
+
+1. **Observe.** Select the task exactly as today (`claim`: first pending not
+   claimed on the remote; `complete`: the task this actor holds), and read the
+   authority ref through the App transport. The value read — a sha, or absent —
+   is `expected_authority_sha` and is never read again for this operation.
+2. **Reserve, exclusively.** Create
+   `<common-dir>/agentic-task/prepared/<task-id>.json` with
+   `O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600 in a 0700 directory opened and
+   checked the way the lock directory is (`_open_coordination_lock_directory`;
+   ownership, no ACLs, no symlink components). The record carries `phase:
+   "reserved"`, a random 128-bit `operation_id`, `repository_identity`
+   (`st_dev:st_ino` of the verified repo plus the canonical remote
+   discriminator), `task_id`, `operation` (`claim` | `complete`),
+   `expected_authority_sha` (sha or `null`), `branch` (the symbolic HEAD),
+   `base_head` (the branch tip at reservation), `actor` (`AGENT_ID`,
+   `AGENT_RUNTIME`, `AGENT_MODEL`) and `prepared_at`. `fsync` the file and the
+   directory. **`EEXIST` refuses the whole operation before any other change**:
+   "task `<id>` is already prepared (operation `<operation_id>`, actor, branch,
+   `prepared_at`); run `--resume <id>` from that worktree or reconcile it".
+   Because the common directory is shared by every linked worktree, this is
+   also the cross-worktree exclusion: two worktrees selecting the same pending
+   task while the remote has no ref race on one `O_EXCL` create, and exactly
+   one proceeds. The per-invocation lock serialises the *attempt*; the record
+   is what reserves the task *between* invocations.
+3. **Commit, without moving the branch.** Write the task record in the
+   worktree and create the commit object with `commit-tree` (parent
+   `base_head`). Pin it against garbage collection with a create-only
+   `update-ref refs/agentic-task/prepared/<task-id> <new_sha> ""` (shared in
+   the common directory, never pushed, deleted at publication). Then rewrite
+   the prepared record atomically (temporary file in the same directory,
+   `fsync`, `rename` over, `fsync` the directory) with `phase: "committed"` and
+   `new_sha`. The `operation_id`, `expected_authority_sha` and `base_head` are
+   copied, never recomputed.
+4. **Advance the branch.** `update-ref <branch> <new_sha> <base_head>`. If the
+   branch is no longer at `base_head`, refuse; the record stays `committed`,
+   the branch is untouched, and `--resume` can retry the advance once the
+   worktree owner has reconciled.
+5. **Mark prepared.** Rewrite the record with `phase: "prepared"`. Exit with a
+   distinct status and the message "claim prepared on branch `<name>` at
+   `<new_sha>`; push the branch, then run
+   `agentic-task claim <repo> --resume <task-id>`".
+
+Recovery is defined at each boundary and always starts from the record, never
+from HEAD or the remote:
+
+| Record state on `--resume` | Meaning | Action |
+|---|---|---|
+| `reserved`, no `new_sha` | crash after step 2 | restore the task path from `base_head` if the worktree copy differs, then re-run steps 3–5 with the recorded `expected_authority_sha`; `base_head` must still be the branch tip, else refuse |
+| `committed`, branch at `base_head` | crash after step 3 | verify `new_sha` exists (the pin ref guarantees it), its parent is `base_head` and its tree carries the record the operation wrote; run steps 4–5 |
+| `committed`, branch at or past `new_sha` | crash after step 4 | step 5, then publish |
+| `committed`, branch elsewhere | worktree owner moved the branch | refuse with both shas; record and pin kept for explicit reconciliation |
+| `prepared` | ready | publish, below |
+| no record, tombstone present | replayed publication | see *replay* below |
+| no record, no tombstone | never prepared | exit 2, "no prepared operation for task `<id>`"; a fresh `claim` that finds the task `claimed` on the branch but has no record reports exactly this |
 
 *Publish* (`--resume <task-id>`, explicit grammar; also the only path a
 prepared record can take): before any task selection or status check, load
@@ -227,26 +316,43 @@ operation wrote, then require `new_sha` to exist on the remote
 (`GET git/commits`). Perform create-if-absent when `expected_authority_sha`
 is `null`, else the exact CAS with `beforeOid = expected_authority_sha`.
 Read back. On success, acknowledge **only the recorded `new_sha`**, update
-the local authority ref, delete the prepared record. The expectation is
-never rebased onto a new winner: if the authority ref now holds a different
-sha, report that sha as the winner, keep the prepared record and the local
-commit for explicit reconciliation, and exit non-zero. The prepared sha is
-never re-derived from HEAD: if HEAD has moved past `new_sha`, publication
+the local authority ref, delete the pin ref, and **rename the record to a
+tombstone** `<common-dir>/agentic-task/published/<task-id>.<operation_id>.json`
+with `phase: "published"`, `published_at` and the confirmed authority sha —
+the operation's identity outlives its completion. The expectation is never
+rebased onto a new winner: if the authority ref now holds a different sha,
+report that sha as the winner, keep the prepared record, the pin and the
+local commit for explicit reconciliation, and exit non-zero. The prepared sha
+is never re-derived from HEAD: if HEAD has moved past `new_sha`, publication
 still targets `new_sha` (it is on the branch's history) and says so; if
 `new_sha` is no longer reachable from the branch, publication refuses.
 
-Cases the tests must drive, each asserting the remote and the prepared record
-afterwards: crash after the local commit but before the record is written
-(the commit is orphan-safe on the branch; a fresh `claim` sees `claimed` and
-reports the missing record with the recovery command); crash after the
-record, before publication (resume publishes); CAS accepted but the process
-dies before read-back (resume reads back, finds the ref already at `new_sha`,
-completes without a second mutation); contention (another host won; resume
-reports the winner, no retry); replay of a successful publication (no-op,
-record already gone); HEAD moved after prepare (publication targets the
-recorded sha). "No partial state" was the earlier draft's claim; the real
-state between the phases is *prepared but unconfirmed*, and it is recorded
-so that it can be finished or reconciled, never guessed.
+*Replay.* A `--resume` that finds no prepared record but a tombstone for the
+task re-reads the authority ref through the transport: equal to the
+tombstone's confirmed sha → "operation `<operation_id>` already published at
+`<sha>`", exit 0, no mutation; different → report both shas, exit non-zero.
+This is what distinguishes a completed replay from a never-prepared resume,
+which exits 2 as above. Tombstones are tiny, machine-local and retained; a
+pruning command is out of scope.
+
+Cases the tests must drive, each asserting the remote, the branch, the pin
+ref and the record afterwards: `EEXIST` on reservation from a second linked
+worktree (nothing else changed; the first record intact byte-for-byte); crash
+after reservation (resume re-runs from the record, the recorded
+`expected_authority_sha` is used even if the remote now differs); crash after
+commit, before the branch advance (pin keeps the object; resume advances
+exactly once); crash after the advance, before the mark (resume marks and
+publishes); branch moved by the owner between commit and advance (refusal,
+nothing moved); crash after the record, before publication (resume publishes);
+CAS accepted but the process dies before read-back (resume reads back, finds
+the ref already at `new_sha`, completes without a second mutation);
+contention (another host won; resume reports the winner, no retry, the
+recorded expectation unchanged); replay of a successful publication (tombstone
+path, exit 0, no mutation); `--resume` on a never-prepared task (exit 2); HEAD
+moved after prepare (publication targets the recorded sha). "No partial
+state" was the first draft's claim; the real state between the phases is
+*reserved*, *committed*, *prepared* or *published*, and each is recorded so
+that it can be finished or reconciled, never guessed.
 
 `authority` is unchanged (it prints the discriminator and performs no remote
 write). `complete` uses the same CAS to move the ref from the claim sha to the
@@ -296,14 +402,30 @@ moves the ref.
 ## 9. Tests required before merge
 
 - Transport: every rule in §4 positive and negative; body pins; the GraphQL
-  mutation shape; read-back mismatch; profile refuses every other endpoint
-  (parametrised over the existing profiles' allowlists to prove disjointness).
-- Launcher: bindings accepted only together and only for the five commands;
-  key-file placement and mode checks; the child environment contains the token
-  and never the key path; token narrowing arguments as sent.
-- CLI: verified-mode matrix from §6 including the three fail-closed rows;
-  create-if-absent vs. replace-exactly; loser reconciliation unchanged; the
-  interim (non-verified) path byte-for-byte unchanged.
+  mutation shape; read-back mismatch; the profile denies every request outside
+  its own rules (parametrised over the endpoints the other profiles allow, to
+  prove *denial*, not disjointness — commit reads intentionally overlap the
+  merge-observer rule, §11).
+- Launcher: bindings accepted only together and only for the four commands
+  `claim`, `complete`, `list`, `doctor`, refused for `authority`, `init` and
+  service commands; key-file placement and mode checks; the child environment
+  contains the token and never the key path; token narrowing arguments as
+  sent. **Real installed-profile dispatch:** build a coordination prefix and an
+  operator prefix with the fresh-prefix fixture used for the 0.7.1 candidate
+  matrix and assert, in order, that (a) the binding with a coordination child
+  and a verified operator prefix reaches the mint, (b) an
+  `--claim-authority-operator-prefix` whose receipt names `coordination`,
+  `service` or `worker` fails before any JWT is signed, (c) `agentic-task`
+  dispatched under `operator` is still refused by
+  `_require_tool_install_profile`, (d) `agentic-claim-authority-mint` is
+  refused under `coordination`, and (e) the 0.7.2 lock's entrypoint matrix
+  still assigns every console script to exactly one profile.
+- CLI: verified-mode matrix from §6 including the three fail-closed rows; the
+  reserve → commit → advance → mark ordering and every recovery row of the §6
+  table; create-if-absent vs. replace-exactly; loser reconciliation unchanged;
+  the interim (non-verified) path observably unchanged — it now runs through
+  the split commit primitives in one invocation, and the existing claim,
+  complete and lease-push tests must pass without modification.
 - End to end, in a fresh prefix on this host against a throwaway private
   repository under the same App installation: claim, contended claim from a
   second prefix (one winner), complete, list — recorded like the 0.7.1
@@ -314,11 +436,14 @@ moves the ref.
 1. Review this spec (Codex).
 2. Codex: the `claim-authority` profile, transport rules, body pins,
    `compare_and_swap_claim_ref`, and their tests (`github_app.py` domain).
-3. Claude: the launcher binding and token mint, the CLI verified-mode path in
-   `claim`/`complete`/`list`/`doctor`, docs (`installation.md` §"Coordination
-   remote under the verified launcher" replaced by the supported procedure),
-   and their tests. Each half reviewed by the other; landed in that order so
-   the CLI change can test against the real profile.
+3. Claude: the `agentic-claim-authority-mint` operator entrypoint and the
+   entrypoint-matrix/lock update, the launcher binding (two-prefix
+   verification, mint, revoke), the split commit primitives and the
+   reserve/commit/advance/mark path with `--resume`, the CLI verified-mode
+   path in `claim`/`complete`/`list`/`doctor`, docs (the interim-rule section
+   of `installation.md` replaced by the supported procedure), and their tests.
+   Each half reviewed by the other; landed in that order so the CLI change can
+   test against the real profile.
 4. 0.7.2 release in the release owner's lane; then fleet rollout; then task
    0011 completion and the interim rule's expiry.
 
@@ -344,3 +469,31 @@ moves the ref.
   and the child never receives its path — but that is not OS-level isolation
   from a process running as the same user. Hiding a pathname is not a
   boundary; the verification of the child's bytes is.
+
+## 12. Questions resolved in review, round 2 (2026-09-17)
+
+- **Which runtime mints (§5).** The round-1 text required "the verified
+  operator runtime" while `agentic-task` dispatches only under `coordination`
+  and the lock forbids a shared entrypoint. Resolved by a separate
+  operator-profile entrypoint, `agentic-claim-authority-mint`, run by the
+  launcher parent in a second verified prefix supplied as
+  `--claim-authority-operator-prefix`; dispatch of `agentic-task` is
+  unchanged; profile and receipt checks precede the mint; the dispatch test
+  is specified in §9.
+- **Recovery state before branch advancement (§6).** The record is created
+  exclusively *before* the commit object exists, carries the originally
+  observed authority sha and a random `operation_id`, is rewritten atomically
+  at each phase, and the commit object is pinned by a ref until publication.
+  Cross-worktree double preparation fails on `O_EXCL`. A published operation
+  leaves a tombstone so a replayed `--resume` is distinguishable from a
+  never-prepared one. The interim path keeps single-invocation behaviour on
+  the same primitives.
+- **Consistency.** The binding is accepted for four commands (`claim`,
+  `complete`, `list`, `doctor`), never for `authority`; §5, §9 and §11 agree.
+  `doctor` inspects a supplied binding offline. §9 asks for denial tests, not
+  disjointness, matching §11.
+- **Key distribution on a second host** (not raised in review, stated for
+  completeness): a participant host can claim only if it holds an App private
+  key. Provisioning that key to a second person is an owner step outside this
+  design, like every other credential provisioning; the design does not make
+  it necessary for reading, reviewing or human commits.
