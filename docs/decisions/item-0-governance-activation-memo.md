@@ -11,6 +11,12 @@ unchanged.
 **Revised 2026-09-14:** one item added under "What stays blocked" — merge queue is
 also organisation-only, verified against this repository. Nothing else changed.
 
+**Decided 2026-09-15.** The organisation question is answered: the repository stays
+on the private account, option A is taken, option D declined, task 0019 narrowed.
+See the "Outcome" section and the
+[decision record](repository-hosting-private-account-2026-09-15.md). The package
+row in the technical table is updated to the published `v0.7.1`.
+
 ## The short version
 
 **This is not an engineering decision. It is an organisational one.**
@@ -46,7 +52,7 @@ merged `6294ce7`:
 | | State | Evidence |
 |---|---|---|
 | Code availability | **Moved.** Source is 0.7.1; macOS supervision shipped; acceptance commands dispatch through the verified launcher. | `pyproject.toml:3`; `deploy/launchd/`; #77, #82 |
-| Published package | **Unchanged.** No 0.7.1 release exists. | `gh release list` → only `v0.6.0`, 2026-08-27 |
+| Published package | **Moved (2026-09-15).** `v0.7.1` published at `ce102a6`; wheel `1f23d1b3…`, detached receipt, standalone verifier; verified in 16 fresh prefixes on both platforms. | Release `v0.7.1`, 2026-09-15T15:10:42Z; PR #89 |
 | Operator activation | **Unchanged.** Nothing is running. | items 1–5 and 8–10 below |
 
 6. A real service image. `deploy/compose.env.example:6` now pins
@@ -172,6 +178,23 @@ above rather than following from this paragraph.
 If you want the evidence without the commitment, **D** is defensible, but only with a
 written expiry — an "evidence only" service that survives a month becomes production
 by default.
+
+## Outcome — decided 2026-09-15
+
+Tobias answered the organisation question: **the repository stays on his private
+account** [user-stated 2026-09-15]. That is option **A**: the governance service is
+parked. Option D (an evidence-only service with a written expiry) was offered and
+declined. The reduction of task 0019's acceptance criteria was put to him as a
+separate, explicit decision and taken the same day; the rows are relabelled in the
+[decision record](repository-hosting-private-account-2026-09-15.md) and in the
+two-person spec's "Acceptance checks".
+
+What this changes in the lists above: item 7 is closed — the reviewed wheel exists;
+items 1–5, 6 and 8–12 are no longer blocked, they are *not pursued*. The service
+code stays in the repository, inactive behind its fail-closed sentinels, relevant
+only if a target repository is ever organisation-hosted. Nothing operational
+followed from the decision: no installation, deployment, activation or credential
+change.
 
 ## What I have not verified
 

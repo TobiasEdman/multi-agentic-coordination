@@ -1838,7 +1838,9 @@ def test_descriptor_acl_policy_rejects_single_allow_write_entry(tmp_path: Path) 
 def test_bound_dispatch_refuses_cross_repo_dryrun_and_prewrite(tmp_path: Path) -> None:
     repo = _repository(tmp_path / "repo")
     other = _repository(tmp_path / "other")
-    with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+    # A local claim is now inside verified dispatch, so a cross-repo claim fails
+    # on the repository binding rather than on the grammar.
+    with pytest.raises(toolchain.VerificationError, match="must equal"):
         toolchain._require_bound_repo("agentic-task", ["claim", str(other)], repo)
     with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
         toolchain._require_bound_repo("agentic-task", ["dryrun", str(repo)], repo)
@@ -1862,9 +1864,84 @@ def test_verified_dispatch_allows_only_repo_bound_service_commands(tmp_path: Pat
     )
     with pytest.raises(toolchain.VerificationError, match="must equal"):
         toolchain._require_bound_repo("agentic-task", ["governance", "claim", str(other)], repo)
-    for legacy in ("authority", "claim", "complete"):
+
+
+def test_verified_dispatch_allows_repo_bound_local_coordination_commands(
+    tmp_path: Path,
+) -> None:
+    """The local task-claim protocol is admitted by the verified dispatch grammar.
+
+    Added 2026-09-16 [user-stated]: with the pilot service parked, `authority`,
+    `claim`, `complete` and `doctor` are the intended claim path. They are
+    non-service commands (the launcher must not configure service bindings for
+    them), they bind to the verified repository exactly like `init` and `list`,
+    and the grammar still refuses every other local command. Grammar admission
+    is not an operational claim: a private remote still needs the separately
+    specified App-backed authority transport.
+    """
+    repo = _repository(tmp_path / "repo")
+    other = _repository(tmp_path / "other")
+    for local in ("authority", "claim", "complete", "doctor"):
+        assert (
+            toolchain._require_bound_repo("agentic-task", [local, str(repo)], repo) is False
+        )
+        assert (
+            toolchain._require_bound_repo(
+                "agentic-task", [local, str(repo), "--remote", "origin"], repo
+            )
+            is False
+        )
+        with pytest.raises(toolchain.VerificationError, match="must equal"):
+            toolchain._require_bound_repo("agentic-task", [local, str(other)], repo)
         with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
-            toolchain._require_bound_repo("agentic-task", [legacy, str(repo)], repo)
+            toolchain._require_bound_repo("agentic-task", [local], repo)
+    assert toolchain._require_bound_repo("agentic-task", ["complete", str(repo), "0001"], repo) is False
+    with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+        toolchain._require_bound_repo("agentic-task", ["dryrun", str(repo)], repo)
+
+
+def test_trusted_environment_carries_validated_agent_model(tmp_path: Path, monkeypatch) -> None:
+    """A forwarded claim needs AGENT_MODEL in the child exactly as the CLI validates it.
+
+    Review finding on #92: the child environment preserved AGENT_ID and
+    AGENT_RUNTIME but dropped AGENT_MODEL, so `claim` and `complete` exited 2 in
+    `_require_agent_model` before any remote read. The launcher now carries the
+    variable and applies the CLI's own rule (pattern and vendor family) at the
+    reviewed boundary; absence is still rejected by the CLI, never invented.
+    """
+    from agentic_task import cli
+
+    repo = _repository(tmp_path / "repo")
+    git = Path("/usr/bin/git")
+
+    def parent(**identity: str) -> None:
+        for key in ("AGENT_ID", "AGENT_RUNTIME", "AGENT_MODEL"):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in identity.items():
+            monkeypatch.setenv(key, value)
+
+    parent(AGENT_ID="te-codex", AGENT_RUNTIME="codex", AGENT_MODEL=" GPT-6 ")
+    child = toolchain._trusted_environment(repo, git, "codex-agent", "noreply@openai.com")
+    assert child["AGENT_MODEL"] == "GPT-6"
+    assert child["AGENT_RUNTIME"] == "codex"
+    monkeypatch.setattr(cli.os, "environ", dict(child))
+    assert cli._require_agent_model("codex") == "GPT-6"
+
+    parent(AGENT_ID="te-codex", AGENT_RUNTIME="codex", AGENT_MODEL="Claude Fable 5.1")
+    with pytest.raises(toolchain.VerificationError, match="claude model family"):
+        toolchain._trusted_environment(repo, git, "codex-agent", "noreply@openai.com")
+
+    parent(AGENT_ID="te-codex", AGENT_RUNTIME="codex", AGENT_MODEL="GPT-6\nextra")
+    with pytest.raises(toolchain.VerificationError, match="exact running model"):
+        toolchain._trusted_environment(repo, git, "codex-agent", "noreply@openai.com")
+
+    parent(AGENT_ID="te-codex", AGENT_RUNTIME="codex")
+    child = toolchain._trusted_environment(repo, git, "codex-agent", "noreply@openai.com")
+    assert "AGENT_MODEL" not in child
+    monkeypatch.setattr(cli.os, "environ", dict(child))
+    with pytest.raises(typer.Exit) as absent:
+        cli._require_agent_model("codex")
+    assert absent.value.exit_code == 2
 
 
 def _active_binding_arguments(root: Path) -> list[str]:
