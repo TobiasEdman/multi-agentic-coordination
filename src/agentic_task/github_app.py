@@ -314,7 +314,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
         self._isolated_verification_check = isolated_verification_check
         self._sender = sender or (
             BoundedGitHubSender(max_response_bytes=max_response_bytes)
-            if access_profile in {"effect-comment", "merge-observer"}
+            if access_profile in {"effect-comment", "merge-observer", "claim-authority"}
             else _default_https_sender
         )
         self._jwt_encoder = jwt_encoder or _default_jwt_encoder
@@ -645,9 +645,9 @@ class GitHubAppTransport(_GitHubJSONTransport):
         if self._access_profile != "claim-authority":
             raise GitHubError("github_request_not_allowed")
         credential = self._installation_credentials()
-        if not _valid_bearer(credential.value):
-            raise GitHubError("invalid_installation_token_response")
         try:
+            if not _valid_bearer(credential.value):
+                raise GitHubError("invalid_installation_token_response")
             repository = self._send_json(
                 "GET", f"/repos/{self._owner}/{self._repository}",
                 authorization=f"Bearer {credential.value}", body=None,
@@ -659,6 +659,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
                     or repository["full_name"].casefold() != f"{self._owner}/{self._repository}".casefold()):
                 raise GitHubError("installation_token_repository_mismatch")
         except GitHubError:
+            self._cached_token = None
             try:
                 self.revoke_claim_authority_token(credential.value)
             except GitHubError:
@@ -1140,6 +1141,7 @@ class FixedTokenClaimTransport(_GitHubJSONTransport):
         if not clock() < expires <= clock() + _MAX_INSTALLATION_TOKEN_LIFETIME_SECONDS:
             raise GitHubError("github_request_not_allowed")
         self._repo_prefix = f"/repos/{owner}/{repository}"
+        self._repository_verified = False
         self._repository_id = repository_id
         self._repository_node_id = repository_node_id
         self._token = token
@@ -1158,11 +1160,31 @@ class FixedTokenClaimTransport(_GitHubJSONTransport):
         if isinstance(self._sender, BoundedGitHubSender):
             self._sender.close()
 
+    def _require_repository_binding(self) -> None:
+        if self._repository_verified:
+            return
+        try:
+            value = self._send_json(
+                "GET", self._repo_prefix, authorization=self._authorization(), body=None,
+            )
+        except GitHubError as error:
+            # A missing repository must never masquerade as an absent claim ref.
+            if error.code == "not_found":
+                raise GitHubError("github_claim_repository_mismatch") from None
+            raise
+        if (type(value.get("id")) is not int or value["id"] != self._repository_id
+                or value.get("node_id") != self._repository_node_id
+                or not isinstance(value.get("full_name"), str)
+                or value["full_name"].casefold() != self._repo_prefix[7:].casefold()):
+            raise GitHubError("github_claim_repository_mismatch")
+        self._repository_verified = True
+
     def _request(
         self, method: str, path: str, *, body: Mapping[str, Any] | None = None,
         allow_array: bool = False,
     ) -> Any:
         _validate_claim_request(self._repo_prefix, method, path, body)
+        self._require_repository_binding()
         return self._send_json(
             method, path, authorization=self._authorization(), body=body, allow_array=allow_array,
         )
@@ -1218,9 +1240,12 @@ class FixedTokenClaimTransport(_GitHubJSONTransport):
             if not isinstance(ref, str) or not ref.startswith(_CLAIM_REF_PREFIX):
                 raise GitHubError("invalid_git_host_response")
             task_id = ref.removeprefix(_CLAIM_REF_PREFIX)
-            if _CLAIM_ID.fullmatch(task_id) is None or task_id in refs:
+            sha = self._ref_sha(value, task_id)
+            if _CLAIM_ID.fullmatch(task_id) is None:
+                continue  # matching-refs also returns non-task siblings
+            if task_id in refs:
                 raise GitHubError("invalid_git_host_response")
-            refs[task_id] = self._ref_sha(value, task_id)
+            refs[task_id] = sha
         return refs
 
     def read_commit(self, sha: str) -> Mapping[str, Any]:
@@ -1297,11 +1322,8 @@ class FixedTokenClaimTransport(_GitHubJSONTransport):
         except GitHubError as error:
             # A request may have reached GitHub despite a failed response. Never
             # resend it; only an exact authoritative readback may recover it.
-            if error.code not in {
-                "github_transport_failed", "github_http_error", "github_conflict",
-                "github_invalid_request", "github_compare_and_swap_failed",
-            }:
-                raise
+            # Envelope/size/redirect errors are ambiguous too: the ref may
+            # already have moved. Every error from this one write is read back.
             mutation_error = error
         observed = self.read_claim_ref(task_id)
         if observed == after_sha:

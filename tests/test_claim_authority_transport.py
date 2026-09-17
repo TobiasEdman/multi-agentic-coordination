@@ -11,6 +11,7 @@ import pytest
 
 from agentic_task.github_app import (
     CLAIM_AUTHORITY_PERMISSIONS,
+    BoundedGitHubSender,
     FixedTokenClaimTransport,
     GitHubAppTransport,
     HTTPResponse,
@@ -78,6 +79,8 @@ class Host:
             if isinstance(value, HTTPResponse):
                 return value
             status, data = value
+        elif method == "GET" and path == ROOT:
+            status, data = 200, {"id": 123, "node_id": NODE, "full_name": "owner/repo"}
         elif path.startswith(ROOT + "/git/commits/"):
             sha = path.rsplit("/", 1)[1]
             status, data = (
@@ -161,6 +164,10 @@ def test_create_and_exact_cas_with_readback_and_restart_replay(current):
     if current is None:
         assert call[:3] == ("POST", ROOT + "/git/refs", {"ref": PREFIX + "0001", "sha": B})
     else:
+        assert set(call[2]) == {"query", "variables"}
+        assert call[2]["query"] == (
+            "mutation AgenticClaimRef($input:UpdateRefsInput!){updateRefs(input:$input){clientMutationId}}"
+        )
         item = call[2]["variables"]["input"]
         assert item["repositoryId"] == NODE
         assert item["refUpdates"] == [
@@ -227,11 +234,17 @@ def test_success_response_without_confirming_ref_is_not_success(current):
     assert len(host.writes) == 1
 
 
-def test_client_mutation_id_must_match():
+@pytest.mark.parametrize("moved", [False, True])
+def test_client_mutation_id_mismatch_is_resolved_by_readback(moved):
     host = Host(A)
     host.bad_mutation_id = True
-    with pytest.raises(GitHubError, match="invalid_git_host_response"):
-        transport(host).compare_and_swap_claim_ref("0001", A, B)
+    host.ignore_write = not moved
+    if moved:
+        assert transport(host).compare_and_swap_claim_ref("0001", A, B) == B
+    else:
+        with pytest.raises(GitHubError, match="invalid_git_host_response"):
+            transport(host).compare_and_swap_claim_ref("0001", A, B)
+    assert len(host.writes) == 1 and host.calls[-1][1] == REF
 
 
 @pytest.mark.parametrize(
@@ -249,6 +262,16 @@ def test_client_mutation_id_must_match():
         ("GET", MATCHING + "?page=2", None),
         ("GET", ROOT + "/git/commits/" + "a" * 64, None),
         ("GET", ROOT + "/contents/.agents/tasks/0001.json?ref=main", None),
+        ("GET", ROOT + "/contents/.agents/tasks/0001.json?ref=" + "a" * 64, None),
+        ("GET", ROOT + "/contents/.agents/agent-governance.json?ref=" + A, None),
+        ("GET", ROOT + "/branches/main", None),
+        ("GET", ROOT + "/branches/main/protection", None),
+        ("GET", ROOT + "/pulls/1", None),
+        ("GET", ROOT + "/issues/comments/1", None),
+        ("GET", ROOT + "/commits/" + A + "/check-runs?per_page=100", None),
+        ("GET", ROOT + "/compare/" + A + "..." + B, None),
+        ("POST", ROOT + "/merges", {}),
+        ("DELETE", ROOT + "/git/refs/heads/agentic-integration%2Fx", None),
         ("GET", REF, {}),
         ("PATCH", ROOT + "/git/refs/heads/agentic-task%2Fclaims%2F0001", {"sha": B}),
         ("DELETE", REF, None),
@@ -277,7 +300,8 @@ def test_generic_create_also_checks_existence_and_confirms_readback():
     assert client.request(
         "POST", ROOT + "/git/refs", body={"ref": PREFIX + "0001", "sha": B}
     ) == ref(B)
-    assert host.calls[0][1] == ROOT + "/git/commits/" + B
+    assert host.calls[0][1] == ROOT
+    assert host.calls[1][1] == ROOT + "/git/commits/" + B
     assert host.calls[-1][1] == REF
 
 
@@ -315,7 +339,7 @@ def test_expiry_and_revocation_never_refresh_or_mint():
     host.overrides["GET", REF] = (401, {"message": TOKEN})
     with pytest.raises(GitHubError, match="github_authentication_failed") as e:
         client.read_claim_ref("0001")
-    assert TOKEN not in str(e.value) and len(host.calls) == 1
+    assert TOKEN not in str(e.value) and len(host.calls) == 2
 
 
 def test_bounded_enumeration_and_object_only_generic_reader():
@@ -331,8 +355,6 @@ def test_bounded_enumeration_and_object_only_generic_reader():
     [
         {},
         [ref(A), ref(A)],
-        [ref(A, "10000")],
-        [ref(A, "../main")],
         [{"ref": "refs/heads/main", "object": {"sha": A, "type": "commit"}}],
         [ref("bad")],
         [{"ref": PREFIX + "0001", "object": {"sha": A, "type": "tag"}}],
@@ -625,3 +647,125 @@ def test_oversized_integer_json_is_a_redacted_protocol_error():
     host.overrides["GET", REF] = HTTPResponse(200, {}, raw, "https://api.github.com" + REF)
     with pytest.raises(GitHubError, match="invalid_git_host_response"):
         transport(host).read_claim_ref("0001")
+
+
+@pytest.mark.parametrize("mode", ["extensions", "oversize", "redirect", "invalid-json"])
+@pytest.mark.parametrize("current", [None, A])
+@pytest.mark.parametrize("moved", [False, True])
+def test_post_send_envelope_errors_always_read_back_once(mode, current, moved):
+    class AmbiguousHost(Host):
+        def __call__(self, *args):
+            response = super().__call__(*args)
+            if args[0] != "POST":
+                return response
+            if mode == "extensions":
+                if current is None:
+                    return HTTPResponse(200, {}, b"[]", response.url)
+                value = json.loads(response.body)
+                value["extensions"] = {"additive": True}
+                return HTTPResponse(200, {}, json.dumps(value).encode(), response.url)
+            if mode == "oversize":
+                return HTTPResponse(200, {}, b"x" * (256 * 1024 + 1), response.url)
+            if mode == "redirect":
+                return HTTPResponse(302, {}, b"", response.url)
+            return HTTPResponse(200, {}, b"not-json", response.url)
+
+    host = AmbiguousHost(current)
+    host.ignore_write = not moved
+    client = transport(host)
+
+    def publish():
+        return (
+            client.create_claim_ref("0001", B)
+            if current is None
+            else client.compare_and_swap_claim_ref("0001", A, B)
+        )
+
+    if moved:
+        assert publish() == B
+    else:
+        code = {"oversize": "github_response_too_large", "redirect": "github_redirect_denied"}.get(
+            mode, "invalid_git_host_response"
+        )
+        with pytest.raises(GitHubError, match=code):
+            publish()
+    assert host.current == (B if moved else current)
+    assert len(host.writes) == 1 and host.calls[-1][1] == REF
+
+
+@pytest.mark.parametrize("operation", ["read", "list", "commit", "task", "create", "cas"])
+@pytest.mark.parametrize(
+    "response",
+    [
+        (200, {"id": 999, "node_id": NODE, "full_name": "owner/repo"}),
+        (200, {"id": 123, "node_id": "R_other", "full_name": "owner/repo"}),
+        (200, {"id": 123, "node_id": NODE, "full_name": "other/repo"}),
+        (404, {}),
+    ],
+)
+def test_every_operation_rejects_repository_mismatch_before_claim_io(operation, response):
+    host = Host(A)
+    host.overrides["GET", ROOT] = response
+    client = transport(host)
+    calls = {
+        "read": lambda: client.read_claim_ref("0001"),
+        "list": client.list_claim_refs,
+        "commit": lambda: client.read_commit(A),
+        "task": lambda: client.read_task("0001", A),
+        "create": lambda: client.create_claim_ref("0001", B),
+        "cas": lambda: client.compare_and_swap_claim_ref("0001", A, B),
+    }
+    with pytest.raises(GitHubError, match="github_claim_repository_mismatch"):
+        calls[operation]()
+    assert [(c[0], c[1]) for c in host.calls] == [("GET", ROOT)]
+
+
+def test_changed_remote_name_cannot_use_other_repository_with_verified_id():
+    host = Host(A)
+    host.overrides["GET", "/repos/attacker/evil"] = (
+        200,
+        {"id": 999, "node_id": "R_evil", "full_name": "attacker/evil"},
+    )
+    client = transport(host, owner="attacker", repository="evil")
+    with pytest.raises(GitHubError, match="github_claim_repository_mismatch"):
+        client.read_claim_ref("0001")
+    assert [(c[0], c[1]) for c in host.calls] == [("GET", "/repos/attacker/evil")]
+
+
+def test_repository_binding_is_lazy_cached_only_on_success_and_case_insensitive():
+    host = Host(A)
+    host.overrides["GET", ROOT] = (200, {"id": 999, "node_id": NODE, "full_name": "owner/repo"})
+    client = transport(host)
+    assert host.calls == []
+    with pytest.raises(GitHubError, match="github_claim_repository_mismatch"):
+        client.read_claim_ref("0001")
+    host.overrides["GET", ROOT] = (200, {"id": 123, "node_id": NODE, "full_name": "Owner/Repo"})
+    assert client.read_claim_ref("0001") == A
+    assert client.read_claim_ref("0001") == A
+    assert [c[1] for c in host.calls] == [ROOT, ROOT, REF, REF]
+
+
+def test_non_task_siblings_are_skipped_but_malformed_objects_are_rejected():
+    host = Host(A)
+    host.overrides["GET", MATCHING] = (200, [ref(A), ref(B, "0002-wip"), ref(C, "10000")])
+    assert transport(host).list_claim_refs() == {"0001": A}
+    host.overrides["GET", MATCHING] = (200, [ref("bad", "0002-wip")])
+    with pytest.raises(GitHubError, match="invalid_git_host_response"):
+        transport(host).list_claim_refs()
+
+
+def test_claim_authority_parent_defaults_to_bounded_sender():
+    client = GitHubAppTransport(
+        owner="owner",
+        repository="repo",
+        repository_id=123,
+        protected_branch="main",
+        app_id=17,
+        installation_id=23,
+        private_key_pem="fake-key",
+        access_profile="claim-authority",
+    )
+    try:
+        assert isinstance(client._sender, BoundedGitHubSender)
+    finally:
+        client.close()
