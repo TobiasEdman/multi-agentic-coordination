@@ -211,24 +211,68 @@ the installer refuses destructive rollback and requires a manual audit.
 
 The launcher's child environment allows only the `https` Git protocol, sets
 `credential.helper` to empty, disables the global and system Git configuration,
-and forbids terminal prompts. Grammar admission of the local claim commands
-(planned for 0.7.2) is therefore not an operational claim path on its own:
+and forbids terminal prompts. The child therefore cannot read or push a private
+HTTPS coordination remote with Git. Claims against such a remote go through the
+**App-backed claim authority** instead
+([`docs/specs/app-backed-claim-authority.md`](specs/app-backed-claim-authority.md)):
+the launcher mints a narrowed Coordinator App token in a separate
+operator-profile prefix and the coordination child moves only the per-task
+authority refs through the App transport. The App private key never enters the
+child; `authority` still prints the credential-free remote discriminator and
+performs no network access.
 
-- `authority` is unaffected — it prints the credential-free remote discriminator
-  from the configured remote URL and performs no network access.
-- `claim` and `complete` must read and update the remote authority ref. Against a
-  private HTTPS coordination remote the read fails closed with "could not read
-  canonical coordination remote; no mutation performed", and nothing is
-  arbitrated. Without a remote a claim is local-only and provides no
-  cross-machine arbitration.
+**Binding.** Add these five arguments to the launcher invocation of
+`agentic-task claim`, `complete`, `list` or `doctor` — always together, never
+for `authority`, `init` or a service command:
 
-The prerequisite, decided 2026-09-16 and specified separately, is an App-backed
-compare-and-swap on the authority refs through a narrow Coordinator App
-transport profile, with the launcher supplying the child a fixed narrowed token
-and never the App key. Until that ships in a reviewed release, the 2026-08-31
-interim rule remains the only claim route, and this section describes a
-documented limitation. Do not work around it by re-enabling credential helpers,
-patching the launcher, or running the claim outside it.
+```bash
+python3 verified_toolchain.py \
+  --repo /absolute/path/to/repo --operator-prefix /opt/agentic/coordination \
+  --install-profile coordination ... \
+  --claim-authority-app-id <APP_ID> \
+  --claim-authority-installation-id <INSTALLATION_ID> \
+  --claim-authority-key-file /absolute/path/to/credentials/coordinator.pem \
+  --claim-authority-operator-prefix /opt/agentic/operator \
+  --claim-authority-repository-id <NUMERIC_REPO_ID> \
+  agentic-task claim /absolute/path/to/repo --remote origin
+```
+
+The key file must be mode `0600`, alone in an owner-only `0700` directory that
+is disjoint from every trust root; the operator prefix must be a separate
+install of the `operator` profile from the same release receipt; the numeric
+repository id is the one `GET /repos/{owner}/{repo}` reports, and the child's
+`--remote` must name a `https://github.com/` URL. `doctor` reports whether the
+binding is present without minting anything.
+
+**Two phases.** Because the child cannot push objects, a claim or completion
+splits into *prepare* and *publish*:
+
+1. `agentic-task claim <repo> --remote origin` selects the task, records a
+   durable prepared record under the Git common directory
+   (`.git/agentic-task/prepared/<task-id>.json`), creates the claim commit and
+   advances the branch, then exits with status **3** and prints
+   `claim prepared on branch <branch> at <sha>; push the branch, then run …`.
+   `complete <repo> <task-id> --remote origin` prepares the completion the same
+   way.
+2. Push the branch as usual (outside the launcher, with the human's
+   credentials), then run `agentic-task claim <repo> --remote origin --resume
+   <task-id>` (or `complete <repo> <task-id> --remote origin --resume`). The
+   child verifies the recorded commit is on the remote and authored by the
+   runtime identity, then creates the authority ref (claim) or compare-and-swaps
+   it from the claim commit to the completion commit. Another host having won
+   is reported with the winning sha and exit 1; nothing is retried and the
+   local record, pin and commit are kept for explicit reconciliation.
+
+An interruption anywhere between the two phases is recovered by the same
+`--resume`: the record — never `HEAD` and never a later winner — decides what
+remains to be done. A second worktree cannot prepare the same task while a
+record exists. After a successful publication the record becomes a tombstone
+under `.git/agentic-task/published/`, so a replayed `--resume` reports the
+published operation and exits 0, while a never-prepared task exits 2.
+
+Outside the launcher (the pinned interim installation) `claim` and `complete`
+keep their single-invocation Git path unchanged. Do not re-enable credential
+helpers, patch the launcher, or run the claim outside it as a workaround.
 
 Profiles are immutable for one installation. To move from `coordination` to
 `review`, run a verified `uninit --apply` and then a new `init --profile review
