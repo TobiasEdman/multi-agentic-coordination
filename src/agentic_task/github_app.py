@@ -8,7 +8,10 @@ only the endpoints used by :class:`agentic_task.github_integration.GitHubIntegra
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+import base64
+import binascii
+import hashlib
 import json
 import re
 import threading
@@ -51,6 +54,10 @@ COORDINATION_AUTHOR_PERMISSIONS: Mapping[str, str] = {
 EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
     "issues": "write", "pull_requests": "read", "metadata": "read",
 }
+CLAIM_AUTHORITY_PERMISSIONS: Mapping[str, str] = {
+    "contents": "write", "metadata": "read",
+}
+
 MERGE_OBSERVER_PERMISSIONS: Mapping[str, str] = {
     "contents": "read", "metadata": "read", "pull_requests": "read",
 }
@@ -108,12 +115,106 @@ class _CachedToken:
     repository_node_id: str
 
 
-class GitHubAppTransport:
+class _GitHubJSONTransport:
+    """Shared bounded JSON envelope; no credential acquisition policy."""
+
+    def __init__(
+        self, *, sender: HTTPSender | None = None,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+        max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+    ) -> None:
+        if not 0 < timeout <= 60 or not 1024 <= max_response_bytes <= _DEFAULT_MAX_RESPONSE_BYTES:
+            raise ValueError("HTTP transport bounds are outside the safe range")
+        self._sender = sender or _default_https_sender
+        self._timeout = timeout
+        self._max_response_bytes = max_response_bytes
+
+    def _send_json(
+        self,
+        method: str,
+        path: str,
+        *,
+        authorization: str,
+        body: Mapping[str, Any] | None,
+        allow_array: bool = False,
+    ) -> Any:
+        try:
+            encoded_body = (
+                json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
+                if body is not None
+                else None
+            )
+        except (TypeError, ValueError, RecursionError):
+            raise GitHubError("invalid_github_request_body") from None
+
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Authorization": authorization,
+            "User-Agent": "multi-agentic-governance/0.6",
+            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+        }
+        if encoded_body is not None:
+            headers["Content-Type"] = "application/json"
+        expected_url = f"{GITHUB_API_ORIGIN}{path}"
+        try:
+            response = self._sender(
+                method,
+                expected_url,
+                headers,
+                encoded_body,
+                self._timeout,
+                self._max_response_bytes,
+            )
+        except GitHubError:
+            raise
+        except Exception:
+            raise GitHubError(
+                "github_transport_failed", details={"method": method, "path": path}
+            ) from None
+
+        if response.url != expected_url:
+            raise GitHubError(
+                "github_redirect_denied",
+                details={"status": response.status, "method": method, "path": path},
+            )
+        if len(response.body) > self._max_response_bytes:
+            raise GitHubError("github_response_too_large", details={"method": method, "path": path})
+        if 300 <= response.status < 400:
+            raise GitHubError(
+                "github_redirect_denied",
+                details={"status": response.status, "method": method, "path": path},
+            )
+        if not 200 <= response.status < 300:
+            code = {
+                401: "github_authentication_failed",
+                403: "github_permission_denied",
+                404: "not_found",
+                409: "github_conflict",
+                422: "github_invalid_request",
+            }.get(response.status, "github_http_error")
+            raise GitHubError(
+                code,
+                details={"status": response.status, "method": method, "path": path},
+            )
+        if not response.body and response.status == 204:
+            return {}
+        try:
+            decoded = json.loads(response.body)
+        except (ValueError, RecursionError):
+            raise GitHubError(
+                "invalid_git_host_response", details={"method": method, "path": path}
+            ) from None
+        if not isinstance(decoded, Mapping) and not (allow_array and isinstance(decoded, list)):
+            raise GitHubError("invalid_git_host_response", details={"method": method, "path": path})
+        return decoded
+
+
+class GitHubAppTransport(_GitHubJSONTransport):
     """Repository-bound installation transport for ``GitHubIntegration``.
 
-    No caller can obtain the app JWT or cached installation token.  The only
-    public operation is a repository REST request through the strict endpoint
-    and request-body allowlist below.
+    Ordinary profiles keep JWTs and installation tokens internal. The explicit
+    claim-authority parent profile may export its narrowed token to a verified
+    child; it cannot perform generic repository requests.
     """
 
     def __init__(
@@ -179,6 +280,7 @@ class GitHubAppTransport:
             "coordination-author",
             "effect-comment",
             "merge-observer",
+            "claim-authority",
         }:
             raise ValueError("GitHub App access profile is unsupported")
 
@@ -212,14 +314,17 @@ class GitHubAppTransport:
         self._isolated_verification_check = isolated_verification_check
         self._sender = sender or (
             BoundedGitHubSender(max_response_bytes=max_response_bytes)
-            if access_profile in {"effect-comment", "merge-observer"}
+            if access_profile in {"effect-comment", "merge-observer", "claim-authority"}
             else _default_https_sender
         )
         self._jwt_encoder = jwt_encoder or _default_jwt_encoder
         self._clock = clock
         self._refresh_seconds = refresh_seconds
         self._timeout = timeout
-        self._max_response_bytes = max_response_bytes
+        self._max_response_bytes = (
+            min(max_response_bytes, 256 * 1024)
+            if access_profile == "claim-authority" else max_response_bytes
+        )
         self._access_profile = access_profile
         self._cached_token: _CachedToken | None = None
         self._token_lock = threading.Lock()
@@ -531,6 +636,52 @@ class GitHubAppTransport:
     def _installation_token(self) -> str:
         return self._installation_credentials().value
 
+    def mint_claim_authority_token(self) -> Mapping[str, Any]:
+        """Parent-only export for the verified operator's private stdout pipe.
+
+        The caller must keep this secret in memory and revoke it in finally.
+        Ordinary request() and all other profile operations remain unavailable.
+        """
+        if self._access_profile != "claim-authority":
+            raise GitHubError("github_request_not_allowed")
+        credential = self._installation_credentials()
+        try:
+            if not _valid_bearer(credential.value):
+                raise GitHubError("invalid_installation_token_response")
+            repository = self._send_json(
+                "GET", f"/repos/{self._owner}/{self._repository}",
+                authorization=f"Bearer {credential.value}", body=None,
+            )
+            if (type(repository.get("id")) is not int
+                    or repository["id"] != self._repository_id
+                    or repository.get("node_id") != credential.repository_node_id
+                    or not isinstance(repository.get("full_name"), str)
+                    or repository["full_name"].casefold() != f"{self._owner}/{self._repository}".casefold()):
+                raise GitHubError("installation_token_repository_mismatch")
+        except GitHubError:
+            self._cached_token = None
+            try:
+                self.revoke_claim_authority_token(credential.value)
+            except GitHubError:
+                pass  # expiry covers failed revocation; preserve the binding error
+            raise
+        return {
+            "token": credential.value,
+            "repository_id": self._repository_id,
+            "repository_node_id": credential.repository_node_id,
+            "app_id": int(self._app_id),
+            "expires_at": datetime.fromtimestamp(
+                credential.expires_at, timezone.utc
+            ).isoformat().replace("+00:00", "Z"),
+        }
+
+    def revoke_claim_authority_token(self, token: str) -> None:
+        """Parent-only revocation; never part of the fixed child's allowlist."""
+        if self._access_profile != "claim-authority" or not _valid_bearer(token):
+            raise GitHubError("github_request_not_allowed")
+        self._cached_token = None
+        revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)
+
     def _installation_credentials(self) -> _CachedToken:
         now = self._clock()
         cached = self._cached_token
@@ -569,7 +720,17 @@ class GitHubAppTransport:
                 "permissions": dict(self._installation_permissions()),
             },
         )
-        return self._verify_installation_token_response(response, now)
+        try:
+            return self._verify_installation_token_response(response, now)
+        except GitHubError:
+            # A rejected envelope can still contain an active token minted by
+            # GitHub. The parent has not exported it, so it owns cleanup here.
+            if self._access_profile == "claim-authority" and _valid_bearer(response.get("token")):
+                try:
+                    self.revoke_claim_authority_token(str(response["token"]))
+                except GitHubError:
+                    pass  # do not hide the original validation failure
+            raise
 
     def _verify_installation_token_response(
         self, response: Mapping[str, Any], now: float
@@ -633,6 +794,10 @@ class GitHubAppTransport:
             raise GitHubError("github_request_not_allowed")
 
         repo_prefix = f"/repos/{self._owner}/{self._repository}"
+        if self._access_profile == "claim-authority":
+            # This App profile only mints/revokes. The child API is deliberately
+            # on a separate class with no key or token-refresh path.
+            raise GitHubError("github_request_not_allowed")
         if self._access_profile == "policy-verifier":
             policy_rules = (
                 re.compile(re.escape(repo_prefix)),
@@ -718,6 +883,8 @@ class GitHubAppTransport:
         self._validate_request_body(method, path, body)
 
     def _installation_permissions(self) -> Mapping[str, str]:
+        if self._access_profile == "claim-authority":
+            return CLAIM_AUTHORITY_PERMISSIONS
         if self._access_profile == "effect-comment":
             return EFFECT_COMMENT_PERMISSIONS
         if self._access_profile == "merge-observer":
@@ -871,84 +1038,325 @@ class GitHubAppTransport:
 
         raise GitHubError("github_request_not_allowed")
 
-    def _send_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        authorization: str,
-        body: Mapping[str, Any] | None,
+
+
+_CLAIM_SHA = re.compile(r"[0-9a-f]{40}")
+_CLAIM_ID = re.compile(r"[0-9]{4}")
+_CLAIM_REF_PREFIX = "refs/heads/agentic-task/claims/"
+_CLAIM_REF_PATH = "/git/ref/heads/agentic-task%2Fclaims%2F"
+_CLAIM_MATCHING_PATH = "/git/matching-refs/heads/agentic-task%2Fclaims%2F"
+_CLAIM_RESPONSE_LIMIT = 256 * 1024
+_CLAIM_TASK_LIMIT = 64 * 1024
+
+
+def _valid_bearer(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.~+/=-]{1,4096}", value) is not None
+
+
+def revoke_claim_authority_token(
+    token: str, *, sender: HTTPSender | None = None,
+    timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+) -> None:
+    """Operator revoke invocation: only the token is needed, never the App key.
+
+    Keep this outside FixedTokenClaimTransport; it is not a child capability.
+    """
+    if not _valid_bearer(token):
+        raise GitHubError("github_request_not_allowed")
+    transport = _GitHubJSONTransport(
+        sender=sender, timeout=timeout, max_response_bytes=_CLAIM_RESPONSE_LIMIT,
+    )
+    transport._send_json(
+        "DELETE", "/installation/token", authorization=f"Bearer {token}", body=None,
+    )
+
+
+def _claim_id(value: object) -> str:
+    if not isinstance(value, str) or _CLAIM_ID.fullmatch(value) is None:
+        raise GitHubError("github_request_not_allowed")
+    return value
+
+
+def _claim_sha(value: object) -> str:
+    if not isinstance(value, str) or _CLAIM_SHA.fullmatch(value) is None:
+        raise GitHubError("github_request_not_allowed")
+    return value
+
+
+def _validate_claim_request(
+    prefix: str, method: str, path: str, body: Mapping[str, Any] | None,
+) -> None:
+    """One canonical spelling per endpoint; no caller URLs or query extras."""
+    if not isinstance(path, str):
+        raise GitHubError("github_request_not_allowed")
+    if method == "GET" and body is None:
+        suffix = path.removeprefix(prefix)
+        if not path.startswith(prefix):
+            raise GitHubError("github_request_not_allowed")
+        if (re.fullmatch(re.escape(_CLAIM_REF_PATH) + r"[0-9]{4}", suffix)
+                or suffix == _CLAIM_MATCHING_PATH
+                or re.fullmatch(r"/git/commits/[0-9a-f]{40}", suffix)
+                or re.fullmatch(r"/contents/\.agents/tasks/[0-9]{4}\.json\?ref=[0-9a-f]{40}", suffix)):
+            return
+    if method == "POST" and path == prefix + "/git/refs":
+        if (isinstance(body, Mapping) and set(body) == {"ref", "sha"}
+                and isinstance(body["ref"], str)
+                and re.fullmatch(re.escape(_CLAIM_REF_PREFIX) + r"[0-9]{4}", body["ref"])
+                and isinstance(body["sha"], str) and _CLAIM_SHA.fullmatch(body["sha"])):
+            return
+    # GraphQL is only emitted by compare_and_swap_claim_ref, never request().
+    raise GitHubError("github_request_not_allowed")
+
+
+class FixedTokenClaimTransport(_GitHubJSONTransport):
+    """Verified-child claim API with one fixed, parent-validated installation token.
+
+    Construction does not authenticate a caller's arbitrary IDs: the verified
+    parent must bind them to GitHub before passing this envelope. No private
+    key, JWT encoder, installation mint or refresh path exists on this class.
+    """
+
+    def __init__(
+        self, *, owner: str, repository: str, repository_id: int,
+        repository_node_id: str, token: str, expires_at: str,
+        sender: HTTPSender | None = None, clock: Clock = time.time,
+        timeout: float = _DEFAULT_TIMEOUT_SECONDS,
+    ) -> None:
+        if (not isinstance(owner, str) or not _REPOSITORY_COMPONENT.fullmatch(owner)
+                or owner in {".", ".."}
+                or not isinstance(repository, str) or not _REPOSITORY_COMPONENT.fullmatch(repository)
+                or repository in {".", ".."}
+                or type(repository_id) is not int or repository_id <= 0
+                or not isinstance(repository_node_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9_=\-]{4,128}", repository_node_id)
+                or not _valid_bearer(token) or not 0 < timeout <= 60):
+            raise GitHubError("github_request_not_allowed")
+        try:
+            expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if expiry.utcoffset() is None:
+                raise ValueError
+            expires = expiry.timestamp()
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            raise GitHubError("github_request_not_allowed") from None
+        if not clock() < expires <= clock() + _MAX_INSTALLATION_TOKEN_LIFETIME_SECONDS:
+            raise GitHubError("github_request_not_allowed")
+        self._repo_prefix = f"/repos/{owner}/{repository}"
+        self._repository_verified = False
+        self._repository_id = repository_id
+        self._repository_node_id = repository_node_id
+        self._token = token
+        self._expires_at = expires
+        self._clock = clock
+        self._timeout = timeout
+        self._max_response_bytes = _CLAIM_RESPONSE_LIMIT
+        self._sender = sender or BoundedGitHubSender(max_response_bytes=_CLAIM_RESPONSE_LIMIT)
+
+    def _authorization(self) -> str:
+        if self._clock() >= self._expires_at:
+            raise GitHubError("github_request_not_allowed")
+        return f"Bearer {self._token}"
+
+    def close(self) -> None:
+        if isinstance(self._sender, BoundedGitHubSender):
+            self._sender.close()
+
+    def _require_repository_binding(self) -> None:
+        if self._repository_verified:
+            return
+        try:
+            value = self._send_json(
+                "GET", self._repo_prefix, authorization=self._authorization(), body=None,
+            )
+        except GitHubError as error:
+            # A missing repository must never masquerade as an absent claim ref.
+            if error.code == "not_found":
+                raise GitHubError("github_claim_repository_mismatch") from None
+            raise
+        if (type(value.get("id")) is not int or value["id"] != self._repository_id
+                or value.get("node_id") != self._repository_node_id
+                or not isinstance(value.get("full_name"), str)
+                or value["full_name"].casefold() != self._repo_prefix[7:].casefold()):
+            raise GitHubError("github_claim_repository_mismatch")
+        self._repository_verified = True
+
+    def _request(
+        self, method: str, path: str, *, body: Mapping[str, Any] | None = None,
         allow_array: bool = False,
     ) -> Any:
-        try:
-            encoded_body = (
-                json.dumps(body, separators=(",", ":"), sort_keys=True).encode("utf-8")
-                if body is not None
-                else None
-            )
-        except (TypeError, ValueError):
-            raise GitHubError("invalid_github_request_body") from None
+        _validate_claim_request(self._repo_prefix, method, path, body)
+        self._require_repository_binding()
+        return self._send_json(
+            method, path, authorization=self._authorization(), body=body, allow_array=allow_array,
+        )
 
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "Authorization": authorization,
-            "User-Agent": "multi-agentic-governance/0.6",
-            "X-GitHub-Api-Version": GITHUB_API_VERSION,
-        }
-        if encoded_body is not None:
-            headers["Content-Type"] = "application/json"
-        expected_url = f"{GITHUB_API_ORIGIN}{path}"
+    def request(
+        self, method: str, path: str, *, body: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
+        """Object-only request; writes include existence check and readback."""
+        _validate_claim_request(self._repo_prefix, method, path, body)
+        if method == "POST":
+            assert body is not None
+            task_id = str(body["ref"]).removeprefix(_CLAIM_REF_PREFIX)
+            self.create_claim_ref(task_id, str(body["sha"]))
+            return {"ref": body["ref"], "object": {"type": "commit", "sha": body["sha"]}}
+        value = self._request(method, path, body=body)
+        suffix = path.removeprefix(self._repo_prefix)
+        if suffix.startswith(_CLAIM_REF_PATH):
+            self._ref_sha(value, suffix.removeprefix(_CLAIM_REF_PATH))
+        elif suffix.startswith("/git/commits/"):
+            if value.get("sha") != suffix.removeprefix("/git/commits/"):
+                raise GitHubError("invalid_git_host_response")
+        elif suffix.startswith("/contents/"):
+            self._decode_task(value, suffix.split("/")[-1].split(".")[0])
+        return value
+
+    @staticmethod
+    def _ref_sha(value: Mapping[str, Any], task_id: str) -> str:
+        obj = value.get("object")
+        if (value.get("ref") != _CLAIM_REF_PREFIX + task_id
+                or not isinstance(obj, Mapping) or obj.get("type") != "commit"
+                or not isinstance(obj.get("sha"), str) or not _CLAIM_SHA.fullmatch(obj["sha"])):
+            raise GitHubError("invalid_git_host_response")
+        return str(obj["sha"])
+
+    def read_claim_ref(self, task_id: str) -> str | None:
+        """Absent ref is None; authentication and malformed responses still fail."""
+        _claim_id(task_id)
         try:
-            response = self._sender(
-                method,
-                expected_url,
-                headers,
-                encoded_body,
-                self._timeout,
-                self._max_response_bytes,
-            )
-        except GitHubError:
+            value = self._request("GET", self._repo_prefix + _CLAIM_REF_PATH + task_id)
+        except GitHubError as error:
+            if error.code == "not_found":
+                return None
             raise
-        except Exception:
-            raise GitHubError(
-                "github_transport_failed", details={"method": method, "path": path}
-            ) from None
+        return self._ref_sha(value, task_id)
 
-        if response.url != expected_url:
-            raise GitHubError(
-                "github_redirect_denied",
-                details={"status": response.status, "method": method, "path": path},
-            )
-        if len(response.body) > self._max_response_bytes:
-            raise GitHubError("github_response_too_large", details={"method": method, "path": path})
-        if 300 <= response.status < 400:
-            raise GitHubError(
-                "github_redirect_denied",
-                details={"status": response.status, "method": method, "path": path},
-            )
-        if not 200 <= response.status < 300:
-            code = {
-                401: "github_authentication_failed",
-                403: "github_permission_denied",
-                404: "not_found",
-                409: "github_conflict",
-                422: "github_invalid_request",
-            }.get(response.status, "github_http_error")
-            raise GitHubError(
-                code,
-                details={"status": response.status, "method": method, "path": path},
-            )
-        if not response.body and response.status == 204:
-            return {}
+    def list_claim_refs(self) -> dict[str, str]:
+        values = self._request("GET", self._repo_prefix + _CLAIM_MATCHING_PATH, allow_array=True)
+        if not isinstance(values, list) or len(values) > 256:
+            raise GitHubError("invalid_git_host_response")
+        refs: dict[str, str] = {}
+        for value in values:
+            ref = value.get("ref") if isinstance(value, Mapping) else None
+            if not isinstance(ref, str) or not ref.startswith(_CLAIM_REF_PREFIX):
+                raise GitHubError("invalid_git_host_response")
+            task_id = ref.removeprefix(_CLAIM_REF_PREFIX)
+            sha = self._ref_sha(value, task_id)
+            if _CLAIM_ID.fullmatch(task_id) is None:
+                continue  # matching-refs also returns non-task siblings
+            if task_id in refs:
+                raise GitHubError("invalid_git_host_response")
+            refs[task_id] = sha
+        return refs
+
+    def read_commit(self, sha: str) -> Mapping[str, Any]:
+        _claim_sha(sha)
+        value = self._request("GET", self._repo_prefix + "/git/commits/" + sha)
+        if value.get("sha") != sha:
+            raise GitHubError("invalid_git_host_response")
+        return value
+
+    def read_task(self, task_id: str, sha: str) -> Mapping[str, Any]:
+        """Schema-validated task at an immutable commit, with Git blob binding."""
+        _claim_id(task_id)
+        _claim_sha(sha)
+        path = f".agents/tasks/{task_id}.json"
+        value = self._request("GET", f"{self._repo_prefix}/contents/{path}?ref={sha}")
+        return self._decode_task(value, task_id)
+
+    @staticmethod
+    def _decode_task(value: Mapping[str, Any], task_id: str) -> Mapping[str, Any]:
+        from jsonschema import ValidationError
+        from agentic_task.schema import validate_task
+
+        path = f".agents/tasks/{task_id}.json"
+        size = value.get("size")
+        content = value.get("content")
+        if (value.get("type") != "file" or value.get("path") != path
+                or value.get("encoding") != "base64"
+                or type(size) is not int or not 0 < size <= _CLAIM_TASK_LIMIT
+                or not isinstance(content, str)
+                or re.fullmatch(r"[A-Za-z0-9+/=\r\n]*", content) is None):
+            raise GitHubError("invalid_git_host_response")
         try:
-            decoded = json.loads(response.body)
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            raise GitHubError(
-                "invalid_git_host_response", details={"method": method, "path": path}
-            ) from None
-        if not isinstance(decoded, Mapping) and not (allow_array and isinstance(decoded, list)):
-            raise GitHubError("invalid_git_host_response", details={"method": method, "path": path})
-        return decoded
+            decoded = base64.b64decode(content.replace("\r", "").replace("\n", ""), validate=True)
+            if len(decoded) != size:
+                raise ValueError
+            blob = hashlib.sha1(f"blob {size}\0".encode() + decoded).hexdigest()
+            if value.get("sha") != blob:
+                raise ValueError
+            task = json.loads(decoded.decode("utf-8"))
+            if not isinstance(task, dict) or task.get("id") != task_id:
+                raise ValueError
+            validate_task(task)
+        except (ValueError, UnicodeError, binascii.Error, ValidationError, RecursionError):
+            raise GitHubError("invalid_git_host_response") from None
+        return task
+
+    def create_claim_ref(self, task_id: str, after_sha: str) -> str:
+        return self._publish(task_id, None, after_sha)
+
+    def compare_and_swap_claim_ref(self, task_id: str, before_sha: str, after_sha: str) -> str:
+        _claim_sha(before_sha)
+        if before_sha == after_sha:
+            raise GitHubError("github_request_not_allowed")
+        return self._publish(task_id, before_sha, after_sha)
+
+    def _publish(self, task_id: str, before_sha: str | None, after_sha: str) -> str:
+        _claim_id(task_id)
+        _claim_sha(after_sha)
+        # Object creation belongs to the ordinary feature-branch push.
+        self.read_commit(after_sha)
+        observed = self.read_claim_ref(task_id)
+        if observed == after_sha:
+            return after_sha  # response-loss/restart recovery, without another write
+        if observed != before_sha:
+            self._moved(observed)
+        mutation_error: GitHubError | None = None
+        try:
+            if before_sha is None:
+                self._request("POST", self._repo_prefix + "/git/refs", body={
+                    "ref": _CLAIM_REF_PREFIX + task_id, "sha": after_sha,
+                })
+            else:
+                self._compare_and_swap(task_id, before_sha, after_sha)
+        except GitHubError as error:
+            # A request may have reached GitHub despite a failed response. Never
+            # resend it; only an exact authoritative readback may recover it.
+            # Envelope/size/redirect errors are ambiguous too: the ref may
+            # already have moved. Every error from this one write is read back.
+            mutation_error = error
+        observed = self.read_claim_ref(task_id)
+        if observed == after_sha:
+            return after_sha
+        if observed != before_sha:
+            self._moved(observed)
+        if mutation_error is not None:
+            raise mutation_error
+        raise GitHubError("git_host_returned_unexpected_claim_sha")
+
+    @staticmethod
+    def _moved(observed: str | None) -> None:
+        if observed is not None:
+            raise GitHubTargetMoved(observed)
+        raise GitHubError("github_claim_ref_missing")
+
+    def _compare_and_swap(self, task_id: str, before_sha: str, after_sha: str) -> None:
+        mutation_id = f"agentic-claim-{task_id}-{before_sha}-{after_sha}"
+        value = self._send_json("POST", "/graphql", authorization=self._authorization(), body={
+            "query": "mutation AgenticClaimRef($input:UpdateRefsInput!){updateRefs(input:$input){clientMutationId}}",
+            "variables": {"input": {
+                "repositoryId": self._repository_node_id,
+                "refUpdates": [{"name": _CLAIM_REF_PREFIX + task_id,
+                                "beforeOid": before_sha, "afterOid": after_sha, "force": False}],
+                "clientMutationId": mutation_id,
+            }},
+        })
+        if value.get("errors") is not None:
+            raise GitHubError("github_compare_and_swap_failed")
+        data = value.get("data")
+        update = data.get("updateRefs") if isinstance(data, Mapping) else None
+        if set(value) != {"data"} or not isinstance(update, Mapping) or update.get("clientMutationId") != mutation_id:
+            raise GitHubError("invalid_git_host_response")
 
 
 class BoundedGitHubSender:
