@@ -600,3 +600,16 @@ moves the ref.
   has required the authoritative claim to be an ancestor of `HEAD` since
   2026-08-26, so the lease-guarded publication in `complete` is a
   fast-forward by construction [decision A, user-stated 2026-09-17].
+- **CLI surface.** Prepare exits with status **3** and prints the task id on
+  stdout and the resume command on stderr. `claim … --resume <id>` and
+  `complete <id> … --resume` publish or recover; `--resume` outside the
+  App-backed path exits 2. `list --remote <name>` adds an `authority` column
+  from `list_claim_refs`. `doctor` prints one `claim-authority binding:` line.
+  Prepared records and tombstones live in `<common-dir>/agentic-task/`
+  (`prepared/`, `published/`, both `0700`; records `0600`); the pin ref is
+  `refs/agentic-task/prepared/<task-id>`. Failure injection is the
+  `cli._boundary(name)` seam, armed only by tests.
+- **Resume recovers, then publishes.** A `--resume` that finds a `reserved` or
+  `committed` record finishes the preparation and immediately attempts the
+  publication, so a first resume before the branch was pushed ends with the
+  "push the branch first" refusal at exit 1 with the record now `prepared`.
