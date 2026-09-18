@@ -89,7 +89,9 @@ Transport rules (`_validate_repository_request`), all bound to the App's own
 - `GET  …/git/ref/heads/agentic-task%2Fclaims%2F<task-id>` — `<task-id>` must
   match `[0-9]{4}` after decoding; nothing else under `heads/`.
 - `GET  …/git/matching-refs/heads/agentic-task%2Fclaims%2F` — exact path.
-- `GET  …/git/commits/<40-hex>` — existence and author check of the target.
+- `GET  …/git/commits/<40-hex>` — existence check of the target; the
+  transport returns the commit object and the CLI checks its author against
+  the runtime identity (§11), the transport does not.
 - `POST …/git/refs` — body exactly `{"ref", "sha"}`; `ref` must be
   `refs/heads/agentic-task/claims/<task-id>`; `sha` 40-hex. (Mirror of the
   integration profile's staging-ref pin at `github_app.py:747`.)
@@ -141,6 +143,14 @@ non-service commands:
   `_configure_governance_service` applies to the governance token file).
 - `--claim-authority-operator-prefix` — the installed prefix whose receipt
   carries the `operator` install profile; the mint runs there (below).
+- `--claim-authority-repository-id` — the bound repository's numeric id,
+  supplied by the operator. Minting narrows the token with `repository_ids`,
+  so the id must be known *before* the first authenticated call; the mint
+  then verifies it against `GET /repos/{owner}/{repo}` (`id`, `node_id`,
+  case-insensitive `full_name`) and refuses on mismatch. `owner/repo` itself
+  is read by the launcher from the child's `--remote` (an `https://github.com/`
+  URL is required; SSH and other hosts are refused), so the child and the
+  parent name the same repository by construction.
 
 **Who signs the JWT, and in which verified runtime.** The stdlib bootstrap
 launcher cannot import ambient `jwt` or `cryptography`, and must not. The
@@ -161,7 +171,9 @@ contract:
   boundary exists to avoid.)
 - **Minting is a separate verified operator invocation, in the parent.** A new
   operator-profile console script, `agentic-claim-authority-mint`
-  (`agentic_task.claim_authority:main`), is added to `_EXPECTED_CONSOLE_SCRIPTS`
+  (`agentic_task.claim_authority_mint:main` — `agentic_task.claim_authority`
+  already exists and holds the service-database claim-evidence contract, so
+  the entrypoint module is named for what it does), is added to `_EXPECTED_CONSOLE_SCRIPTS`
   and to `_INSTALL_PROFILE_ENTRYPOINTS["operator"]`, so the matrix stays
   one-to-one and the 0.7.2 lock records it. When the binding is supplied, the
   launcher (1) verifies the coordination prefix for the child exactly as
@@ -175,7 +187,10 @@ contract:
   `owner/repo`, reading one JSON object from its stdout pipe — the token never
   touches disk — and (4) after the child exits runs
   `agentic-claim-authority-mint revoke` in the same operator runtime with the
-  token on stdin (the `finally` below). Both mint and revoke go through the
+  token on a private inherited pipe descriptor (`--token-fd`; the `finally`
+  below). Direct launcher dispatch of `agentic-claim-authority-mint` is
+  refused by the grammar: it exists as an entrypoint only so the matrix stays
+  exact and the operator profile's smoke import covers it. Both mint and revoke go through the
   reviewed `agentic_task.github_app` code path. Order is fixed: profile and
   receipt checks, then mint, then child; an invalid or mismatched profile is
   therefore refused before a JWT is ever signed.
@@ -564,3 +579,24 @@ moves the ref.
   operation; `--resume` selects by the command's operation plus repository
   identity and actor; completion replay with both present and stale claim
   replay after completion are defined and tested.
+
+### Implementation notes, Claude phase (2026-09-18)
+
+- **Module name.** `agentic_task.claim_authority` already exists (service
+  claim evidence); the entrypoint is `agentic_task.claim_authority_mint:main`.
+- **Fifth binding argument.** `--claim-authority-repository-id` is required:
+  the token is narrowed with `repository_ids` at mint, which needs the id up
+  front; the mint verifies it against the repository metadata and the child
+  transport verifies it again before its first claim call (#95).
+- **Author check.** The transport's commit read checks existence; the CLI
+  checks the author (§4 wording corrected).
+- **Doctor.** With the binding supplied, the launcher performs the offline
+  checks and hands the child `AGENTIC_CLAIM_AUTHORITY_BINDING=verified-offline`
+  and nothing else; the five token variables exist only for minting commands.
+- **Revoke transport.** The token reaches the revoke step on an inherited pipe
+  descriptor (`--token-fd`), not stdin, so the bounded runner's stdout/stderr
+  capture is unchanged.
+- **`complete` already refuses a non-descendant.** `agentic-task complete`
+  has required the authoritative claim to be an ancestor of `HEAD` since
+  2026-08-26, so the lease-guarded publication in `complete` is a
+  fast-forward by construction [decision A, user-stated 2026-09-17].
