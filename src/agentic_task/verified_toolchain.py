@@ -33,11 +33,12 @@ import tomllib
 import urllib.parse
 import zipfile
 from copy import deepcopy
+from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesParser
 from importlib import metadata
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, NamedTuple
 
 
 EMBEDDED_LOCK = "agentic_task/resources/toolchain-lock.json"
@@ -96,6 +97,7 @@ _WHEEL_METADATA_NAMES = ("METADATA", "WHEEL", "entry_points.txt", "top_level.txt
 _RUNTIME_TOOL_NAMES = ("docker", "git", "hash", "provisioner")
 _EXPECTED_CONSOLE_SCRIPTS = {
     "agentic-active-binding": "agentic_task.active_binding:main",
+    "agentic-claim-authority-mint": "agentic_task.claim_authority_mint:main",
     "agentic-continuity": "agentic_task.continuity:main",
     "agentic-operator-sign": "agentic_task.operator_signer:main",
     "agentic-pilot-provision": "agentic_task.pilot_provisioning:main",
@@ -115,6 +117,7 @@ _INSTALL_PROFILE_ENTRYPOINTS = {
     "coordination": ("agentic-continuity", "agentic-task"),
     "operator": (
         "agentic-active-binding",
+        "agentic-claim-authority-mint",
         "agentic-operator-sign",
         "agentic-policy-verify",
     ),
@@ -167,6 +170,7 @@ _INSTALL_PROFILE_IMPORT_PROBES = {
 }
 _LAUNCHER_TOOL_PROFILES = {
     "agentic-active-binding": "operator",
+    "agentic-claim-authority-mint": "operator",
     "agentic-continuity": "coordination",
     "agentic-operator-sign": "operator",
     "agentic-pilot-watcher": "worker",
@@ -2852,17 +2856,9 @@ def _verify_runtime(
     wheel: Path,
     install_profile: str,
 ) -> tuple[Path, dict[str, str]]:
-    if (
-        not sys.flags.isolated
-        or not sys.flags.no_site
-        or not sys.dont_write_bytecode
-        or sys.pycache_prefix != _DISABLED_PYCACHE_PREFIX
-        or sys.prefix != sys.base_prefix
-    ):
-        raise VerificationError(
-            "operator runtime must use the reviewed base Python with -I -S -B "
-            "and the disabled verified pycache prefix"
-        )
+    problem = _verified_startup_problem()
+    if problem is not None:
+        raise VerificationError(problem)
     base_executable = _absolute_normalized(Path(sys.executable), "base Python executable")
     if _validate_executable_chain(base_executable, "base Python executable") != base_executable:
         raise VerificationError("base Python executable must use a canonical non-symlink path")
@@ -3315,8 +3311,8 @@ def _governance_origin(value: str) -> str:
     return canonical
 
 
-def _owner_secret_snapshot(path: Path) -> tuple[bytes, str]:
-    parent_fd = _open_directory_chain(path.parent, "governance token parent")
+def _owner_secret_snapshot(path: Path, label: str = "governance token") -> tuple[bytes, str]:
+    parent_fd = _open_directory_chain(path.parent, f"{label} parent")
     try:
         before = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         if (
@@ -3325,7 +3321,7 @@ def _owner_secret_snapshot(path: Path) -> tuple[bytes, str]:
             or stat.S_IMODE(before.st_mode) != 0o600
             or before.st_nlink != 1
         ):
-            raise VerificationError("governance token must be owner-only mode 0600")
+            raise VerificationError(f"{label} must be owner-only mode 0600")
         content = _read_regular_at(
             parent_fd,
             path.name,
@@ -3334,9 +3330,9 @@ def _owner_secret_snapshot(path: Path) -> tuple[bytes, str]:
         )
         after = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         if _config_marker(before) != _config_marker(after):
-            raise VerificationError("governance token changed while binding")
+            raise VerificationError(f"{label} changed while binding")
         if not content or b"\x00" in content or b"\r" in content:
-            raise VerificationError("governance token file is invalid")
+            raise VerificationError(f"{label} file is invalid")
         return content, _config_marker(after)
     finally:
         os.close(parent_fd)
@@ -3437,6 +3433,628 @@ def _configure_governance_service(
     environment["AGENTIC_GOVERNANCE_URL"] = origin
     environment["AGENTIC_GOVERNANCE_CREDENTIAL_ROOT"] = os.fspath(credential_root)
     environment["AGENTIC_GOVERNANCE_TOKEN_FILE"] = os.fspath(token_file)
+
+
+# --- App-backed claim authority (docs/specs/app-backed-claim-authority.md §5) ---
+#
+# The coordination child is credential-free by construction, so a forwarded
+# claim against a private HTTPS remote needs a token minted elsewhere. The
+# launcher parent verifies a *second* installed prefix carrying the operator
+# profile (hash-verified pyjwt/cryptography), runs the operator-profile entry
+# point `agentic-claim-authority-mint` there over a private stdout pipe, hands
+# the coordination child exactly the five AGENTIC_CLAIM_AUTHORITY_* values, and
+# revokes the token in `finally`. The App private key never enters the child;
+# `agentic-task` dispatch itself is unchanged.
+
+_CLAIM_AUTHORITY_COMMANDS = frozenset({"claim", "complete", "doctor", "list"})
+_CLAIM_AUTHORITY_MINTING_COMMANDS = frozenset({"claim", "complete", "list"})
+_CLAIM_AUTHORITY_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_.~+/=-]{1,4096}")
+_CLAIM_AUTHORITY_NODE_ID_PATTERN = re.compile(r"[A-Za-z0-9_=\-]{4,128}")
+_CLAIM_AUTHORITY_REMOTE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+_CLAIM_AUTHORITY_REMOTE_URL_PATTERN = re.compile(
+    r"https://github\.com/(?P<owner>[A-Za-z0-9_.-]{1,100})/(?P<repo>[A-Za-z0-9_.-]{1,100}?)(?:\.git)?/?"
+)
+_CLAIM_AUTHORITY_ENVIRONMENT_KEYS = (
+    "AGENTIC_CLAIM_AUTHORITY_TOKEN",
+    "AGENTIC_CLAIM_AUTHORITY_REPOSITORY_ID",
+    "AGENTIC_CLAIM_AUTHORITY_REPOSITORY_NODE_ID",
+    "AGENTIC_CLAIM_AUTHORITY_EXPIRES_AT",
+    "AGENTIC_CLAIM_AUTHORITY_APP_ID",
+)
+_CLAIM_AUTHORITY_MINT_MODULE = _EXPECTED_CONSOLE_SCRIPTS["agentic-claim-authority-mint"].split(
+    ":", 1
+)[0]
+_MAX_CLAIM_AUTHORITY_ENVELOPE_BYTES = 16 * 1024
+_MAX_OPERATOR_LAUNCHER_BYTES = 4 * 1024 * 1024
+# The operator launcher's own interpreter flags. `_verify_runtime` refuses a
+# startup that is not isolated, site-free, bytecode-free and pointed at the
+# disabled pycache prefix, so these are not hygiene: without `-S` every real
+# operator verify, mint and revoke fails its own startup check.
+_OPERATOR_LAUNCHER_FLAGS = (
+    "-I",
+    "-S",
+    "-B",
+    "-X",
+    f"pycache_prefix={_DISABLED_PYCACHE_PREFIX}",
+)
+
+
+def _verified_startup_problem() -> str | None:
+    """The interpreter-startup invariant every verified runtime must satisfy.
+
+    Kept as one callable so the flags a launcher actually passes can be tested
+    against the very predicate the verifier enforces, instead of a test
+    restating them and agreeing with itself.
+    """
+    if (
+        not sys.flags.isolated
+        or not sys.flags.no_site
+        or not sys.dont_write_bytecode
+        or sys.pycache_prefix != _DISABLED_PYCACHE_PREFIX
+        or sys.prefix != sys.base_prefix
+    ):
+        return (
+            "operator runtime must use the reviewed base Python with -I -S -B "
+            "and the disabled verified pycache prefix"
+        )
+    return None
+_MAX_INSTALLATION_TOKEN_LIFETIME_SECONDS = 61 * 60
+
+# One bootstrap for every verified child: the coordination command, the mint
+# step and the revoke step all start from the hash-verified site root with the
+# reviewed repository lock pinned, never from ambient site-packages.
+_CHILD_BOOTSTRAP_CODE = (
+    "import base64,os,runpy,sys;"
+    "sys.path.insert(0,sys.argv.pop(1));"
+    "module=sys.argv.pop(1);"
+    "lock=base64.b64decode(os.environ['AGENTIC_VERIFIED_TOOLCHAIN_LOCK_B64']);"
+    "from agentic_task.verified_context import require_verified_repo;"
+    "require_verified_repo(os.environ['AGENTIC_VERIFIED_REPO']);"
+    "import agentic_task.installer as installer;"
+    "original=installer._resource_bytes;"
+    "installer._resource_bytes=lambda name: lock if name=='toolchain-lock.json' else original(name);"
+    "runpy.run_module(module,run_name='__main__',alter_sys=True)"
+)
+
+
+class _ClaimAuthorityBinding(NamedTuple):
+    app_id: int
+    installation_id: int
+    key_file: Path
+    operator_prefix: Path
+    repository_id: int
+    owner: str
+    repository: str
+    mint: bool
+    common_arguments: tuple[str, ...]
+
+
+def _operator_launcher(operator_prefix: Path) -> Path:
+    """This release's own launcher *inside* the operator prefix.
+
+    ``verify()`` authenticates the runtime it was loaded from:
+    ``_verify_runtime`` requires ``package_root`` — derived from this file's
+    own ``__file__`` — to equal the selected prefix's
+    ``site-packages/agentic_task``. A second, disjoint prefix therefore cannot
+    be verified from this process at all; only its own copy of this file can
+    do it. Requiring that copy to be byte-identical to the running one is what
+    makes running it defensible: same release, same bytes, and it then
+    authenticates the operator prefix against the same detached receipt this
+    process already authenticated its own prefix against.
+    """
+    operator_prefix = _absolute_normalized(operator_prefix, "claim-authority operator prefix")
+    site_root = (
+        operator_prefix
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    script = _absolute_normalized(
+        site_root / "agentic_task" / Path(__file__).name, "claim-authority operator launcher"
+    )
+    try:
+        parent_fd = _open_directory_chain(script.parent, "claim-authority operator package")
+    except (OSError, VerificationError) as exc:
+        raise VerificationError(
+            f"claim-authority operator prefix has no verified installation: {exc}"
+        ) from None
+    try:
+        content = _read_regular_at(
+            parent_fd, script.name, script, max_bytes=_MAX_OPERATOR_LAUNCHER_BYTES
+        )
+    except (OSError, VerificationError) as exc:
+        raise VerificationError(
+            f"claim-authority operator launcher is unreadable: {exc}"
+        ) from None
+    finally:
+        os.close(parent_fd)
+    # The comparand is the file already executing. Its own directory chain is
+    # deliberately *not* re-audited: it is trusted because it is running, and
+    # requiring a trusted chain for it would impose a filesystem layout that
+    # has nothing to do with the property under test. The operator copy is the
+    # untrusted side and is opened through the strict chain above.
+    own_path = _absolute_normalized(Path(__file__).resolve(), "running verified launcher")
+    own_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    own_fd = os.open(own_path, own_flags)
+    try:
+        own_marker = os.fstat(own_fd)
+        if not stat.S_ISREG(own_marker.st_mode) or own_marker.st_size > _MAX_OPERATOR_LAUNCHER_BYTES:
+            raise VerificationError("running verified launcher is not a bounded regular file")
+        own_content = b""
+        while chunk := os.read(own_fd, 1024 * 1024):
+            own_content += chunk
+            if len(own_content) > _MAX_OPERATOR_LAUNCHER_BYTES:
+                raise VerificationError("running verified launcher is too large")
+    finally:
+        os.close(own_fd)
+    if hashlib.sha256(content).hexdigest() != hashlib.sha256(own_content).hexdigest():
+        raise VerificationError(
+            "claim-authority operator prefix carries a different verified launcher; both "
+            "prefixes must be installed from the same reviewed release"
+        )
+    return script
+
+
+def _operator_launcher_environment() -> dict[str, str]:
+    """A minimal environment for the operator launcher's own process."""
+    environment = {
+        key: os.environ[key]
+        for key in ("HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR")
+        if key in os.environ
+    }
+    environment["PATH"] = os.pathsep.join(("/usr/bin", "/bin"))
+    environment["PYTHONNOUSERSITE"] = "1"
+    return environment
+
+
+def _run_operator_launcher(
+    binding: _ClaimAuthorityBinding,
+    operation: str,
+    *extra: str,
+    repo: Path,
+    max_bytes: int,
+    timeout: float,
+    pass_fds: tuple[int, ...] = (),
+) -> subprocess.CompletedProcess[bytes]:
+    """Run one claim-authority step in the operator prefix's own runtime."""
+    script = _operator_launcher(binding.operator_prefix)
+    command = [
+        sys.executable,
+        *_OPERATOR_LAUNCHER_FLAGS,
+        os.fspath(script),
+        "claim-authority",
+        operation,
+        *binding.common_arguments,
+        *extra,
+    ]
+    return _run_bounded(
+        command,
+        cwd=repo,
+        environment=_operator_launcher_environment(),
+        max_bytes=max_bytes,
+        timeout=timeout,
+        pass_fds=pass_fds,
+    )
+
+
+def _claim_authority_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="verified_toolchain.py claim-authority",
+        description=(
+            "Verify this operator prefix in its own runtime and, for mint and revoke, "
+            "run the reviewed App step there. Never dispatched by a caller: the "
+            "coordination launcher runs it with an inherited private pipe."
+        ),
+    )
+    parser.add_argument("operation", choices=("verify", "mint", "revoke"))
+    parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--operator-prefix", type=Path, required=True)
+    parser.add_argument("--runtime-root", type=Path, required=True)
+    parser.add_argument("--git", type=Path, required=True)
+    parser.add_argument("--author-name", required=True)
+    parser.add_argument("--author-email", required=True)
+    parser.add_argument("--wheel", type=Path, required=True)
+    parser.add_argument("--trust-root", type=Path, required=True)
+    parser.add_argument("--release-lock", type=Path, required=True)
+    parser.add_argument("--app-id", type=int)
+    parser.add_argument("--installation-id", type=int)
+    parser.add_argument("--key-file", type=Path)
+    parser.add_argument("--owner")
+    parser.add_argument("--repository")
+    parser.add_argument("--repository-id", type=int)
+    parser.add_argument("--token-fd", type=int)
+    return parser
+
+
+def _claim_authority_operation(arguments: list[str]) -> int:
+    """Operator-prefix side of the claim authority (docs/specs §5).
+
+    This runs *in* the operator prefix, so ``verify()`` can authenticate it:
+    the same provenance contract as any other launcher invocation, with the
+    operator install profile. ``verify`` stops there — offline, no mint, no
+    network — which is what ``doctor`` uses.
+    """
+    args = _claim_authority_parser().parse_args(arguments)
+    try:
+        lock, environment = verify(
+            args.repo,
+            args.operator_prefix,
+            args.runtime_root,
+            args.git,
+            args.author_name,
+            args.author_email,
+            args.wheel,
+            args.trust_root,
+            args.release_lock,
+            install_profile="operator",
+        )
+    except (OSError, UnicodeError, VerificationError) as exc:
+        print(f"claim-authority operator runtime refused: {exc}", file=sys.stderr)
+        return 1
+    if args.operation == "verify":
+        print(
+            "claim-authority operator runtime verified: "
+            f"multi-agentic {lock['package']['version']}; nothing minted"
+        )
+        return 0
+    if args.operation == "mint":
+        missing = [
+            name
+            for name, value in (
+                ("--app-id", args.app_id),
+                ("--installation-id", args.installation_id),
+                ("--key-file", args.key_file),
+                ("--owner", args.owner),
+                ("--repository", args.repository),
+                ("--repository-id", args.repository_id),
+            )
+            if value is None
+        ]
+        if missing:
+            print(
+                f"claim-authority mint is missing {', '.join(missing)}",
+                file=sys.stderr,
+            )
+            return 1
+        child = (
+            "mint",
+            "--app-id",
+            str(args.app_id),
+            "--installation-id",
+            str(args.installation_id),
+            "--key-file",
+            os.fspath(args.key_file),
+            "--owner",
+            args.owner,
+            "--repo",
+            args.repository,
+            "--repository-id",
+            str(args.repository_id),
+        )
+        pass_fds: tuple[int, ...] = ()
+        max_bytes = _MAX_CLAIM_AUTHORITY_ENVELOPE_BYTES
+    else:
+        if args.token_fd is None or args.token_fd < 0:
+            print("claim-authority revoke requires --token-fd", file=sys.stderr)
+            return 1
+        child = ("revoke", "--token-fd", str(args.token_fd))
+        pass_fds = (args.token_fd,)
+        max_bytes = 4096
+    environment["AGENTIC_VERIFIED_TOOLCHAIN_LOCK_B64"] = base64.b64encode(
+        _canonical_lock_bytes(lock)
+    ).decode()
+    try:
+        command = _verified_child_command(environment, _CLAIM_AUTHORITY_MINT_MODULE, *child)
+        completed = _run_bounded(
+            command,
+            cwd=args.repo,
+            environment=environment,
+            max_bytes=max_bytes,
+            timeout=60,
+            pass_fds=pass_fds,
+        )
+    except (OSError, VerificationError) as exc:
+        print(f"claim-authority {args.operation} refused: {exc}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(completed.stdout)
+    sys.stdout.buffer.flush()
+    sys.stderr.buffer.write(completed.stderr)
+    return completed.returncode
+
+
+def _claim_authority_remote_name(arguments: list[str]) -> str:
+    """The child names its canonical remote with --remote; the parent reuses it."""
+    for index, value in enumerate(arguments[1:], start=1):
+        if value == "--remote" and index + 1 < len(arguments):
+            name = arguments[index + 1]
+            break
+        if value.startswith("--remote="):
+            name = value.split("=", 1)[1]
+            break
+    else:
+        raise VerificationError("claim-authority binding requires an explicit --remote")
+    if _CLAIM_AUTHORITY_REMOTE_NAME_PATTERN.fullmatch(name) is None:
+        raise VerificationError("claim-authority binding names an invalid remote")
+    return name
+
+
+def _claim_authority_repository(
+    repo: Path, git: Path, environment: dict[str, str], remote: str
+) -> tuple[str, str]:
+    """Read owner/repo from the configured canonical remote, HTTPS github.com only."""
+    result = _run_bounded(
+        [
+            os.fspath(git),
+            "-C",
+            os.fspath(repo),
+            "config",
+            "--local",
+            "--no-includes",
+            "--get",
+            f"remote.{remote}.url",
+        ],
+        environment=environment,
+        max_bytes=4096,
+    )
+    if result.returncode != 0:
+        raise VerificationError(
+            f"claim-authority binding requires a configured canonical remote: {remote}"
+        )
+    try:
+        url = result.stdout.decode("utf-8", "strict").strip()
+    except UnicodeError as exc:
+        raise VerificationError("claim-authority remote URL is not UTF-8") from exc
+    match = _CLAIM_AUTHORITY_REMOTE_URL_PATTERN.fullmatch(url)
+    if match is None:
+        raise VerificationError(
+            "claim-authority binding requires a github.com HTTPS canonical remote"
+        )
+    owner, repository = match.group("owner"), match.group("repo")
+    if owner in {".", ".."} or repository in {".", ".."}:
+        raise VerificationError("claim-authority remote names an invalid repository")
+    return owner, repository
+
+
+def _configure_claim_authority(
+    environment: dict[str, str],
+    *,
+    tool: str,
+    arguments: list[str],
+    service_command: bool,
+    app_id: int | None,
+    installation_id: int | None,
+    key_file: Path | None,
+    operator_prefix: Path | None,
+    repository_id: int | None,
+    trust_root: Path,
+    runtime_root: Path,
+    coordination_prefix: Path,
+    repo: Path,
+    git: Path,
+    common_arguments: tuple[str, ...],
+) -> _ClaimAuthorityBinding | None:
+    """Validate the binding offline; everything here runs before any mint."""
+    values = (app_id, installation_id, key_file, operator_prefix, repository_id)
+    if all(value is None for value in values):
+        return None
+    if any(value is None for value in values):
+        raise VerificationError(
+            "claim-authority binding requires --claim-authority-app-id, "
+            "--claim-authority-installation-id, --claim-authority-key-file, "
+            "--claim-authority-operator-prefix and --claim-authority-repository-id together"
+        )
+    command = arguments[0] if arguments else ""
+    if tool != "agentic-task" or service_command or command not in _CLAIM_AUTHORITY_COMMANDS:
+        raise VerificationError(
+            "claim-authority binding is accepted only for agentic-task claim, complete, "
+            "list and doctor"
+        )
+    for value, label in (
+        (app_id, "app id"),
+        (installation_id, "installation id"),
+        (repository_id, "repository id"),
+    ):
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise VerificationError(f"claim-authority {label} must be a positive integer")
+    assert key_file is not None and operator_prefix is not None
+    key_file = _absolute_normalized(key_file, "claim-authority key file")
+    operator_prefix = _absolute_normalized(operator_prefix, "claim-authority operator prefix")
+    coordination_prefix = _absolute_normalized(coordination_prefix, "operator prefix")
+    if operator_prefix == coordination_prefix:
+        raise VerificationError(
+            "claim-authority operator prefix must be a separate operator-profile install"
+        )
+    credential_root = key_file.parent
+    credential_fd = _open_directory_chain(credential_root, "claim-authority credential root")
+    try:
+        credential_marker = os.fstat(credential_fd)
+        if (
+            credential_marker.st_uid != os.getuid()
+            or stat.S_IMODE(credential_marker.st_mode) != 0o700
+        ):
+            raise VerificationError("claim-authority credential root must be owner-only mode 0700")
+    finally:
+        os.close(credential_fd)
+    _require_disjoint_trust_root(
+        credential_root,
+        trust_root,
+        runtime_root,
+        coordination_prefix,
+        operator_prefix,
+        repo,
+        Path(environment["AGENTIC_VERIFIED_GIT_DIR"]),
+        Path(environment["AGENTIC_VERIFIED_GIT_COMMON_DIR"]),
+    )
+    # Mode, ownership and single-link checks only; the bytes are not retained
+    # here and never reach the coordination child.
+    _owner_secret_snapshot(key_file, "claim-authority key")
+    mint = command in _CLAIM_AUTHORITY_MINTING_COMMANDS
+    owner = repository = ""
+    if mint:
+        remote = _claim_authority_remote_name(arguments)
+        owner, repository = _claim_authority_repository(repo, git, environment, remote)
+    binding = _ClaimAuthorityBinding(
+        app_id=app_id,
+        installation_id=installation_id,
+        key_file=key_file,
+        operator_prefix=operator_prefix,
+        repository_id=repository_id,
+        owner=owner,
+        repository=repository,
+        mint=mint,
+        common_arguments=common_arguments,
+    )
+    if not mint:
+        # doctor: prove the operator installation offline before claiming the
+        # binding is verified. File checks alone accept an empty directory, so
+        # the operator prefix is verified in its own runtime — no mint, no
+        # network — and only a clean exit sets the marker.
+        completed = _run_operator_launcher(
+            binding, "verify", repo=repo, max_bytes=64 * 1024, timeout=120
+        )
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", "replace").strip().splitlines()
+            raise VerificationError(
+                "claim-authority operator prefix is not a verified operator installation"
+                + (f": {detail[-1]}" if detail else "")
+            )
+        environment["AGENTIC_CLAIM_AUTHORITY_BINDING"] = "verified-offline"
+    return binding
+
+
+def _verified_child_command(environment: dict[str, str], module: str, *arguments: str) -> list[str]:
+    trusted_python = Path(environment["AGENTIC_VERIFIED_PYTHON"])
+    if _regular_identity(trusted_python) != environment["AGENTIC_VERIFIED_PYTHON_IDENTITY"]:
+        raise VerificationError("operator Python changed")
+    return [
+        os.fspath(trusted_python),
+        "-I",
+        "-S",
+        "-B",
+        "-X",
+        f"pycache_prefix={_DISABLED_PYCACHE_PREFIX}",
+        "-c",
+        _CHILD_BOOTSTRAP_CODE,
+        environment["AGENTIC_VERIFIED_SITE_ROOT"],
+        module,
+        *arguments,
+    ]
+
+
+def _claim_authority_now() -> float:
+    return datetime.now(timezone.utc).timestamp()
+
+
+def _parse_claim_authority_expiry(value: object, now: float) -> None:
+    if not isinstance(value, str) or not value.endswith("Z"):
+        raise VerificationError("claim-authority envelope expiry is invalid")
+    try:
+        expiry = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise VerificationError("claim-authority envelope expiry is invalid") from exc
+    if expiry.tzinfo is None:
+        raise VerificationError("claim-authority envelope expiry is invalid")
+    epoch = expiry.astimezone(timezone.utc).timestamp()
+    if not now < epoch <= now + _MAX_INSTALLATION_TOKEN_LIFETIME_SECONDS:
+        raise VerificationError("claim-authority envelope expiry is outside the token lifetime")
+
+
+def _mint_claim_authority(
+    binding: _ClaimAuthorityBinding, *, repo: Path
+) -> dict[str, str]:
+    """Mint in the operator prefix's own runtime and validate its envelope.
+
+    The operator prefix cannot be verified from this process, so the mint runs
+    through that prefix's own launcher, which verifies it with the operator
+    install profile before it signs anything.
+    """
+    completed = _run_operator_launcher(
+        binding,
+        "mint",
+        "--app-id",
+        str(binding.app_id),
+        "--installation-id",
+        str(binding.installation_id),
+        "--key-file",
+        os.fspath(binding.key_file),
+        "--owner",
+        binding.owner,
+        "--repository",
+        binding.repository,
+        "--repository-id",
+        str(binding.repository_id),
+        repo=repo,
+        max_bytes=_MAX_CLAIM_AUTHORITY_ENVELOPE_BYTES,
+        timeout=180,
+    )
+    if completed.returncode != 0:
+        # The mint module prints only refusal text and redacted error codes.
+        detail = completed.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise VerificationError(
+            "claim-authority mint failed" + (f": {detail[-1]}" if detail else "")
+        )
+    try:
+        envelope = json.loads(completed.stdout)
+    except ValueError as exc:
+        raise VerificationError("claim-authority envelope is not JSON") from exc
+    if not isinstance(envelope, dict) or set(envelope) != set(
+        ("token", "repository_id", "repository_node_id", "app_id", "expires_at")
+    ):
+        raise VerificationError("claim-authority envelope has an unexpected shape")
+    token = envelope["token"]
+    if not isinstance(token, str) or _CLAIM_AUTHORITY_TOKEN_PATTERN.fullmatch(token) is None:
+        raise VerificationError("claim-authority envelope token is invalid")
+    if envelope["repository_id"] != binding.repository_id or type(envelope["repository_id"]) is not int:
+        raise VerificationError("claim-authority envelope names another repository")
+    if envelope["app_id"] != binding.app_id or type(envelope["app_id"]) is not int:
+        raise VerificationError("claim-authority envelope names another App")
+    node_id = envelope["repository_node_id"]
+    if not isinstance(node_id, str) or _CLAIM_AUTHORITY_NODE_ID_PATTERN.fullmatch(node_id) is None:
+        raise VerificationError("claim-authority envelope node id is invalid")
+    _parse_claim_authority_expiry(envelope["expires_at"], _claim_authority_now())
+    return {
+        "AGENTIC_CLAIM_AUTHORITY_TOKEN": token,
+        "AGENTIC_CLAIM_AUTHORITY_REPOSITORY_ID": str(binding.repository_id),
+        "AGENTIC_CLAIM_AUTHORITY_REPOSITORY_NODE_ID": node_id,
+        "AGENTIC_CLAIM_AUTHORITY_EXPIRES_AT": envelope["expires_at"],
+        "AGENTIC_CLAIM_AUTHORITY_APP_ID": str(binding.app_id),
+    }
+
+
+def _revoke_claim_authority(
+    binding: _ClaimAuthorityBinding, token: str, *, repo: Path
+) -> bool:
+    """Revoke through the operator runtime; the token travels on a private pipe.
+
+    The descriptor is inherited twice — by the operator launcher and by its
+    verified child — so the token never appears in an argument list, in an
+    environment, or on disk.
+    """
+    read_fd, write_fd = os.pipe()
+    try:
+        os.write(write_fd, token.encode("ascii") + b"\n")
+        os.close(write_fd)
+        write_fd = -1
+        completed = _run_operator_launcher(
+            binding,
+            "revoke",
+            "--token-fd",
+            str(read_fd),
+            repo=repo,
+            max_bytes=4096,
+            timeout=120,
+            pass_fds=(read_fd,),
+        )
+    except (OSError, VerificationError):
+        return False
+    finally:
+        for descriptor in (read_fd, write_fd):
+            if descriptor >= 0:
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+    return completed.returncode == 0
 
 
 def _is_prewrite_dispatch(tool: str, arguments: list[str]) -> bool:
@@ -4321,6 +4939,13 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--governance-task-id")
     parser.add_argument("--governance-fencing-token", type=int)
     parser.add_argument("--operator-data-root", type=Path)
+    # App-backed claim authority (docs/specs/app-backed-claim-authority.md §5):
+    # accepted only together, only for agentic-task claim/complete/list/doctor.
+    parser.add_argument("--claim-authority-app-id", type=int)
+    parser.add_argument("--claim-authority-installation-id", type=int)
+    parser.add_argument("--claim-authority-key-file", type=Path)
+    parser.add_argument("--claim-authority-operator-prefix", type=Path)
+    parser.add_argument("--claim-authority-repository-id", type=int)
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument(
         "tool",
@@ -6036,6 +6661,13 @@ def _require_bound_repo(
     if tool == "agentic-pilot-watcher":
         _daemon_environment_argument(arguments, "pilot watcher")
         return True
+    if tool == "agentic-claim-authority-mint":
+        # The mint step is an operator-profile entrypoint so the lock's
+        # one-profile-per-entrypoint matrix stays exact, but the launcher runs
+        # it only internally (§5): its stdout is the parent's private pipe.
+        raise VerificationError(
+            "agentic-claim-authority-mint runs only as the launcher's internal mint step"
+        )
     if not arguments:
         raise VerificationError("verified dispatch requires an explicit command")
     if arguments[0] in {"-h", "--help"}:
@@ -6206,6 +6838,8 @@ def main(argv: list[str] | None = None) -> int:
         return _publish_profile_output(raw_arguments[1:])
     if raw_arguments[:1] == ["publish-service-input"]:
         return _publish_service_input(raw_arguments[1:])
+    if raw_arguments[:1] == ["claim-authority"]:
+        return _claim_authority_operation(raw_arguments[1:])
     args = _parser().parse_args(raw_arguments)
     forwarded = args.arguments[1:] if args.arguments[:1] == ["--"] else args.arguments
     try:
@@ -6243,6 +6877,44 @@ def main(argv: list[str] | None = None) -> int:
             credential_root=args.governance_credential_root,
             origin_file=args.governance_origin_file,
             token_file=args.governance_token_file,
+        )
+        claim_authority = _configure_claim_authority(
+            environment,
+            tool=args.tool,
+            arguments=forwarded,
+            service_command=service_command,
+            app_id=args.claim_authority_app_id,
+            installation_id=args.claim_authority_installation_id,
+            key_file=args.claim_authority_key_file,
+            operator_prefix=args.claim_authority_operator_prefix,
+            repository_id=args.claim_authority_repository_id,
+            trust_root=args.trust_root,
+            runtime_root=args.runtime_root,
+            coordination_prefix=args.operator_prefix,
+            repo=args.repo,
+            git=args.git,
+            common_arguments=(
+                "--repo",
+                os.fspath(args.repo),
+                "--operator-prefix",
+                os.fspath(args.claim_authority_operator_prefix)
+                if args.claim_authority_operator_prefix is not None
+                else "",
+                "--runtime-root",
+                os.fspath(args.runtime_root),
+                "--git",
+                os.fspath(args.git),
+                "--author-name",
+                args.author_name,
+                "--author-email",
+                args.author_email,
+                "--wheel",
+                os.fspath(args.wheel),
+                "--trust-root",
+                os.fspath(args.trust_root),
+                "--release-lock",
+                os.fspath(args.release_lock),
+            ),
         )
         _configure_prewrite_binding(
             environment,
@@ -6319,18 +6991,7 @@ def main(argv: list[str] | None = None) -> int:
     environment["AGENTIC_VERIFIED_TOOLCHAIN_LOCK_B64"] = base64.b64encode(
         expected_repository_lock
     ).decode()
-    bootstrap_code = (
-        "import base64,os,runpy,sys;"
-        "sys.path.insert(0,sys.argv.pop(1));"
-        "module=sys.argv.pop(1);"
-        "lock=base64.b64decode(os.environ['AGENTIC_VERIFIED_TOOLCHAIN_LOCK_B64']);"
-        "from agentic_task.verified_context import require_verified_repo;"
-        "require_verified_repo(os.environ['AGENTIC_VERIFIED_REPO']);"
-        "import agentic_task.installer as installer;"
-        "original=installer._resource_bytes;"
-        "installer._resource_bytes=lambda name: lock if name=='toolchain-lock.json' else original(name);"
-        "runpy.run_module(module,run_name='__main__',alter_sys=True)"
-    )
+    bootstrap_code = _CHILD_BOOTSTRAP_CODE
     trusted_python = Path(environment["AGENTIC_VERIFIED_PYTHON"])
     if _regular_identity(trusted_python) != environment["AGENTIC_VERIFIED_PYTHON_IDENTITY"]:
         print("verified toolchain refused execution: operator Python changed", file=sys.stderr)
@@ -6365,29 +7026,63 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print("verified toolchain refused execution: pilot daemon exec returned", file=sys.stderr)
         return 1
+    claim_token: str | None = None
+    if claim_authority is not None and claim_authority.mint:
+        # Profile and receipt checks, then mint, then child (§5). Both happen
+        # inside the operator prefix's own launcher: verify() authenticates the
+        # runtime it was loaded from, so this process cannot verify a second,
+        # disjoint prefix. A coordination, service or worker receipt there
+        # fails closed before any JWT is signed.
+        try:
+            claim_values = _mint_claim_authority(claim_authority, repo=args.repo)
+        except (OSError, UnicodeError, VerificationError) as exc:
+            print(
+                "verified toolchain refused execution: claim-authority binding requires a "
+                f"verified operator prefix: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        # _trusted_environment admits only an allowlist, so no caller-supplied
+        # AGENTIC_CLAIM_AUTHORITY_* or AGENTIC_GITHUB_* value survives; assert it.
+        for key in list(environment):
+            if key.startswith(("AGENTIC_CLAIM_AUTHORITY_", "AGENTIC_GITHUB_")):
+                del environment[key]
+        environment.update(claim_values)
+        claim_token = claim_values["AGENTIC_CLAIM_AUTHORITY_TOKEN"]
     try:
-        completed = _run_bounded(
-            [
-                os.fspath(trusted_python),
-                "-I",
-                "-S",
-                "-B",
-                "-X",
-                f"pycache_prefix={_DISABLED_PYCACHE_PREFIX}",
-                "-c",
-                bootstrap_code,
-                os.fspath(site_root),
-                module,
-                *forwarded,
-            ],
-            cwd=args.repo,
-            environment=environment,
-            max_bytes=_MAX_COMMAND_OUTPUT_BYTES,
-            timeout=120,
-        )
-    except VerificationError as exc:
-        print(f"verified toolchain refused execution: {exc}", file=sys.stderr)
-        return 1
+        try:
+            completed = _run_bounded(
+                [
+                    os.fspath(trusted_python),
+                    "-I",
+                    "-S",
+                    "-B",
+                    "-X",
+                    f"pycache_prefix={_DISABLED_PYCACHE_PREFIX}",
+                    "-c",
+                    bootstrap_code,
+                    os.fspath(site_root),
+                    module,
+                    *forwarded,
+                ],
+                cwd=args.repo,
+                environment=environment,
+                max_bytes=_MAX_COMMAND_OUTPUT_BYTES,
+                timeout=120,
+            )
+        except VerificationError as exc:
+            print(f"verified toolchain refused execution: {exc}", file=sys.stderr)
+            return 1
+    finally:
+        if claim_token is not None and claim_authority is not None:
+            # Revocation on success, failure and timeout; expiry covers a crash.
+            if not _revoke_claim_authority(claim_authority, claim_token, repo=args.repo):
+                print(
+                    "verified toolchain: claim-authority token revocation failed; "
+                    "the token expires on its own",
+                    file=sys.stderr,
+                )
+            claim_token = None
     sys.stdout.buffer.write(completed.stdout)
     sys.stderr.buffer.write(completed.stderr)
     if completed.returncode == 0 and bootstrap:

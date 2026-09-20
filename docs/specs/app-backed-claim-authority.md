@@ -89,7 +89,9 @@ Transport rules (`_validate_repository_request`), all bound to the App's own
 - `GET  …/git/ref/heads/agentic-task%2Fclaims%2F<task-id>` — `<task-id>` must
   match `[0-9]{4}` after decoding; nothing else under `heads/`.
 - `GET  …/git/matching-refs/heads/agentic-task%2Fclaims%2F` — exact path.
-- `GET  …/git/commits/<40-hex>` — existence and author check of the target.
+- `GET  …/git/commits/<40-hex>` — existence check of the target; the
+  transport returns the commit object and the CLI checks its author against
+  the runtime identity (§11), the transport does not.
 - `POST …/git/refs` — body exactly `{"ref", "sha"}`; `ref` must be
   `refs/heads/agentic-task/claims/<task-id>`; `sha` 40-hex. (Mirror of the
   integration profile's staging-ref pin at `github_app.py:747`.)
@@ -127,9 +129,10 @@ The launcher gains four optional arguments, accepted only together and only
 for the four commands `claim`, `complete`, `list` and `doctor`. `authority`
 never accepts them: it prints the discriminator computed from the configured
 remote URL and nothing else. `doctor` accepts them but never mints and never
-contacts the network: it verifies the binding by file checks only (existence,
-ownership, mode, disjointness of the key file; receipt profile of the operator
-prefix) and reports whether it is present and well-formed. Supplying the
+contacts the network: it applies the file checks below *and* runs
+`claim-authority verify` in the operator prefix, which authenticates that
+installation offline. File checks alone accept an empty directory, so the
+`verified-offline` marker is set only when that verification exits cleanly. Supplying the
 binding with a service command, with `init`, or with `authority` is a
 `VerificationError`, exactly as the governance bindings are refused for
 non-service commands:
@@ -141,6 +144,14 @@ non-service commands:
   `_configure_governance_service` applies to the governance token file).
 - `--claim-authority-operator-prefix` — the installed prefix whose receipt
   carries the `operator` install profile; the mint runs there (below).
+- `--claim-authority-repository-id` — the bound repository's numeric id,
+  supplied by the operator. Minting narrows the token with `repository_ids`,
+  so the id must be known *before* the first authenticated call; the mint
+  then verifies it against `GET /repos/{owner}/{repo}` (`id`, `node_id`,
+  case-insensitive `full_name`) and refuses on mismatch. `owner/repo` itself
+  is read by the launcher from the child's `--remote` (an `https://github.com/`
+  URL is required; SSH and other hosts are refused), so the child and the
+  parent name the same repository by construction.
 
 **Who signs the JWT, and in which verified runtime.** The stdlib bootstrap
 launcher cannot import ambient `jwt` or `cryptography`, and must not. The
@@ -159,23 +170,45 @@ contract:
   profiles. It would need the one-profile-per-entrypoint invariant relaxed and
   would pull `cryptography`/`pyjwt` into the claiming child, which §5's key
   boundary exists to avoid.)
-- **Minting is a separate verified operator invocation, in the parent.** A new
-  operator-profile console script, `agentic-claim-authority-mint`
-  (`agentic_task.claim_authority:main`), is added to `_EXPECTED_CONSOLE_SCRIPTS`
-  and to `_INSTALL_PROFILE_ENTRYPOINTS["operator"]`, so the matrix stays
-  one-to-one and the 0.7.2 lock records it. When the binding is supplied, the
-  launcher (1) verifies the coordination prefix for the child exactly as
-  today, (2) verifies `--claim-authority-operator-prefix` against its own
-  receipt with `install_profile="operator"` through the same `verify()` and
-  fails closed before any mint if that receipt names another profile or the
-  hash-verified `pyjwt`/`cryptography` import probes fail ("claim-authority
-  binding requires a verified operator prefix"), (3) runs
-  `agentic-claim-authority-mint mint` in the verified operator runtime with
-  the key path, app id, installation id and the canonical remote's
-  `owner/repo`, reading one JSON object from its stdout pipe — the token never
-  touches disk — and (4) after the child exits runs
-  `agentic-claim-authority-mint revoke` in the same operator runtime with the
-  token on stdin (the `finally` below). Both mint and revoke go through the
+- **Minting is a separate verified operator invocation, run through that
+  prefix's own launcher.** A new operator-profile console script,
+  `agentic-claim-authority-mint` (`agentic_task.claim_authority_mint:main` —
+  `agentic_task.claim_authority` already exists and holds the service-database
+  claim-evidence contract, so the entrypoint module is named for what it
+  does), is added to `_EXPECTED_CONSOLE_SCRIPTS` and to
+  `_INSTALL_PROFILE_ENTRYPOINTS["operator"]`, so the matrix stays one-to-one
+  and the 0.7.2 lock records it.
+
+  **A process can only verify the prefix it was loaded from.** `verify()`
+  derives `package_root` from its own `__file__` and `_verify_runtime`
+  requires that root to equal the selected prefix's
+  `site-packages/agentic_task`. The two prefixes are disjoint by construction,
+  so the coordination launcher cannot verify the operator prefix in-process at
+  all; the first review of the implementation reproduced exactly that. Every
+  claim-authority step therefore runs through the **operator prefix's own
+  copy of `verified_toolchain.py`**, invoked with a new top-level operation:
+
+      verified_toolchain.py claim-authority {verify|mint|revoke} <launcher args>
+
+  That copy must be byte-identical to the running one (same release, same
+  bytes) before the parent will execute it; it then authenticates its own
+  prefix with `install_profile="operator"` against the same detached receipt
+  the parent authenticated its prefix against, and only afterwards signs
+  anything. A coordination, service or worker receipt there fails closed
+  before any JWT exists.
+
+  So when the binding is supplied, the launcher (1) verifies the coordination
+  prefix for the child exactly as today, (2) locates and byte-matches the
+  operator prefix's launcher, (3) runs `claim-authority mint` there, which
+  verifies that prefix and then spawns `agentic-claim-authority-mint mint`
+  with the key path, app id, installation id and the canonical remote's
+  `owner/repo`, returning one JSON object on a private stdout pipe — the token
+  never touches disk — and (4) after the child exits runs
+  `claim-authority revoke` the same way, with the token on an inherited pipe
+  descriptor (`--token-fd`) that crosses both process boundaries (the
+  `finally` below). Direct launcher *dispatch* of the console script stays
+  refused by the grammar; it exists as an entrypoint so the matrix stays exact
+  and the operator profile's smoke import covers it. Both mint and revoke go through the
   reviewed `agentic_task.github_app` code path. Order is fixed: profile and
   receipt checks, then mint, then child; an invalid or mismatched profile is
   therefore refused before a JWT is ever signed.
@@ -564,3 +597,49 @@ moves the ref.
   operation; `--resume` selects by the command's operation plus repository
   identity and actor; completion replay with both present and stale claim
   replay after completion are defined and tested.
+
+### Round 4 (2026-09-20), launcher
+
+- **A second prefix cannot be verified in this process (§5).** Reproduced by
+  the reviewer from the runtime provenance invariant, and masked by a fake
+  `verify` in the first implementation's tests. Resolved by the
+  `claim-authority` operation above: the operator prefix is verified by its
+  own byte-identical launcher, in its own runtime, before anything is signed.
+- **Doctor claimed a verified binding without verifying the installation
+  (§5).** An empty operator-prefix directory passed the file checks. Doctor
+  now runs `claim-authority verify` offline and sets the marker only on a
+  clean exit; a real subprocess test drives the empty-prefix refusal.
+
+### Implementation notes, Claude phase (2026-09-18)
+
+- **Module name.** `agentic_task.claim_authority` already exists (service
+  claim evidence); the entrypoint is `agentic_task.claim_authority_mint:main`.
+- **Fifth binding argument.** `--claim-authority-repository-id` is required:
+  the token is narrowed with `repository_ids` at mint, which needs the id up
+  front; the mint verifies it against the repository metadata and the child
+  transport verifies it again before its first claim call (#95).
+- **Author check.** The transport's commit read checks existence; the CLI
+  checks the author (§4 wording corrected).
+- **Doctor.** With the binding supplied, the launcher performs the offline
+  checks and hands the child `AGENTIC_CLAIM_AUTHORITY_BINDING=verified-offline`
+  and nothing else; the five token variables exist only for minting commands.
+- **Revoke transport.** The token reaches the revoke step on an inherited pipe
+  descriptor (`--token-fd`), not stdin, so the bounded runner's stdout/stderr
+  capture is unchanged.
+- **`complete` already refuses a non-descendant.** `agentic-task complete`
+  has required the authoritative claim to be an ancestor of `HEAD` since
+  2026-08-26, so the lease-guarded publication in `complete` is a
+  fast-forward by construction [decision A, user-stated 2026-09-17].
+- **CLI surface.** Prepare exits with status **3** and prints the task id on
+  stdout and the resume command on stderr. `claim … --resume <id>` and
+  `complete <id> … --resume` publish or recover; `--resume` outside the
+  App-backed path exits 2. `list --remote <name>` adds an `authority` column
+  from `list_claim_refs`. `doctor` prints one `claim-authority binding:` line.
+  Prepared records and tombstones live in `<common-dir>/agentic-task/`
+  (`prepared/`, `published/`, both `0700`; records `0600`); the pin ref is
+  `refs/agentic-task/prepared/<task-id>`. Failure injection is the
+  `cli._boundary(name)` seam, armed only by tests.
+- **Resume recovers, then publishes.** A `--resume` that finds a `reserved` or
+  `committed` record finishes the preparation and immediately attempts the
+  publication, so a first resume before the branch was pushed ends with the
+  "push the branch first" refusal at exit 1 with the record now `prepared`.
