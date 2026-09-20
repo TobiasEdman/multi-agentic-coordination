@@ -1830,7 +1830,13 @@ def _finish_committed(
         # the prepared content and the index holds the old one. Repair exactly
         # this path before calling the recovery complete.
         _sync_task_index(
-            repo, directory, f"{committed['task_id']}.json", expected, blob, relative
+            repo,
+            directory,
+            f"{committed['task_id']}.json",
+            expected,
+            blob,
+            relative,
+            committed["base_head"],
         )
     else:
         # The owner committed further work on top. Nothing here may touch that;
@@ -2633,7 +2639,7 @@ def _advance_branch(
     except subprocess.CalledProcessError:
         typer.echo("repository HEAD changed concurrently before task commit", err=True)
         raise typer.Exit(1) from None
-    _sync_task_index(repo, directory, task_name, expected, blob, relative)
+    _sync_task_index(repo, directory, task_name, expected, blob, relative, old_head)
 
 
 def _sync_task_index(
@@ -2643,22 +2649,18 @@ def _sync_task_index(
     expected: str,
     blob: str,
     relative: Path,
+    base_head: str,
 ) -> None:
     """Stage the committed task blob and confirm HEAD and the worktree carry it.
 
     The branch advance and this index update are two steps, so an
     interruption between them leaves the task record staged at its old
-    content while HEAD and the worktree hold the new one. Recovery repairs
-    exactly this path and nothing else; a worktree copy that is not the
-    committed content is refused rather than overwritten.
+    content while HEAD and the worktree hold the new one. Everything is
+    validated *before* the index is touched, because the owner may have staged
+    their own edit to this path in the meantime: only an index that already
+    holds the interrupted base blob or the prepared blob is a state this may
+    repair. Anything else is theirs, and the repair refuses instead.
     """
-    _git_plumbing(
-        repo,
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        f"100644,{blob},{relative.as_posix()}",
-    )
     committed = _git(repo, "show", f"HEAD:{relative.as_posix()}").stdout
     if committed != expected:
         typer.echo(
@@ -2666,9 +2668,47 @@ def _sync_task_index(
             err=True,
         )
         raise typer.Exit(1)
+    current = _read_task_record(directory, task_name)
+    if current is None or current.content != expected.encode("utf-8"):
+        raise TaskPathError(f"task path changed after commit: {task_name}")
+    staged = _staged_blob(repo, relative)
+    base_blob = _git(
+        repo, "rev-parse", f"{base_head}:{relative.as_posix()}", check=False
+    ).stdout.strip()
+    if staged is None or staged not in {blob, base_blob}:
+        raise TaskPathError(
+            f"{relative.as_posix()} is staged as "
+            f"{(staged or 'absent')[:12]}, which is neither the interrupted base "
+            f"{base_blob[:12] or 'unknown'} nor the prepared content {blob[:12]}; "
+            "the index is left as the owner staged it (record and pin kept)"
+        )
+    if staged == blob:
+        return  # already repaired; the recovery is idempotent
+    _git_plumbing(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"100644,{blob},{relative.as_posix()}",
+    )
     post = _read_task_record(directory, task_name)
     if post is None or post.content != expected.encode("utf-8"):
         raise TaskPathError(f"task path changed after commit: {task_name}")
+
+
+def _staged_blob(repo: Path, relative: Path) -> Optional[str]:
+    """The blob currently staged for one path, or None when it is not staged."""
+    result = _git(repo, "ls-files", "--stage", "--", relative.as_posix(), check=False)
+    if result.returncode != 0:
+        typer.echo("could not inspect the index", err=True)
+        raise typer.Exit(1)
+    line = result.stdout.strip()
+    if not line:
+        return None
+    fields = line.split()
+    if len(fields) < 3 or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", fields[1]) is None:
+        raise TaskPathError(f"index entry for {relative.as_posix()} is malformed")
+    return fields[1]
 
 
 def _write_task(directory: TaskDirectory, record: TaskRecord, task: dict[str, Any]) -> str:

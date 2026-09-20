@@ -603,3 +603,70 @@ def test_recovery_refuses_when_the_owner_moved_the_branch_past_a_dirty_task_path
     assert "is not consistent with it" in _text(resumed)
     assert _store(repo).load("0001") == record and _pin(repo) == record["new_sha"]
     assert verified.refs == {}
+
+
+def test_recovery_never_replaces_an_owner_staged_task_edit(repo, verified, monkeypatch):
+    """A partial-staging state is the owner's, not ours (round-2 review, #98).
+
+    The index repair used to run `update-index` before looking at what was
+    staged, so an owner who staged their own edit to the task record and left
+    the prepared content in the worktree lost that staged work on resume.
+    """
+    real_plumbing = cli._git_plumbing
+
+    def interrupt_index(path, *args, **kwargs):
+        if args[0] == "update-index":
+            raise _Interrupted()
+        return real_plumbing(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_git_plumbing", interrupt_index)
+    with pytest.raises(_Interrupted):
+        _claim(repo)
+    monkeypatch.setattr(cli, "_git_plumbing", real_plumbing)
+    record = _store(repo).load("0001")
+    assert record is not None and record["phase"] == "committed"
+
+    path = repo / ".agents/tasks/0001.json"
+    prepared = path.read_text()
+    owner = json.loads(prepared)
+    owner["subject"] = "owner staged work to preserve"
+    path.write_text(json.dumps(owner, indent=2) + "\n")
+    _git(repo, "add", ".agents/tasks/0001.json")
+    staged_before = _git(repo, "show", ":.agents/tasks/0001.json").stdout
+    path.write_text(prepared)  # the worktree holds the prepared content again
+
+    verified.pushed.add(record["new_sha"])
+    resumed = _claim(repo, "--resume", "0001")
+    assert resumed.exit_code == 1, _text(resumed)
+    assert "is staged as" in _text(resumed) and "left as the owner staged it" in _text(resumed)
+    assert _git(repo, "show", ":.agents/tasks/0001.json").stdout == staged_before
+    assert json.loads(staged_before)["subject"] == "owner staged work to preserve"
+    assert verified.refs == {}
+    assert _store(repo).load("0001") == record and _pin(repo) == record["new_sha"]
+
+
+def test_index_repair_is_idempotent_once_the_prepared_blob_is_staged(repo, verified, monkeypatch):
+    real_plumbing = cli._git_plumbing
+
+    def interrupt_index(path, *args, **kwargs):
+        if args[0] == "update-index":
+            raise _Interrupted()
+        return real_plumbing(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_git_plumbing", interrupt_index)
+    with pytest.raises(_Interrupted):
+        _claim(repo)
+    monkeypatch.setattr(cli, "_git_plumbing", real_plumbing)
+    record = _store(repo).load("0001")
+    # Someone already staged exactly the prepared content: the index now
+    # matches HEAD and the worktree, so there is nothing left to repair.
+    _git(repo, "add", ".agents/tasks/0001.json")
+    assert _git(repo, "show", ":.agents/tasks/0001.json").stdout == (
+        repo / ".agents/tasks/0001.json"
+    ).read_text()
+
+    verified.pushed.add(record["new_sha"])
+    resumed = _claim(repo, "--resume", "0001")
+    assert resumed.exit_code == 0, _text(resumed)
+    assert _git(repo, "status", "--porcelain").stdout == ""
+    assert verified.refs == {"0001": record["new_sha"]}
