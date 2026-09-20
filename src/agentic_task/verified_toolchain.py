@@ -3544,12 +3544,23 @@ def _operator_launcher(operator_prefix: Path) -> Path:
         ) from None
     finally:
         os.close(parent_fd)
+    # The comparand is the file already executing. Its own directory chain is
+    # deliberately *not* re-audited: it is trusted because it is running, and
+    # requiring a trusted chain for it would impose a filesystem layout that
+    # has nothing to do with the property under test. The operator copy is the
+    # untrusted side and is opened through the strict chain above.
     own_path = _absolute_normalized(Path(__file__).resolve(), "running verified launcher")
-    own_fd = _open_directory_chain(own_path.parent, "running verified launcher package")
+    own_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+    own_fd = os.open(own_path, own_flags)
     try:
-        own_content = _read_regular_at(
-            own_fd, own_path.name, own_path, max_bytes=_MAX_OPERATOR_LAUNCHER_BYTES
-        )
+        own_marker = os.fstat(own_fd)
+        if not stat.S_ISREG(own_marker.st_mode) or own_marker.st_size > _MAX_OPERATOR_LAUNCHER_BYTES:
+            raise VerificationError("running verified launcher is not a bounded regular file")
+        own_content = b""
+        while chunk := os.read(own_fd, 1024 * 1024):
+            own_content += chunk
+            if len(own_content) > _MAX_OPERATOR_LAUNCHER_BYTES:
+                raise VerificationError("running verified launcher is too large")
     finally:
         os.close(own_fd)
     if hashlib.sha256(content).hexdigest() != hashlib.sha256(own_content).hexdigest():

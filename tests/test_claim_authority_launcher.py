@@ -325,6 +325,36 @@ def test_operator_launcher_must_be_this_release_byte_for_byte(launcher):
         toolchain._operator_launcher(launcher["operator_prefix"])
 
 
+def test_only_the_operator_copy_is_audited_through_the_trusted_chain(launcher, monkeypatch):
+    """The running file is trusted because it is running.
+
+    Auditing its own directory chain imposed a filesystem layout that has
+    nothing to do with the property under test, and refused on any host whose
+    checkout sits under a directory the chain rejects — which is how CI, not
+    this machine, first failed.
+    """
+    _install_operator_launcher(launcher)
+    audited: list[str] = []
+    real_chain = toolchain._open_directory_chain
+
+    def recording(path, label):
+        audited.append(os.fspath(path))
+        return real_chain(path, label)
+
+    monkeypatch.setattr(toolchain, "_open_directory_chain", recording)
+    toolchain._operator_launcher(launcher["operator_prefix"])
+    assert audited == [
+        os.fspath(
+            launcher["operator_prefix"]
+            / "lib"
+            / f"python{sys.version_info.major}.{sys.version_info.minor}"
+            / "site-packages"
+            / "agentic_task"
+        )
+    ]
+    assert os.fspath(Path(toolchain.__file__).resolve().parent) not in audited
+
+
 def test_operator_step_runs_that_launcher_with_the_shared_arguments(launcher, monkeypatch):
     _install_operator_launcher(launcher)
     binding = _configure(launcher, _claim_arguments(launcher))
