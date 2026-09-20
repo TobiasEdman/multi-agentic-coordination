@@ -40,10 +40,17 @@ from jsonschema import ValidationError
 
 from agentic_task.acceptance_cli import acceptance_app
 from agentic_task.authorship import authorship_app
+from agentic_task.claim_state import (
+    PreparedRecordExists,
+    PreparedStateError,
+    PreparedStore,
+    new_operation_id,
+)
 from agentic_task.coordination import paths_overlap
 from agentic_task.channels import load_inventory, render_inventory
 from agentic_task.doctor import findings_as_json, run_doctor
 from agentic_task.dryrun import dry_run
+from agentic_task.github_integration import GitHubError, GitHubTargetMoved
 from agentic_task.governance_cli import register_governance_cli
 from agentic_task.installer import (
     InstallerError,
@@ -225,6 +232,11 @@ def claim(
         "--remote",
         help="Canonical remote used for atomic task-claim arbitration.",
     ),
+    resume: Optional[str] = typer.Option(
+        None,
+        "--resume",
+        help="Publish (or recover) the prepared claim for this task id through the App transport.",
+    ),
 ) -> None:
     """Claim the first pending task in <repo>/.agents/tasks/.
 
@@ -232,11 +244,25 @@ def claim(
     claimed_at=now. Commits and compare-and-swap publishes a per-task ref. On
     unconfirmed publication, keeps the local commit and exits non-zero for
     explicit recovery.
+
+    Under the verified launcher with the claim-authority binding the operation
+    is two-phase: ``claim`` prepares (local commit, branch advance, durable
+    record) and ``claim --resume <id>`` publishes through the App transport.
     """
     agent_id, agent_runtime = _require_agent_identity()
-    _require_agent_model(agent_runtime)  # fail before any local mutation
+    agent_model = _require_agent_model(agent_runtime)  # fail before any local mutation
 
     remote = _resolve_coordination_remote(repo, coordination_remote)
+    transport = _claim_transport(repo, remote)
+    if resume is not None:
+        if transport is None:
+            typer.echo("--resume applies only to the App-backed claim path", err=True)
+            raise typer.Exit(2)
+        _verified_resume(repo, remote, transport, "claim", resume, agent_id, agent_runtime, agent_model)
+        return
+    if transport is not None:
+        _verified_prepare_claim(repo, remote, transport, agent_id, agent_runtime, agent_model)
+        return
 
     with _coordination_lock(repo):
         _require_clean_worktree(repo)
@@ -334,6 +360,7 @@ def doctor(
         typer.echo(findings_as_json(findings))
     else:
         typer.echo(render_inventory(load_inventory(repo)))
+        typer.echo(_claim_authority_binding_line())
         for finding in findings:
             typer.echo(f"{finding.severity.upper():7} {finding.code}: {finding.message}")
         errors = sum(1 for f in findings if f.severity == "error")
@@ -358,24 +385,37 @@ def list_tasks(
         "--status",
         help="Filter to tasks with this status (pending|claimed|in_progress|completed).",
     ),
+    coordination_remote: Optional[str] = typer.Option(
+        None,
+        "--remote",
+        help="Also show the authoritative claim ref of each task on this canonical remote.",
+    ),
 ) -> None:
     """List tasks in <repo>/.agents/tasks/ as a plain table."""
-    rows: list[tuple[str, str, str, str, str]] = []
+    authority: Optional[dict[str, str]] = None
+    if coordination_remote is not None:
+        remote = _resolve_coordination_remote(repo, coordination_remote)
+        transport = _claim_transport(repo, remote)
+        authority = (
+            _transport_claims(transport) if transport is not None else _authoritative_claims(repo, remote)
+        )
+    rows: list[tuple[str, ...]] = []
     try:
         with _task_directory(repo) as directory:
             for record in _task_records(directory):
                 t = record.value
                 if status is not None and t.get("status") != status:
                     continue
-                rows.append(
-                    (
-                        str(t.get("id", "?")),
-                        str(t.get("status", "?")),
-                        str(t.get("claimed_by") or "-"),
-                        str(t.get("runtime") or "-"),
-                        str(t.get("subject", "")),
-                    )
+                row = (
+                    str(t.get("id", "?")),
+                    str(t.get("status", "?")),
+                    str(t.get("claimed_by") or "-"),
+                    str(t.get("runtime") or "-"),
+                    str(t.get("subject", "")),
                 )
+                if authority is not None:
+                    row += (authority.get(str(t.get("id", "")), "-")[:12],)
+                rows.append(row)
     except TaskPathError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(1) from None
@@ -383,7 +423,9 @@ def list_tasks(
     if not rows:
         return
 
-    headers = ("id", "status", "claimed_by", "runtime", "subject")
+    headers: tuple[str, ...] = ("id", "status", "claimed_by", "runtime", "subject")
+    if authority is not None:
+        headers += ("authority",)
     widths = [max(len(headers[i]), max(len(r[i]) for r in rows)) for i in range(len(headers))]
     fmt = "  ".join(f"{{:<{w}}}" for w in widths)
     typer.echo(fmt.format(*headers))
@@ -437,14 +479,38 @@ def complete(
         "--remote",
         help="Canonical remote used for atomic task-claim arbitration.",
     ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help="Publish (or recover) the prepared completion through the App transport.",
+    ),
 ) -> None:
-    """Complete an authoritatively claimed task owned by this agent."""
+    """Complete an authoritatively claimed task owned by this agent.
+
+    Under the verified launcher with the claim-authority binding the operation
+    is two-phase, like ``claim``: ``complete <id>`` prepares and
+    ``complete <id> --resume`` publishes through the App transport.
+    """
     agent_id, agent_runtime = _require_agent_identity()
-    _require_agent_model(agent_runtime)  # fail before any local mutation
+    agent_model = _require_agent_model(agent_runtime)  # fail before any local mutation
     if re.fullmatch(r"[0-9]{4}", task_id) is None:
         typer.echo("task id must be exactly four digits", err=True)
         raise typer.Exit(2)
     remote = _resolve_coordination_remote(repo, coordination_remote)
+    transport = _claim_transport(repo, remote)
+    if resume:
+        if transport is None:
+            typer.echo("--resume applies only to the App-backed claim path", err=True)
+            raise typer.Exit(2)
+        _verified_resume(
+            repo, remote, transport, "complete", task_id, agent_id, agent_runtime, agent_model
+        )
+        return
+    if transport is not None:
+        _verified_prepare_complete(
+            repo, remote, transport, task_id, agent_id, agent_runtime, agent_model
+        )
+        return
 
     with _coordination_lock(repo):
         _require_clean_worktree(repo)
@@ -1173,6 +1239,794 @@ def _publish_claim(
     return PushResult(True)
 
 
+# --- App-backed claim path (verified launcher) --------------------------------
+#
+# docs/specs/app-backed-claim-authority.md §6. Inside the verified launcher the
+# child cannot push, so a claim or completion is two-phase: *prepare* (reserve
+# → commit object → pin → advance branch → mark) with a durable record under the
+# Git common directory, then *publish* (`--resume`) through the App transport's
+# compare-and-swap. Every boundary is recoverable from the record, never from
+# HEAD or from a later winner. `_boundary` is the failure-injection seam the
+# tests drive; it is inert unless a test names a boundary.
+
+_CLAIM_AUTHORITY_ENVIRONMENT = (
+    "AGENTIC_CLAIM_AUTHORITY_TOKEN",
+    "AGENTIC_CLAIM_AUTHORITY_REPOSITORY_ID",
+    "AGENTIC_CLAIM_AUTHORITY_REPOSITORY_NODE_ID",
+    "AGENTIC_CLAIM_AUTHORITY_EXPIRES_AT",
+    "AGENTIC_CLAIM_AUTHORITY_APP_ID",
+)
+_PREPARED_PIN_PREFIX = "refs/agentic-task/prepared"
+_EXIT_PREPARED = 3
+_FAULT_INJECTION: set[str] = set()
+
+
+class _InjectedFault(RuntimeError):
+    """Raised at a named boundary when a test has armed it."""
+
+
+def _boundary(name: str) -> None:
+    if name in _FAULT_INJECTION:
+        raise _InjectedFault(name)
+
+
+def _claim_authority_binding_line() -> str:
+    if all(os.environ.get(key) for key in _CLAIM_AUTHORITY_ENVIRONMENT):
+        return "claim-authority binding: present (token minted by the verified launcher)"
+    if os.environ.get("AGENTIC_CLAIM_AUTHORITY_BINDING") == "verified-offline":
+        return "claim-authority binding: present (verified offline by the launcher; nothing minted)"
+    return "claim-authority binding: absent"
+
+
+def _claim_transport(repo: Path, remote: Optional[str]) -> Optional[Any]:
+    """The child's fixed-token transport, or None outside the App-backed path.
+
+    Verified mode with a remote and no binding fails closed: the credential-free
+    child cannot reach a private HTTPS remote through Git, and pretending it can
+    would only produce a local-only claim that arbitrates nothing.
+    """
+    if remote is None or os.environ.get("AGENTIC_VERIFIED_MODE") != "1":
+        return None
+    values = {key: os.environ.get(key) for key in _CLAIM_AUTHORITY_ENVIRONMENT}
+    if any(not value for value in values.values()):
+        typer.echo(
+            "verified claim requires the claim-authority binding; run through the verified "
+            "launcher with the --claim-authority-* arguments",
+            err=True,
+        )
+        raise typer.Exit(1)
+    normalized = _coordination_remote_transport(repo, remote)
+    match = re.fullmatch(
+        r"https://github\.com/(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+?)(?:\.git)?",
+        normalized,
+    )
+    if match is None:
+        typer.echo(
+            "App-backed claim authority requires a github.com HTTPS canonical remote", err=True
+        )
+        raise typer.Exit(1)
+    from agentic_task.github_app import FixedTokenClaimTransport
+
+    try:
+        return FixedTokenClaimTransport(
+            owner=match.group("owner"),
+            repository=match.group("repo"),
+            repository_id=int(values["AGENTIC_CLAIM_AUTHORITY_REPOSITORY_ID"] or ""),
+            repository_node_id=values["AGENTIC_CLAIM_AUTHORITY_REPOSITORY_NODE_ID"] or "",
+            token=values["AGENTIC_CLAIM_AUTHORITY_TOKEN"] or "",
+            expires_at=values["AGENTIC_CLAIM_AUTHORITY_EXPIRES_AT"] or "",
+        )
+    except (GitHubError, ValueError):
+        typer.echo("claim-authority binding is invalid or expired", err=True)
+        raise typer.Exit(1) from None
+
+
+def _transport_claims(transport: Any) -> dict[str, str]:
+    try:
+        return dict(transport.list_claim_refs())
+    except GitHubError as exc:
+        typer.echo(
+            "could not read the authority refs through the App transport; no mutation "
+            f"performed: {exc.code}",
+            err=True,
+        )
+        raise typer.Exit(1) from None
+
+
+def _transport_task(transport: Any, task_id: str, sha: str) -> dict[str, object]:
+    try:
+        task = dict(transport.read_task(task_id, sha))
+    except GitHubError as exc:
+        typer.echo(f"could not read the authoritative task record: {exc.code}", err=True)
+        raise typer.Exit(1) from None
+    if task.get("id") != task_id:
+        typer.echo("authoritative task identity is invalid", err=True)
+        raise typer.Exit(1)
+    return task
+
+
+def _common_dir(repo: Path) -> Path:
+    return Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip())
+
+
+def _repository_identity(repo: Path, remote: str) -> dict[str, str]:
+    marker = repo.stat()
+    return {
+        "dev_ino": f"{marker.st_dev}:{marker.st_ino}",
+        "authority": _coordination_remote_identity(repo, remote),
+    }
+
+
+def _actor(agent_id: str, agent_runtime: str, agent_model: str) -> dict[str, str]:
+    return {"agent_id": agent_id, "runtime": agent_runtime, "model": agent_model}
+
+
+def _mutate_task(
+    operation: str, task: dict[str, Any], agent_id: str, agent_runtime: str, now: str
+) -> None:
+    if operation == "claim":
+        task["status"] = "claimed"
+        task["claimed_by"] = agent_id
+        task["runtime"] = agent_runtime
+        task["claimed_at"] = now
+        task["updated_at"] = now
+        if "goal" in task:
+            task["writer_goal_acknowledgement"] = {
+                "agent_id": agent_id,
+                "runtime": agent_runtime,
+                "vendor": _RUNTIME_VENDORS[agent_runtime],
+                "goal_sha256": task["goal_sha256"],
+                "acknowledged_at": now,
+            }
+    else:
+        task["status"] = "completed"
+        task["completed_at"] = now
+        task["updated_at"] = now
+    validate_task(task)
+
+
+def _operation_message(operation: str, task_id: str, agent_id: str) -> tuple[str, str]:
+    if operation == "claim":
+        return (
+            f"task {task_id}: claimed by {agent_id}",
+            "agentic-task claim — task schema validated",
+        )
+    return (f"task {task_id}: completed", "agentic-task complete — task schema validated")
+
+
+def _pin_prepared_commit(repo: Path, task_id: str, sha: str) -> None:
+    """Create-only pin so garbage collection cannot drop the prepared object."""
+    try:
+        _git_plumbing(repo, "update-ref", f"{_PREPARED_PIN_PREFIX}/{task_id}", sha, "")
+    except subprocess.CalledProcessError:
+        raise TaskPathError(
+            f"a prepared pin already exists for task {task_id}; resume adopts it, it is never replaced"
+        ) from None
+
+
+def _pinned_prepared_commit(repo: Path, task_id: str) -> Optional[str]:
+    result = _git(
+        repo, "rev-parse", "--verify", "--quiet", f"{_PREPARED_PIN_PREFIX}/{task_id}", check=False
+    )
+    if result.returncode != 0:
+        return None
+    sha = result.stdout.strip()
+    return sha if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha) else None
+
+
+def _unpin_prepared_commit(repo: Path, task_id: str, sha: str) -> None:
+    _git(repo, "update-ref", "-d", f"{_PREPARED_PIN_PREFIX}/{task_id}", sha, check=False)
+
+
+def _prepared_commit_contents(repo: Path, sha: str, task_id: str) -> tuple[str, str, dict[str, Any]]:
+    """(rendered record, blob, parsed task) at ``sha``; refuses anything but a valid record."""
+    relative = f".agents/tasks/{task_id}.json"
+    shown = _git(repo, "show", f"{sha}:{relative}", check=False)
+    if shown.returncode != 0:
+        raise TaskPathError(f"prepared commit {sha[:12]} does not carry task {task_id}")
+    blob = _git(repo, "rev-parse", f"{sha}:{relative}").stdout.strip()
+    try:
+        task = json.loads(shown.stdout)
+        validate_task(task)
+    except (json.JSONDecodeError, ValidationError):
+        raise TaskPathError(f"prepared commit {sha[:12]} carries an invalid task record") from None
+    if not isinstance(task, dict) or task.get("id") != task_id:
+        raise TaskPathError(f"prepared commit {sha[:12]} carries another task")
+    return shown.stdout, blob, task
+
+
+def _require_record_matches(record: Mapping[str, Any], task: Mapping[str, Any]) -> None:
+    actor = record["actor"]
+    expected_status = "claimed" if record["operation"] == "claim" else "completed"
+    if (
+        task.get("status") != expected_status
+        or task.get("claimed_by") != actor["agent_id"]
+        or task.get("runtime") != actor["runtime"]
+    ):
+        raise TaskPathError("prepared commit does not carry the reserved operation")
+
+
+def _require_clean_except(repo: Path, relative: str) -> None:
+    """At resume the prepared task path may differ from HEAD; nothing else may."""
+    result = _git(repo, "status", "--porcelain=v1", "--untracked-files=all", check=False)
+    if result.returncode != 0:
+        typer.echo("could not inspect working tree state", err=True)
+        raise typer.Exit(1)
+    for line in result.stdout.splitlines():
+        if line[3:] != relative:
+            typer.echo(
+                "working tree has changes beyond the prepared task record; use a clean worktree",
+                err=True,
+            )
+            raise typer.Exit(1)
+
+
+def _report_prepared(record: Mapping[str, Any]) -> NoReturn:
+    task_id = record["task_id"]
+    resume = (
+        f"agentic-task claim <repo> --remote <name> --resume {task_id}"
+        if record["operation"] == "claim"
+        else f"agentic-task complete <repo> {task_id} --remote <name> --resume"
+    )
+    typer.echo(
+        f"{record['operation']} prepared on branch {record['branch']} at {record['new_sha']}; "
+        f"push the branch, then run {resume}",
+        err=True,
+    )
+    typer.echo(task_id)
+    raise typer.Exit(_EXIT_PREPARED)
+
+
+def _prepare_from_reservation(
+    repo: Path,
+    directory: TaskDirectory,
+    store: PreparedStore,
+    reservation: dict[str, Any],
+    record: TaskRecord,
+    task: dict[str, Any],
+    agent_runtime: str,
+) -> dict[str, Any]:
+    """Steps 3–5 of §6: write, commit object, pin, mark committed, advance, mark prepared."""
+    message, verification = _operation_message(
+        reservation["operation"], reservation["task_id"], reservation["actor"]["agent_id"]
+    )
+    expected = _write_task(directory, record, task)
+    _boundary("after-write")
+    commit_sha, blob, relative = _create_task_commit(
+        repo,
+        directory,
+        record.name,
+        expected,
+        message,
+        agent_runtime,
+        verification,
+        expected_head=reservation["base_head"],
+        expected_branch=reservation["branch"],
+    )
+    _boundary("after-commit-tree")
+    _pin_prepared_commit(repo, reservation["task_id"], commit_sha)
+    _boundary("after-pin")
+    committed = store.rewrite({**reservation, "phase": "committed", "new_sha": commit_sha})
+    _boundary("after-committed")
+    return _advance_prepared(repo, directory, store, committed, expected, blob)
+
+
+def _advance_prepared(
+    repo: Path,
+    directory: TaskDirectory,
+    store: PreparedStore,
+    committed: dict[str, Any],
+    expected: str,
+    blob: str,
+) -> dict[str, Any]:
+    task_name = f"{committed['task_id']}.json"
+    _advance_branch(
+        repo,
+        directory,
+        task_name,
+        expected,
+        committed["branch"],
+        committed["base_head"],
+        committed["new_sha"],
+        blob,
+        Path(".agents/tasks") / task_name,
+    )
+    _boundary("after-advance")
+    return store.rewrite({**committed, "phase": "prepared"})
+
+
+def _new_reservation(
+    *,
+    operation: str,
+    task_id: str,
+    repo: Path,
+    remote: str,
+    expected_authority_sha: Optional[str],
+    agent_id: str,
+    agent_runtime: str,
+    agent_model: str,
+) -> dict[str, Any]:
+    return {
+        "schema_version": "1",
+        "phase": "reserved",
+        "operation_id": new_operation_id(),
+        "operation": operation,
+        "task_id": task_id,
+        "repository_identity": _repository_identity(repo, remote),
+        "expected_authority_sha": expected_authority_sha,
+        "branch": _head_branch(repo),
+        "base_head": _head_sha(repo),
+        "actor": _actor(agent_id, agent_runtime, agent_model),
+        "prepared_at": _utcnow_iso(),
+    }
+
+
+def _verified_prepare_claim(
+    repo: Path,
+    remote: str,
+    transport: Any,
+    agent_id: str,
+    agent_runtime: str,
+    agent_model: str,
+) -> NoReturn:
+    with _coordination_lock(repo):
+        _require_clean_worktree(repo)
+        store = PreparedStore(_common_dir(repo))
+        claims = _transport_claims(transport)  # step 1: observe, once
+        try:
+            with _task_directory(repo) as directory:
+                record = _find_first_pending(directory, set(claims))
+                if record is None:
+                    typer.echo("no pending tasks", err=True)
+                    raise typer.Exit(1)
+                task = dict(record.value)
+                try:
+                    validate_task(task)
+                except ValidationError:
+                    typer.echo("pending task record is invalid", err=True)
+                    raise typer.Exit(1) from None
+                if task.get("id") != record.task_id:
+                    typer.echo("pending task filename does not match its task id", err=True)
+                    raise typer.Exit(1)
+                _require_task_authority(repo, remote, task)
+                for warning in _scope_overlap_warnings(directory, task):
+                    typer.echo(warning, err=True)
+                reservation = _new_reservation(
+                    operation="claim",
+                    task_id=record.task_id,
+                    repo=repo,
+                    remote=remote,
+                    expected_authority_sha=claims.get(record.task_id),
+                    agent_id=agent_id,
+                    agent_runtime=agent_runtime,
+                    agent_model=agent_model,
+                )
+                reservation = store.reserve(reservation)  # step 2: exclusive, atomic
+                _boundary("after-reserve")
+                _mutate_task("claim", task, agent_id, agent_runtime, reservation["prepared_at"])
+                prepared = _prepare_from_reservation(
+                    repo, directory, store, reservation, record, task, agent_runtime
+                )
+        except PreparedRecordExists as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from None
+        except (TaskPathError, PreparedStateError) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from None
+    _report_prepared(prepared)
+
+
+def _verified_prepare_complete(
+    repo: Path,
+    remote: str,
+    transport: Any,
+    task_id: str,
+    agent_id: str,
+    agent_runtime: str,
+    agent_model: str,
+) -> NoReturn:
+    with _coordination_lock(repo):
+        _require_clean_worktree(repo)
+        store = PreparedStore(_common_dir(repo))
+        claims = _transport_claims(transport)
+        authority_sha = claims.get(task_id)
+        if authority_sha is None:
+            typer.echo(f"task {task_id} has no authoritative claim", err=True)
+            raise typer.Exit(1)
+        authoritative = _transport_task(transport, task_id, authority_sha)
+        _require_task_authority(repo, remote, authoritative)
+        _require_completion_owner(authoritative, agent_id, agent_runtime)
+        ancestor = _git(repo, "merge-base", "--is-ancestor", authority_sha, "HEAD", check=False)
+        if ancestor.returncode != 0:
+            typer.echo(
+                "authoritative claim is not an ancestor of this worktree; refuse completion",
+                err=True,
+            )
+            raise typer.Exit(1)
+        try:
+            with _task_directory(repo) as directory:
+                record = _read_task_record(directory, f"{task_id}.json", missing_ok=True)
+                if record is None:
+                    typer.echo(f"task {task_id} not found at {repo / '.agents/tasks' / f'{task_id}.json'}", err=True)
+                    raise typer.Exit(1)
+                task = dict(record.value)
+                try:
+                    validate_task(task)
+                except ValidationError:
+                    typer.echo("local task record is invalid", err=True)
+                    raise typer.Exit(1) from None
+                _require_task_authority(repo, remote, task)
+                _require_completion_owner(task, agent_id, agent_runtime)
+                _require_same_claim_identity(task, authoritative)
+                reservation = _new_reservation(
+                    operation="complete",
+                    task_id=task_id,
+                    repo=repo,
+                    remote=remote,
+                    expected_authority_sha=authority_sha,
+                    agent_id=agent_id,
+                    agent_runtime=agent_runtime,
+                    agent_model=agent_model,
+                )
+                reservation = store.reserve(reservation)
+                _boundary("after-reserve")
+                _mutate_task("complete", task, agent_id, agent_runtime, reservation["prepared_at"])
+                prepared = _prepare_from_reservation(
+                    repo, directory, store, reservation, record, task, agent_runtime
+                )
+        except PreparedRecordExists as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from None
+        except (TaskPathError, PreparedStateError) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from None
+    _report_prepared(prepared)
+
+
+def _verified_resume(
+    repo: Path,
+    remote: str,
+    transport: Any,
+    operation: str,
+    task_id: str,
+    agent_id: str,
+    agent_runtime: str,
+    agent_model: str,
+) -> None:
+    if re.fullmatch(r"[0-9]{4}", task_id) is None:
+        typer.echo("task id must be exactly four digits", err=True)
+        raise typer.Exit(2)
+    identity = _repository_identity(repo, remote)
+    actor = _actor(agent_id, agent_runtime, agent_model)
+    with _coordination_lock(repo):
+        store = PreparedStore(_common_dir(repo))
+        try:
+            record = store.load(task_id)
+        except PreparedStateError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from None
+        if record is None:
+            _replay_tombstone(store, transport, operation, task_id, identity, actor)
+            return
+        if record["operation"] != operation:
+            typer.echo(
+                f"task {task_id} has a prepared {record['operation']}, not a {operation}; "
+                f"run `{record['operation']} --resume`",
+                err=True,
+            )
+            raise typer.Exit(1)
+        if record["repository_identity"] != identity or record["actor"] != actor:
+            typer.echo(
+                f"prepared record for task {task_id} belongs to another repository or actor "
+                f"({record['actor']['agent_id']}/{record['actor']['runtime']}); not adopted",
+                err=True,
+            )
+            raise typer.Exit(1)
+        relative = f".agents/tasks/{task_id}.json"
+        _require_clean_except(repo, relative)
+        try:
+            with _task_directory(repo) as directory:
+                if record["phase"] == "reserved":
+                    pinned = _pinned_prepared_commit(repo, task_id)
+                    if pinned is None:
+                        record = _redo_from_reservation(
+                            repo, directory, store, record, agent_id, agent_runtime
+                        )
+                    else:
+                        record = _adopt_pinned_commit(repo, directory, store, record, pinned)
+                if record["phase"] == "committed":
+                    record = _finish_committed(repo, directory, store, record)
+                if record["phase"] == "prepared":
+                    _publish_prepared(repo, store, transport, record)
+                    return
+        except (TaskPathError, PreparedStateError) as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from None
+    typer.echo(f"prepared record for task {task_id} is in an unexpected phase", err=True)
+    raise typer.Exit(1)
+
+
+def _redo_from_reservation(
+    repo: Path,
+    directory: TaskDirectory,
+    store: PreparedStore,
+    reservation: dict[str, Any],
+    agent_id: str,
+    agent_runtime: str,
+) -> dict[str, Any]:
+    """Recovery row: ``reserved`` with no pin — re-run steps 3–5 from the record."""
+    task_id = reservation["task_id"]
+    if _head_sha(repo) != reservation["base_head"] or _head_branch(repo) != reservation["branch"]:
+        raise TaskPathError(
+            f"branch {reservation['branch']} is no longer at the reserved base "
+            f"{reservation['base_head'][:12]}; reconcile explicitly (record kept)"
+        )
+    base_content = _git(repo, "show", f"{reservation['base_head']}:.agents/tasks/{task_id}.json").stdout
+    record = _read_task_record(directory, f"{task_id}.json")
+    assert record is not None
+    if record.content != base_content.encode("utf-8"):
+        # Restore the worktree copy from the reserved base before mutating it again.
+        _write_task(directory, record, json.loads(base_content))
+        record = _read_task_record(directory, f"{task_id}.json")
+        assert record is not None
+    task = dict(record.value)
+    _mutate_task(reservation["operation"], task, agent_id, agent_runtime, reservation["prepared_at"])
+    return _prepare_from_reservation(repo, directory, store, reservation, record, task, agent_runtime)
+
+
+def _adopt_pinned_commit(
+    repo: Path,
+    directory: TaskDirectory,
+    store: PreparedStore,
+    reservation: dict[str, Any],
+    pinned: str,
+) -> dict[str, Any]:
+    """Recovery row: ``reserved`` with the pin present — adopt, never recreate."""
+    task_id = reservation["task_id"]
+    parents = _git(repo, "show", "-s", "--format=%P", pinned).stdout.split()
+    if parents != [reservation["base_head"]]:
+        raise TaskPathError(
+            f"pinned commit {pinned[:12]} does not build on the reserved base; pin and record kept"
+        )
+    touched = _git(
+        repo, "diff-tree", "--no-commit-id", "--name-only", "-r", reservation["base_head"], pinned
+    ).stdout.split("\n")
+    if [path for path in touched if path] != [f".agents/tasks/{task_id}.json"]:
+        raise TaskPathError(
+            f"pinned commit {pinned[:12]} touches more than the task record; pin and record kept"
+        )
+    _expected, _blob, task = _prepared_commit_contents(repo, pinned, task_id)
+    _require_record_matches(reservation, task)
+    author = _git(repo, "show", "-s", "--format=%an%n%ae", pinned).stdout.splitlines()
+    if author != list(_RUNTIME_AGENT_IDENTITIES[reservation["actor"]["runtime"]]):
+        raise TaskPathError(
+            f"pinned commit {pinned[:12]} is not authored by the runtime identity; pin and record kept"
+        )
+    return store.rewrite({**reservation, "phase": "committed", "new_sha": pinned})
+
+
+def _finish_committed(
+    repo: Path, directory: TaskDirectory, store: PreparedStore, committed: dict[str, Any]
+) -> dict[str, Any]:
+    """Recovery rows for ``committed``: advance once, or accept an advanced branch."""
+    new_sha = committed["new_sha"]
+    if _git(repo, "cat-file", "-e", f"{new_sha}^{{commit}}", check=False).returncode != 0:
+        raise TaskPathError(f"prepared commit {new_sha[:12]} is missing locally; record kept")
+    expected, blob, task = _prepared_commit_contents(repo, new_sha, committed["task_id"])
+    _require_record_matches(committed, task)
+    tip = _git(repo, "rev-parse", "--verify", committed["branch"]).stdout.strip()
+    relative = Path(".agents/tasks") / f"{committed['task_id']}.json"
+    if tip == committed["base_head"]:
+        return _advance_prepared(repo, directory, store, committed, expected, blob)
+    reachable = _git(repo, "merge-base", "--is-ancestor", new_sha, tip, check=False)
+    if reachable.returncode != 0:
+        raise TaskPathError(
+            f"branch {committed['branch']} moved from {committed['base_head'][:12]} to {tip[:12]} "
+            f"without the prepared commit {new_sha[:12]}; reconcile explicitly (record and pin kept)"
+        )
+    if tip == new_sha:
+        # The branch advanced but the index update did not run (or did not
+        # finish): the record is still `committed`, HEAD and the worktree hold
+        # the prepared content and the index holds the old one. Repair exactly
+        # this path before calling the recovery complete.
+        _sync_task_index(
+            repo,
+            directory,
+            f"{committed['task_id']}.json",
+            expected,
+            blob,
+            relative,
+            committed["base_head"],
+        )
+    else:
+        # The owner committed further work on top. Nothing here may touch that;
+        # the task path must already be consistent or this is a reconcile case.
+        status = _git(repo, "status", "--porcelain=v1", "--", relative.as_posix(), check=False)
+        if status.returncode != 0 or status.stdout.strip():
+            raise TaskPathError(
+                f"branch {committed['branch']} advanced past the prepared commit "
+                f"{new_sha[:12]} and {relative.as_posix()} is not consistent with it; "
+                "reconcile explicitly (record and pin kept)"
+            )
+    return store.rewrite({**committed, "phase": "prepared"})
+
+
+def _publish_prepared(
+    repo: Path, store: PreparedStore, transport: Any, record: dict[str, Any]
+) -> None:
+    """Publish the recorded ``new_sha`` — never a re-derived one — by compare-and-swap."""
+    task_id, new_sha, expected = record["task_id"], record["new_sha"], record["expected_authority_sha"]
+    if _git(repo, "cat-file", "-e", f"{new_sha}^{{commit}}", check=False).returncode != 0:
+        raise TaskPathError(f"prepared commit {new_sha[:12]} is missing locally; record kept")
+    tip = _git(repo, "rev-parse", "--verify", record["branch"]).stdout.strip()
+    if _git(repo, "merge-base", "--is-ancestor", new_sha, tip, check=False).returncode != 0:
+        raise TaskPathError(
+            f"prepared commit {new_sha[:12]} is no longer reachable from {record['branch']}; "
+            "publication refused (record and pin kept)"
+        )
+    _expected_content, _blob, task = _prepared_commit_contents(repo, new_sha, task_id)
+    _require_record_matches(record, task)
+    if record["operation"] == "complete":
+        assert expected is not None
+        chain = _git(repo, "merge-base", "--is-ancestor", expected, new_sha, check=False)
+        if chain.returncode != 0:
+            raise TaskPathError(
+                f"completion {new_sha[:12]} does not descend from the claim {expected[:12]}"
+            )
+    if _finish_published_operation(repo, store, transport, record):
+        return
+    try:
+        commit = transport.read_commit(new_sha)
+    except GitHubError as exc:
+        if exc.code == "not_found":
+            typer.echo(
+                f"prepared commit {new_sha[:12]} is not on the coordination remote; push the "
+                f"branch {record['branch']} first, then resume",
+                err=True,
+            )
+            raise typer.Exit(1) from None
+        typer.echo(f"could not read the prepared commit on the remote: {exc.code}", err=True)
+        raise typer.Exit(1) from None
+    author = commit.get("author") if isinstance(commit, Mapping) else None
+    name, email = _RUNTIME_AGENT_IDENTITIES[record["actor"]["runtime"]]
+    if not isinstance(author, Mapping) or author.get("name") != name or author.get("email") != email:
+        typer.echo(
+            f"prepared commit {new_sha[:12]} on the remote is not authored by the runtime identity",
+            err=True,
+        )
+        raise typer.Exit(1)
+    try:
+        if expected is None:
+            transport.create_claim_ref(task_id, new_sha)
+        else:
+            transport.compare_and_swap_claim_ref(task_id, expected, new_sha)
+    except GitHubTargetMoved as exc:
+        typer.echo(
+            f"authority ref for task {task_id} is held by {exc.observed_target_sha}; the "
+            f"prepared record, pin and commit {new_sha[:12]} are kept for reconciliation",
+            err=True,
+        )
+        raise typer.Exit(1) from None
+    except GitHubError as exc:
+        typer.echo(f"publication failed: {exc.code}; prepared record kept", err=True)
+        raise typer.Exit(1) from None
+    _boundary("after-publish")
+    _finish_publication_locally(repo, store, record, new_sha, expected)
+    typer.echo(task_id)
+
+
+def _finish_published_operation(
+    repo: Path, store: PreparedStore, transport: Any, record: Mapping[str, Any]
+) -> bool:
+    """Finish locally when this operation's tombstone already exists.
+
+    The publication writes the tombstone before it removes the prepared
+    record. An interruption in that window leaves the authority ref already
+    correct and both files present; the retry must complete the local cleanup
+    and must not mutate the authority a second time.
+    """
+    task_id, new_sha = record["task_id"], record["new_sha"]
+    existing = [
+        tombstone
+        for tombstone in store.tombstones(task_id)
+        if tombstone["operation_id"] == record["operation_id"]
+    ]
+    if not existing:
+        return False
+    confirmed = existing[0]["confirmed_authority_sha"]
+    try:
+        observed = transport.read_claim_ref(task_id)
+    except GitHubError as exc:
+        typer.echo(f"could not read the authority ref: {exc.code}", err=True)
+        raise typer.Exit(1) from None
+    if confirmed != new_sha or observed != confirmed:
+        typer.echo(
+            f"operation {record['operation_id']} is recorded as published at {confirmed} but "
+            f"the authority ref is {observed or 'absent'}; reconcile explicitly (record kept)",
+            err=True,
+        )
+        raise typer.Exit(1)
+    _finish_publication_locally(repo, store, record, new_sha, record["expected_authority_sha"])
+    typer.echo(task_id)
+    return True
+
+
+def _finish_publication_locally(
+    repo: Path,
+    store: PreparedStore,
+    record: Mapping[str, Any],
+    new_sha: str,
+    expected: Optional[str],
+) -> None:
+    """Mirror the authority locally, drop the pin, and write the tombstone."""
+    mirror = _update_local_claim_ref(repo, record["task_id"], new_sha, expected)
+    if not mirror.confirmed:
+        typer.echo(f"warning: local authority mirror not updated: {mirror.diagnostic}", err=True)
+    _unpin_prepared_commit(repo, record["task_id"], new_sha)
+    store.publish(record, new_sha, _utcnow_iso())
+
+
+def _replay_tombstone(
+    store: PreparedStore,
+    transport: Any,
+    operation: str,
+    task_id: str,
+    identity: Mapping[str, str],
+    actor: Mapping[str, str],
+) -> None:
+    """No prepared record: a completed replay (exit 0) or never prepared (exit 2)."""
+    try:
+        tombstones = [t for t in store.tombstones(task_id) if t["repository_identity"] == identity]
+    except PreparedStateError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from None
+    mine = [t for t in tombstones if t["actor"] == actor]
+    matching = [t for t in mine if t["operation"] == operation]
+    if not matching:
+        others = [t for t in tombstones if t["operation"] == operation and t["actor"] != actor]
+        if others:
+            other = others[-1]["actor"]
+            typer.echo(
+                f"task {task_id} {operation} was published by {other['agent_id']}/{other['runtime']}; "
+                "nothing to resume for this actor",
+                err=True,
+            )
+            raise typer.Exit(1)
+        typer.echo(f"no prepared operation for task {task_id}", err=True)
+        raise typer.Exit(2)
+    tombstone = matching[-1]
+    try:
+        observed = transport.read_claim_ref(task_id)
+    except GitHubError as exc:
+        typer.echo(f"could not read the authority ref: {exc.code}", err=True)
+        raise typer.Exit(1) from None
+    confirmed = tombstone["confirmed_authority_sha"]
+    if observed == confirmed:
+        typer.echo(
+            f"operation {tombstone['operation_id']} already published at {confirmed}", err=True
+        )
+        typer.echo(task_id)
+        return
+    if operation == "claim":
+        completions = [
+            t for t in mine if t["operation"] == "complete" and t["confirmed_authority_sha"] == observed
+        ]
+        if completions:
+            typer.echo(
+                f"claim {tombstone['operation_id']} published at {confirmed} and since superseded "
+                f"by completion {observed}",
+                err=True,
+            )
+            typer.echo(task_id)
+            return
+    typer.echo(
+        f"authority ref is {observed or 'absent'} but the published record says {confirmed}; "
+        "reconcile explicitly",
+        err=True,
+    )
+    raise typer.Exit(1)
+
+
 def _report_unconfirmed_publication(
     operation: str, task_id: str, commit_sha: str, publication: PushResult
 ) -> None:
@@ -1670,6 +2524,15 @@ def _tree_with_blob(repo: Path, old_head: str, relative: Path, blob: str) -> str
     return tree_oid
 
 
+def _head_branch(repo: Path) -> str:
+    """The attached branch ref, or a refusal: task commits never land detached."""
+    head_ref_result = _git(repo, "symbolic-ref", "--quiet", "HEAD", check=False)
+    head_ref = head_ref_result.stdout.strip()
+    if head_ref_result.returncode != 0 or re.fullmatch(r"refs/heads/[A-Za-z0-9._/-]+", head_ref) is None:
+        raise TaskPathError("task commit requires a canonical attached branch")
+    return head_ref
+
+
 def _commit_task(
     repo: Path,
     directory: TaskDirectory,
@@ -1679,7 +2542,42 @@ def _commit_task(
     agent_runtime: str,
     verification: str,
 ) -> None:
-    """Commit an exact blob without making Git reread the worktree pathname."""
+    """Commit an exact blob without making Git reread the worktree pathname.
+
+    One invocation of the two primitives the App-backed path runs separately:
+    create the commit object, then advance the branch by compare-and-swap.
+    """
+    old_head = _head_sha(repo)
+    head_ref = _head_branch(repo)
+    commit_sha, blob, relative = _create_task_commit(
+        repo,
+        directory,
+        task_name,
+        expected,
+        message,
+        agent_runtime,
+        verification,
+        expected_head=old_head,
+        expected_branch=head_ref,
+    )
+    _advance_branch(
+        repo, directory, task_name, expected, head_ref, old_head, commit_sha, blob, relative
+    )
+
+
+def _create_task_commit(
+    repo: Path,
+    directory: TaskDirectory,
+    task_name: str,
+    expected: str,
+    message: str,
+    agent_runtime: str,
+    verification: str,
+    *,
+    expected_head: str,
+    expected_branch: str,
+) -> tuple[str, str, Path]:
+    """Create the task commit object on top of ``expected_head``; move no ref."""
     _require_task_directory_bound(directory)
     record = _read_task_record(directory, task_name)
     assert record is not None
@@ -1687,11 +2585,9 @@ def _commit_task(
         typer.echo(f"task changed concurrently before commit: {task_name}", err=True)
         raise typer.Exit(1)
     relative = Path(".agents/tasks") / task_name
-    old_head = _head_sha(repo)
-    head_ref_result = _git(repo, "symbolic-ref", "--quiet", "HEAD", check=False)
-    head_ref = head_ref_result.stdout.strip()
-    if head_ref_result.returncode != 0 or re.fullmatch(r"refs/heads/[A-Za-z0-9._/-]+", head_ref) is None:
-        raise TaskPathError("task commit requires a canonical attached branch")
+    if _head_sha(repo) != expected_head or _head_branch(repo) != expected_branch:
+        typer.echo("repository HEAD changed concurrently before task commit", err=True)
+        raise typer.Exit(1)
     blob = _git_plumbing(
         repo,
         "hash-object",
@@ -1700,7 +2596,7 @@ def _commit_task(
         "--stdin",
         input_data=expected.encode("utf-8"),
     ).stdout.decode("ascii", "strict").strip()
-    tree = _tree_with_blob(repo, old_head, relative, blob)
+    tree = _tree_with_blob(repo, expected_head, relative, blob)
     agent_model = _require_agent_model(agent_runtime)
     trailers = (
         f"Verified-by: {verification}\n"
@@ -1712,10 +2608,25 @@ def _commit_task(
         "commit-tree",
         tree,
         "-p",
-        old_head,
+        expected_head,
         input_data=commit_message,
         environment=_agent_commit_environment(agent_runtime),
     ).stdout.decode("ascii", "strict").strip()
+    return commit_sha, blob, relative
+
+
+def _advance_branch(
+    repo: Path,
+    directory: TaskDirectory,
+    task_name: str,
+    expected: str,
+    head_ref: str,
+    old_head: str,
+    commit_sha: str,
+    blob: str,
+    relative: Path,
+) -> None:
+    """Compare-and-swap the branch onto the task commit and confirm the tree."""
     _require_task_directory_bound(directory)
     current = _read_task_record(directory, task_name)
     if current is None or current.content != expected.encode("utf-8"):
@@ -1728,13 +2639,28 @@ def _commit_task(
     except subprocess.CalledProcessError:
         typer.echo("repository HEAD changed concurrently before task commit", err=True)
         raise typer.Exit(1) from None
-    _git_plumbing(
-        repo,
-        "update-index",
-        "--add",
-        "--cacheinfo",
-        f"100644,{blob},{relative.as_posix()}",
-    )
+    _sync_task_index(repo, directory, task_name, expected, blob, relative, old_head)
+
+
+def _sync_task_index(
+    repo: Path,
+    directory: TaskDirectory,
+    task_name: str,
+    expected: str,
+    blob: str,
+    relative: Path,
+    base_head: str,
+) -> None:
+    """Stage the committed task blob and confirm HEAD and the worktree carry it.
+
+    The branch advance and this index update are two steps, so an
+    interruption between them leaves the task record staged at its old
+    content while HEAD and the worktree hold the new one. Everything is
+    validated *before* the index is touched, because the owner may have staged
+    their own edit to this path in the meantime: only an index that already
+    holds the interrupted base blob or the prepared blob is a state this may
+    repair. Anything else is theirs, and the repair refuses instead.
+    """
     committed = _git(repo, "show", f"HEAD:{relative.as_posix()}").stdout
     if committed != expected:
         typer.echo(
@@ -1742,9 +2668,72 @@ def _commit_task(
             err=True,
         )
         raise typer.Exit(1)
+    current = _read_task_record(directory, task_name)
+    if current is None or current.content != expected.encode("utf-8"):
+        raise TaskPathError(f"task path changed after commit: {task_name}")
+    entries = _staged_entries(repo, relative)
+    if len(entries) != 1 or entries[0][1] != "0":
+        # An unmerged path carries stage 1/2/3 rows. Collapsing them with
+        # update-index would throw away the owner's conflict resolution state,
+        # so an index that is not a single resolved entry is never repaired.
+        stages = ", ".join(stage for _, stage in entries) or "none"
+        raise TaskPathError(
+            f"{relative.as_posix()} has an unresolved index ({len(entries)} entries, "
+            f"stages {stages}); the index is left exactly as the owner has it "
+            "(record and pin kept)"
+        )
+    staged = entries[0][0]
+    base_blob = _git(
+        repo, "rev-parse", f"{base_head}:{relative.as_posix()}", check=False
+    ).stdout.strip()
+    if staged not in {blob, base_blob}:
+        raise TaskPathError(
+            f"{relative.as_posix()} is staged as "
+            f"{staged[:12]}, which is neither the interrupted base "
+            f"{base_blob[:12] or 'unknown'} nor the prepared content {blob[:12]}; "
+            "the index is left as the owner staged it (record and pin kept)"
+        )
+    if staged == blob:
+        return  # already repaired; the recovery is idempotent
+    _git_plumbing(
+        repo,
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        f"100644,{blob},{relative.as_posix()}",
+    )
     post = _read_task_record(directory, task_name)
     if post is None or post.content != expected.encode("utf-8"):
         raise TaskPathError(f"task path changed after commit: {task_name}")
+
+
+def _staged_entries(repo: Path, relative: Path) -> list[tuple[str, str]]:
+    """Every index row for one path as ``(blob, stage)``.
+
+    A resolved path has exactly one row at stage 0. An unmerged one has three
+    (base, ours, theirs), and reading only the first would mistake the merge
+    base for what the owner staged.
+    """
+    result = _git(repo, "ls-files", "--stage", "-z", "--", relative.as_posix(), check=False)
+    if result.returncode != 0:
+        typer.echo("could not inspect the index", err=True)
+        raise typer.Exit(1)
+    entries: list[tuple[str, str]] = []
+    for record in result.stdout.split("\0"):
+        if not record:
+            continue
+        metadata, separator, path = record.partition("\t")
+        fields = metadata.split()
+        if (
+            not separator
+            or path != relative.as_posix()
+            or len(fields) != 3
+            or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", fields[1]) is None
+            or fields[2] not in {"0", "1", "2", "3"}
+        ):
+            raise TaskPathError(f"index entry for {relative.as_posix()} is malformed")
+        entries.append((fields[1], fields[2]))
+    return entries
 
 
 def _write_task(directory: TaskDirectory, record: TaskRecord, task: dict[str, Any]) -> str:
