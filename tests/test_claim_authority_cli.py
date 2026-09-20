@@ -29,9 +29,15 @@ REMOTE_URL = "https://github.com/owner/repo.git"
 TOKEN = "ghs_" + "a" * 40
 
 
-def _git(repo: Path, *arguments: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _git(
+    repo: Path, *arguments: str, check: bool = True, stdin: str | None = None
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=check
+        ["git", "-C", str(repo), *arguments],
+        capture_output=True,
+        text=True,
+        check=check,
+        input=stdin,
     )
 
 
@@ -670,3 +676,54 @@ def test_index_repair_is_idempotent_once_the_prepared_blob_is_staged(repo, verif
     assert resumed.exit_code == 0, _text(resumed)
     assert _git(repo, "status", "--porcelain").stdout == ""
     assert verified.refs == {"0001": record["new_sha"]}
+
+
+def test_recovery_refuses_an_unresolved_index_without_touching_it(repo, verified, monkeypatch):
+    """Three index stages are the owner's merge, not a state we may collapse.
+
+    `ls-files --stage` emits one row per stage for an unmerged path, so reading
+    only the first row mistook the merge base for what the owner staged; the
+    repair then replaced all three rows with one (round-3 review, #98).
+    """
+    monkeypatch.setattr(cli, "_FAULT_INJECTION", {"after-advance"})
+    with pytest.raises(cli._InjectedFault):
+        runner.invoke(app, ["claim", str(repo), "--remote", "origin"], catch_exceptions=False)
+    monkeypatch.setattr(cli, "_FAULT_INJECTION", set())
+    record = _store(repo).load("0001")
+    assert record is not None and record["phase"] == "committed"
+
+    # The index state a conflicted merge of this path leaves behind: stage 1
+    # the base, stage 2 the prepared content, stage 3 the owner's side. The
+    # worktree keeps the prepared content, as it did at the interruption.
+    path = ".agents/tasks/0001.json"
+    prepared = (repo / path).read_text()
+    owner = json.loads(prepared)
+    owner["subject"] = "owner conflict side"
+    owner_blob = _git(
+        repo, "hash-object", "-w", "--stdin", check=True, stdin=json.dumps(owner, indent=2) + "\n"
+    ).stdout.strip()
+    base_blob = _git(repo, "rev-parse", f"{record['base_head']}:{path}").stdout.strip()
+    prepared_blob = _git(repo, "rev-parse", f"{record['new_sha']}:{path}").stdout.strip()
+    _git(repo, "update-index", "--force-remove", "--", path)
+    _git(
+        repo,
+        "update-index",
+        "--index-info",
+        stdin="".join(
+            f"100644 {blob} {stage}\t{path}\n"
+            for stage, blob in ((1, base_blob), (2, prepared_blob), (3, owner_blob))
+        ),
+    )
+    stages_before = _git(repo, "ls-files", "--stage", "--", ".agents/tasks/0001.json").stdout
+    assert len(stages_before.strip().splitlines()) == 3
+    assert _git(repo, "status", "--porcelain").stdout.strip().startswith("UU")
+
+    verified.pushed.add(record["new_sha"])
+    resumed = _claim(repo, "--resume", "0001")
+    assert resumed.exit_code == 1, _text(resumed)
+    assert "has an unresolved index" in _text(resumed)
+    assert "left exactly as the owner has it" in _text(resumed)
+    assert _git(repo, "ls-files", "--stage", "--", ".agents/tasks/0001.json").stdout == stages_before
+    assert _git(repo, "status", "--porcelain").stdout.strip().startswith("UU")
+    assert verified.refs == {}
+    assert _store(repo).load("0001") == record and _pin(repo) == record["new_sha"]

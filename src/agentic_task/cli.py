@@ -2671,14 +2671,25 @@ def _sync_task_index(
     current = _read_task_record(directory, task_name)
     if current is None or current.content != expected.encode("utf-8"):
         raise TaskPathError(f"task path changed after commit: {task_name}")
-    staged = _staged_blob(repo, relative)
+    entries = _staged_entries(repo, relative)
+    if len(entries) != 1 or entries[0][1] != "0":
+        # An unmerged path carries stage 1/2/3 rows. Collapsing them with
+        # update-index would throw away the owner's conflict resolution state,
+        # so an index that is not a single resolved entry is never repaired.
+        stages = ", ".join(stage for _, stage in entries) or "none"
+        raise TaskPathError(
+            f"{relative.as_posix()} has an unresolved index ({len(entries)} entries, "
+            f"stages {stages}); the index is left exactly as the owner has it "
+            "(record and pin kept)"
+        )
+    staged = entries[0][0]
     base_blob = _git(
         repo, "rev-parse", f"{base_head}:{relative.as_posix()}", check=False
     ).stdout.strip()
-    if staged is None or staged not in {blob, base_blob}:
+    if staged not in {blob, base_blob}:
         raise TaskPathError(
             f"{relative.as_posix()} is staged as "
-            f"{(staged or 'absent')[:12]}, which is neither the interrupted base "
+            f"{staged[:12]}, which is neither the interrupted base "
             f"{base_blob[:12] or 'unknown'} nor the prepared content {blob[:12]}; "
             "the index is left as the owner staged it (record and pin kept)"
         )
@@ -2696,19 +2707,33 @@ def _sync_task_index(
         raise TaskPathError(f"task path changed after commit: {task_name}")
 
 
-def _staged_blob(repo: Path, relative: Path) -> Optional[str]:
-    """The blob currently staged for one path, or None when it is not staged."""
-    result = _git(repo, "ls-files", "--stage", "--", relative.as_posix(), check=False)
+def _staged_entries(repo: Path, relative: Path) -> list[tuple[str, str]]:
+    """Every index row for one path as ``(blob, stage)``.
+
+    A resolved path has exactly one row at stage 0. An unmerged one has three
+    (base, ours, theirs), and reading only the first would mistake the merge
+    base for what the owner staged.
+    """
+    result = _git(repo, "ls-files", "--stage", "-z", "--", relative.as_posix(), check=False)
     if result.returncode != 0:
         typer.echo("could not inspect the index", err=True)
         raise typer.Exit(1)
-    line = result.stdout.strip()
-    if not line:
-        return None
-    fields = line.split()
-    if len(fields) < 3 or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", fields[1]) is None:
-        raise TaskPathError(f"index entry for {relative.as_posix()} is malformed")
-    return fields[1]
+    entries: list[tuple[str, str]] = []
+    for record in result.stdout.split("\0"):
+        if not record:
+            continue
+        metadata, separator, path = record.partition("\t")
+        fields = metadata.split()
+        if (
+            not separator
+            or path != relative.as_posix()
+            or len(fields) != 3
+            or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", fields[1]) is None
+            or fields[2] not in {"0", "1", "2", "3"}
+        ):
+            raise TaskPathError(f"index entry for {relative.as_posix()} is malformed")
+        entries.append((fields[1], fields[2]))
+    return entries
 
 
 def _write_task(directory: TaskDirectory, record: TaskRecord, task: dict[str, Any]) -> str:
