@@ -308,7 +308,13 @@ class PreparedStore:
         return value
 
     def rewrite(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        """Replace the existing prepared record atomically (phase advance)."""
+        """Replace the existing prepared record atomically (phase advance).
+
+        The temporary is swept first: an interruption between writing it and
+        the rename leaves a name that would otherwise block every later
+        attempt with ``EEXIST``. A temporary is by construction never the
+        reservation, so removing it can lose nothing.
+        """
         value = validate_record(dict(record))
         if value["phase"] not in {"reserved", "committed", "prepared"}:
             raise PreparedStateError("a published record is written as a tombstone")
@@ -319,6 +325,7 @@ class PreparedStore:
             current = self._read_at(directory_fd, name)
             if current["operation_id"] != value["operation_id"]:
                 raise PreparedStateError("prepared record belongs to another operation")
+            self._sweep_temporaries(directory_fd)
             self._write_temporary(directory_fd, temporary, _render(value))
             os.rename(temporary, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
             _fsync_directory(directory_fd)
@@ -327,7 +334,15 @@ class PreparedStore:
         return value
 
     def publish(self, record: Mapping[str, Any], confirmed_authority_sha: str, published_at: str) -> dict[str, Any]:
-        """Move the record to a tombstone, then remove the prepared record."""
+        """Move the record to a tombstone, then remove the prepared record.
+
+        Both steps are resumable. An interruption between the link and the
+        unlink leaves the authority ref already correct, the tombstone
+        written and the prepared record still present; the retry must accept
+        its own tombstone and finish the local cleanup rather than mutate the
+        authority again. An existing tombstone is therefore an error only when
+        it describes a *different* operation or outcome.
+        """
         value = dict(record)
         value["phase"] = "published"
         value["confirmed_authority_sha"] = confirmed_authority_sha
@@ -337,9 +352,13 @@ class PreparedStore:
         temporary = f".{value['task_id']}.{value['operation_id']}.tmp"
         published_fd = self._open_state_directory("published", create=True)
         try:
+            self._sweep_temporaries(published_fd)
             self._write_temporary(published_fd, temporary, _render(value))
             try:
-                os.link(temporary, tombstone, src_dir_fd=published_fd, dst_dir_fd=published_fd)
+                try:
+                    os.link(temporary, tombstone, src_dir_fd=published_fd, dst_dir_fd=published_fd)
+                except FileExistsError:
+                    value = self._accept_existing_tombstone(published_fd, tombstone, value)
             finally:
                 os.unlink(temporary, dir_fd=published_fd)
             _fsync_directory(published_fd)
@@ -355,6 +374,35 @@ class PreparedStore:
         finally:
             os.close(prepared_fd)
         return value
+
+    def _accept_existing_tombstone(
+        self, published_fd: int, tombstone: str, value: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Return the tombstone already on disk when it is this exact outcome."""
+        existing = self._read_at(published_fd, tombstone)
+        differing = [
+            field
+            for field in (
+                "task_id",
+                "operation",
+                "operation_id",
+                "new_sha",
+                "confirmed_authority_sha",
+                "repository_identity",
+                "actor",
+                "branch",
+                "base_head",
+                "expected_authority_sha",
+            )
+            if existing.get(field) != value.get(field)
+        ]
+        if differing:
+            raise PreparedStateError(
+                f"a different published record already exists for this operation: {tombstone} "
+                f"(differs in {', '.join(differing)})"
+            )
+        # Keep the original publication time: the outcome was recorded then.
+        return existing
 
     @staticmethod
     def _write_temporary(directory_fd: int, temporary: str, content: bytes) -> None:

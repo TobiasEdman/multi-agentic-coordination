@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 from typing import Any
@@ -18,7 +19,7 @@ import pytest
 import typer
 from typer.testing import CliRunner
 
-from agentic_task import cli
+from agentic_task import cli, claim_state
 from agentic_task.cli import app
 from agentic_task.claim_state import PreparedStore
 from agentic_task.github_integration import GitHubError, GitHubTargetMoved
@@ -32,6 +33,13 @@ def _git(repo: Path, *arguments: str, check: bool = True) -> subprocess.Complete
     return subprocess.run(
         ["git", "-C", str(repo), *arguments], capture_output=True, text=True, check=check
     )
+
+
+def _raise(error):
+    def fail(*args, **kwargs):
+        raise error()
+
+    return fail
 
 
 def _text(result) -> str:
@@ -476,3 +484,122 @@ def test_list_remote_shows_authority_and_doctor_reports_the_binding(repo, verifi
     assert cli._claim_authority_binding_line() == "claim-authority binding: absent"
     result = runner.invoke(app, ["doctor", str(repo)])
     assert "claim-authority binding: absent" in result.output
+
+
+# --- interruption inside the store and index operations -------------------------
+#
+# The boundaries above sit *between* operations. These three windows sit inside
+# them, and each was found by the independent review of this PR (BLOCK at
+# 82acd64, findings 1-3): a rewrite temporary that outlives its rename, a
+# tombstone linked before the prepared record is removed, and a branch advanced
+# before its index update. Each is driven by interrupting the exact primitive.
+
+
+class _Interrupted(BaseException):
+    """Stop inside a persistence step without running normal error cleanup."""
+
+
+def test_resume_recovers_an_interrupted_rewrite_temporary(repo, verified, monkeypatch):
+    monkeypatch.setattr(cli, "_FAULT_INJECTION", {"after-pin"})
+    interrupted = _claim(repo)
+    assert isinstance(interrupted.exception, cli._InjectedFault)
+    monkeypatch.setattr(cli, "_FAULT_INJECTION", set())
+    pinned = _pin(repo)
+    assert pinned is not None
+
+    real_rename = claim_state.os.rename
+    monkeypatch.setattr(claim_state.os, "rename", _raise(_Interrupted))
+    with pytest.raises(_Interrupted):
+        _claim(repo, "--resume", "0001")
+    monkeypatch.setattr(claim_state.os, "rename", real_rename)
+    prepared_dir = repo / ".git/agentic-task/prepared"
+    assert [name for name in os.listdir(prepared_dir) if name.endswith(".tmp")]
+    assert _store(repo).load("0001")["phase"] == "reserved"
+
+    verified.pushed.add(pinned)
+    resumed = _claim(repo, "--resume", "0001")
+    assert resumed.exit_code == 0, _text(resumed)
+    assert verified.refs == {"0001": pinned}
+    assert _store(repo).load("0001") is None and _pin(repo) is None
+    assert _git(repo, "status", "--porcelain").stdout == ""
+    assert not [name for name in os.listdir(prepared_dir) if name.endswith(".tmp")]
+
+
+def test_resume_finishes_an_already_written_tombstone_without_a_second_write(repo, verified, monkeypatch):
+    record = _prepare_claim(repo)
+    verified.pushed.add(record["new_sha"])
+    real_unlink = claim_state.os.unlink
+
+    def interrupt_prepared_unlink(path, *args, **kwargs):
+        if path == "0001.json":
+            raise _Interrupted()
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(claim_state.os, "unlink", interrupt_prepared_unlink)
+    with pytest.raises(_Interrupted):
+        _claim(repo, "--resume", "0001")
+    monkeypatch.setattr(claim_state.os, "unlink", real_unlink)
+    assert verified.refs == {"0001": record["new_sha"]}
+    (tombstone,) = _store(repo).tombstones("0001")
+    assert _store(repo).load("0001") is not None
+    writes = [call for call in verified.calls if call[0] in {"create", "cas"}]
+
+    resumed = _claim(repo, "--resume", "0001")
+    assert resumed.exit_code == 0, _text(resumed)
+    assert _store(repo).load("0001") is None
+    assert _store(repo).tombstones("0001") == [tombstone]  # byte-identical, same published_at
+    assert verified.refs == {"0001": record["new_sha"]}
+    assert [call for call in verified.calls if call[0] in {"create", "cas"}] == writes
+    assert _pin(repo) is None and _git(repo, "status", "--porcelain").stdout == ""
+
+
+def test_resume_repairs_an_interrupted_index_update(repo, verified, monkeypatch):
+    real_plumbing = cli._git_plumbing
+
+    def interrupt_index(path, *args, **kwargs):
+        if args[0] == "update-index":
+            raise _Interrupted()
+        return real_plumbing(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_git_plumbing", interrupt_index)
+    with pytest.raises(_Interrupted):
+        _claim(repo)
+    monkeypatch.setattr(cli, "_git_plumbing", real_plumbing)
+    record = _store(repo).load("0001")
+    assert record is not None and record["phase"] == "committed"
+    assert _head(repo) == record["new_sha"]
+    assert _git(repo, "status", "--porcelain").stdout.strip().startswith("MM")
+
+    verified.pushed.add(record["new_sha"])
+    resumed = _claim(repo, "--resume", "0001")
+    assert resumed.exit_code == 0, _text(resumed)
+    assert _git(repo, "status", "--porcelain").stdout == ""
+    assert (
+        _git(repo, "show", ":.agents/tasks/0001.json").stdout
+        == _git(repo, "show", "HEAD:.agents/tasks/0001.json").stdout
+    )
+    assert verified.refs == {"0001": record["new_sha"]}
+    assert _store(repo).load("0001") is None
+
+
+def test_recovery_refuses_when_the_owner_moved_the_branch_past_a_dirty_task_path(repo, verified, monkeypatch):
+    real_plumbing = cli._git_plumbing
+
+    def interrupt_index(path, *args, **kwargs):
+        if args[0] == "update-index":
+            raise _Interrupted()
+        return real_plumbing(path, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "_git_plumbing", interrupt_index)
+    with pytest.raises(_Interrupted):
+        _claim(repo)
+    monkeypatch.setattr(cli, "_git_plumbing", real_plumbing)
+    record = _store(repo).load("0001")
+    _git(repo, "commit", "-q", "--allow-empty", "-m", "owner work on top")
+    assert _head(repo) != record["new_sha"]
+
+    resumed = _claim(repo, "--resume", "0001")
+    assert resumed.exit_code == 1
+    assert "is not consistent with it" in _text(resumed)
+    assert _store(repo).load("0001") == record and _pin(repo) == record["new_sha"]
+    assert verified.refs == {}

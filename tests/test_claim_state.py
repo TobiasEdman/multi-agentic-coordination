@@ -172,3 +172,41 @@ def test_load_rejects_unsafe_files_and_symlinked_directories(store, tmp_path):
         store.reserve(_record())
     with pytest.raises(PreparedStateError, match="task id must be four digits"):
         store.load("../x")
+
+
+def test_rewrite_sweeps_a_temporary_left_by_an_interrupted_rename(store, monkeypatch):
+    reserved = store.reserve(_record())
+    real_rename = claim_state.os.rename
+
+    def interrupted(*args, **kwargs):
+        raise RuntimeError("interrupted before rename")
+
+    monkeypatch.setattr(claim_state.os, "rename", interrupted)
+    with pytest.raises(RuntimeError):
+        store.rewrite({**reserved, "phase": "committed", "new_sha": B})
+    monkeypatch.setattr(claim_state.os, "rename", real_rename)
+    # The interruption leaves the temporary behind under the operation's own
+    # deterministic name — the window that used to block every later attempt.
+    assert [name for name in _names(store, "prepared") if name.endswith(".tmp")] == [
+        f".0001.{'0' * 32}.tmp"
+    ]
+    # The reservation itself survives and the next attempt is not blocked.
+    assert store.load("0001") == reserved
+    committed = store.rewrite({**reserved, "phase": "committed", "new_sha": B})
+    assert store.load("0001") == committed
+    assert [name for name in _names(store, "prepared") if name.endswith(".tmp")] == []
+
+
+def test_publish_accepts_its_own_tombstone_and_rejects_a_different_outcome(store):
+    reserved = store.reserve(_record())
+    prepared = store.rewrite({**reserved, "phase": "prepared", "new_sha": B})
+    first = store.publish(prepared, B, "2026-09-18T08:05:00Z")
+    # Replay of the same operation keeps the original tombstone byte-for-byte.
+    store.reserve(_record())  # the interrupted window leaves the record behind
+    again = store.publish(prepared, B, "2026-09-18T09:99:00Z".replace("99", "10"))
+    assert again == first and store.tombstones("0001") == [first]
+    assert store.load("0001") is None
+    # A different outcome under the same operation id is never silently kept.
+    store.reserve(_record())
+    with pytest.raises(PreparedStateError, match="different published record"):
+        store.publish(prepared, "d" * 40, "2026-09-18T09:20:00Z")

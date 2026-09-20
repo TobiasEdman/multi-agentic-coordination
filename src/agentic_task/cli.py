@@ -1815,15 +1815,34 @@ def _finish_committed(
     expected, blob, task = _prepared_commit_contents(repo, new_sha, committed["task_id"])
     _require_record_matches(committed, task)
     tip = _git(repo, "rev-parse", "--verify", committed["branch"]).stdout.strip()
+    relative = Path(".agents/tasks") / f"{committed['task_id']}.json"
     if tip == committed["base_head"]:
         return _advance_prepared(repo, directory, store, committed, expected, blob)
     reachable = _git(repo, "merge-base", "--is-ancestor", new_sha, tip, check=False)
-    if reachable.returncode == 0:
-        return store.rewrite({**committed, "phase": "prepared"})
-    raise TaskPathError(
-        f"branch {committed['branch']} moved from {committed['base_head'][:12]} to {tip[:12]} "
-        f"without the prepared commit {new_sha[:12]}; reconcile explicitly (record and pin kept)"
-    )
+    if reachable.returncode != 0:
+        raise TaskPathError(
+            f"branch {committed['branch']} moved from {committed['base_head'][:12]} to {tip[:12]} "
+            f"without the prepared commit {new_sha[:12]}; reconcile explicitly (record and pin kept)"
+        )
+    if tip == new_sha:
+        # The branch advanced but the index update did not run (or did not
+        # finish): the record is still `committed`, HEAD and the worktree hold
+        # the prepared content and the index holds the old one. Repair exactly
+        # this path before calling the recovery complete.
+        _sync_task_index(
+            repo, directory, f"{committed['task_id']}.json", expected, blob, relative
+        )
+    else:
+        # The owner committed further work on top. Nothing here may touch that;
+        # the task path must already be consistent or this is a reconcile case.
+        status = _git(repo, "status", "--porcelain=v1", "--", relative.as_posix(), check=False)
+        if status.returncode != 0 or status.stdout.strip():
+            raise TaskPathError(
+                f"branch {committed['branch']} advanced past the prepared commit "
+                f"{new_sha[:12]} and {relative.as_posix()} is not consistent with it; "
+                "reconcile explicitly (record and pin kept)"
+            )
+    return store.rewrite({**committed, "phase": "prepared"})
 
 
 def _publish_prepared(
@@ -1848,6 +1867,8 @@ def _publish_prepared(
             raise TaskPathError(
                 f"completion {new_sha[:12]} does not descend from the claim {expected[:12]}"
             )
+    if _finish_published_operation(repo, store, transport, record):
+        return
     try:
         commit = transport.read_commit(new_sha)
     except GitHubError as exc:
@@ -1884,12 +1905,59 @@ def _publish_prepared(
         typer.echo(f"publication failed: {exc.code}; prepared record kept", err=True)
         raise typer.Exit(1) from None
     _boundary("after-publish")
-    mirror = _update_local_claim_ref(repo, task_id, new_sha, expected)
+    _finish_publication_locally(repo, store, record, new_sha, expected)
+    typer.echo(task_id)
+
+
+def _finish_published_operation(
+    repo: Path, store: PreparedStore, transport: Any, record: Mapping[str, Any]
+) -> bool:
+    """Finish locally when this operation's tombstone already exists.
+
+    The publication writes the tombstone before it removes the prepared
+    record. An interruption in that window leaves the authority ref already
+    correct and both files present; the retry must complete the local cleanup
+    and must not mutate the authority a second time.
+    """
+    task_id, new_sha = record["task_id"], record["new_sha"]
+    existing = [
+        tombstone
+        for tombstone in store.tombstones(task_id)
+        if tombstone["operation_id"] == record["operation_id"]
+    ]
+    if not existing:
+        return False
+    confirmed = existing[0]["confirmed_authority_sha"]
+    try:
+        observed = transport.read_claim_ref(task_id)
+    except GitHubError as exc:
+        typer.echo(f"could not read the authority ref: {exc.code}", err=True)
+        raise typer.Exit(1) from None
+    if confirmed != new_sha or observed != confirmed:
+        typer.echo(
+            f"operation {record['operation_id']} is recorded as published at {confirmed} but "
+            f"the authority ref is {observed or 'absent'}; reconcile explicitly (record kept)",
+            err=True,
+        )
+        raise typer.Exit(1)
+    _finish_publication_locally(repo, store, record, new_sha, record["expected_authority_sha"])
+    typer.echo(task_id)
+    return True
+
+
+def _finish_publication_locally(
+    repo: Path,
+    store: PreparedStore,
+    record: Mapping[str, Any],
+    new_sha: str,
+    expected: Optional[str],
+) -> None:
+    """Mirror the authority locally, drop the pin, and write the tombstone."""
+    mirror = _update_local_claim_ref(repo, record["task_id"], new_sha, expected)
     if not mirror.confirmed:
         typer.echo(f"warning: local authority mirror not updated: {mirror.diagnostic}", err=True)
-    _unpin_prepared_commit(repo, task_id, new_sha)
+    _unpin_prepared_commit(repo, record["task_id"], new_sha)
     store.publish(record, new_sha, _utcnow_iso())
-    typer.echo(task_id)
 
 
 def _replay_tombstone(
@@ -2565,6 +2633,25 @@ def _advance_branch(
     except subprocess.CalledProcessError:
         typer.echo("repository HEAD changed concurrently before task commit", err=True)
         raise typer.Exit(1) from None
+    _sync_task_index(repo, directory, task_name, expected, blob, relative)
+
+
+def _sync_task_index(
+    repo: Path,
+    directory: TaskDirectory,
+    task_name: str,
+    expected: str,
+    blob: str,
+    relative: Path,
+) -> None:
+    """Stage the committed task blob and confirm HEAD and the worktree carry it.
+
+    The branch advance and this index update are two steps, so an
+    interruption between them leaves the task record staged at its old
+    content while HEAD and the worktree hold the new one. Recovery repairs
+    exactly this path and nothing else; a worktree copy that is not the
+    committed content is refused rather than overwritten.
+    """
     _git_plumbing(
         repo,
         "update-index",
