@@ -2856,17 +2856,9 @@ def _verify_runtime(
     wheel: Path,
     install_profile: str,
 ) -> tuple[Path, dict[str, str]]:
-    if (
-        not sys.flags.isolated
-        or not sys.flags.no_site
-        or not sys.dont_write_bytecode
-        or sys.pycache_prefix != _DISABLED_PYCACHE_PREFIX
-        or sys.prefix != sys.base_prefix
-    ):
-        raise VerificationError(
-            "operator runtime must use the reviewed base Python with -I -S -B "
-            "and the disabled verified pycache prefix"
-        )
+    problem = _verified_startup_problem()
+    if problem is not None:
+        raise VerificationError(problem)
     base_executable = _absolute_normalized(Path(sys.executable), "base Python executable")
     if _validate_executable_chain(base_executable, "base Python executable") != base_executable:
         raise VerificationError("base Python executable must use a canonical non-symlink path")
@@ -3474,6 +3466,38 @@ _CLAIM_AUTHORITY_MINT_MODULE = _EXPECTED_CONSOLE_SCRIPTS["agentic-claim-authorit
 )[0]
 _MAX_CLAIM_AUTHORITY_ENVELOPE_BYTES = 16 * 1024
 _MAX_OPERATOR_LAUNCHER_BYTES = 4 * 1024 * 1024
+# The operator launcher's own interpreter flags. `_verify_runtime` refuses a
+# startup that is not isolated, site-free, bytecode-free and pointed at the
+# disabled pycache prefix, so these are not hygiene: without `-S` every real
+# operator verify, mint and revoke fails its own startup check.
+_OPERATOR_LAUNCHER_FLAGS = (
+    "-I",
+    "-S",
+    "-B",
+    "-X",
+    f"pycache_prefix={_DISABLED_PYCACHE_PREFIX}",
+)
+
+
+def _verified_startup_problem() -> str | None:
+    """The interpreter-startup invariant every verified runtime must satisfy.
+
+    Kept as one callable so the flags a launcher actually passes can be tested
+    against the very predicate the verifier enforces, instead of a test
+    restating them and agreeing with itself.
+    """
+    if (
+        not sys.flags.isolated
+        or not sys.flags.no_site
+        or not sys.dont_write_bytecode
+        or sys.pycache_prefix != _DISABLED_PYCACHE_PREFIX
+        or sys.prefix != sys.base_prefix
+    ):
+        return (
+            "operator runtime must use the reviewed base Python with -I -S -B "
+            "and the disabled verified pycache prefix"
+        )
+    return None
 _MAX_INSTALLATION_TOKEN_LIFETIME_SECONDS = 61 * 60
 
 # One bootstrap for every verified child: the coordination command, the mint
@@ -3596,10 +3620,7 @@ def _run_operator_launcher(
     script = _operator_launcher(binding.operator_prefix)
     command = [
         sys.executable,
-        "-I",
-        "-B",
-        "-X",
-        f"pycache_prefix={_DISABLED_PYCACHE_PREFIX}",
+        *_OPERATOR_LAUNCHER_FLAGS,
         os.fspath(script),
         "claim-authority",
         operation,

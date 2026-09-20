@@ -370,14 +370,41 @@ def test_operator_step_runs_that_launcher_with_the_shared_arguments(launcher, mo
     )
     command = seen["command"]
     assert command[0] == sys.executable
-    assert command[1:5] == ["-I", "-B", "-X", f"pycache_prefix={toolchain._DISABLED_PYCACHE_PREFIX}"]
-    assert Path(command[5]) == _install_operator_launcher(launcher)
-    assert command[6:8] == ["claim-authority", "verify"]
-    assert tuple(command[8:-1]) == binding.common_arguments and command[-1] == "--extra"
+    assert tuple(command[1:6]) == toolchain._OPERATOR_LAUNCHER_FLAGS
+    assert Path(command[6]) == _install_operator_launcher(launcher)
+    assert command[7:9] == ["claim-authority", "verify"]
+    assert tuple(command[9:-1]) == binding.common_arguments and command[-1] == "--extra"
     assert seen["cwd"] == launcher["repo"]
     # The operator launcher's own process gets no ambient AGENTIC_* state.
     assert not any(key.startswith("AGENTIC") for key in seen["environment"])
     assert seen["environment"]["PATH"] == "/usr/bin:/bin"
+
+
+@pytest.mark.parametrize("flags", [toolchain._OPERATOR_LAUNCHER_FLAGS, ("-I", "-B")])
+def test_the_flags_we_pass_satisfy_the_verifier_startup_invariant(flags):
+    """The positive startup path, run for real.
+
+    The first implementation omitted ``-S``. Every operator verify, mint and
+    revoke would have failed ``_verify_runtime``'s own startup check, and the
+    subprocess test did not catch it because it only asserted a refusal —
+    which it got, for the wrong reason. This calls the verifier's own
+    predicate in a subprocess started with the exact flags the launcher uses.
+    """
+    base_python = getattr(sys, "_base_executable", None) or sys.executable
+    probe = (
+        "import sys;"
+        f"sys.path.insert(0, {str(Path(toolchain.__file__).parents[1])!r});"
+        "from agentic_task.verified_toolchain import _verified_startup_problem as p;"
+        "print(p() or 'ok')"
+    )
+    completed = subprocess.run(
+        [base_python, *flags, "-c", probe], capture_output=True, text=True, timeout=120
+    )
+    assert completed.returncode == 0, completed.stderr
+    if flags == toolchain._OPERATOR_LAUNCHER_FLAGS:
+        assert completed.stdout.strip() == "ok"
+    else:
+        assert "-I -S -B" in completed.stdout
 
 
 def test_claim_authority_operation_refuses_a_prefix_that_is_not_an_installation(launcher):
@@ -517,7 +544,7 @@ def test_mint_returns_exactly_five_variables_and_never_the_key(launcher, monkeyp
         "AGENTIC_CLAIM_AUTHORITY_APP_ID": "17",
     }
     command = seen["command"]
-    assert command[6:8] == ["claim-authority", "mint"]
+    assert command[7:9] == ["claim-authority", "mint"]
     assert KEY_SENTINEL not in " ".join(command)
     assert not any(KEY_SENTINEL in value for value in seen["environment"].values())
 
@@ -559,7 +586,7 @@ def test_revoke_passes_the_token_on_a_private_descriptor(launcher, monkeypatch):
 
     def fake_run(command, *, environment, max_bytes, timeout=5, pass_fds=(), cwd=None):
         (descriptor,) = pass_fds
-        assert command[6:8] == ["claim-authority", "revoke"]
+        assert command[7:9] == ["claim-authority", "revoke"]
         assert command[-2:] == ["--token-fd", str(descriptor)]
         seen["token"] = os.read(descriptor, 8192)
         seen["command"] = command
@@ -594,7 +621,7 @@ def test_doctor_marker_requires_a_verified_operator_installation(launcher, monke
     monkeypatch.setattr(toolchain, "_run_bounded", refusing)
     with pytest.raises(toolchain.VerificationError, match="not a verified operator installation"):
         _configure(launcher, ["doctor", str(launcher["repo"])])
-    assert [command[6:8] for command in calls] == [["claim-authority", "verify"]]
+    assert [command[7:9] for command in calls] == [["claim-authority", "verify"]]
     assert "AGENTIC_CLAIM_AUTHORITY_BINDING" not in launcher["environment"]
 
     monkeypatch.setattr(
@@ -669,8 +696,8 @@ def test_operator_refusal_stops_before_the_child(launcher, monkeypatch, capsys):
     def fake_run(command, *, environment, max_bytes, timeout=5, pass_fds=(), cwd=None):
         if "config" in command:
             return _completed(b"https://github.com/owner/repo.git\n")
-        seen.append(command[7] if len(command) > 7 else command[-1])
-        if command[6:8] == ["claim-authority", "mint"]:
+        seen.append(command[8] if len(command) > 8 else command[-1])
+        if command[7:9] == ["claim-authority", "mint"]:
             return _completed(b"", b"claim-authority operator runtime refused: wrong profile\n", 1)
         pytest.fail("the coordination child must not run")
 
@@ -692,10 +719,10 @@ def test_mint_then_child_then_revoke_with_exactly_five_child_variables(launcher,
     def fake_run(command, *, environment, max_bytes, timeout=5, pass_fds=(), cwd=None):
         if "config" in command:
             return _completed(b"https://github.com/owner/repo.git\n")
-        if command[6:8] == ["claim-authority", "mint"]:
+        if command[7:9] == ["claim-authority", "mint"]:
             order.append("mint")
             return _completed(json.dumps(_envelope()).encode())
-        if command[6:8] == ["claim-authority", "revoke"]:
+        if command[7:9] == ["claim-authority", "revoke"]:
             order.append("revoke")
             (descriptor,) = pass_fds
             assert os.read(descriptor, 8192) == (TOKEN + "\n").encode()
@@ -728,10 +755,10 @@ def test_revoke_runs_even_when_the_child_fails(launcher, monkeypatch, capsys):
     def fake_run(command, *, environment, max_bytes, timeout=5, pass_fds=(), cwd=None):
         if "config" in command:
             return _completed(b"https://github.com/owner/repo.git\n")
-        if command[6:8] == ["claim-authority", "mint"]:
+        if command[7:9] == ["claim-authority", "mint"]:
             order.append("mint")
             return _completed(json.dumps(_envelope()).encode())
-        if command[6:8] == ["claim-authority", "revoke"]:
+        if command[7:9] == ["claim-authority", "revoke"]:
             order.append("revoke")
             return _completed(returncode=1)
         order.append("child")
@@ -753,8 +780,8 @@ def test_doctor_never_mints_and_authority_is_refused(launcher, monkeypatch, caps
     operations: list[str] = []
 
     def fake_run(command, *, environment, max_bytes, timeout=5, pass_fds=(), cwd=None):
-        if command[6:7] == ["claim-authority"]:
-            operations.append(command[7])
+        if command[7:8] == ["claim-authority"]:
+            operations.append(command[8])
             return _completed(b"claim-authority operator runtime verified\n")
         assert command[9] == "agentic_task.cli"
         seen.update(environment)
