@@ -56,6 +56,7 @@ agentic-pilot-watcher = "agentic_task.pilot_watcher:main"
 agentic-pilot-worker = "agentic_task.pilot_worker:main"
 agentic-pilot-provision = "agentic_task.pilot_provisioning:main"
 agentic-active-binding = "agentic_task.active_binding:main"
+agentic-claim-authority-mint = "agentic_task.claim_authority_mint:main"
 
 [build-system]
 requires = ["setuptools==84.0.0"]
