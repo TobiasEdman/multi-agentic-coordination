@@ -57,7 +57,7 @@ local supervision tests, but it cannot contribute the toolchain evidence needed
 for physical acceptance.
 
 Note also that the systemd unit's `--wheel` names
-`multi_agentic-0.7.1-py3-none-any.whl`, and no 0.7.1 wheel has been published —
+`multi_agentic-0.7.2-py3-none-any.whl`, and no 0.7.2 wheel has been published —
 the repository has exactly one release, `v0.6.0`. So the Linux path is not
 currently runnable as written either. Both platforms are blocked on that release
 before either can claim a verified deployment.
