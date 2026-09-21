@@ -74,18 +74,23 @@ jobs:
       # and 2026-09-21. The per-step credential check inside `review` stays
       # as the authoritative per-model decision; this step only decides
       # whether spinning up the matrix can do anything at all.
-      - name: Gate review matrix on any configured provider credential
+      #
+      # COUPLED TO classify-pr.sh: MODELS there is hard-coded to ["claude"],
+      # so the only credential the matrix can consume is CLAUDE_CODE_OAUTH_TOKEN
+      # and this gate tests exactly that one. When MODELS is widened to codex
+      # or mistral, widen this test in the same commit (OPENAI_API_KEY,
+      # MISTRAL_API_KEY), or the gate reports enabled for a matrix that
+      # cannot use the key.
+      - name: Gate review matrix on the credential the matrix can use
         id: gate
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          MISTRAL_API_KEY: ${{ secrets.MISTRAL_API_KEY }}
         run: |
-          if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${OPENAI_API_KEY:-}${MISTRAL_API_KEY:-}" ]; then
+          if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
             echo "review_enabled=true" >> "$GITHUB_OUTPUT"
           else
             echo "review_enabled=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No provider credential is configured; the advisory review matrix is not started."
+            echo "::warning title=Reviewer not run::claude review matrix not started: credential is not configured. A green check here means not run, not reviewed."
           fi
 
   review:

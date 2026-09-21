@@ -10,12 +10,14 @@ permissions:
   contents: read
 
 # One live run per pull request: a new push to the same PR cancels the run
-# it supersedes instead of queueing a second full matrix. Pushes to main keep
-# every run (cancel-in-progress is false there) so the branch's own history
-# of checks stays complete. Measured 2026-08-24..09-21: 246 CI runs, 492
-# test jobs, most of the stacked ones from rapid successive pushes to one PR.
+# it supersedes instead of queueing a second full matrix. Pushes to main get
+# a group of their own per run (run_id), so no main push is ever cancelled
+# OR queued away: a shared group would drop a still-pending run whenever the
+# next one arrived, flag or no flag, and merges have landed 6 min apart.
+# Measured 2026-08-24..09-21: 246 CI runs, 492 test jobs, most of the
+# stacked ones from rapid successive pushes to one PR.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
