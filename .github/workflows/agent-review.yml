@@ -208,6 +208,11 @@ jobs:
         uses: anthropics/claude-code-action@a874e9ecd7bb36efdad65429c6b35815f5a08f10 # v1.0.210
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Coordination PRs are opened by the Coordinator App, so the workflow
+          # actor is a Bot; the action refuses bots unless listed here. The
+          # action lower-cases the actor and strips a trailing "[bot]" before
+          # matching, so the bare App slug is the exact match. Named, not '*'.
+          allowed_bots: multi-agentic-coordinator
           track_progress: false
           prompt: |
             REPO: ${{ github.repository }}
