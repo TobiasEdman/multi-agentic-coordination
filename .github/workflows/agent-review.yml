@@ -73,9 +73,10 @@ jobs:
     timeout-minutes: 35
     # id-token is deliberately NOT granted here: the hardened review contract
     # (86ced28) keeps this reviewer advisory and unable to mint an app token.
-    # tests/test_reviewer_prompts.py asserts its absence. The reviewer still
-    # runs: the step passes the workflow token as `github_token`, so no OIDC
-    # grant is needed and the read-only job scopes are what it holds.
+    # tests/test_reviewer_prompts.py asserts its absence. The step passes the
+    # workflow token as `github_token`, so no OIDC grant is needed and the
+    # read-only job scopes are what the reviewer holds. Unexercised here:
+    # this repository has no CLAUDE_CODE_OAUTH_TOKEN, so the step skips.
     permissions: { contents: read, pull-requests: read }
     strategy:
       fail-fast: false
@@ -141,8 +142,16 @@ jobs:
                   prompt_names[os.environ["LENS"]],
               )
           )
+          diff_json = json.dumps(text)
+          if len(diff_json.encode("utf-8")) > 900_000:
+              # Control bytes and replacement characters expand under JSON
+              # encoding; a single step output must stay under 1 MiB.
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+                  output.write("oversized=true\n")
+              print("::notice::Encoded diff exceeds the step-output budget; advisory lens review skipped, independent exact-SHA review required.")
+              raise SystemExit(0)
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              output.write(f"diff_json={json.dumps(text)}\n")
+              output.write(f"diff_json={diff_json}\n")
               output.write(f"policy_json={json.dumps(policy)}\n")
           PY
 
@@ -202,6 +211,7 @@ jobs:
       # from Claude Code (CLI or Desktop) — it sets CLAUDE_CODE_OAUTH_TOKEN
       # in repo secrets via the GitHub App flow.
       - name: Run review (model=claude, lens=${{ matrix.lens }})
+        id: claude_review
         if: >-
           matrix.model == 'claude' &&
           steps.credentials.outputs.available == 'true' &&
@@ -222,9 +232,6 @@ jobs:
           # App id; App slugs are globally unique.
           allowed_bots: multi-agentic-coordinator
           track_progress: false
-          # With no tools allowed the model cannot post anything, so the
-          # advisory VERDICT line is surfaced through the step summary.
-          display_report: true
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
@@ -252,6 +259,32 @@ jobs:
           claude_args: |
             --max-turns 1
             --allowedTools ""
+
+      # With no tools allowed the model cannot post anything, and the
+      # action's own display_report would write the whole model-authored
+      # report to the step summary (its docs allow that only for trusted
+      # input). Surface only a matched VERDICT line instead.
+      - name: Surface the advisory verdict line
+        if: steps.claude_review.outcome == 'success' || steps.claude_review.outcome == 'failure'
+        env:
+          EXECUTION_FILE: ${{ steps.claude_review.outputs.execution_file }}
+          LENS: ${{ matrix.lens }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          path = os.environ.get("EXECUTION_FILE") or ""
+          verdict = "absent"
+          if path and Path(path).is_file():
+              text = Path(path).read_text(encoding="utf-8", errors="replace")
+              found = re.findall(r"VERDICT: (PASS|NEEDS_CHANGES)", text)
+              if found:
+                  verdict = found[-1]
+          line = f"claude/{os.environ['LENS']} advisory VERDICT: {verdict}"
+          print(line)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write(line + "\n")
+          PY
 
       - name: State advisory boundary
         if: always()
