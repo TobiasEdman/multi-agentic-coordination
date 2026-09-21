@@ -73,8 +73,9 @@ jobs:
     timeout-minutes: 35
     # id-token is deliberately NOT granted here: the hardened review contract
     # (86ced28) keeps this reviewer advisory and unable to mint an app token.
-    # tests/test_reviewer_prompts.py asserts its absence. Repos that want a
-    # functioning reviewer must decide that trade-off explicitly.
+    # tests/test_reviewer_prompts.py asserts its absence. The reviewer still
+    # runs: the step passes the workflow token as `github_token`, so no OIDC
+    # grant is needed and the read-only job scopes are what it holds.
     permissions: { contents: read, pull-requests: read }
     strategy:
       fail-fast: false
@@ -171,7 +172,7 @@ jobs:
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping ${{ matrix.model }} review: credential is not configured."
+            echo "::warning title=Reviewer not run::${{ matrix.model }}/${{ matrix.lens }} review skipped: credential is not configured. A green check here means not run, not reviewed."
           fi
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -221,6 +222,9 @@ jobs:
           # App id; App slugs are globally unique.
           allowed_bots: multi-agentic-coordinator
           track_progress: false
+          # With no tools allowed the model cannot post anything, so the
+          # advisory VERDICT line is surfaced through the step summary.
+          display_report: true
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
