@@ -9,6 +9,15 @@ on:
 permissions:
   contents: read
 
+# One live run per pull request: a new push to the same PR cancels the run
+# it supersedes instead of queueing a second full matrix. Pushes to main keep
+# every run (cancel-in-progress is false there) so the branch's own history
+# of checks stays complete. Measured 2026-08-24..09-21: 246 CI runs, 492
+# test jobs, most of the stacked ones from rapid successive pushes to one PR.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
