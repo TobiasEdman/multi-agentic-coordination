@@ -75,8 +75,8 @@ jobs:
     # (86ced28) keeps this reviewer advisory and unable to mint an app token.
     # tests/test_reviewer_prompts.py asserts its absence. The step passes the
     # workflow token as `github_token`, so no OIDC grant is needed and the
-    # read-only job scopes are what the reviewer holds. Unexercised here:
-    # this repository has no CLAUDE_CODE_OAUTH_TOKEN, so the step skips.
+    # read-only job scopes are what the reviewer holds. The step skips
+    # wherever no CLAUDE_CODE_OAUTH_TOKEN is configured.
     permissions: { contents: read, pull-requests: read }
     strategy:
       fail-fast: false
@@ -120,7 +120,6 @@ jobs:
             echo "::notice::Diff is ${diff_bytes} bytes (> 200000 bounded-evidence cap); advisory lens review skipped, independent exact-SHA review required."
             exit 0
           fi
-          echo "oversized=false" >> "$GITHUB_OUTPUT"
           python3 - <<'PY'
           import json
           import os
@@ -151,6 +150,7 @@ jobs:
               print("::notice::Encoded diff exceeds the step-output budget; advisory lens review skipped, independent exact-SHA review required.")
               raise SystemExit(0)
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write("oversized=false\n")
               output.write(f"diff_json={diff_json}\n")
               output.write(f"policy_json={json.dumps(policy)}\n")
           PY
@@ -232,6 +232,9 @@ jobs:
           # App id; App slugs are globally unique.
           allowed_bots: multi-agentic-coordinator
           track_progress: false
+          # No inline-comment tool is allowed, so disable the action's own
+          # buffered inline-comment post step as well.
+          classify_inline_comments: false
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
@@ -254,8 +257,8 @@ jobs:
             Return one bounded advisory summary prefixed
             "[claude/${{ matrix.lens }}]". You have no repository-write tools.
             The final non-empty summary line must be exactly `VERDICT: PASS`
-            or `VERDICT: NEEDS_CHANGES`. This workflow records that advisory
-            output but does not parse it or enforce a merge gate.
+            or `VERDICT: NEEDS_CHANGES`. This workflow extracts that final
+            line into the step summary but does not enforce a merge gate.
           claude_args: |
             --max-turns 1
             --allowedTools ""
@@ -276,10 +279,23 @@ jobs:
           path = os.environ.get("EXECUTION_FILE") or ""
           verdict = "absent"
           if path and Path(path).is_file():
-              text = Path(path).read_text(encoding="utf-8", errors="replace")
-              found = re.findall(r"VERDICT: (PASS|NEEDS_CHANGES)", text)
-              if found:
-                  verdict = found[-1]
+              # The execution file is a JSON array of turns. Only the final
+              # non-empty line of the last `result` turn counts, matched
+              # whole: a quoted "VERDICT: PASS" elsewhere in the transcript
+              # (for example from a diff line the reviewer cites) must not
+              # decide the summary.
+              try:
+                  turns = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+              except ValueError:
+                  turns = []
+              final = ""
+              for turn in turns if isinstance(turns, list) else []:
+                  if isinstance(turn, dict) and turn.get("type") == "result" and isinstance(turn.get("result"), str):
+                      final = turn["result"]
+              lines = [ln.strip() for ln in final.splitlines() if ln.strip()]
+              match = re.fullmatch(r"VERDICT: (PASS|NEEDS_CHANGES)", lines[-1]) if lines else None
+              if match:
+                  verdict = match.group(1)
           line = f"claude/{os.environ['LENS']} advisory VERDICT: {verdict}"
           print(line)
           with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:

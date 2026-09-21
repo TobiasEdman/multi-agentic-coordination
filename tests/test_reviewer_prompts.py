@@ -118,7 +118,12 @@ def test_review_workflow_pins_actions_and_uses_trusted_base_policy() -> None:
     assert '--allowedTools ""' in text
     assert "track_progress: false" in text
     assert "is advisory and is not a required reviewer gate" in text
-    assert "does not parse it or enforce a merge gate" in text
+    assert "does not enforce a merge gate" in text
+    assert "display_report: true" not in text
+    assert "show_full_output: true" not in text
+    assert "allowed_bots: multi-agentic-coordinator" in text
+    assert "allowed_bots: '*'" not in text and 'allowed_bots: "*"' not in text
+    assert "classify_inline_comments: false" in text
     assert "reviewer-system-contract.md" in text
     assert "untrusted evidence" in text
     assert "VERDICT: PASS" in text
