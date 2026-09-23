@@ -1338,8 +1338,42 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
         failures.append("review-decision")
     if jit.get("open_declared_gates") != []:
         failures.append("declared-gates")
+    # ci-terminal-green scores the repository's OWN declared CI contract when
+    # there is one: the contexts branch protection marks required. Checks the
+    # repository deliberately does not require — an advisory reviewer lane, a
+    # cost-gated matrix that reports "skipping" by design — are recorded in
+    # the snapshot but do not gate, because treating every present check as
+    # mandatory makes the gate stricter than the protection it is enforcing
+    # and blocks changes whose whole purpose is not to run a job.
+    #
+    # Fail-closed properties kept: a required context missing from the
+    # snapshot entirely is not a pass; and where protection declares nothing,
+    # or could not be read, every present check must still pass, so this is
+    # never weaker than the previous rule.
     checks = jit.get("checks")
-    if not (isinstance(checks, list) and checks and all(c.get("bucket") == "pass" for c in checks)):
+    required = jit.get("required_contexts")
+    if not (isinstance(checks, list) and checks):
+        failures.append("ci-terminal-green")
+    elif required is None or not isinstance(required, list):
+        # The contract could not be read whole. Refuse rather than guess: an
+        # unreadable policy cannot establish that a required job even exists,
+        # let alone that it passed.
+        failures.append("ci-terminal-green")
+    elif required:
+        # Every OBSERVATION of a required context must pass. Collapsing the
+        # readings to one bucket per name would let a re-run's success hide a
+        # required failure or skip that shares its name.
+        observations: dict[str, list] = {}
+        for check in checks:
+            if isinstance(check, dict):
+                observations.setdefault(check.get("name"), []).append(check.get("bucket"))
+        for context in required:
+            seen = observations.get(context)
+            if not seen or any(bucket != "pass" for bucket in seen):
+                failures.append("ci-terminal-green")
+                break
+    elif not all(c.get("bucket") == "pass" for c in checks):
+        # Verifiably no required contexts: keep the previous rule whole.
         failures.append("ci-terminal-green")
     if not (
         jit.get("merger_runtime") == verdict["reviewer_runtime"]
@@ -1351,6 +1385,78 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
 
 def _gh_json(args: list[str]):
     return json.loads(_run(["gh", *args]))
+
+
+def _required_contexts(repo: str, branch: str) -> list[str] | None:
+    """The complete set of check contexts ``branch`` requires, or ``None``.
+
+    ``None`` means the policy could not be POSITIVELY established — the reads
+    failed, or a response was malformed — and is deliberately distinct from
+    an empty list, which means the branch verifiably requires nothing. The
+    evaluator refuses on ``None`` and falls back to requiring every present
+    check on ``[]``; narrowing what is scored is only ever allowed on a
+    contract that was read whole.
+
+    Both mechanisms are consulted. Classic branch protection and repository
+    rulesets can each require checks, and reading only one authorizes a
+    contract smaller than the branch actually has.
+    """
+    contexts: set[str] = set()
+
+    # Classic protection. `protected` is a plain boolean on the branch object,
+    # so "not protected" is read as a fact rather than inferred from a 404.
+    try:
+        branch_object = _gh_json(["api", f"repos/{repo}/branches/{quote(branch, safe='')}"])
+    except (ProtocolError, json.JSONDecodeError):
+        return None
+    if not isinstance(branch_object, dict) or not isinstance(branch_object.get("protected"), bool):
+        return None
+    if branch_object["protected"]:
+        path = f"repos/{repo}/branches/{quote(branch, safe='')}/protection/required_status_checks"
+        try:
+            classic = _gh_json(["api", path])
+        except (ProtocolError, json.JSONDecodeError):
+            return None
+        if not isinstance(classic, dict):
+            return None
+        declared = classic.get("contexts")
+        if declared is None:
+            declared = []
+        if not isinstance(declared, list):
+            return None
+        for entry in declared:
+            if not isinstance(entry, str) or not entry:
+                return None
+            contexts.add(entry)
+
+    # Rulesets. This endpoint answers 200 with an array for every branch,
+    # empty when no rule applies, so a failure here is unreadable, not absent.
+    try:
+        rules = _gh_json(["api", f"repos/{repo}/rules/branches/{quote(branch, safe='')}"])
+    except (ProtocolError, json.JSONDecodeError):
+        return None
+    if not isinstance(rules, list):
+        return None
+    for rule in rules:
+        if not isinstance(rule, dict):
+            return None
+        if rule.get("type") != "required_status_checks":
+            continue
+        parameters = rule.get("parameters")
+        if not isinstance(parameters, dict):
+            return None
+        declared = parameters.get("required_status_checks")
+        if not isinstance(declared, list):
+            return None
+        for entry in declared:
+            if not isinstance(entry, dict):
+                return None
+            context = entry.get("context")
+            if not isinstance(context, str) or not context:
+                return None
+            contexts.add(context)
+
+    return sorted(contexts)
 
 
 def _gh_json_all(path: str) -> list:
@@ -1625,10 +1731,17 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         and bool(COMMIT_SHA_RE.fullmatch(base_object["sha"])),
         "live base branch response must contain a full commit SHA",
     )
+    # The repository's declared CI contract for this base branch. Read here,
+    # inside the boundary, from the same authenticated source as everything
+    # else in the snapshot. A branch with no protection, or protection this
+    # token cannot read, yields an empty list, and the evaluator then falls
+    # back to requiring every present check to pass — never the reverse.
+    required_contexts = _required_contexts(repo, base_ref_name)
     return {
         "head_sha": view.get("headRefOid"),
         "base_ref_name": base_ref_name,
         "base_sha": base_object["sha"],
+        "required_contexts": required_contexts,
         "mergeable": view.get("mergeable") if view.get("state") == "OPEN" else "CLOSED",
         "review_decision": view.get("reviewDecision"),
         "later_blocks": later_blocks,

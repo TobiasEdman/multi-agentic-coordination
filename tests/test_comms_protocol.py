@@ -144,6 +144,7 @@ def _jit(**extra):
         "later_blocks": 0,
         "open_declared_gates": [],
         "checks": [{"name": "test", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}],
+        "required_contexts": [],
         "merger_runtime": "codex",
         "read_at": _iso(NOW - timedelta(seconds=30)),
     }
@@ -556,6 +557,168 @@ def test_policy_content_binding_is_git_backed():
 
 def test_merge_gate_all_green():
     assert cp.evaluate_gate_readings(_verdict(), _jit(), NOW) == (True, [])
+
+
+def test_merge_gate_scores_declared_required_contexts_only():
+    """A repository may declare which checks are required. An advisory lane
+    that reports "skipping" by design — the credential-gated review matrix —
+    must not block a landing the repository itself does not gate on."""
+    jit = _jit(
+        required_contexts=["test", "lint"],
+        checks=[
+            {"name": "test", "bucket": "pass"},
+            {"name": "lint", "bucket": "pass"},
+            {"name": "review (security, claude)", "bucket": "skipping"},
+        ],
+    )
+    assert cp.evaluate_gate_readings(_verdict(), jit, NOW) == (True, [])
+
+
+def test_merge_gate_fails_when_a_required_context_is_absent():
+    """Absence is not a pass. A required context missing from the snapshot
+    entirely must fail, or deleting a job would become a way to land."""
+    jit = _jit(
+        required_contexts=["test", "lint", "service-image"],
+        checks=[{"name": "test", "bucket": "pass"}, {"name": "lint", "bucket": "pass"}],
+    )
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert not ok and "ci-terminal-green" in failures
+
+
+def test_merge_gate_fails_when_a_required_context_is_not_pass():
+    for bucket in ("fail", "pending", "skipping", "cancel"):
+        jit = _jit(
+            required_contexts=["test"],
+            checks=[{"name": "test", "bucket": bucket}, {"name": "lint", "bucket": "pass"}],
+        )
+        ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+        assert not ok and "ci-terminal-green" in failures, bucket
+
+
+def test_merge_gate_without_declared_contexts_still_requires_every_check():
+    """No declared contract is the strict case, not the lax one: an
+    unprotected or unreadable branch keeps the previous all-must-pass rule."""
+    for required in ([], None, "main", {}):
+        jit = _jit(
+            required_contexts=required,
+            checks=[
+                {"name": "test", "bucket": "pass"},
+                {"name": "review (security, claude)", "bucket": "skipping"},
+            ],
+        )
+        ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+        assert not ok and "ci-terminal-green" in failures, required
+
+
+def test_merge_gate_without_declared_contexts_passes_when_all_green():
+    jit = _jit(required_contexts=[], checks=[{"name": "test", "bucket": "pass"}])
+    assert cp.evaluate_gate_readings(_verdict(), jit, NOW) == (True, [])
+
+
+def test_merge_gate_refuses_when_the_contract_is_unreadable():
+    """None is not "no requirements". An unreadable or absent policy cannot
+    establish that a required job exists, let alone that it passed."""
+    for required in (None, "main", {}, 7):
+        jit = _jit(required_contexts=required, checks=[{"name": "test", "bucket": "pass"}])
+        ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+        assert not ok and "ci-terminal-green" in failures, required
+
+
+def test_merge_gate_uses_every_observation_of_a_required_context():
+    """A same-name success must not overwrite a required failure or skip;
+    order of observations must not decide the outcome."""
+    for order in (
+        [{"name": "test", "bucket": "skipping"}, {"name": "test", "bucket": "pass"}],
+        [{"name": "test", "bucket": "pass"}, {"name": "test", "bucket": "skipping"}],
+        [{"name": "test", "bucket": "pass"}, {"name": "test", "bucket": "fail"}],
+    ):
+        jit = _jit(required_contexts=["test"], checks=order)
+        ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+        assert not ok and "ci-terminal-green" in failures, order
+    repeated_pass = _jit(
+        required_contexts=["test"],
+        checks=[{"name": "test", "bucket": "pass"}, {"name": "test", "bucket": "pass"}],
+    )
+    assert cp.evaluate_gate_readings(_verdict(), repeated_pass, NOW) == (True, [])
+
+
+def test_required_contexts_reads_classic_protection(jit_sources):
+    jit_sources["branch"] = {"protected": True}
+    jit_sources["classic"] = {"contexts": ["test (3.11)", "classify"]}
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") == ["classify", "test (3.11)"]
+
+
+def test_required_contexts_includes_ruleset_requirements(jit_sources):
+    """A ruleset can require a check that classic protection does not name.
+    Reading only one mechanism authorizes a contract smaller than the branch
+    actually has, which is a fail-open."""
+    jit_sources["branch"] = {"protected": True}
+    jit_sources["classic"] = {"contexts": ["test"]}
+    jit_sources["rules"] = [
+        {
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": "security"}]},
+        },
+        {"type": "pull_request", "parameters": {}},
+    ]
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") == ["security", "test"]
+
+
+def test_required_contexts_reads_rulesets_on_an_unprotected_branch(jit_sources):
+    jit_sources["branch"] = {"protected": False}
+    jit_sources["rules"] = [
+        {
+            "type": "required_status_checks",
+            "parameters": {"required_status_checks": [{"context": "security"}]},
+        }
+    ]
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") == ["security"]
+
+
+def test_required_contexts_is_empty_only_when_verifiably_unprotected(jit_sources):
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") == []
+
+
+def test_required_contexts_refuses_a_malformed_contract(jit_sources):
+    """A valid-looking subset is the dangerous case: filtering the bad entry
+    out would authorize a smaller contract than the branch declares."""
+    jit_sources["branch"] = {"protected": True}
+    for classic in ({"contexts": ["test", None]}, {"contexts": ["test", ""]}, {"contexts": "test"}, []):
+        jit_sources["classic"] = classic
+        assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None, classic
+    jit_sources["classic"] = {"contexts": ["test"]}
+    for rules in (
+        [{"type": "required_status_checks", "parameters": {"required_status_checks": [{}]}}],
+        [{"type": "required_status_checks", "parameters": {"required_status_checks": "x"}}],
+        [{"type": "required_status_checks", "parameters": None}],
+        ["not-a-rule"],
+        {"rules": []},
+    ):
+        jit_sources["rules"] = rules
+        assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None, rules
+
+
+def test_required_contexts_refuses_an_unreadable_policy(jit_sources):
+    jit_sources["branch"] = cp.ProtocolError("403")
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
+    jit_sources["branch"] = {"protected": True}
+    jit_sources["classic"] = cp.ProtocolError("403")
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
+    jit_sources["classic"] = {"contexts": ["test"]}
+    jit_sources["rules"] = cp.ProtocolError("403")
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
+    jit_sources["branch"] = {"protected": "yes"}
+    jit_sources["rules"] = []
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
+
+
+def test_jit_snapshot_carries_the_required_contract(jit_sources):
+    jit_sources["branch"] = {"protected": True}
+    jit_sources["classic"] = {"contexts": ["t"]}
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["required_contexts"] == ["t"]
+    jit_sources["classic"] = {"contexts": ["t", None]}
+    assert cp.gh_jit_snapshot(_verdict(), "codex", [])["required_contexts"] is None
 
 
 def test_merge_gate_fails_on_tuple_drift():
@@ -1714,6 +1877,12 @@ def jit_sources(monkeypatch):
             "reviewDecision": "",
         },
         "ref": {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}},
+        # Branch policy, read by the required-contexts collector. Defaults
+        # describe a verifiably unprotected branch with no rulesets, which is
+        # the previous all-checks-must-pass behaviour.
+        "branch": {"protected": False},
+        "classic": {"contexts": []},
+        "rules": [],
         "calls": [],
     }
 
@@ -1724,9 +1893,21 @@ def jit_sources(monkeypatch):
         if args[:2] == ["pr", "checks"]:
             return [{"name": "t", "bucket": "pass"}]
         if args[0] == "api":
-            if isinstance(sources["ref"], Exception):
-                raise sources["ref"]
-            return sources["ref"]
+            path = args[1]
+            for key, marker in (
+                ("classic", "/protection/required_status_checks"),
+                ("rules", "/rules/branches/"),
+                ("ref", "/git/ref/heads/"),
+            ):
+                if marker in path:
+                    value = sources[key]
+                    if isinstance(value, Exception):
+                        raise value
+                    return value
+            value = sources["branch"]
+            if isinstance(value, Exception):
+                raise value
+            return value
         raise AssertionError(f"unexpected GitHub call: {args}")
 
     monkeypatch.setattr(cp, "_gh_json", gh_json)
