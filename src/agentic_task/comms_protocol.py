@@ -1339,19 +1339,22 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
     if jit.get("open_declared_gates") != []:
         failures.append("declared-gates")
     # ci-terminal-green scores the repository's OWN declared CI contract when
-    # there is one: the contexts branch protection marks required. Checks the
-    # repository deliberately does not require — an advisory reviewer lane, a
-    # cost-gated matrix that reports "skipping" by design — are recorded in
-    # the snapshot but do not gate, because treating every present check as
-    # mandatory makes the gate stricter than the protection it is enforcing
-    # and blocks changes whose whole purpose is not to run a job.
+    # there is one: the contexts branch protection marks required, each bound
+    # to the producer the contract names. Checks the repository deliberately
+    # does not require — an advisory reviewer lane, a cost-gated matrix that
+    # reports "skipping" by design — are recorded in the snapshot but do not
+    # gate, because treating every present check as mandatory makes the gate
+    # stricter than the protection it is enforcing and blocks changes whose
+    # whole purpose is not to run a job.
     #
     # Fail-closed properties kept: a required context missing from the
-    # snapshot entirely is not a pass; and where protection declares nothing,
-    # or could not be read, every present check must still pass, so this is
-    # never weaker than the previous rule.
+    # snapshot entirely is not a pass; a required context whose producer
+    # cannot be shown to be the one the contract names is not a pass; and
+    # where protection declares nothing, or could not be read, every present
+    # check must still pass, so this is never weaker than the previous rule.
     checks = jit.get("checks")
     required = jit.get("required_contexts")
+    producers = jit.get("check_producers")
     if not (isinstance(checks, list) and checks):
         failures.append("ci-terminal-green")
     elif required is None or not isinstance(required, list):
@@ -1367,9 +1370,34 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
         for check in checks:
             if isinstance(check, dict):
                 observations.setdefault(check.get("name"), []).append(check.get("bucket"))
-        for context in required:
+        for requirement in required:
+            # Requirements are {"context", "app_id"} records. A bare string
+            # is the pre-producer shape and cannot carry the binding, so it
+            # is refused rather than read as "any producer".
+            if not isinstance(requirement, dict):
+                failures.append("ci-terminal-green")
+                break
+            context = requirement.get("context")
             seen = observations.get(context)
             if not seen or any(bucket != "pass" for bucket in seen):
+                failures.append("ci-terminal-green")
+                break
+            app_id = requirement.get("app_id")
+            if app_id is None:
+                # The contract names no producer: any app satisfies it.
+                continue
+            # Bound requirement. EVERY observation carrying that name must be
+            # attributable to the required app; an unknown producer, an extra
+            # producer, or an unreadable producer map all fail closed, because
+            # a same-named check from another app is a different check.
+            if not isinstance(producers, dict):
+                failures.append("ci-terminal-green")
+                break
+            observed = producers.get(context)
+            if not isinstance(observed, list) or not observed:
+                failures.append("ci-terminal-green")
+                break
+            if any(produced != app_id for produced in observed):
                 failures.append("ci-terminal-green")
                 break
     elif not all(c.get("bucket") == "pass" for c in checks):
@@ -1387,10 +1415,18 @@ def _gh_json(args: list[str]):
     return json.loads(_run(["gh", *args]))
 
 
-def _required_contexts(repo: str, branch: str) -> list[str] | None:
-    """The complete set of check contexts ``branch`` requires, or ``None``.
+def _required_contexts(repo: str, branch: str) -> list[dict] | None:
+    """The complete set of check requirements ``branch`` declares, or ``None``.
 
-    ``None`` means the policy could not be POSITIVELY established — the reads
+    Each requirement is ``{"context": str, "app_id": int | None}``. ``app_id``
+    is the producer the branch binds that context to; ``None`` means the
+    contract names no producer, so any app satisfies it. A bound requirement
+    is NOT satisfied by a same-named check from a different app — "security"
+    from app 456 is a different check than "security" from app 123, and
+    scoring by name alone lets any integration that can post a status mint
+    its own passing gate.
+
+    ``None`` means the policy could not be POSITIVELY established — a read
     failed, or a response was malformed — and is deliberately distinct from
     an empty list, which means the branch verifiably requires nothing. The
     evaluator refuses on ``None`` and falls back to requiring every present
@@ -1401,7 +1437,7 @@ def _required_contexts(repo: str, branch: str) -> list[str] | None:
     rulesets can each require checks, and reading only one authorizes a
     contract smaller than the branch actually has.
     """
-    contexts: set[str] = set()
+    requirements: set[tuple[str, int | None]] = set()
 
     # Classic protection. `protected` is a plain boolean on the branch object,
     # so "not protected" is read as a fact rather than inferred from a 404.
@@ -1412,27 +1448,51 @@ def _required_contexts(repo: str, branch: str) -> list[str] | None:
     if not isinstance(branch_object, dict) or not isinstance(branch_object.get("protected"), bool):
         return None
     if branch_object["protected"]:
-        path = f"repos/{repo}/branches/{quote(branch, safe='')}/protection/required_status_checks"
+        # Round-10 finding 3: a protected branch does not imply classic
+        # status-check protection. Protection may require only reviews, or
+        # the branch may be governed by rulesets alone. Read the protection
+        # object WHOLE — its `required_status_checks` key is present exactly
+        # when that policy exists — so absence is an authoritative "no
+        # classic contract" and execution continues to the rulesets, instead
+        # of a 404 on the subresource being read as "unreadable" and
+        # blocking checks that in fact pass.
+        path = f"repos/{repo}/branches/{quote(branch, safe='')}/protection"
         try:
-            classic = _gh_json(["api", path])
+            protection = _gh_json(["api", path])
         except (ProtocolError, json.JSONDecodeError):
             return None
-        if not isinstance(classic, dict):
+        if not isinstance(protection, dict):
             return None
-        declared = classic.get("contexts")
-        if declared is None:
-            declared = []
-        if not isinstance(declared, list):
-            return None
-        for entry in declared:
-            if not isinstance(entry, str) or not entry:
+        classic = protection.get("required_status_checks")
+        if classic is not None:
+            if not isinstance(classic, dict):
                 return None
-            contexts.add(entry)
+            # Round-10 finding 2: `checks` carries the producer binding;
+            # `contexts` is its deprecated name-only view of the same policy.
+            # Reading the name-only view discards the app_id the branch
+            # actually requires, so the producer-bearing field is mandatory
+            # and its absence is an unreadable contract, not an empty one.
+            declared = classic.get("checks")
+            if not isinstance(declared, list):
+                return None
+            for entry in declared:
+                if not isinstance(entry, dict):
+                    return None
+                context = entry.get("context")
+                if not isinstance(context, str) or not context:
+                    return None
+                app_id = entry.get("app_id")
+                if app_id is not None and not isinstance(app_id, int):
+                    return None
+                requirements.add((context, app_id))
 
     # Rulesets. This endpoint answers 200 with an array for every branch,
     # empty when no rule applies, so a failure here is unreadable, not absent.
+    # Round-10 finding 1: read EVERY page. GitHub defaults to 30 results, and
+    # a required check declared on page two is still required — collecting
+    # page one alone authorizes a contract smaller than the branch has.
     try:
-        rules = _gh_json(["api", f"repos/{repo}/rules/branches/{quote(branch, safe='')}"])
+        rules = _gh_json_all(f"repos/{repo}/rules/branches/{quote(branch, safe='')}")
     except (ProtocolError, json.JSONDecodeError):
         return None
     if not isinstance(rules, list):
@@ -1440,7 +1500,13 @@ def _required_contexts(repo: str, branch: str) -> list[str] | None:
     for rule in rules:
         if not isinstance(rule, dict):
             return None
-        if rule.get("type") != "required_status_checks":
+        # Round-10 finding 4: a rule whose discriminator is missing or is not
+        # a string cannot be classified. Skipping it would silently drop
+        # whatever it requires, so refuse the whole contract instead.
+        rule_type = rule.get("type")
+        if not isinstance(rule_type, str) or not rule_type:
+            return None
+        if rule_type != "required_status_checks":
             continue
         parameters = rule.get("parameters")
         if not isinstance(parameters, dict):
@@ -1454,9 +1520,15 @@ def _required_contexts(repo: str, branch: str) -> list[str] | None:
             context = entry.get("context")
             if not isinstance(context, str) or not context:
                 return None
-            contexts.add(context)
+            app_id = entry.get("integration_id")
+            if app_id is not None and not isinstance(app_id, int):
+                return None
+            requirements.add((context, app_id))
 
-    return sorted(contexts)
+    return [
+        {"context": context, "app_id": app_id}
+        for context, app_id in sorted(requirements, key=lambda pair: (pair[0], pair[1] or 0))
+    ]
 
 
 def _gh_json_all(path: str) -> list:
@@ -1481,6 +1553,65 @@ def _gh_json_all(path: str) -> list:
         )
         flat.extend(page)
     return flat
+
+
+def _gh_json_all_pages_field(path: str, field: str) -> list:
+    """Flatten ``field`` across every page of a paginated OBJECT endpoint.
+
+    ``_gh_json_all`` handles endpoints whose pages are bare arrays. The
+    check-runs endpoint wraps its array in an object, so its pages must be
+    unwrapped by name. Any other shape is refused rather than coerced: an
+    unreadable producer list must not read as "no producers".
+    """
+    joiner = "&" if "?" in path else "?"
+    pages = _gh_json(["api", "--paginate", "--slurp", f"{path}{joiner}per_page=100"])
+    _require(
+        isinstance(pages, list),
+        f"primary source {path!r} returned {type(pages).__name__}, expected a list of pages",
+    )
+    flat: list = []
+    for page in pages:
+        _require(
+            isinstance(page, dict),
+            f"primary source {path!r} returned a non-object page; refusing to guess",
+        )
+        items = page.get(field)
+        _require(
+            isinstance(items, list),
+            f"primary source {path!r} page has no readable {field!r} array",
+        )
+        flat.extend(items)
+    return flat
+
+
+def _check_run_producers(repo: str, head_sha: str) -> dict[str, list]:
+    """Round-10 finding 2: map each check-run name at ``head_sha`` to the app
+    ids that produced it.
+
+    ``gh pr checks`` reports names and buckets but never the producer, so a
+    requirement bound to an app cannot be verified from that read alone. A
+    name ABSENT from this map has an UNKNOWN producer — a commit status
+    rather than a check run, say — which is not the same as an unconstrained
+    one, and the evaluator refuses a bound requirement it cannot attribute.
+    """
+    runs = _gh_json_all_pages_field(
+        f"repos/{repo}/commits/{quote(head_sha, safe='')}/check-runs", "check_runs"
+    )
+    producers: dict[str, list] = {}
+    for run in runs:
+        _require(isinstance(run, dict), "check-run entry is not an object; refusing to guess")
+        name = run.get("name")
+        _require(isinstance(name, str) and bool(name), "check-run entry has no readable name")
+        app = run.get("app")
+        app_id = app.get("id") if isinstance(app, dict) else None
+        if not isinstance(app_id, int):
+            # Present but unattributable. Recorded as unknown so a bound
+            # requirement fails closed instead of matching on name alone.
+            app_id = None
+        seen = producers.setdefault(name, [])
+        if app_id not in seen:
+            seen.append(app_id)
+    return producers
 
 
 def _split_work_object(work_object: str) -> tuple[str, int]:
@@ -1695,6 +1826,15 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
             "state,mergeable,headRefOid,baseRefName,reviewDecision",
         ]
     )
+    # The target branch name is validated the moment it is read, before any
+    # further primary source is consulted. Every later read that interpolates
+    # it — the live ref, the protection object, the rulesets — would otherwise
+    # be issued against a name this function has not yet established is one.
+    base_ref_name = view.get("baseRefName")
+    _require(
+        isinstance(base_ref_name, str) and bool(base_ref_name),
+        "PR base branch name is missing or invalid",
+    )
     checks = _gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,bucket"])
     # Round-9 finding 3: GitHub timestamps have second resolution, so a BLOCK
     # posted in the same second as the PASS carrier is invisible to a
@@ -1713,11 +1853,6 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # A PR's baseRefOid can remain frozen after its target branch advances.
     # Bind approval to the live branch tip, read last to reduce staleness.
     # These separate reads still do not make evaluation and merge atomic.
-    base_ref_name = view.get("baseRefName")
-    _require(
-        isinstance(base_ref_name, str) and bool(base_ref_name),
-        "PR base branch name is missing or invalid",
-    )
     base_ref = _gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(base_ref_name, safe='')}"])
     _require(
         isinstance(base_ref, dict) and base_ref.get("ref") == f"refs/heads/{base_ref_name}",
@@ -1733,15 +1868,25 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     )
     # The repository's declared CI contract for this base branch. Read here,
     # inside the boundary, from the same authenticated source as everything
-    # else in the snapshot. A branch with no protection, or protection this
-    # token cannot read, yields an empty list, and the evaluator then falls
-    # back to requiring every present check to pass — never the reverse.
+    # else in the snapshot. A branch verifiably without a status-check policy
+    # yields an empty list, and the evaluator then falls back to requiring
+    # every present check to pass. A contract that could NOT be read yields
+    # None, on which the evaluator refuses outright — an unreadable policy is
+    # never treated as an absent one.
     required_contexts = _required_contexts(repo, base_ref_name)
+    # Producer attribution for the observed checks. Read unconditionally so
+    # the snapshot records what it saw rather than what the contract happened
+    # to ask for; a contract read later cannot retroactively add evidence.
+    head_sha = view.get("headRefOid")
+    check_producers = (
+        _check_run_producers(repo, head_sha) if isinstance(head_sha, str) and head_sha else None
+    )
     return {
-        "head_sha": view.get("headRefOid"),
+        "head_sha": head_sha,
         "base_ref_name": base_ref_name,
         "base_sha": base_object["sha"],
         "required_contexts": required_contexts,
+        "check_producers": check_producers,
         "mergeable": view.get("mergeable") if view.get("state") == "OPEN" else "CLOSED",
         "review_decision": view.get("reviewDecision"),
         "later_blocks": later_blocks,
@@ -2139,12 +2284,35 @@ def _splices_a_name(command: str) -> bool:
 # gate validates one work object and admits another.
 _GH_REPO_FLAGS = frozenset({"--repo", "-R"})
 _GH_FLAGS_WITH_VALUE = _GH_REPO_FLAGS | frozenset(
-    {"--match-head-commit", "--body", "-b", "--body-file", "-F", "--subject", "-t",
-     "--author-email", "-A"}
+    {
+        "--match-head-commit",
+        "--body",
+        "-b",
+        "--body-file",
+        "-F",
+        "--subject",
+        "-t",
+        "--author-email",
+        "-A",
+    }
 )
 _GH_FLAGS_BOOLEAN = frozenset(
-    {"--auto", "--disable-auto", "--admin", "--merge", "-m", "--squash", "-s",
-     "--rebase", "-r", "--delete-branch", "-d", "--help", "-h", "--version"}
+    {
+        "--auto",
+        "--disable-auto",
+        "--admin",
+        "--merge",
+        "-m",
+        "--squash",
+        "-s",
+        "--rebase",
+        "-r",
+        "--delete-branch",
+        "-d",
+        "--help",
+        "-h",
+        "--version",
+    }
 )
 # Attached boolean value truthiness, as pflag's ParseBool reads it. Round-9
 # finding 1: `--help=false` and `--disable-auto=false` are NOT help/cancel —
@@ -2156,6 +2324,8 @@ _BOOL_TRUE = frozenset({"true", "1", "t"})
 
 def _attached_bool_true(value: str) -> bool:
     return value.strip().lower() in _BOOL_TRUE
+
+
 # A word still carrying an expansion or substitution after shlex has done the
 # quoting is one whose value we do not know. Position decides the danger, not
 # adjacency: round 5 allowed whole-word expansions like ${CMD} precisely
@@ -2311,9 +2481,28 @@ _WRAPPER_OPTARG = {
     "env": frozenset({"-u", "--unset", "-C", "--chdir", "-P"}),
     "sudo": frozenset(
         {
-            "-u", "--user", "-g", "--group", "-C", "--close-from", "-D", "--chdir",
-            "-h", "--host", "-p", "--prompt", "-R", "--chroot", "-r", "--role",
-            "-t", "--type", "-T", "--command-timeout", "-U", "--other-user",
+            "-u",
+            "--user",
+            "-g",
+            "--group",
+            "-C",
+            "--close-from",
+            "-D",
+            "--chdir",
+            "-h",
+            "--host",
+            "-p",
+            "--prompt",
+            "-R",
+            "--chroot",
+            "-r",
+            "--role",
+            "-t",
+            "--type",
+            "-T",
+            "--command-timeout",
+            "-U",
+            "--other-user",
         }
     ),
     "nice": frozenset({"-n", "--adjustment"}),
@@ -2336,15 +2525,44 @@ _ENV_SPLIT_STRING = frozenset({"-S", "--split-string"})
 _WRAPPER_BOOLEAN = {
     "sudo": frozenset(
         {
-            "-A", "--askpass", "-b", "--background", "-E", "--preserve-env", "-e",
-            "--edit", "-H", "--set-home", "-i", "--login", "-K", "--remove-timestamp",
-            "-k", "--reset-timestamp", "-l", "--list", "-n", "--non-interactive",
-            "-N", "--no-update", "-P", "--preserve-groups", "-S", "--stdin", "-s",
-            "--shell", "-V", "--version", "-v", "--validate", "--help",
+            "-A",
+            "--askpass",
+            "-b",
+            "--background",
+            "-E",
+            "--preserve-env",
+            "-e",
+            "--edit",
+            "-H",
+            "--set-home",
+            "-i",
+            "--login",
+            "-K",
+            "--remove-timestamp",
+            "-k",
+            "--reset-timestamp",
+            "-l",
+            "--list",
+            "-n",
+            "--non-interactive",
+            "-N",
+            "--no-update",
+            "-P",
+            "--preserve-groups",
+            "-S",
+            "--stdin",
+            "-s",
+            "--shell",
+            "-V",
+            "--version",
+            "-v",
+            "--validate",
+            "--help",
         }
     ),
-    "env": frozenset({"-i", "--ignore-environment", "-0", "--null", "-v", "--debug",
-                      "--version", "--help"}),
+    "env": frozenset(
+        {"-i", "--ignore-environment", "-0", "--null", "-v", "--debug", "--version", "--help"}
+    ),
     "nice": frozenset({"--help", "--version"}),
     "stdbuf": frozenset({"--help", "--version"}),
     "exec": frozenset({"-c", "-l"}),
@@ -2365,9 +2583,28 @@ _ENV_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\+?=")
 # `if …; then …` is refused as shell complexity once the site is found).
 _SHELL_RESERVED = frozenset(
     {
-        "!", "if", "then", "elif", "else", "fi", "while", "until", "for",
-        "in", "do", "done", "case", "esac", "select", "function", "{", "}",
-        "[[", "]]", "((", "coproc",
+        "!",
+        "if",
+        "then",
+        "elif",
+        "else",
+        "fi",
+        "while",
+        "until",
+        "for",
+        "in",
+        "do",
+        "done",
+        "case",
+        "esac",
+        "select",
+        "function",
+        "{",
+        "}",
+        "[[",
+        "]]",
+        "((",
+        "coproc",
     }
 )
 
@@ -2527,8 +2764,17 @@ def _wrapper_grammar_ambiguous(words: list[str]) -> bool:
 # INSIDE the current argument (they do not split). `\_` is handled separately
 # because env treats it as an argument SEPARATOR, not a literal.
 _ENV_S_ESCAPES = {
-    "t": "\t", "n": "\n", "r": "\r", "f": "\f", "v": "\v",
-    "#": "#", "$": "$", '"': '"', "'": "'", "\\": "\\", "c": "",
+    "t": "\t",
+    "n": "\n",
+    "r": "\r",
+    "f": "\f",
+    "v": "\v",
+    "#": "#",
+    "$": "$",
+    '"': '"',
+    "'": "'",
+    "\\": "\\",
+    "c": "",
 }
 # env's -S splitter treats ALL ASCII whitespace as an (unquoted) argument
 # separator — space, tab, newline, carriage-return, form-feed, vertical-tab —
@@ -2880,9 +3126,7 @@ def _interpreter_string_merges(
             if word in SEGMENT_SEPARATORS:
                 break
             if _DASH_C_FLAG.fullmatch(word):  # a short cluster containing -c
-                if index + 1 < len(words) and _shell_command_merges(
-                    words[index + 1], depth + 1
-                ):
+                if index + 1 < len(words) and _shell_command_merges(words[index + 1], depth + 1):
                     return True
                 break
             if word.startswith("-c") and len(word) > 2 and "=" not in word:
@@ -3103,8 +3347,7 @@ def _refuse_executing_substitution_merges(command: str) -> None:
         for body in bodies:
             if body.strip() and _shell_command_merges(body):
                 raise ProtocolError(
-                    f"merge command contains a {why}; invoke the merge as a "
-                    "single plain command"
+                    f"merge command contains a {why}; invoke the merge as a single plain command"
                 )
 
 
@@ -3168,8 +3411,7 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         _refuse_executing_substitution_merges(command)
         if _shell_command_merges(command):
             raise ProtocolError(
-                "merge through a shell command string is not JIT-safe; "
-                "invoke the merge directly"
+                "merge through a shell command string is not JIT-safe; invoke the merge directly"
             )
         return None
     if len(starts) != 1:
@@ -3205,9 +3447,7 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
         # Only when a gh actually stands in COMMAND position. Without that,
         # `echo gh pr merge` matched the joined phrase and was denied, though
         # it merges nothing — the phrase appearing in argument data is prose.
-        gh_in_command_position = any(
-            Path(words[index]).name == "gh" for index in command_slots
-        )
+        gh_in_command_position = any(Path(words[index]).name == "gh" for index in command_slots)
         if spans_words and not within_one_word and gh_in_command_position:
             # Quote composition: the invocation was split across argument
             # boundaries so the argv sequence check would miss it, e.g.
