@@ -232,13 +232,16 @@ def claim(
         "--remote",
         help="Canonical remote used for atomic task-claim arbitration.",
     ),
+    task_id: Optional[str] = typer.Option(
+        None, "--task-id", help="Claim this pending task only; never fall back to another task."
+    ),
     resume: Optional[str] = typer.Option(
         None,
         "--resume",
         help="Publish (or recover) the prepared claim for this task id through the App transport.",
     ),
 ) -> None:
-    """Claim the first pending task in <repo>/.agents/tasks/.
+    """Claim the first pending task, or the task selected by --task-id.
 
     Writes status=claimed, claimed_by=$AGENT_ID, runtime=$AGENT_RUNTIME,
     claimed_at=now. Commits and compare-and-swap publishes a per-task ref. On
@@ -249,6 +252,13 @@ def claim(
     is two-phase: ``claim`` prepares (local commit, branch advance, durable
     record) and ``claim --resume <id>`` publishes through the App transport.
     """
+    if task_id is not None:
+        if re.fullmatch(r"[0-9]{4}", task_id) is None:
+            typer.echo("--task-id must be exactly four ASCII digits", err=True)
+            raise typer.Exit(2)
+        if resume is not None:
+            typer.echo("--task-id cannot be combined with --resume", err=True)
+            raise typer.Exit(2)
     agent_id, agent_runtime = _require_agent_identity()
     agent_model = _require_agent_model(agent_runtime)  # fail before any local mutation
 
@@ -261,7 +271,7 @@ def claim(
         _verified_resume(repo, remote, transport, "claim", resume, agent_id, agent_runtime, agent_model)
         return
     if transport is not None:
-        _verified_prepare_claim(repo, remote, transport, agent_id, agent_runtime, agent_model)
+        _verified_prepare_claim(repo, remote, transport, agent_id, agent_runtime, agent_model, task_id)
         return
 
     with _coordination_lock(repo):
@@ -269,7 +279,7 @@ def claim(
         claimed = _authoritative_claims(repo, remote)
         try:
             with _task_directory(repo) as directory:
-                record = _find_first_pending(directory, set(claimed))
+                record = _find_first_pending(directory, set(claimed), task_id)
                 if record is None:
                     typer.echo("no pending tasks", err=True)
                     raise typer.Exit(1)
@@ -1568,6 +1578,7 @@ def _verified_prepare_claim(
     agent_id: str,
     agent_runtime: str,
     agent_model: str,
+    task_id: Optional[str] = None,
 ) -> NoReturn:
     with _coordination_lock(repo):
         _require_clean_worktree(repo)
@@ -1575,7 +1586,7 @@ def _verified_prepare_claim(
         claims = _transport_claims(transport)  # step 1: observe, once
         try:
             with _task_directory(repo) as directory:
-                record = _find_first_pending(directory, set(claims))
+                record = _find_first_pending(directory, set(claims), task_id)
                 if record is None:
                     typer.echo("no pending tasks", err=True)
                     raise typer.Exit(1)
@@ -2367,10 +2378,12 @@ def _task_records(directory: TaskDirectory) -> list[TaskRecord]:
 
 
 def _find_first_pending(
-    directory: TaskDirectory, claimed_ids: set[str]
+    directory: TaskDirectory, claimed_ids: set[str], task_id: Optional[str] = None
 ) -> Optional[TaskRecord]:
-    """Return the lowest-id safe ``pending`` task record, ignoring archive/."""
+    """Select a pending record; an explicit id never falls back to another task."""
     for record in _task_records(directory):
+        if task_id is not None and record.task_id != task_id:
+            continue
         if record.value.get("status") == "pending" and record.task_id not in claimed_ids:
             return record
     return None

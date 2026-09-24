@@ -1390,3 +1390,49 @@ def test_claim_binds_runtime_identity_and_exact_model(
     ]
     assert "2000-01-01" not in _latest_commit_format(repo, "%aI%n%cI")
     assert f"Co-Authored-By: {model} <{email}>" in _parsed_trailers(repo)
+
+
+def test_claim_explicit_id_leaves_lower_pending_task(repo, monkeypatch):
+    _set_identity(monkeypatch)
+    _add_pending(repo, "0017")
+    _add_pending(repo, "0039")
+    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0039"])
+    assert result.exit_code == 0, result.output
+    assert _read_task(repo, "0017")["status"] == "pending"
+    assert _read_task(repo, "0039")["status"] == "claimed"
+
+
+@pytest.mark.parametrize("selected", ["9999", "39", "../0039", "００３９"])
+def test_claim_explicit_invalid_or_missing_never_falls_back(repo, monkeypatch, selected):
+    _set_identity(monkeypatch)
+    _add_pending(repo, "0017")
+    before = _git_log(repo)
+    result = runner.invoke(app, ["claim", str(repo), "--task-id", selected])
+    assert result.exit_code != 0
+    assert _git_log(repo) == before
+    assert _read_task(repo, "0017")["status"] == "pending"
+
+
+def test_claim_explicit_rejects_resume_combination(repo, monkeypatch):
+    _set_identity(monkeypatch)
+    _add_pending(repo, "0017")
+    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0039", "--resume", "0039"])
+    assert result.exit_code == 2
+    assert _read_task(repo, "0017")["status"] == "pending"
+
+
+@pytest.mark.parametrize("unavailable", ["authority", "completed"])
+def test_claim_explicit_unavailable_never_falls_back(repo, monkeypatch, unavailable):
+    _set_identity(monkeypatch)
+    _add_pending(repo, "0017")
+    _add_pending(repo, "0039", status="completed" if unavailable == "completed" else "pending")
+    if unavailable == "authority":
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0039", "HEAD"], check=True)
+    before = _git_log(repo)
+    files = {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")}
+    refs = subprocess.check_output(["git", "-C", str(repo), "show-ref"])
+    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0039"])
+    assert result.exit_code == 1, result.output
+    assert _git_log(repo) == before
+    assert all(p.read_bytes() == data for p, data in files.items())
+    assert subprocess.check_output(["git", "-C", str(repo), "show-ref"]) == refs
