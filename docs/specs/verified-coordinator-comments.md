@@ -41,7 +41,7 @@ Intent JSON has exactly these fields, with no duplicate keys:
 | Fields | Contract |
 | --- | --- |
 | `schema_version` | String `1` |
-| `remote` | Explicit canonical HTTPS GitHub remote name |
+| `remote` | Operator-selected HTTPS GitHub remote name, pinned by the approved intent digest |
 | `owner`, `repository` | Expected remote owner/name |
 | `repository_id`, `repository_node_id` | Immutable repository identity |
 | `pr_number`, `pr_node_id` | Immutable PR identity |
@@ -53,7 +53,20 @@ Intent JSON has exactly these fields, with no duplicate keys:
 | `body_sha256` | SHA-256 of the exact UTF-8 body bytes |
 
 Inputs are expectations, not proof. The authenticated GitHub responses establish
-their remote identities. Body size is limited to 48,000 bytes; intent to 16 KiB;
+their remote identities. The selected remote may be `origin` or another configured
+remote; this command does not infer an independently canonical destination from
+the checkout. The operator approves the remote name and complete target identity
+in the exact intent digest. Adding a remote or editing the intent cannot substitute
+a new target under an already approved digest.
+
+Intent and body files may be inside the repository. Their location is not an
+authorization boundary: the independently supplied intent digest binds all target
+fields and the body digest, and the publisher uses the verified byte snapshot.
+Same-user agents must not be treated as isolated merely by file ownership. Removing
+or replacing digest verification would invalidate this contract; valid-JSON target
+substitution tests must detect that change.
+
+Body size is limited to 48,000 bytes; intent to 16 KiB;
 key to 64 KiB. Empty/NUL body content is refused. Inputs must be regular, single-link,
 operator-owned files reached without symlinks, writable ACLs or unsafe directory
 components. The key requires mode 0600 in a mode-0700 directory, disjoint from

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -83,15 +84,27 @@ def test_wrong_repo_and_profile_fail_at_launcher_boundary(context):
     toolchain._require_tool_install_profile("agentic-coordinator-comment", "operator")
 
 
-@pytest.mark.parametrize("change", ["body_digest", "intent_digest", "body_oversize",
-                                    "key_mode", "key_hardlink", "key_symlink", "body_symlink",
-                                    "intent_duplicate", "intent_extra"])
-def test_inputs_refuse_before_authentication(context, change):
+@pytest.mark.parametrize("change,error,message", [
+    ("body_digest", ValueError, "comment body digest mismatch"),
+    ("intent_digest", ValueError, "comment intent digest mismatch"),
+    ("body_oversize", toolchain.VerificationError, "trusted file is too large"),
+    ("key_mode", ValueError, "comment key requires owner-only"),
+    ("key_hardlink", toolchain.VerificationError, "unsafe trusted file"),
+    ("key_symlink", ValueError, "comment key requires owner-only"),
+    ("body_symlink", OSError, None),
+    ("intent_duplicate", ValueError, "duplicate JSON key"),
+    ("intent_extra", ValueError, "comment intent schema mismatch"),
+])
+def test_inputs_refuse_before_authentication(context, change, error, message):
     args = context["args"].copy()
     if change == "body_digest":
         context["body"].write_text("changed")
     elif change == "intent_digest":
-        context["record"].write_text("changed")
+        # Valid, schema-correct JSON: only the operator's original digest
+        # prevents swapping the destination to another PR in the same repo.
+        context["record"].write_text(json.dumps(intent() | {
+            "pr_number": 99, "pr_node_id": "PR_099",
+        }))
     elif change == "body_oversize":
         context["body"].write_bytes(b"x" * 48001)
     elif change == "key_mode":
@@ -108,8 +121,59 @@ def test_inputs_refuse_before_authentication(context, change):
         context["record"].write_text(raw[:-1] + (',"owner":"owner"}' if change == "intent_duplicate"
                                                 else ',"unknown":true}'))
         args[args.index("--intent-sha256") + 1] = hashlib.sha256(context["record"].read_bytes()).hexdigest()
-    with pytest.raises((ValueError, OSError, toolchain.VerificationError)):
+    with pytest.raises(error, match=message) as failure:
         command._inputs(toolchain._coordinator_comment_arguments(args))
+    if change == "body_symlink":
+        assert failure.value.errno == errno.ELOOP
+
+
+@pytest.mark.parametrize("mode", [None, "0", "true"])
+def test_operator_inputs_require_explicit_verified_mode(context, monkeypatch, mode):
+    if mode is None:
+        monkeypatch.delenv("AGENTIC_VERIFIED_MODE")
+    else:
+        monkeypatch.setenv("AGENTIC_VERIFIED_MODE", mode)
+    with pytest.raises(ValueError, match="verified operator dispatch required"):
+        command._inputs(toolchain._coordinator_comment_arguments(context["args"]))
+
+
+@pytest.mark.parametrize("change", ["short", "long", "wrong_repository"])
+def test_operator_inputs_require_exact_six_root_envelope(context, monkeypatch, change):
+    roots = context["roots"].copy()
+    if change == "short":
+        roots.pop()
+    elif change == "long":
+        roots.append(roots[-1])
+    else:
+        # Another existing, safe root. The key remains disjoint, so removing
+        # the envelope check cannot accidentally trip a filesystem guard.
+        roots[0] = roots[1]
+    monkeypatch.setenv("AGENTIC_VERIFIED_COMMENT_ROOTS", json.dumps(roots))
+    with pytest.raises(ValueError, match="verified operator roots missing"):
+        command._inputs(toolchain._coordinator_comment_arguments(context["args"]))
+
+
+@pytest.mark.parametrize("changed", ["file", "parent"])
+def test_input_metadata_change_after_read_refuses_exact_bytes(context, monkeypatch, changed):
+    original = toolchain._read_regular_at
+    observed = []
+
+    def read_then_change(directory, name, display, **kwargs):
+        data = original(directory, name, display, **kwargs)
+        if display == context["body"]:
+            observed.append(display)
+            # Bytes and digests stay valid; only the post-read metadata
+            # comparison detects the change after the bounded reader returns.
+            if changed == "file":
+                display.chmod(0o600)
+            else:
+                display.parent.chmod(0o750)
+        return data
+
+    monkeypatch.setattr(toolchain, "_read_regular_at", read_then_change)
+    with pytest.raises(ValueError, match="comment input changed while reading"):
+        command._inputs(toolchain._coordinator_comment_arguments(context["args"]))
+    assert observed == [context["body"]]
 
 
 def test_invalid_utf8_reaches_decoding_after_both_hashes_pass(context):
@@ -149,6 +213,40 @@ def test_wrong_remote_is_rejected_even_when_current_config_is_verified(context, 
     _activate_verified_environment(monkeypatch, environment)
     with pytest.raises(ValueError, match="canonical remote differs"):
         command._inputs(toolchain._coordinator_comment_arguments(context["args"]))
+
+
+def test_selected_secondary_remote_cannot_replace_the_approved_intent(context, monkeypatch):
+    _git(context["repo"], "remote", "add", "upstream", "https://github.com/other/target.git")
+    environment = _verified_environment(context["repo"])
+    environment["AGENTIC_VERIFIED_COMMENT_ROOTS"] = json.dumps(context["roots"])
+    _activate_verified_environment(monkeypatch, environment)
+    record = intent() | {"remote": "upstream", "owner": "other", "repository": "target",
+                         "repository_id": 124, "repository_node_id": "REPO_124"}
+    context["record"].write_text(json.dumps(record))
+    args = context["args"].copy()
+    with pytest.raises(ValueError, match="comment intent digest mismatch"):
+        command._inputs(toolchain._coordinator_comment_arguments(args))
+    # Selecting another destination is a new operator-approved intent, not an
+    # inferred repository identity or a fallback from the old authorization.
+    args[args.index("--intent-sha256") + 1] = hashlib.sha256(context["record"].read_bytes()).hexdigest()
+    selected, body, key = command._inputs(toolchain._coordinator_comment_arguments(args))
+    assert (selected.owner, selected.repository, selected.repository_id) == ("other", "target", 124)
+    assert body == BODY and key == KEY
+
+
+def test_repository_resident_inputs_cannot_retarget_approved_bytes(context):
+    data = context["repo"] / "operator-data"
+    data.mkdir(mode=0o700)
+    record, body = data / "intent.json", data / "body.md"
+    record.write_bytes(context["record"].read_bytes())
+    body.write_bytes(context["body"].read_bytes())
+    args = context["args"].copy()
+    args[args.index("--intent-file") + 1] = str(record)
+    args[args.index("--body-file") + 1] = str(body)
+    assert command._inputs(toolchain._coordinator_comment_arguments(args)) == (target(), BODY, KEY)
+    record.write_text(json.dumps(intent() | {"pr_number": 99, "pr_node_id": "PR_099"}))
+    with pytest.raises(ValueError, match="comment intent digest mismatch"):
+        command._inputs(toolchain._coordinator_comment_arguments(args))
 
 
 def test_source_environment_cannot_supply_publisher_authority(context, monkeypatch):

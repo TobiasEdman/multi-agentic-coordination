@@ -229,6 +229,82 @@ def test_observation_after_head_moves_is_read_only_and_reports_stale_tuple(monke
     assert receipt["comment"]["tuple_current"] is False and sender.posts == []
 
 
+def test_observe_rejects_another_internally_consistent_comment(monkeypatch):
+    sender = Sender()
+    wrong = sender.artifact.copy()
+    wrong.update({
+        "id": 100, "node_id": "COMMENT_100",
+        "url": GITHUB_API_ORIGIN + "/repos/owner/repo/issues/comments/100",
+        "html_url": "https://github.com/owner/repo/pull/41#issuecomment-100",
+    })
+    sender.overrides[("GET", "/repos/owner/repo/issues/comments/99")] = wrong
+    client = transport(sender)
+    try:
+        client.open_publisher()
+        with pytest.raises(GitHubError, match="operator_comment_readback_mismatch"):
+            client.observe(99)
+        assert sender.posts == []
+        assert any(call[:2] == ("GET", "/repos/owner/repo/issues/comments/99")
+                   for call in sender.calls)
+    finally:
+        client.close_publisher()
+
+
+@pytest.mark.parametrize("path", [
+    "/repos/owner/other", "/repos/owner/repo/pulls/42",
+    "/repos/owner/repo/issues/comments/99?extra=1", "/repos/owner/repo/git/ref/heads/other",
+    "/users/another%5Bbot%5D", "/app/installations/23/access_tokens",
+])
+def test_operator_get_refuses_other_paths_before_the_sender(path, monkeypatch):
+    sender = Sender()
+    client = transport(sender)
+    try:
+        client.open_publisher()
+        calls = []
+
+        def permissive_sender(*args, **kwargs):
+            calls.append(args)
+            return {"unexpected": "request"}
+
+        # A permissive downstream makes this a test of the allowlist itself,
+        # not of the fixture's lack of a route or an unavailable credential.
+        monkeypatch.setattr(client, "_send_json", permissive_sender)
+        with pytest.raises(GitHubError, match="github_request_not_allowed"):
+            client._operator_get(path)
+        assert calls == []
+    finally:
+        client.close_publisher()
+
+
+@pytest.mark.parametrize("field,value", [
+    ("suspended_at", "2026-09-24T00:00:00Z"),
+    ("id", 24), ("app_id", 18), ("app_slug", "other-coordinator"),
+])
+def test_wrong_installation_values_refuse_before_token_mint(field, value):
+    sender = Sender()
+    installation = {"id": 23, "app_id": 17, "app_slug": "coordinator", "suspended_at": None}
+    installation[field] = value
+    sender.overrides[("GET", "/app/installations/23")] = installation
+    client = transport(sender)
+    with pytest.raises(GitHubError, match="operator_comment_installation_mismatch"):
+        client.open_publisher()
+    assert not any(call[0] == "POST" for call in sender.calls)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("id", 18), ("node_id", "APP_OTHER"), ("slug", "other-coordinator"),
+])
+def test_other_app_readback_cannot_confirm_even_with_valid_types(field, value, monkeypatch):
+    sender = Sender()
+    wrong = sender.artifact.copy()
+    wrong["performed_via_github_app"] = sender.app | {field: value}
+    sender.overrides[("GET", "/repos/owner/repo/issues/comments/99")] = wrong
+    code, receipt = run(sender, monkeypatch)
+    assert code == 1 and receipt["publication"] == "uncertain"
+    assert receipt["observed_comment_id"] == 99 and len(sender.posts) == 1
+    assert receipt["cleanup"] == "completed"
+
+
 def test_transport_never_refreshes_or_repeats_a_post():
     sender = Sender()
     client = transport(sender)
