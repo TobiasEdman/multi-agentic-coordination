@@ -1419,6 +1419,34 @@ def _gh_json(args: list[str]):
     return json.loads(_run(["gh", *args]))
 
 
+# Ruleset rule types that provably cannot constrain WHICH checks must pass.
+# Each is about who may push, what a ref may be named, what a commit must look
+# like, or which files may change — none of them adds a required job. The set
+# is an allowlist on purpose: an unknown type is treated as an obligation this
+# collector cannot evaluate, so a rule type introduced after this was written
+# fails closed instead of silently shrinking the contract.
+_CHECK_IRRELEVANT_RULE_TYPES = frozenset(
+    {
+        "creation",
+        "update",
+        "deletion",
+        "non_fast_forward",
+        "required_linear_history",
+        "required_signatures",
+        "pull_request",
+        "branch_name_pattern",
+        "tag_name_pattern",
+        "commit_message_pattern",
+        "commit_author_email_pattern",
+        "committer_email_pattern",
+        "file_path_restriction",
+        "max_file_path_length",
+        "file_extension_restriction",
+        "max_file_size",
+    }
+)
+
+
 def _is_app_id(value: object) -> bool:
     """Round-11 finding 2: ``bool`` is a subclass of ``int`` in Python, so a
     plain isinstance check admits ``app_id: true`` — and ``True == 1`` then
@@ -1532,6 +1560,23 @@ def _required_contexts(repo: str, branch: str) -> list[dict] | None:
         if not isinstance(rule_type, str) or not rule_type:
             return None
         if rule_type != "required_status_checks":
+            # Round-12 finding 1: skipping every OTHER rule type was a
+            # default-allow, and `workflows` is a rule type that constrains
+            # which jobs must pass. Collecting only `required_status_checks`
+            # and then narrowing evaluation to it makes a failing required
+            # workflow score as advisory — a false PASS on a supported policy.
+            #
+            # The dispatch is inverted: a rule type may be skipped only when
+            # it provably cannot constrain the check contract. Everything
+            # else — `workflows`, `code_scanning`, `required_deployments`,
+            # `merge_queue`, and any type GitHub adds after this was
+            # written — makes the contract one this function cannot establish
+            # whole, so it refuses rather than authorizing a subset. Resolving
+            # a required workflow to the job names it produces is real work
+            # and is deliberately not attempted here; until it exists, an
+            # unevaluable obligation must not narrow anything.
+            if rule_type not in _CHECK_IRRELEVANT_RULE_TYPES:
+                return None
             continue
         parameters = rule.get("parameters")
         if not isinstance(parameters, dict):

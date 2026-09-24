@@ -1032,6 +1032,97 @@ def test_check_run_producers_treats_a_boolean_app_id_as_unknown(jit_sources):
     assert not ok and "ci-terminal-green" in failures
 
 
+def test_required_contexts_refuses_an_unevaluable_required_workflow(jit_sources):
+    """Round-12 finding 1: a `workflows` rule requires workflows to pass. It
+    was skipped like any other unrecognised type, and the contract was then
+    narrowed to the status-check requirement alone — so a failing required
+    workflow scored as advisory. Codex's exact reproduction."""
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
+    jit_sources["rules"] = [
+        [
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "required_status_checks": [{"context": "test", "integration_id": 15368}]
+                },
+            },
+            {
+                "type": "workflows",
+                "parameters": {
+                    "workflows": [
+                        {"path": ".github/workflows/org-security.yml", "repository_id": 1}
+                    ]
+                },
+            },
+        ]
+    ]
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
+
+
+def test_merge_gate_blocks_the_failing_required_workflow_job(jit_sources):
+    """End to end through the snapshot builder: the mixed policy above plus
+    `test=pass` and the required workflow's job failing must not pass. Before
+    the fix the collector returned only `test`, the evaluator narrowed to it,
+    and the gate returned (True, [])."""
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
+    jit_sources["rules"] = [
+        [
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "required_status_checks": [{"context": "test", "integration_id": 15368}]
+                },
+            },
+            {"type": "workflows", "parameters": {"workflows": [{"path": "x.yml"}]}},
+        ]
+    ]
+    jit_sources["checks"] = [
+        {"name": "test", "bucket": "pass"},
+        {"name": "org-security", "bucket": "fail"},
+    ]
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["required_contexts"] is None
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, cp.parse_ts(jit["read_at"]))
+    assert not ok and "ci-terminal-green" in failures
+
+
+def test_required_contexts_refuses_an_unknown_rule_type(jit_sources):
+    """The dispatch is an allowlist, so a rule type introduced after this was
+    written fails closed instead of silently shrinking the contract."""
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
+    for unknown in ("code_scanning", "required_deployments", "merge_queue", "some_future_rule"):
+        jit_sources["rules"] = [
+            [
+                {
+                    "type": "required_status_checks",
+                    "parameters": {"required_status_checks": [{"context": "test"}]},
+                },
+                {"type": unknown, "parameters": {}},
+            ]
+        ]
+        assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None, unknown
+
+
+def test_required_contexts_still_ignores_rules_that_cannot_add_a_check(jit_sources):
+    """The counterpart the fix must not break: rules about who may push, what a
+    ref may be named or which files may change do not constrain the check
+    contract, and must not turn every branch into an unreadable policy."""
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
+    irrelevant = [
+        {"type": name, "parameters": {}} for name in sorted(cp._CHECK_IRRELEVANT_RULE_TYPES)
+    ]
+    jit_sources["rules"] = [
+        [
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "test"}]},
+            },
+            *irrelevant,
+        ]
+    ]
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") == [_req("test", None)]
+
+
 def test_jit_snapshot_carries_the_required_contract(jit_sources):
     jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     jit_sources["protection"] = {
