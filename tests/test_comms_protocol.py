@@ -650,7 +650,7 @@ def test_merge_gate_uses_every_observation_of_a_required_context():
 
 
 def test_required_contexts_reads_classic_protection(jit_sources):
-    jit_sources["branch"] = {"protected": True}
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     jit_sources["protection"] = {
         "required_status_checks": {
             "contexts": ["test (3.11)", "classify"],
@@ -670,7 +670,7 @@ def test_required_contexts_carries_the_producer_binding(jit_sources):
     """Round-10 finding 2: `checks[].app_id` is the branch's producer
     binding. Reading the deprecated name-only `contexts` view discards it,
     and a contract that cannot name its producer is not the contract."""
-    jit_sources["branch"] = {"protected": True}
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     jit_sources["protection"] = {
         "required_status_checks": {"checks": [{"context": "security", "app_id": 123}]}
     }
@@ -681,7 +681,7 @@ def test_required_contexts_carries_the_producer_binding(jit_sources):
     }
     assert cp._required_contexts("TobiasEdman/multi-agentic", "main") == [_req("security", None)]
     # Rulesets spell the same binding `integration_id`.
-    jit_sources["branch"] = {"protected": False}
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
     jit_sources["rules"] = [
         [
             {
@@ -699,7 +699,7 @@ def test_required_contexts_refuses_classic_without_the_producer_field(jit_source
     """A classic policy whose `checks` array is missing or malformed cannot
     establish WHO must produce the check. Reading the name-only `contexts`
     instead would silently widen the contract to any integration."""
-    jit_sources["branch"] = {"protected": True}
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     for classic in (
         {"contexts": ["test"]},
         {"contexts": ["test"], "checks": None},
@@ -717,7 +717,7 @@ def test_required_contexts_reads_rulesets_when_protection_declares_no_checks(jit
     status-check protection — it may require only reviews, or be governed by
     rulesets alone. The absent subresource must read as "no classic
     contract", not as an unreadable policy that blocks passing checks."""
-    jit_sources["branch"] = {"protected": True}
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     jit_sources["protection"] = {
         "required_pull_request_reviews": {"required_approving_review_count": 1}
     }
@@ -740,7 +740,7 @@ def test_required_contexts_reads_rules_beyond_the_first_page(jit_sources):
     """Round-10 finding 1: GitHub pages this endpoint at 30 by default. A
     requirement declared on page two is still required, and collecting only
     page one authorizes a contract smaller than the branch has."""
-    jit_sources["branch"] = {"protected": False}
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
     jit_sources["rules"] = [
         [{"type": "pull_request", "parameters": {}} for _ in range(30)],
         [
@@ -761,7 +761,7 @@ def test_required_contexts_includes_ruleset_requirements(jit_sources):
     """A ruleset can require a check that classic protection does not name.
     Reading only one mechanism authorizes a contract smaller than the branch
     actually has, which is a fail-open."""
-    jit_sources["branch"] = {"protected": True}
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     jit_sources["protection"] = {"required_status_checks": {"checks": [{"context": "test"}]}}
     jit_sources["rules"] = [
         [
@@ -779,7 +779,7 @@ def test_required_contexts_includes_ruleset_requirements(jit_sources):
 
 
 def test_required_contexts_reads_rulesets_on_an_unprotected_branch(jit_sources):
-    jit_sources["branch"] = {"protected": False}
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
     jit_sources["rules"] = [
         [
             {
@@ -798,7 +798,7 @@ def test_required_contexts_is_empty_only_when_verifiably_unprotected(jit_sources
 def test_required_contexts_refuses_a_malformed_contract(jit_sources):
     """A valid-looking subset is the dangerous case: filtering the bad entry
     out would authorize a smaller contract than the branch declares."""
-    jit_sources["branch"] = {"protected": True}
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     for protection in ({"required_status_checks": "test"}, {"required_status_checks": []}, []):
         jit_sources["protection"] = protection
         assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None, protection
@@ -827,7 +827,7 @@ def test_required_contexts_refuses_a_rule_without_a_discriminator(jit_sources):
     """Round-10 finding 4: a rule missing its `type` was silently skipped.
     Combined with one valid requirement that reads as a complete contract,
     so whatever the unclassifiable rule required is dropped."""
-    jit_sources["branch"] = {"protected": False}
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
     for rule in (
         {"parameters": {}},
         {"type": None, "parameters": {}},
@@ -848,13 +848,13 @@ def test_required_contexts_refuses_a_rule_without_a_discriminator(jit_sources):
 def test_required_contexts_refuses_an_unreadable_policy(jit_sources):
     jit_sources["branch"] = cp.ProtocolError("403")
     assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
-    jit_sources["branch"] = {"protected": True}
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     jit_sources["protection"] = cp.ProtocolError("403")
     assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
     jit_sources["protection"] = {"required_status_checks": {"checks": [{"context": "test"}]}}
     jit_sources["rules"] = cp.ProtocolError("403")
     assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
-    jit_sources["branch"] = {"protected": "yes"}
+    jit_sources["branch"] = {"protected": "yes", "protection": {"enabled": True}}
     jit_sources["rules"] = [[]]
     assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
 
@@ -931,8 +931,109 @@ def test_merge_gate_refuses_a_requirement_that_cannot_carry_a_producer():
     assert not ok and "ci-terminal-green" in failures
 
 
+def test_required_contexts_collects_rulesets_on_a_rulesets_only_branch(jit_sources):
+    """Round-11 finding 1: `protected` is true for a branch governed ONLY by
+    rulesets, and GET .../protection then 404s for the WHOLE object — not
+    just the status-check part. The previous fix only covered a branch that
+    has classic protection without a status-check policy, so this case still
+    refused before any ruleset was read. Classic presence is now taken from
+    the branch object's own `protection.enabled`, so no status code is
+    interpreted and the protection endpoint is never even requested."""
+    jit_sources["branch"] = {
+        "protected": True,
+        "protection": {
+            "enabled": False,
+            "required_status_checks": {"checks": [], "contexts": [], "enforcement_level": "off"},
+        },
+    }
+    jit_sources["protection"] = cp.ProtocolError(
+        "primary-source command failed (gh api repos…): gh: Not Found (HTTP 404)"
+    )
+    jit_sources["rules"] = [
+        [
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "t", "integration_id": 7}]},
+            }
+        ]
+    ]
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") == [_req("t", 7)]
+    assert not any(
+        "/protection" in str(call[-1]) for call in jit_sources["calls"] if call[0] == "api"
+    ), "the classic protection object must not be requested when classic protection is off"
+
+
+def test_required_contexts_refuses_an_unreadable_classic_policy(jit_sources):
+    """The counterpart the fix must NOT break: when the branch says classic
+    protection IS enabled, a failed read of it is an unreadable contract and
+    must refuse, rather than being waved through as "absent"."""
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
+    jit_sources["rules"] = [
+        [
+            {
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "t"}]},
+            }
+        ]
+    ]
+    for failure in (
+        cp.ProtocolError("gh: Not Found (HTTP 404)"),
+        cp.ProtocolError("gh: Bad credentials (HTTP 401)"),
+        cp.ProtocolError("gh: Forbidden (HTTP 403)"),
+    ):
+        jit_sources["protection"] = failure
+        assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None, failure
+
+
+def test_required_contexts_refuses_when_classic_presence_is_unestablished(jit_sources):
+    """A protected branch whose response does not say whether classic
+    protection exists cannot be classified either way. GitHub always sends
+    `protection.enabled`; if it is absent or malformed, refuse rather than
+    guess which mechanism governs the branch."""
+    for protection_meta in ({}, {"enabled": "yes"}, {"enabled": None}, [], "on", None):
+        jit_sources["branch"] = {"protected": True, "protection": protection_meta}
+        assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None, protection_meta
+
+
+def test_required_contexts_rejects_a_boolean_app_id(jit_sources):
+    """Round-11 finding 2: `bool` subclasses `int`, so a plain isinstance
+    check admits `app_id: true` — and `True == 1` then satisfies the
+    requirement from the app with id 1."""
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
+    jit_sources["protection"] = {
+        "required_status_checks": {"checks": [{"context": "t", "app_id": True}]}
+    }
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
+    jit_sources["branch"] = {"protected": False, "protection": {"enabled": False}}
+    jit_sources["rules"] = [
+        [
+            {
+                "type": "required_status_checks",
+                "parameters": {
+                    "required_status_checks": [{"context": "t", "integration_id": False}]
+                },
+            }
+        ]
+    ]
+    assert cp._required_contexts("TobiasEdman/multi-agentic", "main") is None
+
+
+def test_check_run_producers_treats_a_boolean_app_id_as_unknown(jit_sources):
+    """The observed side of the same defect: a check run reporting
+    `app.id: true` must not attribute to app 1."""
+    jit_sources["check_runs"] = [{"check_runs": [{"name": "t", "app": {"id": True}}]}]
+    assert cp._check_run_producers("o/r", HEAD) == {"t": [None]}
+    jit = _jit(
+        required_contexts=[_req("t", 1)],
+        checks=[{"name": "t", "bucket": "pass"}],
+        check_producers={"t": [True]},
+    )
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert not ok and "ci-terminal-green" in failures
+
+
 def test_jit_snapshot_carries_the_required_contract(jit_sources):
-    jit_sources["branch"] = {"protected": True}
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
     jit_sources["protection"] = {
         "required_status_checks": {"checks": [{"context": "t", "app_id": 7}]}
     }
@@ -2106,7 +2207,7 @@ def jit_sources(monkeypatch):
         # Branch policy, read by the required-contexts collector. Defaults
         # describe a verifiably unprotected branch with no rulesets, which is
         # the previous all-checks-must-pass behaviour.
-        "branch": {"protected": False},
+        "branch": {"protected": False, "protection": {"enabled": False}},
         # The WHOLE protection object. `required_status_checks` is present
         # exactly when that policy exists, so an object without it is a
         # protected branch that verifiably requires no status checks.

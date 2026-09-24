@@ -1397,7 +1397,11 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
             if not isinstance(observed, list) or not observed:
                 failures.append("ci-terminal-green")
                 break
-            if any(produced != app_id for produced in observed):
+            # Each observed producer must itself be a real app id. The map
+            # is JSON in the snapshot, so a `true` reaching here would match
+            # app 1 by Python's bool-is-int equality; an unknown (None) or a
+            # mistyped producer is not an attribution and fails closed.
+            if any(not _is_app_id(produced) or produced != app_id for produced in observed):
                 failures.append("ci-terminal-green")
                 break
     elif not all(c.get("bucket") == "pass" for c in checks):
@@ -1413,6 +1417,13 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
 
 def _gh_json(args: list[str]):
     return json.loads(_run(["gh", *args]))
+
+
+def _is_app_id(value: object) -> bool:
+    """Round-11 finding 2: ``bool`` is a subclass of ``int`` in Python, so a
+    plain isinstance check admits ``app_id: true`` — and ``True == 1`` then
+    matches a requirement to the app with id 1. App ids are integers only."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _required_contexts(repo: str, branch: str) -> list[dict] | None:
@@ -1447,15 +1458,29 @@ def _required_contexts(repo: str, branch: str) -> list[dict] | None:
         return None
     if not isinstance(branch_object, dict) or not isinstance(branch_object.get("protected"), bool):
         return None
+    # Round-10 finding 3 / round-11 finding 1: a protected branch does not
+    # imply CLASSIC protection at all. `protected` is true for a branch
+    # governed only by rulesets, and GET .../protection then answers 404 for
+    # the whole object. Presence of a classic policy is therefore established
+    # from the branch object's own `protection.enabled`, which this function
+    # has already read, rather than by interpreting a status code: no 404 is
+    # turned into an empty policy, and a rulesets-only branch reaches the
+    # ruleset collection below instead of refusing before it.
+    classic_protected = False
     if branch_object["protected"]:
-        # Round-10 finding 3: a protected branch does not imply classic
-        # status-check protection. Protection may require only reviews, or
-        # the branch may be governed by rulesets alone. Read the protection
-        # object WHOLE — its `required_status_checks` key is present exactly
-        # when that policy exists — so absence is an authoritative "no
-        # classic contract" and execution continues to the rulesets, instead
-        # of a 404 on the subresource being read as "unreadable" and
-        # blocking checks that in fact pass.
+        protection_meta = branch_object.get("protection")
+        if not isinstance(protection_meta, dict) or not isinstance(
+            protection_meta.get("enabled"), bool
+        ):
+            # Protected, but whether a classic policy exists cannot be
+            # established from this response. Refuse rather than assume.
+            return None
+        classic_protected = protection_meta["enabled"]
+    if classic_protected:
+        # The protection object is read WHOLE: its `required_status_checks`
+        # key is present exactly when that policy exists, so its absence is
+        # an authoritative "no classic status-check contract" for a branch
+        # that does have classic protection (review requirements only, say).
         path = f"repos/{repo}/branches/{quote(branch, safe='')}/protection"
         try:
             protection = _gh_json(["api", path])
@@ -1482,7 +1507,7 @@ def _required_contexts(repo: str, branch: str) -> list[dict] | None:
                 if not isinstance(context, str) or not context:
                     return None
                 app_id = entry.get("app_id")
-                if app_id is not None and not isinstance(app_id, int):
+                if app_id is not None and not _is_app_id(app_id):
                     return None
                 requirements.add((context, app_id))
 
@@ -1521,7 +1546,7 @@ def _required_contexts(repo: str, branch: str) -> list[dict] | None:
             if not isinstance(context, str) or not context:
                 return None
             app_id = entry.get("integration_id")
-            if app_id is not None and not isinstance(app_id, int):
+            if app_id is not None and not _is_app_id(app_id):
                 return None
             requirements.add((context, app_id))
 
@@ -1604,7 +1629,7 @@ def _check_run_producers(repo: str, head_sha: str) -> dict[str, list]:
         _require(isinstance(name, str) and bool(name), "check-run entry has no readable name")
         app = run.get("app")
         app_id = app.get("id") if isinstance(app, dict) else None
-        if not isinstance(app_id, int):
+        if not _is_app_id(app_id):
             # Present but unattributable. Recorded as unknown so a bound
             # requirement fails closed instead of matching on name alone.
             app_id = None
