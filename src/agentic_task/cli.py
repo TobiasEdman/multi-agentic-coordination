@@ -281,7 +281,11 @@ def claim(
             with _task_directory(repo) as directory:
                 record = _find_first_pending(directory, set(claimed), task_id)
                 if record is None:
-                    typer.echo("no pending tasks", err=True)
+                    typer.echo(
+                        f"task {task_id} is not available to claim"
+                        if task_id is not None else "no pending tasks",
+                        err=True,
+                    )
                     raise typer.Exit(1)
 
                 task = dict(record.value)
@@ -1588,7 +1592,11 @@ def _verified_prepare_claim(
             with _task_directory(repo) as directory:
                 record = _find_first_pending(directory, set(claims), task_id)
                 if record is None:
-                    typer.echo("no pending tasks", err=True)
+                    typer.echo(
+                        f"task {task_id} is not available to claim"
+                        if task_id is not None else "no pending tasks",
+                        err=True,
+                    )
                     raise typer.Exit(1)
                 task = dict(record.value)
                 try:
@@ -2380,7 +2388,10 @@ def _task_records(directory: TaskDirectory) -> list[TaskRecord]:
 def _find_first_pending(
     directory: TaskDirectory, claimed_ids: set[str], task_id: Optional[str] = None
 ) -> Optional[TaskRecord]:
-    """Select a pending record; an explicit id never falls back to another task."""
+    """Select the lowest pending id, excluding archive/, or only the explicit id.
+
+    An explicit id never falls back to another task.
+    """
     for record in _task_records(directory):
         if task_id is not None and record.task_id != task_id:
             continue

@@ -750,8 +750,31 @@ def test_explicit_claim_missing_does_not_reserve_another_task(repo, verified):
     before = _head(repo)
     result = _claim(repo, "--task-id", "0039")
     assert result.exit_code == 1, _text(result)
+    assert "task 0039 is not available to claim" in _text(result)
     assert _head(repo) == before
     assert _store(repo).load("0001") is None
+    assert _store(repo).load("0039") is None
+    assert verified.calls == [("list",)]
+
+
+@pytest.mark.parametrize("resume", ["0001", "0039"])
+def test_explicit_claim_rejects_resume_before_verified_preparation(repo, verified, resume):
+    _add_pending(repo, "0039")
+    before = _head(repo)
+    files = {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")}
+    refs = _git(repo, "show-ref").stdout
+    result = runner.invoke(
+        app,
+        ["claim", str(repo), "--remote", "origin", "--task-id", "0039", "--resume", resume],
+        catch_exceptions=False,
+    )
+    assert result.exit_code == 2, _text(result)
+    assert "--task-id cannot be combined with --resume" in _text(result)
+    assert verified.calls == [] and verified.refs == {}
+    assert _head(repo) == before and _git(repo, "show-ref").stdout == refs
+    assert _git(repo, "status", "--porcelain").stdout == ""
+    assert all(p.read_bytes() == data for p, data in files.items())
+    assert not (_store(repo).common_dir / "agentic-task").exists()
 
 
 @pytest.mark.parametrize("unavailable", ["authority", "completed"])
@@ -771,6 +794,7 @@ def test_explicit_claim_unavailable_has_no_fallback_or_reservation(repo, verifie
     refs = dict(verified.refs)
     result = _claim(repo, "--task-id", "0039")
     assert result.exit_code == 1, _text(result)
+    assert "task 0039 is not available to claim" in _text(result)
     assert _head(repo) == before and verified.refs == refs
     assert all(p.read_bytes() == data for p, data in files.items())
     assert _store(repo).load("0001") is None and _store(repo).load("0039") is None

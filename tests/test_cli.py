@@ -162,8 +162,9 @@ def test_claim_picks_lowest_id_pending(repo: Path, monkeypatch: pytest.MonkeyPat
     assert "Co-Authored-By: Test Model 1 <noreply@anthropic.com>" in trailers
 
 
+@pytest.mark.parametrize("selection", [[], ["--task-id", "0002"]])
 def test_claim_warns_when_goal_scope_overlaps_active_claim(
-    repo: Path, monkeypatch: pytest.MonkeyPatch
+    repo: Path, monkeypatch: pytest.MonkeyPatch, selection: list[str]
 ) -> None:
     from agentic_task.goal_contract import goal_digest
 
@@ -194,7 +195,7 @@ def test_claim_warns_when_goal_scope_overlaps_active_claim(
     )
     _set_identity(monkeypatch, agent_id="te-claude", runtime="claude")
 
-    result = runner.invoke(app, ["claim", str(repo)])
+    result = runner.invoke(app, ["claim", str(repo), *selection])
 
     assert result.exit_code == 0, result.output
     assert "may overlap active task 0001" in result.output
@@ -1402,23 +1403,41 @@ def test_claim_explicit_id_leaves_lower_pending_task(repo, monkeypatch):
     assert _read_task(repo, "0039")["status"] == "claimed"
 
 
-@pytest.mark.parametrize("selected", ["9999", "39", "../0039", "００３９"])
-def test_claim_explicit_invalid_or_missing_never_falls_back(repo, monkeypatch, selected):
+@pytest.mark.parametrize(
+    "selected", ["39", "../0039", "００３９", "0039\n", "0039/../0017", "٠٠٣٩", ""]
+)
+def test_claim_explicit_malformed_id_is_rejected_before_selection(repo, monkeypatch, selected):
+    _set_identity(monkeypatch)
+    _add_pending(repo, "0017")
+    _add_pending(repo, "0039")
+    before = _git_log(repo)
+    files = {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")}
+    refs = subprocess.check_output(["git", "-C", str(repo), "show-ref"])
+    result = runner.invoke(
+        app, ["claim", str(repo), "--task-id", selected], catch_exceptions=False
+    )
+    assert result.exit_code == 2, result.output
+    assert "--task-id must be exactly four ASCII digits" in result.output
+    assert _git_log(repo) == before
+    assert all(p.read_bytes() == data for p, data in files.items())
+    assert subprocess.check_output(["git", "-C", str(repo), "show-ref"]) == refs
+    assert subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"]) == b""
+
+
+def test_claim_explicit_missing_id_never_falls_back(repo, monkeypatch):
     _set_identity(monkeypatch)
     _add_pending(repo, "0017")
     before = _git_log(repo)
-    result = runner.invoke(app, ["claim", str(repo), "--task-id", selected])
-    assert result.exit_code != 0
+    refs = subprocess.check_output(["git", "-C", str(repo), "show-ref"])
+    result = runner.invoke(
+        app, ["claim", str(repo), "--task-id", "9999"], catch_exceptions=False
+    )
+    assert result.exit_code == 1, result.output
+    assert "task 9999 is not available to claim" in result.output
     assert _git_log(repo) == before
     assert _read_task(repo, "0017")["status"] == "pending"
-
-
-def test_claim_explicit_rejects_resume_combination(repo, monkeypatch):
-    _set_identity(monkeypatch)
-    _add_pending(repo, "0017")
-    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0039", "--resume", "0039"])
-    assert result.exit_code == 2
-    assert _read_task(repo, "0017")["status"] == "pending"
+    assert subprocess.check_output(["git", "-C", str(repo), "show-ref"]) == refs
+    assert subprocess.check_output(["git", "-C", str(repo), "status", "--porcelain"]) == b""
 
 
 @pytest.mark.parametrize("unavailable", ["authority", "completed"])
@@ -1431,8 +1450,11 @@ def test_claim_explicit_unavailable_never_falls_back(repo, monkeypatch, unavaila
     before = _git_log(repo)
     files = {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")}
     refs = subprocess.check_output(["git", "-C", str(repo), "show-ref"])
-    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0039"])
+    result = runner.invoke(
+        app, ["claim", str(repo), "--task-id", "0039"], catch_exceptions=False
+    )
     assert result.exit_code == 1, result.output
+    assert "task 0039 is not available to claim" in result.output
     assert _git_log(repo) == before
     assert all(p.read_bytes() == data for p, data in files.items())
     assert subprocess.check_output(["git", "-C", str(repo), "show-ref"]) == refs
