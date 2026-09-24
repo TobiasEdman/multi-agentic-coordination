@@ -140,3 +140,24 @@ def test_reviewer_prompts_share_untrusted_content_and_verdict_contract() -> None
         assert "reviewer-system-contract.md" in text
         assert "untrusted" in text
         assert "VERDICT: <PASS|NEEDS_CHANGES>" in text
+
+
+def test_review_matrix_is_gated_on_the_credential_it_can_use() -> None:
+    """The advisory matrix must not start when no reviewer can run: every
+    review job bills a runner minute even when it only reports a missing
+    credential. The gate lives in the already-required ``classify`` job and
+    is keyed to the one credential ``classify-pr.sh``'s MODELS can consume
+    (claude). Deleting or inverting the ``if:`` must fail here, not pass."""
+    text = _WORKFLOW.read_text(encoding="utf-8")
+
+    assert "review_enabled: ${{ steps.gate.outputs.review_enabled }}" in text
+    assert "if: needs.classify.outputs.review_enabled == 'true'" in text
+    assert 'if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then' in text
+    assert 'echo "review_enabled=true" >> "$GITHUB_OUTPUT"' in text
+    assert 'echo "review_enabled=false" >> "$GITHUB_OUTPUT"' in text
+    assert "::warning title=Reviewer not run::" in text
+    # The gate must not widen past MODELS on its own (classify-pr.sh is
+    # claude-only); other providers are the per-step check's business.
+    gate = text[text.index("id: gate") : text.index("  review:")]
+    assert "OPENAI_API_KEY" not in gate
+    assert "MISTRAL_API_KEY" not in gate
