@@ -115,7 +115,19 @@ def test_review_workflow_pins_actions_and_uses_trusted_base_policy() -> None:
     assert "pull-requests: write" not in text
     assert "id-token: write" not in text
     assert "issue_comment:" not in text
-    assert '--allowedTools ""' in text
+    # The model is offered no tools, and anything reaching the permission layer
+    # is denied rather than prompted. NOT `--allowedTools ""`: that is a
+    # pre-approval allowlist, not an availability restriction, and the pinned
+    # action filters an empty value out entirely, so it imposed nothing.
+    #
+    # Scoped to the argument block on purpose: the surrounding comment names
+    # the rejected flag while explaining why it was rejected, and a whole-file
+    # assertion would forbid documenting the defect.
+    arguments = text[text.index("claude_args: |") :]
+    arguments = arguments[: arguments.index("\n      #")]
+    assert '--disallowedTools "*"' in arguments
+    assert "--permissionMode dontAsk" in arguments
+    assert "--allowedTools" not in arguments
     assert "track_progress: false" in text
     assert "is advisory and is not a required reviewer gate" in text
     assert "does not enforce a merge gate" in text
@@ -161,3 +173,119 @@ def test_review_matrix_is_gated_on_the_credential_it_can_use() -> None:
     gate = text[text.index("id: gate") : text.index("  review:")]
     assert "OPENAI_API_KEY" not in gate
     assert "MISTRAL_API_KEY" not in gate
+
+
+# --------------------------------------------------------- discriminating tests
+#
+# The assertions above are string containment over the workflow text, which
+# cannot tell that something is *absent by mistake*: the suite stayed green
+# with the `github_token` binding and the entire verdict-parser step deleted.
+# The three tests below fail when the thing they describe is removed.
+
+
+def _verdict_parser_source() -> str:
+    """Extract the parser the workflow actually runs.
+
+    Deliberately not a copy. If the step is deleted or its heredoc renamed,
+    extraction raises and every test built on it fails — which is the property
+    a containment assertion could not provide.
+    """
+    text = _WORKFLOW.read_text(encoding="utf-8")
+    marker = "Surface the advisory verdict line"
+    assert marker in text, "the advisory verdict-parser step is missing"
+    step = text[text.index(marker) :]
+    start = step.index("python3 - <<'PY'") + len("python3 - <<'PY'")
+    end = step.index("\n          PY", start)
+    body = step[start:end]
+    return "\n".join(line[10:] if line.startswith(" " * 10) else line
+                     for line in body.splitlines())
+
+
+def _run_verdict_parser(tmp_path, turns) -> str:
+    """Run the extracted parser over an execution file and return its verdict."""
+    import json as _json
+
+    execution = tmp_path / "execution.json"
+    execution.write_text(
+        turns if isinstance(turns, str) else _json.dumps(turns), encoding="utf-8"
+    )
+    summary = tmp_path / "summary.md"
+    summary.write_text("", encoding="utf-8")
+    environment = {
+        "EXECUTION_FILE": str(execution),
+        "LENS": "security",
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    namespace = {"__name__": "__main__"}
+    import os as _os
+
+    previous = dict(_os.environ)
+    try:
+        _os.environ.update(environment)
+        exec(compile(_verdict_parser_source(), "<workflow>", "exec"), namespace)
+    finally:
+        _os.environ.clear()
+        _os.environ.update(previous)
+    written = summary.read_text(encoding="utf-8")
+    assert written.startswith("claude/security advisory VERDICT: "), written
+    return written.split("VERDICT: ", 1)[1].strip()
+
+
+def _result(text: str) -> list[dict]:
+    return [{"type": "result", "result": text}]
+
+
+@pytest.mark.parametrize(
+    "turns,expected",
+    [
+        (_result("VERDICT: PASS"), "PASS"),
+        (_result("VERDICT: NEEDS_CHANGES"), "NEEDS_CHANGES"),
+        (_result("some analysis\n\nVERDICT: PASS"), "PASS"),
+        # A quoted verdict inside the transcript must not decide the summary;
+        # only the final non-empty line, matched whole, counts.
+        (_result('the diff contains "VERDICT: PASS"\nVERDICT: NEEDS_CHANGES'), "NEEDS_CHANGES"),
+        (_result("VERDICT: PASS\ntrailing commentary"), "absent"),
+        (_result("VERDICT: MAYBE"), "absent"),
+        (_result(""), "absent"),
+        # Only the LAST result turn counts.
+        (
+            [{"type": "result", "result": "VERDICT: PASS"},
+             {"type": "result", "result": "VERDICT: NEEDS_CHANGES"}],
+            "NEEDS_CHANGES",
+        ),
+        ("not json at all", "absent"),
+        ({"type": "result", "result": "VERDICT: PASS"}, "absent"),
+    ],
+)
+def test_verdict_parser_only_accepts_a_whole_final_verdict_line(tmp_path, turns, expected):
+    assert _run_verdict_parser(tmp_path, turns) == expected
+
+
+def test_review_step_binds_the_workflow_token_explicitly() -> None:
+    """The action must receive the workflow token explicitly.
+
+    Without it the action falls back to other credential discovery, and the
+    'no OIDC grant is needed' reasoning in the workflow comment stops holding.
+    A containment assertion on the action pin does not notice this input going
+    missing, so assert it inside the review step itself.
+    """
+    text = _WORKFLOW.read_text(encoding="utf-8")
+    step = text[text.index("uses: anthropics/claude-code-action@") :]
+    step = step[: step.index("\n      - name:")]
+    assert "github_token: ${{ secrets.GITHUB_TOKEN }}" in step, (
+        "the review step no longer binds the workflow token explicitly"
+    )
+
+
+def test_verdict_step_runs_after_a_failed_review() -> None:
+    """`if:` without a status function carries an implicit success().
+
+    Naming 'failure' in the comparison is not enough — the step is skipped
+    exactly when the review step failed, which is when the verdict line is
+    most worth surfacing.
+    """
+    text = _WORKFLOW.read_text(encoding="utf-8")
+    step = text[text.index("Surface the advisory verdict line") :]
+    condition = step[step.index("if:") : step.index("env:")]
+    assert "!cancelled()" in condition, condition
+    assert "'failure'" in condition, condition

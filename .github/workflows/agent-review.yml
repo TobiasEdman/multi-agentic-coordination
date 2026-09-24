@@ -288,14 +288,51 @@ jobs:
             line into the step summary but does not enforce a merge gate.
           claude_args: |
             --max-turns 1
-            --allowedTools ""
+            --disallowedTools "*"
+            --permissionMode dontAsk
 
-      # With no tools allowed the model cannot post anything, and the
-      # action's own display_report would write the whole model-authored
+      # What actually bounds this step, in order of how well it is established:
+      #
+      #   1. The job's token, declared above as read-only on contents and on
+      #      pull requests, with no write scope on either and no id-token
+      #      grant. The reviewer cannot post a comment, a review, or a status
+      #      because the credential it holds cannot. This is the boundary, it
+      #      is declared in this file, and the tests assert it — including by
+      #      forbidding the write scope anywhere in this workflow, which is
+      #      why it is described here rather than spelled.
+      #   2. `--disallowedTools "*"` with `--permissionMode dontAsk`, so the
+      #      model is offered no tools and any call that reached the permission
+      #      layer is denied rather than prompted.
+      #   3. `--max-turns 1`.
+      #
+      # An earlier version passed `--allowedTools ""` and claimed on this line
+      # that "with no tools allowed the model cannot post anything". That was
+      # wrong twice over. `allowedTools` is a pre-approval allowlist, not an
+      # availability restriction, and the pinned action filters an empty value
+      # out entirely — so the flag imposed nothing. The claim also put the
+      # security argument on the weakest of the three layers instead of the
+      # token scope, which is the one this repository can actually verify.
+      #
+      # Honest limit on (2): the translation from these flags into effective
+      # SDK options is a property of the pinned action, and this repository has
+      # no credential-free way to observe the options it ends up with. The
+      # tests assert that the flags are present and that the empty-allowlist
+      # form has not returned; they do not prove the restriction took effect.
+      # Do not restore a claim that it does without evidence.
+      #
+      # The action's own display_report would write the whole model-authored
       # report to the step summary (its docs allow that only for trusted
       # input). Surface only a matched VERDICT line instead.
       - name: Surface the advisory verdict line
-        if: steps.claude_review.outcome == 'success' || steps.claude_review.outcome == 'failure'
+        # An `if:` without a status function carries an implicit success(), so
+        # naming 'failure' in the comparison is not enough — the step is skipped
+        # whenever the review step failed, which is exactly when the verdict line
+        # is most worth surfacing. !cancelled() restores the intended semantics
+        # while still skipping a cancelled run.
+        if: >-
+          !cancelled() &&
+          (steps.claude_review.outcome == 'success' ||
+           steps.claude_review.outcome == 'failure')
         env:
           EXECUTION_FILE: ${{ steps.claude_review.outputs.execution_file }}
           LENS: ${{ matrix.lens }}
