@@ -286,10 +286,14 @@ local compare-and-swap).
 
 *Prepare* (verified mode), in this order:
 
-1. **Observe.** Select the task exactly as today (`claim`: first pending not
-   claimed on the remote; `complete`: the task this actor holds), and read the
-   authority ref through the App transport. The value read — a sha, or absent —
-   is `expected_authority_sha` and is never read again for this operation.
+1. **Observe.** For `claim`, select the lowest-id pending task not claimed on
+   the remote, or only the pending task named by `--task-id`. An explicit id
+   must contain exactly four ASCII digits; an absent, nonpending or already
+   claimed id is refused without selecting another task. It cannot be
+   combined with `--resume`, which recovers an existing preparation.
+   `complete` selects the task this actor holds. Read the authority ref
+   through the App transport. The value read — a sha, or absent — is
+   `expected_authority_sha` and is never read again for this operation.
 2. **Reserve, exclusively and atomically.** The record lives at
    `<common-dir>/agentic-task/prepared/<task-id>.json`, mode 0600 in a 0700
    directory opened and checked the way the lock directory is
