@@ -77,6 +77,45 @@ prevents one pending record from starving the rest. The surfaced records are
 one JSON object per physical line, so untrusted newlines or delimiter-looking
 text remain escaped data inside the envelope.
 
+## Inspect the actual local runtime installation
+
+Repository posture and personal runtime installation are separate checks. To
+compare installed files with the package executing doctor:
+
+```bash
+agentic-task doctor /absolute/path/to/repo --runtime-home "$HOME"
+agentic-task doctor /absolute/path/to/repo --runtime-home "$HOME" --json
+```
+
+This opt-in diagnostic reads the continuity and merge-gate payloads, the bound
+continuity launcher, both runtimes' merge-hook configuration, and the ordinary
+venv package behind `agentic-task` on the current PATH. It compares payload,
+CLI and Coordinator publisher bytes with the executing doctor package. Thus a
+new source checkout running doctor can expose an old PATH installation even
+when repository checks pass. The reference is **not automatically the latest
+or an authenticated release**; its path and the differing file hashes appear
+in the findings. Check the reference's reviewed provenance separately.
+
+The inspection executes no installed code, follows no editable-package startup
+files, makes no network request, and changes no installation or trust state.
+Shell wrappers, editable packages and unfamiliar hook layouts remain explicitly
+unverified. A matching launcher only establishes its static shape and that the
+interpreter exists; dependencies and native execution still need a runtime test.
+
+Exit status is 1 for detected drift, missing files or invalid managed routes;
+2 when the static inspection has no errors but release/native evidence remains
+incomplete. This diagnostic cannot certify operational readiness and currently
+never returns 0 with `--runtime-home`. It is not a new merge gate. Matching
+files, migration receipts and local session records cannot establish trust or
+merge-gate enforcement through either runtime's actual tool path. Complete the
+reviewed installation and fresh native tests before treating the workflow as
+ready. Do not synthesize trust or execution receipts to clear these findings.
+
+Without `--runtime-home`, doctor keeps its repository-only behavior and exit
+status. Both modes keep `--json` as the existing array of severity/code/message
+findings. To roll back this diagnostic, use the previous CLI; it has changed no
+runtime settings or installed payloads.
+
 ## Verified Coordinator comments (unreleased)
 
 The next reviewed release adds `agentic-coordinator-comment` to the operator
