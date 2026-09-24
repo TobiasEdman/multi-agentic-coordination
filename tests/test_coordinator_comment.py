@@ -188,12 +188,16 @@ def test_bad_readback_cannot_confirm_publication(field, value, monkeypatch):
     assert receipt["observed_comment_id"] == 99
 
 
-def test_cleanup_failure_preserves_confirmed_publication(monkeypatch):
+@pytest.mark.parametrize("error,expected", [
+    (TimeoutError(TOKEN), "uncertain"),
+    (GitHubError("github_permission_denied"), "failed"),
+])
+def test_cleanup_failure_preserves_confirmed_publication(monkeypatch, error, expected):
     sender = Sender()
-    sender.overrides[("DELETE", "/installation/token")] = TimeoutError(TOKEN)
+    sender.overrides[("DELETE", "/installation/token")] = error
     code, receipt = run(sender, monkeypatch)
     assert code == 1 and receipt["publication"] == "confirmed"
-    assert receipt["cleanup"] == "failed" and receipt["comment"]["id"] == 99
+    assert receipt["cleanup"] == expected and receipt["comment"]["id"] == 99
     assert len(sender.posts) == 1 and TOKEN not in json.dumps(receipt)
 
 
@@ -230,6 +234,10 @@ def test_transport_never_refreshes_or_repeats_a_post():
     client = transport(sender)
     try:
         client.open_publisher()
+        calls_before = list(sender.calls)
+        with pytest.raises(GitHubError, match="token_unavailable"):
+            client._installation_credentials()
+        assert sender.calls == calls_before
         client.publish()
         with pytest.raises(GitHubError, match="post_already_attempted"):
             client.publish()
@@ -240,6 +248,34 @@ def test_transport_never_refreshes_or_repeats_a_post():
         client.close_publisher()
     assert len(sender.posts) == 1
     assert sum(call[1].endswith("access_tokens") for call in sender.calls) == 1
+
+
+@pytest.mark.parametrize("part", ["base", "head", "artifact", "installation"])
+def test_boolean_identity_cannot_match_integer_one(part):
+    sender = Sender()
+    value = replace(target(), repository_id=1, app_id=1)
+    client = OperatorCommentTransport(value, BODY, private_key_pem=KEY, sender=sender,
+                                      jwt_encoder=lambda *_: "jwt-test", clock=lambda: NOW)
+    if part == "artifact":
+        sender.artifact["performed_via_github_app"]["id"] = True
+        with pytest.raises(GitHubError, match="readback_mismatch"):
+            client._artifact(sender.artifact)
+    elif part == "installation":
+        sender.app["id"] = 1
+        sender.overrides[("GET", "/app/installations/23")] = {
+            "id": 23, "app_id": True, "app_slug": "coordinator", "suspended_at": None,
+        }
+        with pytest.raises(GitHubError, match="installation_mismatch"):
+            client.open_publisher()
+        assert not any(call[0] == "POST" for call in sender.calls)
+    else:
+        sender.pr["base"]["repo"]["id"] = 1
+        sender.pr["head"]["repo"]["id"] = 1
+        sender.pr[part]["repo"]["id"] = True
+        client._operator_ready = True
+        client._operator_get = lambda path: sender.pr if "/pulls/" in path else sender.ref
+        with pytest.raises(GitHubError, match="target_mismatch|target_moved"):
+            client.require_target(fresh=True)
 
 
 @pytest.mark.parametrize("field,value", [

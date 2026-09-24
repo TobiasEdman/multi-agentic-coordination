@@ -133,7 +133,6 @@ def run(values: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
                        "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest()})
         transport = OperatorCommentTransport(target, body, private_key_pem=key)
         del key
-        result["cleanup"] = "pending"
         transport.open_publisher()
         require_verified_repo(values["--repo"])
         if values["operation"] == "publish":
@@ -157,7 +156,7 @@ def run(values: Mapping[str, str]) -> tuple[int, dict[str, Any]]:
                 transport.close_publisher()
                 result["cleanup"] = transport.cleanup_state
             except Exception:
-                result["cleanup"] = "failed"
+                result["cleanup"] = transport.cleanup_state
                 result["cleanup_error"] = "operator_comment_cleanup_failed"
     return (0 if result["publication"] == "confirmed" and result["cleanup"] == "completed"
             else 1), result

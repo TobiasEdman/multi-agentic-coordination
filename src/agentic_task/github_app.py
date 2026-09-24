@@ -1167,6 +1167,7 @@ class OperatorCommentTransport(GitHubAppTransport):
         )
         if (type(installation.get("id")) is not int
                 or installation["id"] != target.installation_id
+                or type(installation.get("app_id")) is not int
                 or installation.get("app_id") != target.app_id
                 or installation.get("app_slug") != target.app_slug
                 or "suspended_at" not in installation or installation["suspended_at"] is not None):
@@ -1204,6 +1205,10 @@ class OperatorCommentTransport(GitHubAppTransport):
             raise GitHubError("operator_comment_token_unavailable")
         return self._operator_token
 
+    def _installation_credentials(self) -> _CachedToken:
+        # Inherited operations must not mint a second, untracked credential.
+        raise GitHubError("operator_comment_token_unavailable")
+
     def _operator_get(self, path: str) -> Mapping[str, Any]:
         target = self.target
         allowed = {
@@ -1237,6 +1242,7 @@ class OperatorCommentTransport(GitHubAppTransport):
         if (type(pr.get("number")) is not int or pr["number"] != target.pr_number
                 or pr.get("node_id") != target.pr_node_id
                 or not isinstance(repository, Mapping)
+                or type(repository.get("id")) is not int
                 or repository.get("id") != target.repository_id
                 or repository.get("node_id") != target.repository_node_id):
             raise GitHubError("operator_comment_target_mismatch")
@@ -1251,7 +1257,8 @@ class OperatorCommentTransport(GitHubAppTransport):
         current = (pr.get("state") == "open" and pr.get("merged") is False
                    and base.get("ref") == target.base_ref and head.get("ref") == target.head_ref
                    and head.get("sha") == target.head_sha and obj["sha"] == target.base_sha
-                   and isinstance(head_repo, Mapping) and head_repo.get("id") == target.repository_id
+                   and isinstance(head_repo, Mapping) and type(head_repo.get("id")) is int
+                   and head_repo.get("id") == target.repository_id
                    and head_repo.get("node_id") == target.repository_node_id)
         if fresh and not current:
             raise GitHubError("operator_comment_target_moved")
@@ -1275,7 +1282,8 @@ class OperatorCommentTransport(GitHubAppTransport):
                 or value.get("html_url") != f"{html}#issuecomment-{identifier}"
                 or value.get("issue_url") != f"{api}/issues/{target.pr_number}"
                 or value.get("body") != self.body or not isinstance(bot, Mapping)
-                or not isinstance(app, Mapping) or app.get("id") != target.app_id
+                or not isinstance(app, Mapping) or type(app.get("id")) is not int
+                or app.get("id") != target.app_id
                 or app.get("node_id") != target.app_node_id or app.get("slug") != target.app_slug):
             raise GitHubError("operator_comment_readback_mismatch")
         self._require_bot(bot)
@@ -1312,8 +1320,14 @@ class OperatorCommentTransport(GitHubAppTransport):
             if token is not None:
                 revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)
                 self.cleanup_state = "completed"
+        except GitHubError as error:
+            self.cleanup_state = ("failed" if error.code in {
+                "github_authentication_failed", "github_permission_denied",
+                "not_found", "github_invalid_request",
+            } else "uncertain")
+            raise
         except Exception:
-            self.cleanup_state = "failed"
+            self.cleanup_state = "uncertain"
             raise
         finally:
             self.close()

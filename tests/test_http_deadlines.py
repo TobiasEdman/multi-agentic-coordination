@@ -18,7 +18,8 @@ from typing import Any
 
 import pytest
 
-from agentic_task import remote
+from agentic_task import github_app, remote
+from agentic_task.github_integration import GitHubError
 from agentic_task.remote import (
     BearerCredential,
     HTTPRequest,
@@ -43,6 +44,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.do_GET()
+
+    def do_DELETE(self) -> None:
+        self.server.requests.append(self.path)
+        self.server.deletions.append((self.path, self.headers.get("Authorization"),
+                                      int(self.headers.get("Content-Length", "0"))))
+        if self.server.disconnect_delete:
+            self.connection.shutdown(socket.SHUT_RDWR)
+            self.connection.close()
+            return
+        self.send_response(204)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self) -> None:
         self.server.requests.append(self.path)
@@ -111,6 +124,8 @@ class Handler(BaseHTTPRequestHandler):
 def server(tls: ssl.SSLContext | None = None) -> Any:
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     httpd.requests = []
+    httpd.deletions = []
+    httpd.disconnect_delete = False
     if tls is not None:
         httpd.socket = tls.wrap_socket(httpd.socket, server_side=True)
     thread = threading.Thread(target=lambda: httpd.serve_forever(poll_interval=0.01))
@@ -122,6 +137,50 @@ def server(tls: ssl.SSLContext | None = None) -> Any:
         httpd.server_close()
         thread.join(timeout=2)
         assert not thread.is_alive()
+
+
+def test_operator_cleanup_uses_real_bounded_sender_and_delete_helper(monkeypatch) -> None:
+    from tests.test_coordinator_comment import BODY, KEY, TOKEN, target
+
+    # Only the API destination and previously minted test credential are
+    # substituted. Sender selection, framing, helper validation, HTTP exchange,
+    # response validation and helper cleanup are the production implementations.
+    with server() as (httpd, url):
+        client = github_app.OperatorCommentTransport(target(), BODY, private_key_pem=KEY)
+        assert isinstance(client._sender, github_app.BoundedGitHubSender)
+        monkeypatch.setattr(github_app, "GITHUB_API_ORIGIN", url)
+        client._operator_token = TOKEN
+        try:
+            client.close_publisher()
+        finally:
+            client.close()
+        assert client.cleanup_state == "completed"
+        assert httpd.deletions == [("/installation/token", f"Bearer {TOKEN}", 0)]
+        assert httpd.requests == ["/installation/token"]
+        assert client._sender._transport._state.process is None
+
+
+def test_operator_lost_delete_response_is_uncertain_without_retry(monkeypatch) -> None:
+    from tests.test_coordinator_comment import BODY, KEY, TOKEN, target
+
+    with server() as (httpd, url):
+        client = github_app.OperatorCommentTransport(target(), BODY, private_key_pem=KEY)
+        monkeypatch.setattr(github_app, "GITHUB_API_ORIGIN", url)
+        client._operator_token = TOKEN
+        httpd.disconnect_delete = True
+        with pytest.raises(GitHubError, match="github_transport_failed"):
+            client.close_publisher()
+        assert client.cleanup_state == "uncertain"
+        assert httpd.deletions == [("/installation/token", f"Bearer {TOKEN}", 0)]
+        assert client._sender._transport._state.process is None
+
+
+@pytest.mark.parametrize("method,body", [("DELETE", b"{}"), ("PUT", None), ("PATCH", None)])
+def test_http_helper_refuses_unsupported_mutations_before_network(method, body) -> None:
+    with server() as (httpd, url), UrllibHTTPTransport() as transport:
+        with pytest.raises(OSError):
+            transport.send(HTTPRequest(method, url + "/installation/token", {}, body, 2))
+        assert httpd.requests == []
 
 
 @pytest.mark.parametrize("status", [200, 401])

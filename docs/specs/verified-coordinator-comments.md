@@ -97,7 +97,11 @@ refresh or retry. The JSON receipt tracks publication separately from cleanup:
 
 `cleanup` is `not_needed`, `completed`, `failed` or `uncertain`. A received token is
 retained for bounded revocation even if its envelope is rejected. A lost mint
-response or process death can prevent revocation; token expiry remains the fallback.
+or revocation response is `uncertain`; an explicit authentication, permission,
+missing-token or invalid-request rejection is `failed`. Process death can also
+prevent revocation; token expiry remains the fallback. Revocation uses the same
+bounded HTTP helper, which admits bodyless DELETE; endpoint and credential
+authority remain enforced by the caller's transport profile.
 Cleanup failure never turns confirmed publication into an instruction to retry.
 Errors redact arbitrary library exception text. A confirmed result with failed
 cleanup exits nonzero while retaining the confirmed comment receipt.
