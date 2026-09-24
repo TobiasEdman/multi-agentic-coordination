@@ -1880,6 +1880,63 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
     )
 
 
+def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
+    """Count source-bound canonical BLOCKs on the approved tuple.
+
+    The same carrier contract as verify_durable_verdict applies. Prose and
+    untrusted comments are not decisions. Coordinator publication authenticates
+    the carrier only; it does not separately prove reviewer-runtime identity.
+    """
+    repo, number = _split_work_object(verdict["work_object"])
+    expected = (
+        "BLOCK",
+        verdict["work_object"],
+        verdict["head_sha"],
+        verdict["base_ref_name"],
+        verdict["base_sha"],
+    )
+    count = 0
+    for comment in comments:
+        _require(isinstance(comment, dict), "unreadable comment in later-verdict history")
+        comment_id = comment.get("id")
+        _require(
+            type(comment_id) is int and comment_id > 0,
+            "unreadable comment id in later-verdict history",
+        )
+        if comment_id <= carrier_id:
+            continue
+        body = comment.get("body")
+        _require(isinstance(body, str), "unreadable comment body in later-verdict history")
+        lines = VERDICT_LINE_RE.findall(body)
+        if not any(line[:5] == expected for line in lines):
+            continue
+        user = comment.get("user")
+        _require(
+            isinstance(user, dict) and isinstance(user.get("login"), str) and bool(user["login"]),
+            "later BLOCK carrier has unreadable author identity",
+        )
+        if user["login"] not in TRUSTED_COMMENT_AUTHORS:
+            continue
+        _require(len(lines) == 1, "later BLOCK must carry exactly one canonical VERDICT line")
+        reviewer, author = lines[0][5:]
+        _validate_runtime(reviewer, "later BLOCK reviewer")
+        _validate_runtime(author, "later BLOCK author")
+        _require(
+            author == verdict["author_runtime"] and reviewer != author,
+            "later BLOCK roles conflict with author identity or reviewer independence",
+        )
+        # Any valid independent reviewer can block this tuple, including a
+        # human or a third runtime. It need not be the original PASS reviewer.
+        _require(
+            comment.get("issue_url") == f"https://api.github.com/repos/{repo}/issues/{number}"
+            and comment.get("html_url")
+            == f"https://github.com/{repo}/pull/{number}#issuecomment-{comment_id}",
+            "later BLOCK carrier does not identify the exact comment and work object",
+        )
+        count += 1
+    return count
+
+
 def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str]) -> dict:
     """Round 4 criterion 1: the JIT snapshot is constructed here, from
     authenticated ``gh`` responses, and stamped with this function's own
@@ -1913,13 +1970,7 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     carrier_id = int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
     since = str(verdict["durable_ts"]).replace("+00:00", "Z")
     later = _gh_json_all(f"repos/{repo}/issues/{number}/comments?since={since}")
-    later_blocks = sum(
-        1
-        for comment in later
-        if "BLOCK" in comment.get("body", "")
-        and verdict["head_sha"] in comment.get("body", "")
-        and int(comment.get("id", 0)) > carrier_id
-    )
+    later_blocks = _later_block_count(verdict, later, carrier_id)
     # A PR's baseRefOid can remain frozen after its target branch advances.
     # Bind approval to the live branch tip, read last to reduce staleness.
     # These separate reads still do not make evaluation and merge atomic.

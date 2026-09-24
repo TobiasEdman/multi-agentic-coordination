@@ -2412,6 +2412,84 @@ def test_jit_live_ref_read_failure_has_no_pr_base_fallback(jit_sources):
         cp.gh_jit_snapshot(_verdict(), "codex", [])
 
 
+def _later_block_comment(comment_id=101, **extra):
+    repo, number = WO.split("#")
+    comment = {
+        "id": comment_id,
+        "body": f"VERDICT BLOCK {WO} head={HEAD} baseRefName=main base={BASE} "
+        "reviewer=codex author=claude",
+        "user": {"login": "multi-agentic-coordinator[bot]"},
+        "html_url": f"https://github.com/{repo}/pull/{number}#issuecomment-{comment_id}",
+        "issue_url": f"https://api.github.com/repos/{repo}/issues/{number}",
+        "created_at": _iso(NOW - timedelta(minutes=5)),
+    }
+    comment.update(extra)
+    return comment
+
+
+@pytest.mark.parametrize("reviewer,author", [("codex", "claude"), ("claude", "codex")])
+def test_later_block_uses_canonical_tuple_and_roles(monkeypatch, jit_sources, reviewer, author):
+    verdict = _verdict(reviewer_runtime=reviewer, author_runtime=author)
+    block = _later_block_comment()
+    block["body"] = block["body"].replace(
+        "reviewer=codex author=claude", f"reviewer={reviewer} author={author}"
+    )
+    jit_sources["comments"] = [[block]]
+    snapshot = cp.gh_jit_snapshot(verdict, reviewer, [])
+    assert snapshot["later_blocks"] == 1
+    ok, failures = cp.evaluate_gate_readings(verdict, snapshot, NOW)
+    assert not ok and "review-decision" in failures
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "negated-prose",
+        "untrusted",
+        "other-object",
+        "other-head",
+        "other-base",
+        "other-base-name",
+    ],
+)
+def test_unrelated_comment_is_not_a_later_block(monkeypatch, jit_sources, mutation):
+    block = _later_block_comment()
+    if mutation == "negated-prose":
+        block["body"] = f"No BLOCK remains for {HEAD}"
+    elif mutation == "untrusted":
+        block["user"] = {"login": "untrusted-reviewer"}
+    else:
+        old, new = {
+            "other-object": (WO, "Other/project#47"),
+            "other-head": (f"head={HEAD}", f"head={'d' * 40}"),
+            "other-base": (f"base={BASE}", f"base={'e' * 40}"),
+            "other-base-name": ("baseRefName=main", "baseRefName=release"),
+        }[mutation]
+        block["body"] = block["body"].replace(old, new)
+    jit_sources["comments"] = [[block]]
+    snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert snapshot["later_blocks"] == 0
+    # Positive control: comments alone do not turn a passing gate red.
+    snapshot["read_at"] = _iso(NOW)
+    assert cp.evaluate_gate_readings(_verdict(), snapshot, NOW) == (True, [])
+
+
+@pytest.mark.parametrize("mutation", ["multiple-lines", "wrong-issue", "wrong-comment", "bad-id"])
+def test_unreadable_or_ambiguous_later_block_fails_closed(monkeypatch, jit_sources, mutation):
+    block = _later_block_comment()
+    if mutation == "multiple-lines":
+        block["body"] += "\n" + block["body"].replace("BLOCK", "PASS")
+    elif mutation == "wrong-issue":
+        block["issue_url"] += "0"
+    elif mutation == "wrong-comment":
+        block["html_url"] += "0"
+    else:
+        block["id"] = True
+    jit_sources["comments"] = [[block]]
+    with pytest.raises(cp.ProtocolError, match="later|BLOCK"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
 def test_r9_same_second_later_block_is_seen(monkeypatch, jit_sources):
     """Second-resolution timestamps hid a BLOCK posted in the carrier's own
     second; immutable comment ids do not."""
@@ -2420,11 +2498,7 @@ def test_r9_same_second_later_block_is_seen(monkeypatch, jit_sources):
         durable_ref="https://github.com/TobiasEdman/multi-agentic/pull/47#issuecomment-100",
         durable_ts=carrier_ts,
     )
-    later_block = {
-        "id": 101,  # same second, later id
-        "body": f"VERDICT BLOCK {WO} head={HEAD} ...",
-        "created_at": carrier_ts,
-    }
+    later_block = _later_block_comment(101, created_at=carrier_ts)
     carrier_echo = {
         "id": 100,
         "body": f"VERDICT PASS {WO} head={HEAD} BLOCK-free",
@@ -4103,3 +4177,37 @@ def test_r19l_unquoted_separator_is_still_a_real_boundary():
     payload = f"bash -c 'eval echo done ; gh {_PR10} {_M10} 49'"
     with pytest.raises(cp.ProtocolError, match="shell command string"):
         cp.merge_target_from_hook(_cmd(shlex.join(["env", "-S", payload])))
+
+
+@pytest.mark.parametrize("reviewer", ["human", "mistral"])
+def test_later_block_from_another_independent_reviewer_stops_merge(jit_sources, reviewer):
+    block = _later_block_comment()
+    block["body"] = block["body"].replace("reviewer=codex", f"reviewer={reviewer}")
+    jit_sources["comments"] = [[block]]
+    snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    snapshot["read_at"] = _iso(NOW)
+    assert cp.evaluate_gate_readings(_verdict(), snapshot, NOW) == (False, ["review-decision"])
+
+
+@pytest.mark.parametrize("user", [None, {}, {"login": None}, {"login": []}, {"login": ""}])
+def test_later_block_with_unreadable_identity_fails_closed(jit_sources, user):
+    jit_sources["comments"] = [[_later_block_comment(user=user)]]
+    with pytest.raises(cp.ProtocolError, match="unreadable author identity"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
+@pytest.mark.parametrize(
+    "roles",
+    [
+        "reviewer=claude author=claude",
+        "reviewer=unknown author=claude",
+        "reviewer=codex author=unknown",
+        "reviewer=claude author=codex",
+    ],
+)
+def test_later_block_with_invalid_or_conflicting_roles_fails_closed(jit_sources, roles):
+    block = _later_block_comment()
+    block["body"] = block["body"].replace("reviewer=codex author=claude", roles)
+    jit_sources["comments"] = [[block]]
+    with pytest.raises(cp.ProtocolError, match="later BLOCK"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
