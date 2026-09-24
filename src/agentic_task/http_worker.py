@@ -123,7 +123,7 @@ def _validate_request(value: Any) -> dict[str, Any]:
         or any(c not in "0123456789abcdef" for c in nonce)
     ):
         raise ValueError("invalid HTTP helper nonce")
-    if value["method"] not in {"GET", "POST"} or not isinstance(value["url"], str):
+    if value["method"] not in {"GET", "POST", "DELETE"} or not isinstance(value["url"], str):
         raise ValueError("invalid HTTP helper method or URL")
     parsed = urlsplit(value["url"])
     if (
@@ -140,6 +140,8 @@ def _validate_request(value: Any) -> dict[str, Any]:
         raise ValueError("invalid HTTP helper headers")
     if not isinstance(value["has_body"], bool):
         raise ValueError("invalid HTTP helper body flag")
+    if value["method"] == "DELETE" and value["has_body"]:
+        raise ValueError("HTTP helper DELETE must be bodyless")
     deadline = value["deadline"]
     if (
         isinstance(deadline, bool)

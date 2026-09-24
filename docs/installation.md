@@ -77,6 +77,15 @@ prevents one pending record from starving the rest. The surfaced records are
 one JSON object per physical line, so untrusted newlines or delimiter-looking
 text remain escaped data inside the envelope.
 
+## Verified Coordinator comments (unreleased)
+
+The next reviewed release adds `agentic-coordinator-comment` to the operator
+profile. Existing releases through 0.7.2 still reject `agentic-task author` in
+verified dispatch. Use the [publication contract](specs/verified-coordinator-comments.md)
+for exact intent/body bindings, authenticated readback and uncertain outcomes.
+The source entry point is not an installed release: complete the documented
+release review and install fresh matching profiles before production use.
+
 ## Preview coordination protection
 
 The default is always a dry-run:
