@@ -100,8 +100,10 @@ jobs:
     timeout-minutes: 35
     # id-token is deliberately NOT granted here: the hardened review contract
     # (86ced28) keeps this reviewer advisory and unable to mint an app token.
-    # tests/test_reviewer_prompts.py asserts its absence. Repos that want a
-    # functioning reviewer must decide that trade-off explicitly.
+    # tests/test_reviewer_prompts.py asserts its absence. The step passes the
+    # workflow token as `github_token`, so no OIDC grant is needed and the
+    # read-only job scopes are what the reviewer holds. The step skips
+    # wherever no CLAUDE_CODE_OAUTH_TOKEN is configured.
     permissions: { contents: read, pull-requests: read }
     strategy:
       fail-fast: false
@@ -145,7 +147,6 @@ jobs:
             echo "::notice::Diff is ${diff_bytes} bytes (> 200000 bounded-evidence cap); advisory lens review skipped, independent exact-SHA review required."
             exit 0
           fi
-          echo "oversized=false" >> "$GITHUB_OUTPUT"
           python3 - <<'PY'
           import json
           import os
@@ -167,8 +168,17 @@ jobs:
                   prompt_names[os.environ["LENS"]],
               )
           )
+          diff_json = json.dumps(text)
+          if len(diff_json.encode("utf-8")) > 900_000:
+              # Control bytes and replacement characters expand under JSON
+              # encoding; a single step output must stay under 1 MiB.
+              with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+                  output.write("oversized=true\n")
+              print("::notice::Encoded diff exceeds the step-output budget; advisory lens review skipped, independent exact-SHA review required.")
+              raise SystemExit(0)
           with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-              output.write(f"diff_json={json.dumps(text)}\n")
+              output.write("oversized=false\n")
+              output.write(f"diff_json={diff_json}\n")
               output.write(f"policy_json={json.dumps(policy)}\n")
           PY
 
@@ -198,7 +208,7 @@ jobs:
             echo "available=true" >> "$GITHUB_OUTPUT"
           else
             echo "available=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping ${{ matrix.model }} review: credential is not configured."
+            echo "::warning title=Reviewer not run::${{ matrix.model }}/${{ matrix.lens }} review skipped: credential is not configured. A green check here means not run, not reviewed."
           fi
         env:
           CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -228,6 +238,7 @@ jobs:
       # from Claude Code (CLI or Desktop) — it sets CLAUDE_CODE_OAUTH_TOKEN
       # in repo secrets via the GitHub App flow.
       - name: Run review (model=claude, lens=${{ matrix.lens }})
+        id: claude_review
         if: >-
           matrix.model == 'claude' &&
           steps.credentials.outputs.available == 'true' &&
@@ -235,7 +246,22 @@ jobs:
         uses: anthropics/claude-code-action@a874e9ecd7bb36efdad65429c6b35815f5a08f10 # v1.0.210
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # Use the workflow-scoped token so the job's read-only permissions
+          # are real. Without this input the action exchanges the OIDC token
+          # for an App token with contents: write, regardless of `permissions:`.
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          # Coordination PRs are opened by the Coordinator App, so the workflow
+          # actor is a Bot; the action refuses bots unless listed here. The
+          # action lower-cases the actor and strips a trailing "[bot]" before
+          # matching, so the bare App slug is the exact match. Named, not '*'.
+          # This is the only bot gate (the write-permission check already
+          # returns true for any [bot] actor) and it matches by name, not
+          # App id; App slugs are globally unique.
+          allowed_bots: multi-agentic-coordinator
           track_progress: false
+          # No inline-comment tool is allowed, so disable the action's own
+          # buffered inline-comment post step as well.
+          classify_inline_comments: false
           prompt: |
             REPO: ${{ github.repository }}
             PR NUMBER: ${{ github.event.pull_request.number }}
@@ -258,11 +284,87 @@ jobs:
             Return one bounded advisory summary prefixed
             "[claude/${{ matrix.lens }}]". You have no repository-write tools.
             The final non-empty summary line must be exactly `VERDICT: PASS`
-            or `VERDICT: NEEDS_CHANGES`. This workflow records that advisory
-            output but does not parse it or enforce a merge gate.
+            or `VERDICT: NEEDS_CHANGES`. This workflow extracts that final
+            line into the step summary but does not enforce a merge gate.
           claude_args: |
             --max-turns 1
-            --allowedTools ""
+            --disallowedTools "*"
+            --permissionMode dontAsk
+
+      # What actually bounds this step, in order of how well it is established:
+      #
+      #   1. The job's token, declared above as read-only on contents and on
+      #      pull requests, with no write scope on either and no id-token
+      #      grant. The reviewer cannot post a comment, a review, or a status
+      #      because the credential it holds cannot. This is the boundary, it
+      #      is declared in this file, and the tests assert it — including by
+      #      forbidding the write scope anywhere in this workflow, which is
+      #      why it is described here rather than spelled.
+      #   2. `--disallowedTools "*"` with `--permissionMode dontAsk`, so the
+      #      model is offered no tools and any call that reached the permission
+      #      layer is denied rather than prompted.
+      #   3. `--max-turns 1`.
+      #
+      # An earlier version passed `--allowedTools ""` and claimed on this line
+      # that "with no tools allowed the model cannot post anything". That was
+      # wrong twice over. `allowedTools` is a pre-approval allowlist, not an
+      # availability restriction, and the pinned action filters an empty value
+      # out entirely — so the flag imposed nothing. The claim also put the
+      # security argument on the weakest of the three layers instead of the
+      # token scope, which is the one this repository can actually verify.
+      #
+      # Honest limit on (2): the translation from these flags into effective
+      # SDK options is a property of the pinned action, and this repository has
+      # no credential-free way to observe the options it ends up with. The
+      # tests assert that the flags are present and that the empty-allowlist
+      # form has not returned; they do not prove the restriction took effect.
+      # Do not restore a claim that it does without evidence.
+      #
+      # The action's own display_report would write the whole model-authored
+      # report to the step summary (its docs allow that only for trusted
+      # input). Surface only a matched VERDICT line instead.
+      - name: Surface the advisory verdict line
+        # An `if:` without a status function carries an implicit success(), so
+        # naming 'failure' in the comparison is not enough — the step is skipped
+        # whenever the review step failed, which is exactly when the verdict line
+        # is most worth surfacing. !cancelled() restores the intended semantics
+        # while still skipping a cancelled run.
+        if: >-
+          !cancelled() &&
+          (steps.claude_review.outcome == 'success' ||
+           steps.claude_review.outcome == 'failure')
+        env:
+          EXECUTION_FILE: ${{ steps.claude_review.outputs.execution_file }}
+          LENS: ${{ matrix.lens }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          path = os.environ.get("EXECUTION_FILE") or ""
+          verdict = "absent"
+          if path and Path(path).is_file():
+              # The execution file is a JSON array of turns. Only the final
+              # non-empty line of the last `result` turn counts, matched
+              # whole: a quoted "VERDICT: PASS" elsewhere in the transcript
+              # (for example from a diff line the reviewer cites) must not
+              # decide the summary.
+              try:
+                  turns = json.loads(Path(path).read_text(encoding="utf-8", errors="replace"))
+              except ValueError:
+                  turns = []
+              final = ""
+              for turn in turns if isinstance(turns, list) else []:
+                  if isinstance(turn, dict) and turn.get("type") == "result" and isinstance(turn.get("result"), str):
+                      final = turn["result"]
+              lines = [ln.strip() for ln in final.splitlines() if ln.strip()]
+              match = re.fullmatch(r"VERDICT: (PASS|NEEDS_CHANGES)", lines[-1]) if lines else None
+              if match:
+                  verdict = match.group(1)
+          line = f"claude/{os.environ['LENS']} advisory VERDICT: {verdict}"
+          print(line)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a", encoding="utf-8") as summary:
+              summary.write(line + "\n")
+          PY
 
       - name: State advisory boundary
         if: always()
