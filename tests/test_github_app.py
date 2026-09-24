@@ -154,6 +154,22 @@ def test_policy_verifier_profile_is_read_only_and_permission_exact() -> None:
         transport.compare_and_swap_protected_ref(before_sha=SHA, after_sha=MERGE_SHA)
 
 
+def test_operator_comment_profile_denies_all_generic_operations() -> None:
+    sender = RecordingSender()
+    transport = make_transport(sender, access_profile="operator-comment")
+    for method, path, body in (
+        ("GET", "/repos/TobiasEdman/example-consumer", None),
+        ("POST", "/repos/TobiasEdman/example-consumer/issues/5/comments", {"body": "PASS"}),
+        ("POST", "/repos/TobiasEdman/example-consumer/pulls", {}),
+        ("POST", "/repos/TobiasEdman/example-consumer/merges", {}),
+        ("POST", "/repos/TobiasEdman/example-consumer/git/refs", {}),
+        ("POST", "/repos/TobiasEdman/example-consumer/check-runs", {}),
+    ):
+        with pytest.raises(GitHubError, match="github_request_not_allowed"):
+            transport.request(method, path, body=body)
+    assert sender.calls == []
+
+
 def test_merge_observer_profile_can_only_read_exact_historical_subject() -> None:
     class ObserverSender(RecordingSender):
         def __call__(self, *args: Any, **kwargs: Any) -> HTTPResponse:

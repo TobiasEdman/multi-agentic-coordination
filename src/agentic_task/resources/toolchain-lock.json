@@ -94,6 +94,7 @@
           "entrypoints": [
             "agentic-active-binding",
             "agentic-claim-authority-mint",
+            "agentic-coordinator-comment",
             "agentic-operator-sign",
             "agentic-policy-verify"
           ],
@@ -473,6 +474,7 @@
           "entrypoints": [
             "agentic-active-binding",
             "agentic-claim-authority-mint",
+            "agentic-coordinator-comment",
             "agentic-operator-sign",
             "agentic-policy-verify"
           ],

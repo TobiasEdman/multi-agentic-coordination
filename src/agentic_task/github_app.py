@@ -54,6 +54,10 @@ COORDINATION_AUTHOR_PERMISSIONS: Mapping[str, str] = {
 EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
     "issues": "write", "pull_requests": "read", "metadata": "read",
 }
+# The live base is read through GET git/ref; no contents mutation is admitted.
+OPERATOR_COMMENT_PERMISSIONS: Mapping[str, str] = {
+    "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "read",
+}
 CLAIM_AUTHORITY_PERMISSIONS: Mapping[str, str] = {
     "contents": "write", "metadata": "read",
 }
@@ -281,6 +285,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             "effect-comment",
             "merge-observer",
             "claim-authority",
+            "operator-comment",
         }:
             raise ValueError("GitHub App access profile is unsupported")
 
@@ -314,7 +319,9 @@ class GitHubAppTransport(_GitHubJSONTransport):
         self._isolated_verification_check = isolated_verification_check
         self._sender = sender or (
             BoundedGitHubSender(max_response_bytes=max_response_bytes)
-            if access_profile in {"effect-comment", "merge-observer", "claim-authority"}
+            if access_profile in {
+                "effect-comment", "merge-observer", "claim-authority", "operator-comment"
+            }
             else _default_https_sender
         )
         self._jwt_encoder = jwt_encoder or _default_jwt_encoder
@@ -794,7 +801,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             raise GitHubError("github_request_not_allowed")
 
         repo_prefix = f"/repos/{self._owner}/{self._repository}"
-        if self._access_profile == "claim-authority":
+        if self._access_profile in {"claim-authority", "operator-comment"}:
             # This App profile only mints/revokes. The child API is deliberately
             # on a separate class with no key or token-refresh path.
             raise GitHubError("github_request_not_allowed")
@@ -883,6 +890,8 @@ class GitHubAppTransport(_GitHubJSONTransport):
         self._validate_request_body(method, path, body)
 
     def _installation_permissions(self) -> Mapping[str, str]:
+        if self._access_profile == "operator-comment":
+            return OPERATOR_COMMENT_PERMISSIONS
         if self._access_profile == "claim-authority":
             return CLAIM_AUTHORITY_PERMISSIONS
         if self._access_profile == "effect-comment":
@@ -1038,6 +1047,276 @@ class GitHubAppTransport(_GitHubJSONTransport):
 
         raise GitHubError("github_request_not_allowed")
 
+
+
+@dataclass(frozen=True)
+class OperatorCommentTarget:
+    """Operator expectations, checked against authenticated GitHub observations.
+
+    This is publication authority for exact body bytes, not evidence of the
+    reviewer's runtime or independence. Fork PRs are deliberately unsupported.
+    """
+
+    owner: str
+    repository: str
+    repository_id: int
+    repository_node_id: str
+    pr_number: int
+    pr_node_id: str
+    head_ref: str
+    head_sha: str
+    base_ref: str
+    base_sha: str
+    app_id: int
+    app_node_id: str
+    app_slug: str
+    installation_id: int
+    bot_id: int
+    bot_node_id: str
+
+    def __post_init__(self) -> None:
+        for name in ("repository_id", "pr_number", "app_id", "installation_id", "bot_id"):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 < value < 10**10:
+                raise ValueError("invalid operator comment identifier")
+        for name in ("repository_node_id", "pr_node_id", "app_node_id", "bot_node_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_=\-]{4,128}", value):
+                raise ValueError("invalid operator comment node identifier")
+        for name in ("owner", "repository"):
+            value = getattr(self, name)
+            if (not isinstance(value, str) or value in {".", ".."}
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", value)):
+                raise ValueError("invalid operator comment repository")
+        for name in ("head_sha", "base_sha"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+                raise ValueError("invalid operator comment SHA")
+        for name in ("head_ref", "base_ref"):
+            value = getattr(self, name)
+            if (not isinstance(value, str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}", value)
+                    or any(part in value for part in ("..", "//", ".lock"))
+                    or value.endswith(("/", "."))):
+                raise ValueError("unsupported operator comment ref")
+        if (not isinstance(self.app_slug, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,99}", self.app_slug)):
+            raise ValueError("invalid operator comment App slug")
+
+    @property
+    def prefix(self) -> str:
+        return f"/repos/{self.owner}/{self.repository}"
+
+    @property
+    def bot_login(self) -> str:
+        return self.app_slug + "[bot]"
+
+
+class OperatorCommentTransport(GitHubAppTransport):
+    """One mint and at most one POST to one prevalidated PR per invocation.
+
+    Generic requests are denied by the base profile. Only these fixed methods
+    reach the API. No automatic credential refresh, HTTP retry, PR creation,
+    review, check, ref or merge mutation is available.
+    """
+
+    def __init__(self, target: OperatorCommentTarget, body: str, *,
+                 private_key_pem: bytes, sender: HTTPSender | None = None,
+                 jwt_encoder: JWTEncoder | None = None, clock: Clock = time.time) -> None:
+        if (not isinstance(target, OperatorCommentTarget) or not isinstance(body, str)
+                or not body.strip() or "\x00" in body or len(body.encode("utf-8")) > 48_000):
+            raise ValueError("invalid operator comment payload")
+        super().__init__(
+            owner=target.owner, repository=target.repository,
+            repository_id=target.repository_id, protected_branch=target.base_ref,
+            app_id=target.app_id, installation_id=target.installation_id,
+            private_key_pem=private_key_pem, sender=sender, jwt_encoder=jwt_encoder,
+            clock=clock, access_profile="operator-comment", timeout=5,
+        )
+        self.target, self.body = target, body
+        self.post_attempted = False
+        self.observed_comment_id: int | None = None
+        self._operator_token: str | None = None
+        self._operator_credential: _CachedToken | None = None
+        self._operator_started = False
+        self._operator_ready = False
+        self.cleanup_state = "not_needed"
+
+    def open_publisher(self) -> None:
+        if self._operator_started:
+            raise GitHubError("operator_comment_already_started")
+        self._operator_started = True
+        target = self.target
+        now = self._clock()
+        jwt_value = self._jwt_encoder(
+            {"iat": int(now) - _JWT_CLOCK_SKEW_SECONDS,
+             "exp": int(now) + _JWT_FUTURE_LIFETIME_SECONDS, "iss": str(target.app_id)},
+            self._private_key_pem, "RS256",
+        )
+        if isinstance(jwt_value, bytes):
+            jwt_value = jwt_value.decode("ascii")
+        if not _valid_bearer(jwt_value):
+            raise GitHubError("invalid_app_jwt")
+        app = self._send_json("GET", "/app", authorization=f"Bearer {jwt_value}", body=None)
+        if (type(app.get("id")) is not int or app["id"] != target.app_id
+                or app.get("node_id") != target.app_node_id or app.get("slug") != target.app_slug):
+            raise GitHubError("operator_comment_app_mismatch")
+        installation = self._send_json(
+            "GET", f"/app/installations/{target.installation_id}",
+            authorization=f"Bearer {jwt_value}", body=None,
+        )
+        if (type(installation.get("id")) is not int
+                or installation["id"] != target.installation_id
+                or installation.get("app_id") != target.app_id
+                or installation.get("app_slug") != target.app_slug
+                or "suspended_at" not in installation or installation["suspended_at"] is not None):
+            raise GitHubError("operator_comment_installation_mismatch")
+        self.cleanup_state = "uncertain"  # A lost mint response can leave a live token.
+        envelope = self._send_json(
+            "POST", f"/app/installations/{target.installation_id}/access_tokens",
+            authorization=f"Bearer {jwt_value}", body={
+                "repository_ids": [target.repository_id],
+                "permissions": dict(OPERATOR_COMMENT_PERMISSIONS),
+            },
+        )
+        # Retain the token before validating the envelope so close_publisher()
+        # also revokes an overprivileged or wrongly scoped issued credential.
+        if _valid_bearer(envelope.get("token")):
+            self._operator_token = str(envelope["token"])
+            self.cleanup_state = "pending"
+        self._operator_credential = self._verify_installation_token_response(envelope, now)
+        if (self._operator_token is None
+                or self._operator_credential.repository_node_id != target.repository_node_id):
+            raise GitHubError("operator_comment_repository_mismatch")
+        bot = self._operator_get("/users/" + quote(target.bot_login, safe=""))
+        self._require_bot(bot)
+        repository = self._operator_get(target.prefix)
+        if (type(repository.get("id")) is not int or repository["id"] != target.repository_id
+                or repository.get("node_id") != target.repository_node_id
+                or repository.get("full_name") != f"{target.owner}/{target.repository}"):
+            raise GitHubError("operator_comment_repository_mismatch")
+        self._operator_ready = True
+
+    def _installation_token(self) -> str:
+        # Never refresh: cleanup owns exactly the one credential minted above.
+        if (self._operator_token is None or self._operator_credential is None
+                or self._operator_credential.expires_at <= self._clock()):
+            raise GitHubError("operator_comment_token_unavailable")
+        return self._operator_token
+
+    def _operator_get(self, path: str) -> Mapping[str, Any]:
+        target = self.target
+        allowed = {
+            target.prefix,
+            "/users/" + quote(target.bot_login, safe=""),
+            f"{target.prefix}/pulls/{target.pr_number}",
+            f"{target.prefix}/git/ref/heads/{quote(target.base_ref, safe='')}",
+        }
+        comment = re.fullmatch(re.escape(target.prefix) + r"/issues/comments/[1-9][0-9]{0,19}", path)
+        if path not in allowed and comment is None:
+            raise GitHubError("github_request_not_allowed")
+        return self._send_json("GET", path, authorization=f"Bearer {self._installation_token()}",
+                               body=None)
+
+    def _require_bot(self, value: Mapping[str, Any]) -> None:
+        target = self.target
+        if (type(value.get("id")) is not int or value["id"] != target.bot_id
+                or value.get("node_id") != target.bot_node_id
+                or value.get("login") != target.bot_login or value.get("type") != "Bot"):
+            raise GitHubError("operator_comment_bot_mismatch")
+
+    def require_target(self, *, fresh: bool) -> bool:
+        if not self._operator_ready:
+            raise GitHubError("operator_comment_publisher_unverified")
+        target = self.target
+        pr = self._operator_get(f"{target.prefix}/pulls/{target.pr_number}")
+        base, head = pr.get("base"), pr.get("head")
+        if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+            raise GitHubError("operator_comment_target_malformed")
+        repository = base.get("repo")
+        if (type(pr.get("number")) is not int or pr["number"] != target.pr_number
+                or pr.get("node_id") != target.pr_node_id
+                or not isinstance(repository, Mapping)
+                or repository.get("id") != target.repository_id
+                or repository.get("node_id") != target.repository_node_id):
+            raise GitHubError("operator_comment_target_mismatch")
+        ref = self._operator_get(f"{target.prefix}/git/ref/heads/{quote(target.base_ref, safe='')}")
+        obj = ref.get("object")
+        if (ref.get("ref") != f"refs/heads/{target.base_ref}" or not isinstance(obj, Mapping)
+                or obj.get("type") != "commit"
+                or not isinstance(obj.get("sha"), str)
+                or not re.fullmatch(r"[0-9a-f]{40}", obj["sha"])):
+            raise GitHubError("operator_comment_base_malformed")
+        head_repo = head.get("repo")
+        current = (pr.get("state") == "open" and pr.get("merged") is False
+                   and base.get("ref") == target.base_ref and head.get("ref") == target.head_ref
+                   and head.get("sha") == target.head_sha and obj["sha"] == target.base_sha
+                   and isinstance(head_repo, Mapping) and head_repo.get("id") == target.repository_id
+                   and head_repo.get("node_id") == target.repository_node_id)
+        if fresh and not current:
+            raise GitHubError("operator_comment_target_moved")
+        return bool(current)
+
+    def _artifact(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        target = self.target
+        identifier = value.get("id")
+        if type(identifier) is not int or not 0 < identifier < 10**20:
+            raise GitHubError("operator_comment_readback_mismatch")
+        # Keep a validated POST identifier even when a later readback is
+        # malformed or names another comment. It is the reconciliation anchor.
+        if self.observed_comment_id is None:
+            self.observed_comment_id = identifier
+        app, bot = value.get("performed_via_github_app"), value.get("user")
+        api = "https://api.github.com" + target.prefix
+        html = f"https://github.com/{target.owner}/{target.repository}/pull/{target.pr_number}"
+        if (not isinstance(value.get("node_id"), str)
+                or not re.fullmatch(r"[A-Za-z0-9_=\-]{4,128}", value["node_id"])
+                or value.get("url") != f"{api}/issues/comments/{identifier}"
+                or value.get("html_url") != f"{html}#issuecomment-{identifier}"
+                or value.get("issue_url") != f"{api}/issues/{target.pr_number}"
+                or value.get("body") != self.body or not isinstance(bot, Mapping)
+                or not isinstance(app, Mapping) or app.get("id") != target.app_id
+                or app.get("node_id") != target.app_node_id or app.get("slug") != target.app_slug):
+            raise GitHubError("operator_comment_readback_mismatch")
+        self._require_bot(bot)
+        return {"id": identifier, "node_id": value["node_id"], "url": value["html_url"]}
+
+    def publish(self) -> dict[str, Any]:
+        if self.post_attempted:
+            raise GitHubError("operator_comment_post_already_attempted")
+        self.require_target(fresh=True)
+        self.post_attempted = True  # A lost/malformed response remains uncertain.
+        value = self._send_json(
+            "POST", f"{self.target.prefix}/issues/{self.target.pr_number}/comments",
+            authorization=f"Bearer {self._installation_token()}", body={"body": self.body},
+        )
+        posted = self._artifact(value)
+        observed = self.observe(posted["id"])
+        if observed["id"] != posted["id"] or observed["node_id"] != posted["node_id"]:
+            raise GitHubError("operator_comment_readback_mismatch")
+        return observed
+
+    def observe(self, identifier: int) -> dict[str, Any]:
+        if type(identifier) is not int or not 0 < identifier < 10**20:
+            raise GitHubError("operator_comment_invalid_comment_id")
+        current = self.require_target(fresh=False)
+        result = self._artifact(self._operator_get(f"{self.target.prefix}/issues/comments/{identifier}"))
+        if result["id"] != identifier:
+            raise GitHubError("operator_comment_readback_mismatch")
+        return {**result, "tuple_current": current}
+
+    def close_publisher(self) -> None:
+        token, self._operator_token = self._operator_token, None
+        self._operator_ready = False
+        try:
+            if token is not None:
+                revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)
+                self.cleanup_state = "completed"
+        except Exception:
+            self.cleanup_state = "failed"
+            raise
+        finally:
+            self.close()
 
 
 _CLAIM_SHA = re.compile(r"[0-9a-f]{40}")
