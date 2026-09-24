@@ -60,6 +60,11 @@ compare-and-swap remote ref per task arbitrates claims across agent branches.
 AGENT_ID=te-claude AGENT_RUNTIME=claude \
   agentic-task claim <repo-path> --remote origin
 
+# Select one pending task explicitly; never fall back to another task.
+# Requires exactly four ASCII digits and cannot be combined with --resume.
+AGENT_ID=te-claude AGENT_RUNTIME=claude \
+  agentic-task claim <repo-path> --remote origin --task-id 0039
+
 # List tasks as a plain table. --status filters by lifecycle state.
 agentic-task list  <repo-path> [--status pending|claimed|in_progress|completed]
 
