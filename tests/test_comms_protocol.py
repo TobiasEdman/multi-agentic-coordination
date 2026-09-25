@@ -5465,3 +5465,36 @@ def test_hidden_gate_id_erased_by_marker_projection_is_not_lost(monkeypatch):
     _with_comments(monkeypatch, [comment])
     with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
         cp.authenticated_gates(WO)
+
+
+@pytest.mark.parametrize("login", ["untrusted-reviewer", *cp.TRUSTED_PRINCIPALS, *cp.RUNTIME_ACK_AUTHORS.values()])
+def test_untrusted_canonical_pass_cannot_outrank_coordinator(monkeypatch, login):
+    trusted = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
+    trusted["id"] = 1
+    spoof = _comment(CANON, GOOD_HTML.replace("-1", "-200"), GOOD_ISSUE, login=login)
+    spoof["id"] = 200
+    _with_comment(monkeypatch, trusted, thread=[[trusted, spoof]])
+    selected = cp.latest_pass_verdict(WO, "codex")
+    assert selected["durable_ref"] == GOOD_HTML
+    cp.verify_durable_verdict(selected)
+
+
+@pytest.mark.parametrize("user", [None, {}, {"login": None}, {"login": []}, {"login": "untrusted-reviewer"}])
+def test_noncarrier_pass_does_not_become_discovery_candidate(monkeypatch, user):
+    spoof = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
+    spoof.update(id=999, user=user)
+    _with_comment(monkeypatch, spoof, thread=[[spoof]])
+    with pytest.raises(cp.ProtocolError, match="no canonical PASS"):
+        cp.latest_pass_verdict(WO, "codex")
+
+
+def test_newer_edited_trusted_pass_is_not_skipped_for_older_one(monkeypatch):
+    older = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
+    older["id"] = 1
+    newer = _comment(CANON, GOOD_HTML.replace("-1", "-200"), GOOD_ISSUE)
+    newer.update(id=200, updated_at=_iso(NOW))
+    _with_comment(monkeypatch, newer, thread=[[older, newer]])
+    selected = cp.latest_pass_verdict(WO, "codex")
+    assert selected["durable_ref"] == newer["html_url"]
+    with pytest.raises(cp.ProtocolError, match="edited trusted carrier"):
+        cp.verify_durable_verdict(selected)

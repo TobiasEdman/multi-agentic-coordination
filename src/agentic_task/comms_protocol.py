@@ -4328,8 +4328,14 @@ def latest_pass_verdict(work_object: str, reviewer_runtime: str) -> dict:
     repo, number = _split_work_object(work_object)
     candidates: list[tuple[int, dict]] = []
     for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
-        # Discovery is not authentication; the selected carrier is verified
-        # below. Untrusted malformed prose cannot poison candidate discovery.
+        # Only eligible carriers participate in discovery/ranking. Otherwise
+        # an untrusted canonical PASS can outrank a genuine one and deny work
+        # when verification later rejects its author. Eligibility is not
+        # authentication: the selected trusted carrier is still verified,
+        # including edits, without falling back to an older trusted PASS.
+        user = comment.get("user")
+        if not isinstance(user, dict) or user.get("login") not in TRUSTED_COMMENT_AUTHORS:
+            continue
         lines = _verdict_lines(str(comment.get("body", "")), refuse_malformed=False)
         if len(lines) != 1:
             continue
