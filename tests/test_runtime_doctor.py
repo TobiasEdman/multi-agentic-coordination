@@ -9,6 +9,7 @@ import shutil
 import sys
 
 import pytest
+from click import unstyle
 from typer.testing import CliRunner
 
 from agentic_task import runtime_doctor as rd
@@ -372,11 +373,13 @@ def test_cli_route_failures_are_errors(installation, mutation):
     assert ("error", "runtime-cli-unverified") in {(f.severity, f.code) for f in findings}
 
 
-def test_runtime_cli_requires_runtime_home(installation, tmp_path):
+@pytest.mark.parametrize("color", [False, True])
+def test_runtime_cli_requires_runtime_home(installation, tmp_path, color):
     result = CliRunner().invoke(
-        app, ["doctor", str(tmp_path), "--runtime-cli", str(installation[3])]
+        app, ["doctor", str(tmp_path), "--runtime-cli", str(installation[3])], color=color
     )
-    assert result.exit_code == 2 and "requires --runtime-home" in result.output
+    assert result.exit_code == 2
+    assert "requires --runtime-home" in unstyle(result.output)
 
 
 def test_bad_home_is_usage_error_not_incomplete_audit(tmp_path):
