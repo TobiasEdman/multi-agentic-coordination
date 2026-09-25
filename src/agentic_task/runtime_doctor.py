@@ -240,7 +240,9 @@ def inspect_runtime(
         if executable
         else [Finding("error", "runtime-cli-missing", "agentic-task is absent from PATH")]
     )
-    # Reject a self-reference before comparing any managed payload against it.
+    # An identified self-reference suppresses all byte comparisons. When CLI
+    # identification fails, payload comparisons remain useful diagnostics,
+    # but the CLI error still prevents a successful audit or freshness claim.
     if not any(f.code == "runtime-reference-is-installed" for f in findings):
         for source, payload in _PAYLOADS.items():
             findings.extend(_compare(reference / source, home / ".agents/lib" / payload, payload))

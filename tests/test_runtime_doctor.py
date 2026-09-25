@@ -560,3 +560,29 @@ def test_generated_launcher_and_valid_symlink_are_inspected(installation, shape)
     findings = rd.inspect_runtime(home, reference, runtime_cli=entry)
     assert not any(f.severity == "error" for f in findings)
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("route", ["missing", "wrapper"])
+@pytest.mark.parametrize("drift", [False, True])
+def test_unidentified_cli_keeps_error_and_available_payload_checks(
+    installation, monkeypatch, tmp_path, route, drift,
+):
+    import agentic_task.cli as cli
+
+    home, reference, _, entry, marker = installation
+    if route == "missing":
+        monkeypatch.setattr(rd.shutil, "which", lambda name: None)
+    else:
+        entry.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    if drift:
+        (home / ".agents/lib/agentic-comms-protocol.py").write_text("# old payload\n")
+    original = rd.inspect_runtime
+    monkeypatch.setattr(cli, "run_doctor", lambda repo: [])
+    monkeypatch.setattr(rd, "inspect_runtime", lambda home: original(home, reference))
+    result = CliRunner().invoke(app, ["doctor", str(tmp_path), "--json", "--runtime-home", str(home)])
+    assert result.exit_code == 1, result.output
+    findings = {item["code"] for item in json.loads(result.output)}
+    assert ("runtime-cli-missing" if route == "missing" else "runtime-cli-unverified") in findings
+    assert ("runtime-file-drift" in findings) is drift
+    assert "runtime-release-unverified" in findings
+    assert not marker.exists()

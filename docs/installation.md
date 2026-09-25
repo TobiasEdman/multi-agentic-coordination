@@ -99,9 +99,12 @@ new source checkout running doctor can expose an old PATH installation even
 when repository checks pass. The reference is **not automatically the latest
 or an authenticated release**; its path and the differing file hashes appear
 in the findings. Check the reference's reviewed provenance separately. A CLI
-package identical to the reference directory is an error: self-comparison
-cannot establish installation freshness, so all reference-based byte comparisons
-are skipped. Launcher and hook configuration inspection still reports its findings.
+package whose statically identified directory equals the reference is an error:
+self-comparison cannot establish freshness, so all reference-based byte comparisons
+are skipped. If CLI identification fails, payload comparisons continue against
+the executing package; they cannot establish independent freshness, and the CLI
+error keeps the audit unsuccessful. Launcher and hook configuration inspection
+still reports its findings.
 
 The inspection executes no installed code, follows no editable-package startup
 files, makes no network request, and changes no installation or trust state.
