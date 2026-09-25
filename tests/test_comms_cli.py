@@ -55,11 +55,11 @@ def _status(call):
 
 
 @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"", b"\r", b" \t"])
-def test_complete_tail_without_separator_remains_appendable(cli, ending):
+def test_complete_tail_requires_separator_before_append(cli, ending):
     call, write, path = cli
     registered = _record("registered", "codex", work_object=WORK,
                          addressee_runtime="claude", what="Granska ändringen")
-    initial = cp.ledger_watermark([])
+    initial = cp.ledger_watermark([], path=path)
     assert write(registered, initial, initialize=True).exit_code == 0
     watermark = _status(call)["watermark"]
     before = path.read_bytes().removesuffix(b"\n") + ending
@@ -73,6 +73,10 @@ def test_complete_tail_without_separator_remains_appendable(cli, ending):
 
     addressed = _record("addressed", "claude")
     result = write(addressed, watermark)
+    if not ending.endswith(b"\n"):
+        assert result.exit_code == 2 and "final newline" in result.output
+        assert path.read_bytes() == before
+        return
     assert result.exit_code == 0, result.output
     assert path.read_bytes().startswith(before), "existing history must remain byte-for-byte"
     assert cp.load_ledger(path) == [registered, addressed]
@@ -84,7 +88,7 @@ def test_partial_tail_is_refused_without_repair(cli, tail):
     call, write, path = cli
     registered = _record("registered", "codex", work_object=WORK,
                          addressee_runtime="claude", what="Review")
-    assert write(registered, cp.ledger_watermark([]), initialize=True).exit_code == 0
+    assert write(registered, cp.ledger_watermark([], path=path), initialize=True).exit_code == 0
     watermark = _status(call)["watermark"]
     before = path.read_bytes() + tail
     path.write_bytes(before)
@@ -134,7 +138,7 @@ def test_flip_requires_registrant_rearm_and_keeps_violation(cli):
     call, write, path = cli
     registered = _record("registered", "codex", work_object=WORK,
                          addressee_runtime="claude", what="Review")
-    assert write(registered, cp.ledger_watermark([]), initialize=True).exit_code == 0
+    assert write(registered, cp.ledger_watermark([], path=path), initialize=True).exit_code == 0
     flip = {"schema_version": "1", "kind": "actionability_flip", "flip_id": "green-1",
             "work_object": WORK, "description": "CI red to green", "ts": NOW.isoformat(),
             "from_runtime": "codex"}
@@ -160,7 +164,7 @@ def test_missing_or_corrupt_cache_cannot_report_clear(cli):
     call, write, path = cli
     registration = _record("registered", "codex", work_object=WORK,
                            addressee_runtime="claude", what="Review")
-    assert write(registration, cp.ledger_watermark([]), initialize=True).exit_code == 0
+    assert write(registration, cp.ledger_watermark([], path=path), initialize=True).exit_code == 0
     state = _status(call)
     path.unlink()
     assert call("status").exit_code == 2
@@ -168,7 +172,7 @@ def test_missing_or_corrupt_cache_cannot_report_clear(cli):
     path.write_text('{"partial":')
     assert call("status").exit_code == 2
     before = path.read_bytes()
-    assert write(registration, cp.ledger_watermark([]), initialize=True).exit_code == 2
+    assert write(registration, cp.ledger_watermark([], path=path), initialize=True).exit_code == 2
     assert path.read_bytes() == before
 
 
@@ -176,7 +180,7 @@ def test_declared_runtime_must_match_record(cli):
     call, write, path = cli
     registered = _record("registered", "codex", work_object=WORK,
                          addressee_runtime="claude", what="Review")
-    result = write(registered, cp.ledger_watermark([]), initialize=True, runtime="claude")
+    result = write(registered, cp.ledger_watermark([], path=path), initialize=True, runtime="claude")
     assert result.exit_code == 2
     assert "does not match" in result.output
     assert not path.exists()
@@ -191,7 +195,7 @@ def test_malformed_record_has_diagnostic_without_write(cli, field, bad):
     registered = _record("registered", "codex", work_object=WORK,
                          addressee_runtime="claude", what="Review")
     registered[field] = bad
-    result = write(registered, cp.ledger_watermark([]), initialize=True, runtime="codex")
+    result = write(registered, cp.ledger_watermark([], path=path), initialize=True, runtime="codex")
     assert result.exit_code == 2
     assert result.output.startswith("comms:")
     assert not path.exists()
@@ -212,7 +216,7 @@ def test_unhashable_identifier_rejected_on_write_and_read(cli, extra):
     malformed = _record("registered", "codex", work_object=WORK,
                         addressee_runtime="claude", what="Review")
     malformed.update(extra)
-    result = write(malformed, cp.ledger_watermark([]), initialize=True)
+    result = write(malformed, cp.ledger_watermark([], path=path), initialize=True)
     assert result.exit_code == 2
     assert "non-empty string" in result.output
     assert not path.exists()
@@ -235,3 +239,110 @@ def test_malformed_kind_in_stored_history_fails_with_diagnostic(cli):
     assert result.exit_code == 2
     assert "unknown record kind" in result.output
     assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("content", [b"", b" \t\n\r\n"])
+def test_empty_history_requires_explicit_initialization(cli, content):
+    call, write, path = cli
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    result = call("status")
+    assert result.exit_code == 2
+    state = json.loads(result.output)
+    assert state["ledger_state"] == "empty" and state["watermark"] is None
+    record = _record("registered", "codex", work_object=WORK,
+                     addressee_runtime="claude", what="Review")
+    result = write(record, state["initial_watermark"])
+    assert result.exit_code == 2 and "empty" in result.output
+    assert path.read_bytes() == content
+    assert write(record, state["initial_watermark"], initialize=True).exit_code == 0
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+@pytest.mark.parametrize("field", ["what", "nested", "key"])
+def test_unencodable_record_refused_before_file_creation(cli, surrogate, field):
+    call, write, path = cli
+    record = _record("registered", "codex", work_object=WORK,
+                     addressee_runtime="claude", what="Review")
+    if field == "key":
+        record[surrogate] = "invalid key"
+    elif field == "nested":
+        record["extension"] = {"values": [surrogate]}
+    else:
+        record[field] = surrogate
+    with pytest.raises(cp.ProtocolError, match="UTF-8"):
+        cp.validate_record(record)
+    result = write(record, cp.ledger_watermark([], path=path), initialize=True)
+    assert result.exit_code == 2 and "UTF-8" in result.output
+    assert not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record) + "\n")
+    before = path.read_bytes()
+    result = call("status")
+    assert result.exit_code == 2
+    assert f"{path}:1:" in result.output and "UTF-8" in result.output
+    assert path.read_bytes() == before
+
+
+def test_unicode_and_json_surrogate_pair_are_valid(cli):
+    call, write, path = cli
+    record = _record("registered", "codex", work_object=WORK,
+                     addressee_runtime="claude", what="Granska " + json.loads('"\\ud83d\\ude00"'))
+    assert write(record, cp.ledger_watermark([], path=path), initialize=True).exit_code == 0
+    assert _status(call)["expectations"][0]["what"] == record["what"]
+
+
+def test_synthetic_runtime_cannot_declare_cli_records(cli):
+    _, write, path = cli
+    record = {"schema_version": "1", "kind": "violation", "ts": NOW.isoformat(),
+              "from_runtime": "comms-protocol", "rule": "test", "description": "accusation",
+              "work_object": WORK}
+    cp.validate_record(record)
+    result = write(record, cp.ledger_watermark([], path=path), initialize=True)
+    assert result.exit_code == 2 and "unknown declaring runtime" in result.output
+    assert not path.exists()
+
+
+def test_failed_initial_write_leaves_empty_history_guarded(cli, monkeypatch):
+    import builtins
+    from contextlib import contextmanager
+
+    call, write, path = cli
+    record = _record("registered", "codex", work_object=WORK,
+                     addressee_runtime="claude", what="Review")
+
+    @contextmanager
+    def fail_write(*args, **kwargs):
+        with builtins.open(*args, **kwargs):
+            class FailedWriter:
+                def write(self, payload):
+                    raise OSError(28, "No space left on device")
+            yield FailedWriter()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cp, "open", fail_write, raising=False)
+        result = write(record, cp.ledger_watermark([], path=path), initialize=True)
+    assert result.exit_code == 2 and path.read_bytes() == b""
+    state = json.loads(call("status").output)
+    assert state["ledger_state"] == "empty"
+    assert write(record, state["initial_watermark"]).exit_code == 2
+    assert path.read_bytes() == b""
+
+
+def test_receipt_fingerprint_is_distinct_from_ack_digest(cli):
+    call, write, path = cli
+    record = _record("registered", "codex", work_object=WORK,
+                     addressee_runtime="claude", what="Review")
+    result = write(record, cp.ledger_watermark([], path=path), initialize=True)
+    assert result.exit_code == 0, result.output
+    receipt = json.loads(result.output)
+    assert receipt["local_record_fingerprint"] == cp.local_record_fingerprint(record)
+    assert "record_sha256" not in receipt
+    assert receipt["local_record_fingerprint"] != cp.intent_digest(record)
+    assert _status(call)["watermark"] != receipt["local_record_fingerprint"]
+
+
+def test_ack_intent_digest_serialization_contract_stays_unchanged():
+    assert cp.intent_digest({"intent_id": "i1", "payload": "Granska å"}) == (
+        "7928609f368eb3b5c531eb677f549eff05f95ba0852e78f66e3aeaba196e5045"
+    )

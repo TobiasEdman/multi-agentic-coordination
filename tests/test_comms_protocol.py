@@ -303,7 +303,7 @@ def test_rearm_must_reference_known_flip():
 
 def test_ack_must_reference_known_intent(tmp_path):
     path = tmp_path / "ledger.jsonl"
-    cp.append_record(path, _intent())
+    cp.append_record(path, _intent(), initialize=True)
     cp.append_record(path, _ack())
     with pytest.raises(cp.ProtocolError, match="unknown intent"):
         cp.append_record(path, _ack(intent_id="ghost"))
@@ -1232,14 +1232,14 @@ def test_invalid_record_never_reaches_disk(tmp_path):
 
 def test_ledger_roundtrip(tmp_path):
     path = tmp_path / "ledger.jsonl"
-    cp.append_record(path, _expectation("registered"))
+    cp.append_record(path, _expectation("registered"), initialize=True)
     cp.append_record(path, _flip(NOW + timedelta(minutes=1)))
     assert [r["kind"] for r in cp.load_ledger(path)] == ["expectation", "actionability_flip"]
 
 
 def test_append_rejects_illegal_transition_against_disk_state(tmp_path):
     path = tmp_path / "ledger.jsonl"
-    cp.append_record(path, _expectation("registered"))
+    cp.append_record(path, _expectation("registered"), initialize=True)
     cp.append_record(path, _expectation("resolved", ts=NOW + timedelta(minutes=1)))
     with pytest.raises(cp.ProtocolError, match="terminal"):
         cp.append_record(path, _expectation("addressed", ts=NOW + timedelta(minutes=2)))
@@ -1248,7 +1248,7 @@ def test_append_rejects_illegal_transition_against_disk_state(tmp_path):
 
 def test_malformed_ledger_line_fails_closed(tmp_path):
     path = tmp_path / "ledger.jsonl"
-    cp.append_record(path, _expectation("registered"))
+    cp.append_record(path, _expectation("registered"), initialize=True)
     with path.open("a") as handle:
         handle.write("{not json\n")
     with pytest.raises(cp.ProtocolError, match="ledger.jsonl:2"):
@@ -1302,7 +1302,7 @@ def test_object_scoped_grant_covers_only_its_object(bless_grants):
 
 def test_ack_must_bind_the_intents_work_object(tmp_path):
     path = tmp_path / "ledger.jsonl"
-    cp.append_record(path, _intent())
+    cp.append_record(path, _intent(), initialize=True)
     with pytest.raises(cp.ProtocolError, match="does not match intent"):
         cp.append_record(path, _ack(work_object="TobiasEdman/multi-agentic#40"))
 
@@ -1336,7 +1336,7 @@ def test_backdated_expectation_event_fails():
 
 def test_backdated_append_is_refused(tmp_path):
     path = tmp_path / "ledger.jsonl"
-    cp.append_record(path, _flip(NOW))
+    cp.append_record(path, _flip(NOW), initialize=True)
     with pytest.raises(cp.ProtocolError, match="behind the ledger head"):
         cp.append_record(path, _flip(NOW - timedelta(minutes=5), flip_id="f2"))
 
@@ -1954,11 +1954,11 @@ def test_r7_canonical_ledger_loaded_inside_boundary(tmp_path, monkeypatch, bless
         "from_runtime": "claude",
         "evidence_ref": GOOD_HTML,
     }
-    cp.append_record(path, gate)
+    cp.append_record(path, gate, initialize=True)
     records = cp.canonical_ledger_records(WO)
     assert cp.open_gates(records, WO) == ["g1"]
     # ambiguity fails closed
-    cp.append_record(ledger_dir / "multi-agentic--def456.jsonl", dict(gate, gate_id="g2"))
+    cp.append_record(ledger_dir / "multi-agentic--def456.jsonl", dict(gate, gate_id="g2"), initialize=True)
     with pytest.raises(cp.ProtocolError, match="expected exactly one"):
         cp.canonical_ledger_records(WO)
 
@@ -2240,7 +2240,7 @@ def _write_ledger(root, filename, work_object, gate_id="g1"):
         "from_runtime": "claude",
         "evidence_ref": GOOD_HTML,
     }
-    cp.append_record(path, record)
+    cp.append_record(path, record, initialize=True)
     return path
 
 

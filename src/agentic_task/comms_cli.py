@@ -100,17 +100,17 @@ def status(repo: Path = typer.Argument(...)) -> None:
             "repository_key": identity["key"],
             "source": str(path),
             "observed_at": now.isoformat(),
-            "ledger_state": "present" if present else "missing",
+            "ledger_state": "present" if records else ("empty" if present else "missing"),
             "record_count": len(records),
-            "watermark": protocol.ledger_watermark(records) if present else None,
-            "initial_watermark": protocol.ledger_watermark([]) if not present else None,
+            "watermark": protocol.ledger_watermark(records, path=path) if records else None,
+            "initial_watermark": protocol.ledger_watermark([], path=path) if not records else None,
             "authority": "local-coordination-only",
             **summary,
         }
     except (OSError, ValueError, ContinuityError) as error:
         _fail(error)
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
-    if not present:
+    if not records:
         raise typer.Exit(2)
 
 
@@ -120,7 +120,7 @@ def record(
     record_file: Path = typer.Option(..., "--record", help="One existing protocol record as JSON."),
     runtime: str = typer.Option(..., help="Declaring runtime; must match from_runtime."),
     if_watermark: str = typer.Option(..., help="Watermark from the observation being acted on."),
-    initialize: bool = typer.Option(False, help="Explicitly start a new ledger if absent."),
+    initialize: bool = typer.Option(False, help="Explicitly start a new ledger if absent or empty."),
 ) -> None:
     """Append with a compare-and-swap check; print the committed record identity.
 
@@ -147,7 +147,7 @@ def record(
         "source": str(path),
         "record": payload,
         "prior_watermark": if_watermark,
-        "record_sha256": protocol.ledger_watermark([payload]),
+        "local_record_fingerprint": protocol.local_record_fingerprint(payload),
         "durable_local_append": True,
         "execution_verified": False,
     }, ensure_ascii=False, sort_keys=True))

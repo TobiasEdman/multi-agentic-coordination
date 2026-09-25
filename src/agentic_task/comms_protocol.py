@@ -59,6 +59,7 @@ import re
 import shlex
 import stat
 import sys
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -538,6 +539,10 @@ def validate_record(record: dict) -> dict:
     kind = record.get("kind")
     _require(isinstance(kind, str) and kind in _VALIDATORS, f"unknown record kind {kind!r}")
     _VALIDATORS[kind](record)
+    try:
+        json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError) as error:
+        raise ProtocolError("record is not serializable as UTF-8 JSON") from error
     return record
 
 
@@ -655,11 +660,12 @@ def ledger_path(base: Path, repository_key: str) -> Path:
 
 
 @contextmanager
-def ledger_write_lock(path: Path):
+def ledger_write_lock(path: Path, *, timeout_seconds: float = 5.0):
     """Serialize cooperating writers over the complete read/validate/write.
 
-    A separate stable lock inode survives appends. This is concurrency control
-    inside the existing same-UID trust model, not authenticated authority.
+    A separate lock avoids creating the ledger before initialization is
+    approved. Cooperating writers must retain its inode; unlinking it breaks
+    exclusion. This advisory same-host lock does not authenticate authority.
     """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = path.with_name(path.name + ".lock")
@@ -668,18 +674,35 @@ def ledger_write_lock(path: Path):
     )
     try:
         _require(stat.S_ISREG(os.fstat(descriptor).st_mode), "ledger lock is not a regular file")
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProtocolError("ledger writer lock timed out; inspect the active writer") from error
+                time.sleep(min(0.05, remaining))
         yield
     finally:
         os.close(descriptor)
 
 
-def ledger_watermark(records: list[dict]) -> str:
-    """Identity of ordered validated records, independent of JSON whitespace.
+def ledger_watermark(records: list[dict], *, path: Path) -> str:
+    """Bind ordered validated state to its local ledger, not its raw bytes.
 
-    This binds protocol state, not the file's byte representation.
+    Equivalent JSON formatting has the same token; different repository
+    ledger paths do not. This is concurrency control, not authentication.
     """
-    content = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    envelope = {"version": 1, "ledger": str(path.resolve()), "records": records}
+    content = json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def local_record_fingerprint(record: dict) -> str:
+    """Receipt fingerprint of compact singleton-list JSON; never an ACK digest."""
+    content = json.dumps([record], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
@@ -688,18 +711,18 @@ def append_record(
     record: dict,
     *,
     expected_watermark: str | None = None,
-    initialize: bool = True,
+    initialize: bool = False,
 ) -> dict:
     """Validate record, then validate the resulting ledger (references and
     transition legality against existing content), then append. Invalid
     records never reach disk."""
     validate_record(record)
     with ledger_write_lock(path):
-        _require(initialize or path.exists(), "ledger missing; recover history before appending")
         existing = load_ledger(path)
+        _require(initialize or bool(existing), "ledger missing or empty; recover history before appending")
         if expected_watermark is not None:
             _require(
-                ledger_watermark(existing) == expected_watermark,
+                ledger_watermark(existing, path=path) == expected_watermark,
                 "ledger changed since observation; reload before acting",
             )
         if existing:
@@ -714,17 +737,15 @@ def append_record(
         check_references(candidate)
         replay_expectations(candidate)
         payload = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-        with path.open("ab+") as handle:
-            # A crash can leave a complete, replayable JSON record without
-            # its line terminator. Preserve those bytes and separate the next
-            # record. Partial JSON/UTF-8 already failed validation above.
-            handle.seek(0, os.SEEK_END)
-            separator = b""
-            if handle.tell():
-                handle.seek(-1, os.SEEK_END)
-                if handle.read(1) != b"\n":
-                    separator = b"\n"
-            handle.write(separator + payload)
+        if path.exists() and path.stat().st_size:
+            with path.open("rb") as tail:
+                tail.seek(-1, os.SEEK_END)
+                _require(
+                    tail.read(1) == b"\n",
+                    "ledger lacks a final newline; recover and verify history before appending",
+                )
+        with open(path, "ab", opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+            handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)

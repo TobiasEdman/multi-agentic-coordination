@@ -12,12 +12,13 @@ agentic-task comms status /absolute/path/to/repo
 The JSON includes the source path, observation time, content watermark,
 record count, addressed expectations, next responsible runtime and protocol
 step, pending actionability flips, and missed rearm deadlines. This is a
-read-only observation of local coordination state. A missing or corrupt
-ledger exits 2; a missing ledger is `missing`, with a null watermark, rather
-than an assertion that there are no obligations. A valid ledger exits 0,
+read-only observation of local coordination state. A missing, empty or corrupt
+ledger exits 2; absent and zero-record files are `missing` and `empty`, with a null watermark, rather
+than an assertion that there are no obligations. A valid nonempty ledger exits 0,
 even when it contains outstanding work or deadline violations.
 
-The watermark hashes the ordered, validated JSON records. Whitespace, JSON
+The watermark hashes a versioned envelope of the resolved ledger path and
+ordered, validated JSON records. A token from another repository cannot be reused. Whitespace, JSON
 key order and trailing line separators do not change it. It binds the observed
 protocol state; it is not a byte-integrity checksum or authentication proof.
 
@@ -47,16 +48,24 @@ agentic-task comms record /absolute/path/to/repo \
 The record must carry the same `from_runtime` as `--runtime`. This is a
 consistency check, not authentication. Existing schema, reference,
 timestamp and role rules apply. For a deliberately new ledger only, supply
-`--initialize` and the `initial_watermark` returned by missing-state status.
+`--initialize` and the `initial_watermark` returned by missing or empty status.
 Do not initialize over missing history: recover it from its evidence first.
+Recovery must preserve each verified record and end every JSON line with LF.
+A truncated or whitespace-only file is unknown history, not an empty workload.
 
 Read, compare, validate and append run under one advisory file lock shared
-by cooperating writers. The record and containing directory are fsynced
+by cooperating writers on one host. Lock acquisition times out after five
+seconds; inspect the active writer before retrying. Network or cloud-synced
+homes do not provide cross-host exclusion. Never unlink an active lock file.
+New ledger and lock files are mode 0600; existing files and parent-directory
+permissions are not tightened. The record and containing directory are fsynced
 before success. A changed watermark rejects the operation without adding
 the record. An unchanged retry after a lost response therefore cannot append
 twice: inspect the ledger for the exact submitted record before proceeding.
-The receipt contains that record and its digest; it is a receipt for a local
-append, not an external effect.
+The receipt contains that record and `local_record_fingerprint`: SHA-256 of
+compact, sorted singleton-list JSON encoded as UTF-8. It is neither the
+ledger-bound CAS token nor the `intent_sha256` required by ACK verification.
+The existing intent digest format is unchanged. This is a local append receipt.
 
 A crash during a write can leave an incomplete line. Replay fails closed;
 this command does not truncate or silently repair history. Readers do not
@@ -65,11 +74,13 @@ a writer is appending. Re-read after the writer finishes before diagnosing
 corruption. All processes share a same-UID trust model: locks and watermarks
 do not prevent someone from replacing or deleting local files.
 
-A complete final JSON record remains valid if only its line terminator is
-missing. The next validated append, while holding the writer lock, preserves
-every old byte and adds the missing separator before the new record. A stale
-retry still refuses without modifying the file. Incomplete JSON or UTF-8 is
-refused unchanged; adding a separator does not salvage partial records.
+A complete final JSON record without LF remains readable, but appending is
+refused unchanged until history and its terminator have been recovered and
+verified. Malformed JSON or UTF-8 is also refused. Lone surrogates, including
+in extension fields and keys, fail record validation before a file is opened.
+A failed I/O operation may still leave an empty file; the empty-history guard
+then requires deliberate initialization or recovery. The concatenation defect
+fixed here could destroy local coordination readability, not open a merge gate.
 
 This increment provides a CLI consumer for local expectations. It does not
 yet schedule polling, send wake messages, persist newly detected violations,
