@@ -100,11 +100,12 @@ when repository checks pass. The reference is **not automatically the latest
 or an authenticated release**; its path and the differing file hashes appear
 in the findings. Check the reference's reviewed provenance separately. A CLI
 package identical to the reference directory is an error: self-comparison
-cannot establish installation freshness.
+cannot establish installation freshness, so all reference-based byte comparisons
+are skipped. Launcher and hook configuration inspection still reports its findings.
 
 The inspection executes no installed code, follows no editable-package startup
 files, makes no network request, and changes no installation or trust state.
-Shell wrappers, editable packages and unfamiliar hook layouts remain explicitly
+Shell wrappers, editable packages and unfamiliar package layouts remain explicitly
 unverified and produce an error. A matching launcher only establishes its
 static shape and that the interpreter exists; dependencies and native
 execution still need a runtime test.
@@ -117,8 +118,7 @@ this limit; the audit does not reconstruct the effective runtime configuration.
 Exit status is 1 for detected drift, missing files or unverified managed routes;
 2 for invalid command usage; 3 when static inspection has no errors but scope,
 release and native evidence remain incomplete. This diagnostic cannot certify
-operational readiness and currently
-never returns 0 with `--runtime-home`. It is not a new merge gate. Matching
+operational readiness and currently never returns 0 with `--runtime-home`. It is not a new merge gate. Matching
 files, migration receipts and local session records cannot establish trust or
 merge-gate enforcement through either runtime's actual tool path. Complete the
 reviewed installation and fresh native tests before treating the workflow as

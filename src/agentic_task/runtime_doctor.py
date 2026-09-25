@@ -161,6 +161,9 @@ def _console_script_ok(source: str) -> bool:
         return observed in {
             ast.dump(ast.parse(prefix + simple)),
             ast.dump(ast.parse(prefix + uv_normalization + simple)),
+            ast.dump(
+                ast.parse(prefix + "    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n" + simple)
+            ),
         }
     except (SyntaxError, ValueError, RecursionError):
         return False
@@ -220,17 +223,19 @@ def inspect_runtime(
     """Inspect managed files; unknown runtime evidence stays explicitly unknown."""
     home = home.expanduser().absolute()
     reference = reference or Path(__file__).parent
-    findings = []
-    for source, payload in _PAYLOADS.items():
-        findings.extend(_compare(reference / source, home / ".agents/lib" / payload, payload))
+    executable = runtime_cli or shutil.which("agentic-task")
+    findings = (
+        _cli_package(Path(executable), reference)
+        if executable
+        else [Finding("error", "runtime-cli-missing", "agentic-task is absent from PATH")]
+    )
+    # Reject a self-reference before comparing any managed payload against it.
+    if not any(f.code == "runtime-reference-is-installed" for f in findings):
+        for source, payload in _PAYLOADS.items():
+            findings.extend(_compare(reference / source, home / ".agents/lib" / payload, payload))
     findings.extend(_launcher(home))
     for runtime in ("claude", "codex"):
         findings.extend(_gate_configuration(home, runtime))
-    executable = runtime_cli or shutil.which("agentic-task")
-    if executable:
-        findings.extend(_cli_package(Path(executable), reference))
-    else:
-        findings.append(Finding("error", "runtime-cli-missing", "agentic-task is absent from PATH"))
     findings.append(
         Finding(
             "warning",

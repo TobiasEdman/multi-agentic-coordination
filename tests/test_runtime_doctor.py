@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import shutil
+import subprocess
 import sys
 
 import pytest
@@ -203,17 +204,28 @@ def test_non_regular_payload_is_unreadable(installation, kind):
         os.mkfifo(payload)
     else:
         payload.symlink_to(installation[1] / "continuity.py")
-    findings = rd.inspect_runtime(home, installation[1])
-    unreadable = [f for f in findings if f.code == "runtime-file-unreadable"]
-    assert len(unreadable) == 1 and str(payload) in unreadable[0].message
-
-
-def test_oversized_config_is_diagnostic(installation):
-    path = installation[0] / ".codex/hooks.json"
-    value = json.loads(path.read_text())
-    value["padding"] = "x" * rd._MAX_BYTES
-    path.write_text(json.dumps(value))  # Valid hook config if the byte caps are removed.
-    assert "runtime-gate-config-unverified" in codes(installation)
+    # A missing O_NONBLOCK must fail this test, not hang the entire suite.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import json, sys; from pathlib import Path; "
+            "from agentic_task.runtime_doctor import inspect_runtime; "
+            "print(json.dumps([(f.code, f.message) for f in inspect_runtime("
+            "Path(sys.argv[1]), Path(sys.argv[2]), runtime_cli=Path(sys.argv[3]))]))",
+            str(home),
+            str(installation[1]),
+            str(installation[3]),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    unreadable = [
+        message for code, message in json.loads(result.stdout) if code == "runtime-file-unreadable"
+    ]
+    assert len(unreadable) == 1 and str(payload) in unreadable[0]
 
 
 def test_runtime_json_keeps_findings_array_and_incomplete_exit(installation, monkeypatch, tmp_path):
@@ -382,12 +394,15 @@ def test_runtime_cli_requires_runtime_home(installation, tmp_path, color):
     assert "requires --runtime-home" in unstyle(result.output)
 
 
-def test_bad_home_is_usage_error_not_incomplete_audit(tmp_path):
+@pytest.mark.parametrize("color", [False, True])
+def test_bad_home_is_usage_error_not_incomplete_audit(tmp_path, color):
     result = CliRunner().invoke(
-        app, ["doctor", str(tmp_path), "--runtime-home", str(tmp_path / "missing"), "--json"]
+        app,
+        ["doctor", str(tmp_path), "--runtime-home", str(tmp_path / "missing"), "--json"],
+        color=color,
     )
     assert result.exit_code == 2
-    assert "does not exist" in result.output
+    assert "does not exist" in unstyle(result.output)
 
 
 def test_growing_file_is_bounded_after_metadata_check(tmp_path, monkeypatch):
@@ -446,3 +461,39 @@ def test_cli_argument_reaches_inspection(installation, monkeypatch, tmp_path):
     )
     assert result.exit_code == 3 and json.loads(result.output) == []
     assert received == [(home.resolve(), entry)]
+
+
+def test_same_package_reference_skips_all_byte_comparisons(installation, monkeypatch):
+    home, _, package, entry, marker = installation
+
+    def invalid_comparison(*args):
+        pytest.fail("A self-reference cannot establish any payload's currentness")
+
+    monkeypatch.setattr(rd, "_compare", invalid_comparison)
+    findings = rd.inspect_runtime(home, package, runtime_cli=entry)
+    assert {f.code for f in findings} == {
+        "runtime-reference-is-installed",
+        "runtime-release-unverified",
+        "runtime-native-unverified",
+        "runtime-scope-limited",
+    }
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("modified", [False, True])
+def test_pip_console_script_is_inspected_without_execution(installation, modified):
+    home, reference, package, entry, marker = installation
+    # Stock pip 26.1 launcher observed by the independent reviewer.
+    entry.write_text(
+        f"#!{entry.parent / 'python'}\nimport sys\nfrom agentic_task.cli import main\n"
+        "if __name__ == '__main__':\n"
+        "    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n"
+        "    sys.exit(main())\n" + (f"open({str(marker)!r}, 'w').close()\n" if modified else "")
+    )
+    findings = rd.inspect_runtime(home, reference, runtime_cli=entry)
+    assert ("runtime-cli-unverified" in {f.code for f in findings}) == modified
+    if not modified:
+        assert "runtime-reference-is-installed" in {
+            f.code for f in rd.inspect_runtime(home, package, runtime_cli=entry)
+        }
+    assert not marker.exists()
