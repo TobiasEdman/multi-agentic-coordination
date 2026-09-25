@@ -180,6 +180,7 @@ def _cli_package(executable: Path, reference: Path) -> list[Finding]:
             not first.startswith("#!/")
             or len(interpreter.split()) != 1
             or not _python_exists(interpreter)
+            or not os.access(executable, os.X_OK)
             or not _console_script_ok(launcher)
         ):
             raise ValueError("unsupported entry point")
@@ -193,18 +194,29 @@ def _cli_package(executable: Path, reference: Path) -> list[Finding]:
     except (OSError, ValueError, UnicodeError, IndexError):
         return [
             Finding(
-                "warning",
+                "error",
                 "runtime-cli-unverified",
                 f"{executable}: cannot statically identify one venv package; no launcher was executed",
             )
         ]
+    if installed.resolve() == reference.resolve():
+        return [
+            Finding(
+                "error",
+                "runtime-reference-is-installed",
+                f"{reference}: CLI reference and installed package are the same directory; "
+                "run doctor from a separate reviewed source and select --runtime-cli explicitly",
+            )
+        ]
     findings = []
     for name in ("cli.py", "coordinator_comment.py"):
-        findings.extend(_compare(reference / name, installed / name, f"PATH CLI {name}"))
+        findings.extend(_compare(reference / name, installed / name, f"CLI {name}"))
     return findings
 
 
-def inspect_runtime(home: Path, reference: Path | None = None) -> list[Finding]:
+def inspect_runtime(
+    home: Path, reference: Path | None = None, *, runtime_cli: Path | None = None
+) -> list[Finding]:
     """Inspect managed files; unknown runtime evidence stays explicitly unknown."""
     home = home.expanduser().absolute()
     reference = reference or Path(__file__).parent
@@ -214,11 +226,21 @@ def inspect_runtime(home: Path, reference: Path | None = None) -> list[Finding]:
     findings.extend(_launcher(home))
     for runtime in ("claude", "codex"):
         findings.extend(_gate_configuration(home, runtime))
-    executable = shutil.which("agentic-task")
+    executable = runtime_cli or shutil.which("agentic-task")
     if executable:
         findings.extend(_cli_package(Path(executable), reference))
     else:
         findings.append(Finding("error", "runtime-cli-missing", "agentic-task is absent from PATH"))
+    findings.append(
+        Finding(
+            "warning",
+            "runtime-scope-limited",
+            f"Only user hook sources {home / '.claude/settings.json'} and "
+            f"{home / '.codex/hooks.json'} were inspected. Local/project/managed/plugin "
+            "configuration layers and auxiliary hook scripts were not inspected; "
+            "this is not a merged effective-configuration audit",
+        )
+    )
     findings.append(
         Finding(
             "warning",

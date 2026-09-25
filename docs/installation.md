@@ -80,31 +80,44 @@ text remain escaped data inside the envelope.
 ## Inspect the actual local runtime installation
 
 Repository posture and personal runtime installation are separate checks. To
-compare installed files with the package executing doctor:
+compare installed files with a separate reviewed source checkout, capture the
+target CLI before any environment wrapper rewrites PATH:
 
 ```bash
-agentic-task doctor /absolute/path/to/repo --runtime-home "$HOME"
-agentic-task doctor /absolute/path/to/repo --runtime-home "$HOME" --json
+runtime_cli=$(command -v agentic-task)
+cd /absolute/path/to/reviewed/source
+PYTHONPATH=src /absolute/path/to/python -m agentic_task.cli doctor \
+  /absolute/path/to/repo --runtime-home "$HOME" --runtime-cli "$runtime_cli" --json
 ```
 
 This opt-in diagnostic reads the continuity and merge-gate payloads, the bound
 continuity launcher, both runtimes' merge-hook configuration, and the ordinary
-venv package behind `agentic-task` on the current PATH. It compares payload,
+venv package behind `--runtime-cli` (or `agentic-task` on the current PATH when
+omitted). `--runtime-cli` requires `--runtime-home`. It compares payload,
 CLI and Coordinator publisher bytes with the executing doctor package. Thus a
 new source checkout running doctor can expose an old PATH installation even
 when repository checks pass. The reference is **not automatically the latest
 or an authenticated release**; its path and the differing file hashes appear
-in the findings. Check the reference's reviewed provenance separately.
+in the findings. Check the reference's reviewed provenance separately. A CLI
+package identical to the reference directory is an error: self-comparison
+cannot establish installation freshness.
 
 The inspection executes no installed code, follows no editable-package startup
 files, makes no network request, and changes no installation or trust state.
 Shell wrappers, editable packages and unfamiliar hook layouts remain explicitly
-unverified. A matching launcher only establishes its static shape and that the
-interpreter exists; dependencies and native execution still need a runtime test.
+unverified and produce an error. A matching launcher only establishes its
+static shape and that the interpreter exists; dependencies and native
+execution still need a runtime test.
 
-Exit status is 1 for detected drift, missing files or invalid managed routes;
-2 when the static inspection has no errors but release/native evidence remains
-incomplete. This diagnostic cannot certify operational readiness and currently
+The inspected hook sources are only user-level `.claude/settings.json` and
+`.codex/hooks.json`. Project, local, managed and plugin configuration layers
+and auxiliary hook scripts remain uninspected. Findings explicitly record
+this limit; the audit does not reconstruct the effective runtime configuration.
+
+Exit status is 1 for detected drift, missing files or unverified managed routes;
+2 for invalid command usage; 3 when static inspection has no errors but scope,
+release and native evidence remain incomplete. This diagnostic cannot certify
+operational readiness and currently
 never returns 0 with `--runtime-home`. It is not a new merge gate. Matching
 files, migration receipts and local session records cannot establish trust or
 merge-gate enforcement through either runtime's actual tool path. Complete the

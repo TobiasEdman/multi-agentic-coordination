@@ -362,6 +362,13 @@ def doctor(
         resolve_path=True,
         help="Also inspect installed personal runtime files and the PATH CLI without executing them.",
     ),
+    runtime_cli: Optional[Path] = typer.Option(
+        None,
+        "--runtime-cli",
+        exists=True,
+        dir_okay=False,
+        help="Explicit CLI to inspect, avoiding PATH changes by uv; requires --runtime-home.",
+    ),
 ) -> None:
     """Verify agent-collaboration posture mechanically (task 0012).
 
@@ -377,11 +384,16 @@ def doctor(
     needs before it coordinates. ``--json`` stays a findings array so existing
     consumers keep working.
     """
+    if runtime_cli is not None and runtime_home is None:
+        raise typer.BadParameter("requires --runtime-home", param_hint="--runtime-cli")
     findings = run_doctor(repo)
     if runtime_home is not None:
         from agentic_task.runtime_doctor import inspect_runtime
 
-        findings.extend(inspect_runtime(runtime_home))
+        if runtime_cli is None:
+            findings.extend(inspect_runtime(runtime_home))
+        else:
+            findings.extend(inspect_runtime(runtime_home, runtime_cli=runtime_cli))
     if json_output:
         typer.echo(findings_as_json(findings))
     else:
@@ -397,8 +409,9 @@ def doctor(
     if runtime_home is not None:
         # Static matches cannot establish native enforcement or release trust.
         # Keep the existing repository-only exit contract; an opt-in runtime
-        # inspection returns 2 for incomplete evidence, never a false green.
-        raise typer.Exit(2)
+        # inspection returns 3 for incomplete evidence. Exit 2 is reserved
+        # for argument/usage errors where the inspection did not run.
+        raise typer.Exit(3)
 
 
 @app.command(name="list")

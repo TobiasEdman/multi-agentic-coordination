@@ -82,7 +82,11 @@ def codes(installation):
 
 
 def test_matching_files_leave_release_and_native_evidence_unverified(installation):
-    assert codes(installation) == {"runtime-release-unverified", "runtime-native-unverified"}
+    assert codes(installation) == {
+        "runtime-release-unverified",
+        "runtime-native-unverified",
+        "runtime-scope-limited",
+    }
     assert not installation[-1].exists()
 
 
@@ -108,7 +112,20 @@ def test_old_cli_is_detected_separately_from_matching_hook_payload(installation)
 
 
 @pytest.mark.parametrize(
-    "mutation", ["duplicate", "async", "disabled", "wrong-runtime", "malformed"]
+    "mutation",
+    [
+        "duplicate",
+        "async",
+        "disabled",
+        "wrong-runtime",
+        "malformed",
+        "matcher",
+        "type",
+        "rewake",
+        "hook-disabled",
+        "missing-interpreter",
+        "malformed-entry",
+    ],
 )
 @pytest.mark.parametrize("runtime", ["claude", "codex"])
 def test_gate_route_changes_are_visible(installation, mutation, runtime):
@@ -125,6 +142,20 @@ def test_gate_route_changes_are_visible(installation, mutation, runtime):
         value["disableAllHooks"] = True
     elif mutation == "wrong-runtime":
         hook["command"] += "-other"
+    elif mutation == "matcher":
+        entry["matcher"] = "Edit|Write"
+    elif mutation == "type":
+        hook["type"] = "prompt"
+    elif mutation == "rewake":
+        hook["asyncRewake"] = True
+    elif mutation == "hook-disabled":
+        hook["disabled"] = True
+    elif mutation == "missing-interpreter":
+        words = shlex.split(hook["command"])
+        words[0] = "/nonexistent/python"
+        hook["command"] = shlex.join(words)
+    elif mutation == "malformed-entry":
+        value["hooks"]["PreToolUse"].append("invalid")
     else:
         value["hooks"] = []
     path.write_text(json.dumps(value))
@@ -153,24 +184,34 @@ def test_editable_package_remains_unverified_without_loading_pth(installation):
         f"import pathlib; pathlib.Path('{marker}').touch()"
     )
     assert "runtime-cli-unverified" in codes(installation)
+    finding = next(
+        f
+        for f in rd.inspect_runtime(installation[0], installation[1])
+        if f.code == "runtime-cli-unverified"
+    )
+    assert finding.severity == "error"
     assert entry.exists() and not marker.exists()
 
 
-def test_fifo_and_symlink_payloads_do_not_hang_or_follow(installation):
+@pytest.mark.parametrize("kind", ["fifo", "symlink"])
+def test_non_regular_payload_is_unreadable(installation, kind):
     home = installation[0]
-    first = home / ".agents/lib/agentic-continuity.py"
-    second = home / ".agents/lib/agentic-comms-protocol.py"
-    first.unlink()
-    os.mkfifo(first)
-    second.unlink()
-    second.symlink_to(installation[1] / "comms_protocol.py")
-    assert "runtime-file-unreadable" in codes(installation)
+    payload = home / ".agents/lib/agentic-continuity.py"
+    payload.unlink()
+    if kind == "fifo":
+        os.mkfifo(payload)
+    else:
+        payload.symlink_to(installation[1] / "continuity.py")
+    findings = rd.inspect_runtime(home, installation[1])
+    unreadable = [f for f in findings if f.code == "runtime-file-unreadable"]
+    assert len(unreadable) == 1 and str(payload) in unreadable[0].message
 
 
 def test_oversized_config_is_diagnostic(installation):
     path = installation[0] / ".codex/hooks.json"
-    with path.open("wb") as out:
-        out.truncate(rd._MAX_BYTES + 1)
+    value = json.loads(path.read_text())
+    value["padding"] = "x" * rd._MAX_BYTES
+    path.write_text(json.dumps(value))  # Valid hook config if the byte caps are removed.
     assert "runtime-gate-config-unverified" in codes(installation)
 
 
@@ -184,11 +225,12 @@ def test_runtime_json_keeps_findings_array_and_incomplete_exit(installation, mon
     result = CliRunner().invoke(
         app, ["doctor", str(tmp_path), "--json", "--runtime-home", str(home)]
     )
-    assert result.exit_code == 2, result.output
+    assert result.exit_code == 3, result.output
     output = json.loads(result.output)
     assert {f["code"] for f in output} == {
         "runtime-release-unverified",
         "runtime-native-unverified",
+        "runtime-scope-limited",
     }
     assert all(set(f) == {"severity", "code", "message"} for f in output)
     # The legacy repository-only command does not inspect personal state.
@@ -255,3 +297,149 @@ def test_shebang_with_whitespace_is_not_a_valid_python_route(installation):
     spaced.chmod(0o700)
     path.write_text(path.read_text().replace(old, str(spaced)))
     assert "runtime-cli-unverified" in codes(installation)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["relative-python", "nonexec-python", "nonexec-launcher", "extra-command", "wrong-shebang"],
+)
+def test_launcher_each_required_route_property_is_checked(installation, mutation, monkeypatch):
+    home, _, _, _, marker = installation
+    path = home / ".agents/bin/agentic-continuity"
+    interpreter = path.parent / "private-python"
+    interpreter.write_text(f"#!/bin/sh\ntouch '{marker}'\n")
+    interpreter.chmod(0o700)
+    # A local executable named python makes a relative route appear usable
+    # to is_file/X_OK, so only the absolute-path check rejects it.
+    if mutation == "relative-python":
+        interpreter = path.parent / "python"
+        interpreter.write_text("#!/bin/sh\nexit 0\n")
+        interpreter.chmod(0o700)
+        monkeypatch.chdir(path.parent)
+        payload = shlex.quote(str(home / ".agents/lib/agentic-continuity.py"))
+        path.write_text(f'#!/bin/sh\nexec python -I {payload} "$@"\n')
+        assert not rd._python_exists("python")
+        assert "runtime-launcher-unverified" in codes(installation)
+        return
+    payload = shlex.quote(str(home / ".agents/lib/agentic-continuity.py"))
+    path.write_text(f'#!/bin/sh\nexec {shlex.quote(str(interpreter))} -I {payload} "$@"\n')
+    if mutation == "nonexec-python":
+        interpreter.chmod(0o600)
+    elif mutation == "nonexec-launcher":
+        path.chmod(0o600)
+    elif mutation == "extra-command":
+        path.write_text(path.read_text() + f"touch '{marker}'\n")
+    else:
+        path.write_text(path.read_text().replace("#!/bin/sh", "#!/bin/bash"))
+    assert "runtime-launcher-unverified" in codes(installation)
+    assert not marker.exists()
+
+
+def test_same_package_reference_is_not_an_independent_cli_comparison(installation):
+    _, _, package, entry, _ = installation
+    findings = rd._cli_package(entry, package)
+    assert [(f.severity, f.code) for f in findings] == [("error", "runtime-reference-is-installed")]
+
+
+def test_explicit_cli_overrides_uv_modified_path(installation, monkeypatch):
+    home, reference, package, entry, _ = installation
+    package.joinpath("cli.py").write_text("# old installed CLI")
+    monkeypatch.setattr(rd.shutil, "which", lambda name: "/not/the/intended/cli")
+    findings = rd.inspect_runtime(home, reference, runtime_cli=entry)
+    assert "runtime-file-drift" in {f.code for f in findings}
+    assert "runtime-cli-unverified" not in {f.code for f in findings}
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["no-venv", "multiple-packages", "missing-python", "nonexec-entry", "broken-entry-link"],
+)
+def test_cli_route_failures_are_errors(installation, mutation):
+    home, reference, package, entry, _ = installation
+    if mutation == "no-venv":
+        (entry.parent.parent / "pyvenv.cfg").unlink()
+    elif mutation == "multiple-packages":
+        other = package.parents[2] / "python3.13/site-packages/agentic_task"
+        other.mkdir(parents=True)
+    elif mutation == "missing-python":
+        entry.parent.joinpath("python").unlink()
+    elif mutation == "nonexec-entry":
+        entry.chmod(0o600)
+    else:
+        entry.unlink()
+        entry.symlink_to(entry.parent / "missing")
+    findings = rd.inspect_runtime(home, reference)
+    assert ("error", "runtime-cli-unverified") in {(f.severity, f.code) for f in findings}
+
+
+def test_runtime_cli_requires_runtime_home(installation, tmp_path):
+    result = CliRunner().invoke(
+        app, ["doctor", str(tmp_path), "--runtime-cli", str(installation[3])]
+    )
+    assert result.exit_code == 2 and "requires --runtime-home" in result.output
+
+
+def test_bad_home_is_usage_error_not_incomplete_audit(tmp_path):
+    result = CliRunner().invoke(
+        app, ["doctor", str(tmp_path), "--runtime-home", str(tmp_path / "missing"), "--json"]
+    )
+    assert result.exit_code == 2
+    assert "does not exist" in result.output
+
+
+def test_growing_file_is_bounded_after_metadata_check(tmp_path, monkeypatch):
+    path = tmp_path / "growing"
+    path.write_bytes(b"a" * 32)
+    monkeypatch.setattr(rd, "_MAX_BYTES", 64)
+    original = rd.os.fstat
+
+    def before_growth(fd):
+        metadata = original(fd)
+        with path.open("ab") as stream:
+            stream.write(b"b" * 64)
+        return metadata
+
+    monkeypatch.setattr(rd.os, "fstat", before_growth)
+    with pytest.raises(ValueError, match="file exceeds read limit"):
+        rd._read(path)
+
+
+def test_known_oversized_file_refused_without_reading(tmp_path, monkeypatch):
+    path = tmp_path / "oversized"
+    path.write_bytes(b"a" * 65)
+    monkeypatch.setattr(rd, "_MAX_BYTES", 64)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("Known oversized file should be rejected before allocating a stream")
+
+    monkeypatch.setattr(rd.os, "fdopen", unexpected_read)
+    with pytest.raises(ValueError, match="not a bounded regular file"):
+        rd._read(path)
+
+
+def test_cli_argument_reaches_inspection(installation, monkeypatch, tmp_path):
+    import agentic_task.cli as cli
+
+    monkeypatch.setattr(cli, "run_doctor", lambda repo: [])
+    received = []
+
+    def inspect(home, *, runtime_cli):
+        received.append((home, runtime_cli))
+        return []
+
+    monkeypatch.setattr(rd, "inspect_runtime", inspect)
+    home, _, _, entry, _ = installation
+    result = CliRunner().invoke(
+        app,
+        [
+            "doctor",
+            str(tmp_path),
+            "--runtime-home",
+            str(home),
+            "--runtime-cli",
+            str(entry),
+            "--json",
+        ],
+    )
+    assert result.exit_code == 3 and json.loads(result.output) == []
+    assert received == [(home.resolve(), entry)]
