@@ -460,19 +460,18 @@ def authenticated_gates(work_object: str) -> list[str]:
             # Every matching line claims an identity this author does not hold.
             # Ignore the spoof exactly as its unedited counterpart is ignored.
             continue
-        if comment.get("updated_at") is not None and comment.get("created_at") is not None:
-            if parse_ts(comment["updated_at"]) != parse_ts(comment["created_at"]):
-                # An authenticated carrier for this work object cannot be
-                # trusted to still say what it said when it was authenticated.
-                # Round 8: skipping it silently produced a primary-source ZERO —
-                # "no gates declared" — byte-identical to the answer for a clean
-                # object, so editing a carrier opened the gate. A TRUSTED
-                # matching carrier now fails closed; untrusted spoofs (edited or
-                # not) were already dropped above.
-                raise ProtocolError(
-                    "an authenticated GATE carrier for this work object has been "
-                    "edited; gate state is unprovable — refusing"
-                )
+        if parse_ts(comment.get("updated_at")) != parse_ts(comment.get("created_at")):
+            # An authenticated carrier for this work object cannot be
+            # trusted to still say what it said when it was authenticated.
+            # Round 8: skipping it silently produced a primary-source ZERO —
+            # "no gates declared" — byte-identical to the answer for a clean
+            # object, so editing a carrier opened the gate. A TRUSTED
+            # matching carrier now fails closed; untrusted spoofs (edited or
+            # not) were already dropped above. Missing timestamps also refuse.
+            raise ProtocolError(
+                "an authenticated GATE carrier for this work object has been "
+                "edited; gate state is unprovable — refusing"
+            )
         for event, gate_id, runtime in authenticated:
             transitions.append((comment_id, event, gate_id, runtime))
     return _replay_gate_transitions(transitions, work_object)
@@ -910,7 +909,6 @@ def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[st
     A trusted carrier's machine-record prefix is a commitment to the schema.
     Refuse malformed announcements even alongside a valid line. Quoted prose
     and Markdown examples are not canonical verdict announcements.
-    An unterminated fence leaves trusted evidence ambiguous and is refused.
     """
     _require(isinstance(body, str), "unreadable verdict carrier body")
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
@@ -956,12 +954,23 @@ def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[st
                 "trusted carrier announces a malformed VERDICT; refusing unknown evidence",
             )
         lines.append(line)
-    if refuse_malformed:
-        _require(
-            fence is None,
-            "unterminated code fence in trusted carrier body; refusing ambiguous evidence",
-        )
     return VERDICT_LINE_RE.findall("\n".join(lines))
+
+
+def _refuse_hidden_block(body: str, lines: list[tuple[str, ...]], expected: tuple[str, ...]) -> None:
+    """Refuse a possible veto lost by formatting, without granting authority.
+
+    Unlike positive authority parsing, this conservative scan includes indented
+    code and list contents. An exact current-tuple BLOCK in an example is
+    ambiguous; use placeholder tuples in examples. Unrelated prose is inert.
+    """
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    broad = VERDICT_LINE_RE.findall("\n".join(line.strip(" \t") for line in normalized.split("\n")))
+    _require(
+        any(line[:5] == expected for line in lines)
+        or not any(line[:5] == expected for line in broad),
+        "trusted carrier contains a hidden BLOCK for this tuple — refusing ambiguous evidence",
+    )
 
 
 # Round 6: the ACK line binds counterparty, work object, and an immutable
@@ -1792,12 +1801,23 @@ def verify_durable_verdict(verdict: dict) -> None:
         author in TRUSTED_COMMENT_AUTHORS,
         f"verdict comment authored by {author!r}, not a trusted verdict carrier",
     )
-    if comment.get("updated_at") is not None:
-        _require(
-            parse_ts(comment["updated_at"]) == parse_ts(comment.get("created_at")),
-            "durable verdict is an edited trusted carrier — refusing unknown history",
-        )
-    lines = _verdict_lines(comment.get("body", ""))
+    _require(
+        parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+        "durable verdict is an edited trusted carrier — refusing unknown history",
+    )
+    body = comment.get("body", "")
+    lines = _verdict_lines(body)
+    _refuse_hidden_block(
+        body,
+        lines,
+        (
+            "BLOCK",
+            verdict["work_object"],
+            verdict["head_sha"],
+            verdict["base_ref_name"],
+            verdict["base_sha"],
+        ),
+    )
     _require(
         len(lines) == 1,
         f"durable comment must carry exactly one canonical VERDICT line, found {len(lines)}",
@@ -1992,12 +2012,12 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
         # removed the machine line. Check BEFORE parsing or tuple filtering.
         # This conservatively rejects edited trusted prose too; a body read
         # cannot reconstruct its prior contents or detect a deleted comment.
-        if comment.get("updated_at") is not None:
-            _require(
-                parse_ts(comment["updated_at"]) == parse_ts(comment.get("created_at")),
-                "later BLOCK history contains an edited trusted carrier — refusing unknown history",
-            )
+        _require(
+            parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+            "later BLOCK history contains an edited trusted carrier — refusing unknown history",
+        )
         lines = _verdict_lines(body)
+        _refuse_hidden_block(body, lines, expected)
         if not any(line[:5] == expected for line in lines):
             continue
         _require(len(lines) == 1, "later BLOCK must carry exactly one canonical VERDICT line")

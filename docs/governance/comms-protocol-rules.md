@@ -105,20 +105,37 @@ delsträngar och negerad text ("no PASS") binder ingenting.
 Radslut (LF, CRLF, CR) och avslutande mellanslag/tabbar normaliseras.
 Beslutsraden ska stå separat, utan Markdown-omslag; citat, inline-kod,
 indragna kodrader och fenced code blocks är exempel, inte beslut.
-En betrodd bärare med ett oavslutat fenced code block avvisas som
-tvetydig evidens; en möjlig BLOCK-rad får inte försvinna tyst i blocket.
+En betrodd bärare med en exakt BLOCK-rad för aktuell objekt/head/base-tupel
+som döljs av kodblock eller indrag avvisas som tvetydig evidens. Detta gäller
+både den valda PASS-kommentaren och senare kommentarer, även slutna exempel.
+Exempel ska därför använda platshållare, aldrig aktuell tupel. Kontrollen
+ger inte exempel beslutsauktoritet; den avvisar en möjlig dold invändning.
+Oavslutade kodblock utan sådan BLOCK stoppar inte arbetet. Återupptagning
+kräver ett nytt självständigt verifierat PASS med högre kommentar-ID än den
+tvetydiga kommentaren; ändrad head/base kräver PASS för den nya tupeln.
 En betrodd bärare som börjar en fristående rad med `VERDICT PASS` eller
 `VERDICT BLOCK` men inte följer formatet avvisas som oläsbar evidens.
 Obetrodda kommentarer skapar inte beslut genom sådana rader.
 
-Redigerade betrodda verdikt avvisas när `updated_at` skiljer sig från
-`created_at`. Samma kontroll görs på senare betrodda kommentarer före
+Betrodda verdikt och autentiserade GATE-bärare kräver läsbara `created_at`
+och `updated_at`; saknade tidsstämplar bevisar inte en oförändrad kommentar.
+Redigerade betrodda verdikt avvisas när tidsstämplarna skiljer sig åt.
+Samma kontroll görs på senare betrodda kommentarer före
 parsning, även om en tidigare BLOCK-rad kan ha ersatts av prosa. Detta
 avvisar även redigerad betrodd prosa konservativt. Den lästa historiken
 bevisar inte att ingen kommentar raderats, ändrats inom tidsstämpelns
 upplösning eller ändrats efter kontrollen. Kontrollen skapar ingen
 immutabel händelselogg. Senare BLOCK ordnas efter kommentar-ID och binds
 till exakt objekt, head, base, baseRefName och oberoende granskarroll.
+
+**Öppen kritisk risk — raderad BLOCK:** en borttagen kommentar saknas i
+den levande listan; tidsstämpelkontrollen stänger inte den vägen. Codex äger
+ett separat åtgärdsförslag och Claude dess oberoende granskning. Förslaget
+måste ange en beständig auktoritet, saknade händelser och återställning;
+en lokal muterbar kvittens bevisar inte att historiken är fullständig.
+Behörighets- och principal-policyändringar kräver eget godkännande. Risken
+är inte åtgärdad av dessa parsar- och tidsstämpelrättelser; se även den
+redan dokumenterade förutsättningen om grind-raderingsresistens nedan.
 
 Samma mönster
 för principal-grants (`GRANT <allow|deny> <klass> to <runtime>

@@ -1585,6 +1585,7 @@ def _comment(body, html_url, issue_url, login="multi-agentic-coordinator[bot]", 
         "issue_url": issue_url,
         "user": {"login": login},
         "created_at": created or _iso(NOW - timedelta(minutes=5)),
+        "updated_at": created or _iso(NOW - timedelta(minutes=5)),
     }
 
 
@@ -2424,6 +2425,7 @@ def _later_block_comment(comment_id=101, **extra):
         "created_at": _iso(NOW - timedelta(minutes=5)),
     }
     comment.update(extra)
+    comment.setdefault("updated_at", comment["created_at"])
     return comment
 
 
@@ -2545,6 +2547,54 @@ def test_unedited_trusted_later_prose_is_ignored():
     assert cp._later_block_count(_verdict(), [comment], 1) == 0
 
 
+@pytest.mark.parametrize("field", ["created_at", "updated_at"])
+@pytest.mark.parametrize("value", ["absent", None, False, 0, "", "not-a-time"])
+@pytest.mark.parametrize("carrier", ["selected", "later", "gate"])
+def test_authoritative_carriers_require_timestamps(monkeypatch, field, value, carrier):
+    if carrier == "selected":
+        comment = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
+        _with_comment(monkeypatch, comment)
+
+        def read():
+            return cp.verify_durable_verdict(_verdict())
+    elif carrier == "later":
+        comment = _later_block_comment(body="Review pending")
+
+        def read():
+            return cp._later_block_count(_verdict(), [comment], 1)
+    else:
+        comment = _gate_comment_json(10, "declared", "g1", "claude")
+        _with_comments(monkeypatch, [comment])
+
+        def read():
+            return cp.authenticated_gates(WO)
+    if value == "absent":
+        comment.pop(field)
+    else:
+        comment[field] = value
+    with pytest.raises(cp.ProtocolError, match="timestamp"):
+        read()
+
+    if carrier != "selected":
+        # Untrusted metadata cannot deny legitimate work.
+        comment["user"] = {"login": "untrusted-reviewer"}
+        assert read() in (0, [])
+
+
+def test_authoritative_timestamps_compare_instants(monkeypatch):
+    selected = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
+    later = _later_block_comment()
+    gate = _gate_comment_json(10, "declared", "g1", "claude")
+    offset = timezone(timedelta(hours=1))
+    for comment in (selected, later, gate):
+        comment["updated_at"] = cp.parse_ts(comment["created_at"]).astimezone(offset).isoformat()
+    _with_comment(monkeypatch, selected)
+    cp.verify_durable_verdict(_verdict())
+    assert cp._later_block_count(_verdict(), [later], 1) == 1
+    _with_comments(monkeypatch, [gate])
+    assert cp.authenticated_gates(WO) == ["g1"]
+
+
 def test_edited_block_cannot_become_selected_pass(monkeypatch):
     comment = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
     comment.update(id=1, updated_at=_iso(NOW))
@@ -2601,7 +2651,7 @@ def test_markdown_examples_do_not_become_verdicts(monkeypatch, wrapper):
     with pytest.raises(cp.ProtocolError, match="found 0"):
         cp.verify_durable_verdict(_verdict())
     block = _later_block_comment()
-    block["body"] = wrapper.format(line=block["body"])
+    block["body"] = wrapper.format(line=block["body"].replace(HEAD, "d" * 40))
     assert cp._later_block_count(_verdict(), [block], 1) == 0
     block["body"] += "\n" + _later_block_comment()["body"]
     assert cp._later_block_count(_verdict(), [block], 1) == 1
@@ -2620,19 +2670,30 @@ def test_markdown_examples_do_not_become_verdicts(monkeypatch, wrapper):
         "~~~\n{line}\n```",
         "```python\n{line}\n~~~",
         "10. ```text\n    {line}",
+        "```\n{line}\n```",
+        "~~~\n{line}\n~~~",
+        "- ```\n  code\n```\n{line}\n```",
+        "- ```\n  {line}\n  ```",
+        "1. ~~~\n   {line}\n   ~~~",
+        "    {line}",
+        "\t{line}",
+        "<pre>\n```\n</pre>\n{line}",
+        "<script>\n```\n</script>\n{line}",
+        "<textarea>\n```\n</textarea>\n{line}",
+        "<!--\n```\n-->\n{line}",
     ],
 )
-def test_unterminated_fence_cannot_hide_trusted_block(monkeypatch, jit_sources, wrapper):
+def test_hidden_current_tuple_block_is_ambiguous(monkeypatch, jit_sources, wrapper):
     block = _later_block_comment()
     block["body"] = wrapper.format(line=block["body"])
     jit_sources["comments"] = [[block]]
-    with pytest.raises(cp.ProtocolError, match="unterminated code fence"):
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
         cp.gh_jit_snapshot(_verdict(), "codex", [])
 
     # Even a valid PASS before the ambiguous example cannot become authority.
     body = CANON + "\n" + block["body"]
     _with_comment(monkeypatch, _comment(body, GOOD_HTML, GOOD_ISSUE))
-    with pytest.raises(cp.ProtocolError, match="unterminated code fence"):
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
         cp.verify_durable_verdict(_verdict())
 
     # Discovery alone remains permissive; only authenticated use is strict.
@@ -2641,6 +2702,59 @@ def test_unterminated_fence_cannot_hide_trusted_block(monkeypatch, jit_sources, 
     ]
     block["user"] = {"login": "untrusted-reviewer"}
     assert cp._later_block_count(_verdict(), [block], 1) == 0
+
+
+@pytest.mark.parametrize("body", ["Status\n```", "Review\n~~~\nnot a verdict"])
+def test_unclosed_prose_does_not_deny_work(monkeypatch, body):
+    assert cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1) == 0
+    _with_comment(monkeypatch, _comment(CANON + "\n" + body, GOOD_HTML, GOOD_ISSUE))
+    cp.verify_durable_verdict(_verdict())
+
+
+@pytest.mark.parametrize("closing", ["", "\n```"])
+def test_backtick_info_string_is_not_a_fence(monkeypatch, closing):
+    prefix = "``` invalid`info\n"
+    block = _later_block_comment()
+    block["body"] = prefix + block["body"] + closing
+    assert cp._later_block_count(_verdict(), [block], 1) == 1
+    _with_comment(monkeypatch, _comment(prefix + CANON + closing, GOOD_HTML, GOOD_ISSUE))
+    cp.verify_durable_verdict(_verdict())
+
+
+def test_fresh_pass_recovers_from_older_ambiguous_block(monkeypatch, jit_sources):
+    old = _later_block_comment(101)
+    old["body"] = "```\n" + old["body"] + "\n```"
+    fresh = _comment(CANON, GOOD_HTML.replace("-1", "-102"), GOOD_ISSUE)
+    fresh["id"] = 102
+    _with_comment(monkeypatch, fresh, thread=[[old, fresh]])
+    verdict = cp.latest_pass_verdict(WO, "codex")
+    assert verdict["durable_ref"] == fresh["html_url"]
+    cp.verify_durable_verdict(verdict)
+    assert cp._later_block_count(verdict, [old, fresh], 102) == 0
+    # A new ambiguity after that PASS still stops the next merge.
+    later = _later_block_comment(103, body=old["body"])
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(verdict, [old, fresh, later], 102)
+
+
+def test_untrusted_malformed_announcement_cannot_poison_pass_discovery(monkeypatch):
+    trusted = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
+    trusted["id"] = 1
+    spoof = _later_block_comment(2, body="  VERDICT PASS not-canonical")
+    spoof["user"] = {"login": "untrusted-reviewer"}
+    _with_comment(monkeypatch, trusted, thread=[[trusted, spoof]])
+    selected = cp.latest_pass_verdict(WO, "codex")
+    assert selected["durable_ref"] == GOOD_HTML
+    cp.verify_durable_verdict(selected)
+
+
+@pytest.mark.parametrize("user", [None, [], {"login": None}, {"login": []}])
+def test_selected_verdict_rejects_unreadable_author(monkeypatch, user):
+    comment = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
+    comment["user"] = user
+    _with_comment(monkeypatch, comment)
+    with pytest.raises(cp.ProtocolError, match="unreadable verdict carrier author identity"):
+        cp.verify_durable_verdict(_verdict())
 
 
 @pytest.mark.parametrize("comment_id,expected", [(99, 0), (100, 0), (101, 1)])
