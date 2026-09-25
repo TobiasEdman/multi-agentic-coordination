@@ -901,6 +901,63 @@ VERDICT_LINE_RE = re.compile(
     r" reviewer=(\S+) author=(\S+)$",
     re.MULTILINE,
 )
+_VERDICT_ANNOUNCEMENT_RE = re.compile(r"^[ \t]*VERDICT[ \t]+(?:PASS|BLOCK)\b")
+
+
+def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[str, ...]]:
+    """Normalize line endings/trailing whitespace, not prose into authority.
+
+    A trusted carrier's machine-record prefix is a commitment to the schema.
+    Refuse malformed announcements even alongside a valid line. Quoted prose
+    and Markdown examples are not canonical verdict announcements.
+    """
+    _require(isinstance(body, str), "unreadable verdict carrier body")
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    lines = []
+    fence = None
+    for raw in normalized.split("\n"):
+        line = raw.rstrip(" \t")
+        if fence is not None:
+            char, width, container_indent = fence
+            if re.fullmatch(
+                " {"
+                + str(container_indent)
+                + ","
+                + str(container_indent + 3)
+                + "}"
+                + re.escape(char)
+                + "{"
+                + str(width)
+                + r",}",
+                line.expandtabs(4),
+            ):
+                fence = None
+                continue
+            if (
+                container_indent
+                and line
+                and not line.expandtabs(4).startswith(" " * container_indent)
+            ):
+                # A dedent ends the list container and its fenced example.
+                fence = None
+            else:
+                continue
+        opening = re.match(r"^( {0,3})((?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$", line)
+        if opening and not (opening[3][0] == "`" and "`" in opening[4]):
+            indent = len((opening[1] + opening[2]).expandtabs(4)) if opening[2] else 0
+            fence = (opening[3][0], len(opening[3]), indent)
+            continue
+        if line.startswith(("    ", "\t")):
+            continue  # Indented Markdown code is an example, not a decision.
+        if refuse_malformed and _VERDICT_ANNOUNCEMENT_RE.match(line):
+            _require(
+                VERDICT_LINE_RE.fullmatch(line) is not None,
+                "trusted carrier announces a malformed VERDICT; refusing unknown evidence",
+            )
+        lines.append(line)
+    return VERDICT_LINE_RE.findall("\n".join(lines))
+
+
 # Round 6: the ACK line binds counterparty, work object, and an immutable
 # digest of the exact intent it consents to — actor-free replay is dead.
 ACK_LINE_RE = re.compile(r"^ACK (\S+) (\S+) by (\S+) intent_sha256=([0-9a-f]{64})$", re.MULTILINE)
@@ -1706,6 +1763,7 @@ def verify_durable_verdict(verdict: dict) -> None:
         f"durable_ref {verdict['durable_ref']!r} is not a comment URL on {verdict['work_object']}",
     )
     comment = _gh_json(["api", f"repos/{repo}/issues/comments/{match.group(1)}"])
+    _require(isinstance(comment, dict), "unreadable verdict carrier comment")
     # Round-5 finding 1: exact source binding. The API tells us where the
     # comment truly lives; a rewritten durable_ref cannot borrow another
     # PR's carrier, prose cannot stand in for the canonical line, and an
@@ -1718,12 +1776,22 @@ def verify_durable_verdict(verdict: dict) -> None:
         comment.get("issue_url") == f"https://api.github.com/repos/{repo}/issues/{number}",
         f"comment issue_url {comment.get('issue_url')!r} is not {verdict['work_object']}",
     )
-    author = comment.get("user", {}).get("login")
+    user = comment.get("user")
+    _require(
+        isinstance(user, dict) and isinstance(user.get("login"), str),
+        "unreadable verdict carrier author identity",
+    )
+    author = user["login"]
     _require(
         author in TRUSTED_COMMENT_AUTHORS,
         f"verdict comment authored by {author!r}, not a trusted verdict carrier",
     )
-    lines = VERDICT_LINE_RE.findall(comment.get("body", ""))
+    if comment.get("updated_at") is not None:
+        _require(
+            parse_ts(comment["updated_at"]) == parse_ts(comment.get("created_at")),
+            "durable verdict is an edited trusted carrier — refusing unknown history",
+        )
+    lines = _verdict_lines(comment.get("body", ""))
     _require(
         len(lines) == 1,
         f"durable comment must carry exactly one canonical VERDICT line, found {len(lines)}",
@@ -1907,15 +1975,24 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
             continue
         body = comment.get("body")
         _require(isinstance(body, str), "unreadable comment body in later-verdict history")
-        lines = VERDICT_LINE_RE.findall(body)
-        if not any(line[:5] == expected for line in lines):
-            continue
         user = comment.get("user")
         _require(
             isinstance(user, dict) and isinstance(user.get("login"), str) and bool(user["login"]),
             "later BLOCK carrier has unreadable author identity",
         )
         if user["login"] not in TRUSTED_COMMENT_AUTHORS:
+            continue
+        # A trusted later comment may have held a BLOCK before an edit
+        # removed the machine line. Check BEFORE parsing or tuple filtering.
+        # This conservatively rejects edited trusted prose too; a body read
+        # cannot reconstruct its prior contents or detect a deleted comment.
+        if comment.get("updated_at") is not None:
+            _require(
+                parse_ts(comment["updated_at"]) == parse_ts(comment.get("created_at")),
+                "later BLOCK history contains an edited trusted carrier — refusing unknown history",
+            )
+        lines = _verdict_lines(body)
+        if not any(line[:5] == expected for line in lines):
             continue
         _require(len(lines) == 1, "later BLOCK must carry exactly one canonical VERDICT line")
         reviewer, author = lines[0][5:]
@@ -1968,7 +2045,10 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # created_at comparison. Order by the immutable comment id instead, and
     # exclude the carrier itself rather than everything sharing its second.
     carrier_id = int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
-    since = str(verdict["durable_ts"]).replace("+00:00", "Z")
+    since = quote(
+        parse_ts(verdict["durable_ts"]).astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
+        safe="",
+    )
     later = _gh_json_all(f"repos/{repo}/issues/{number}/comments?since={since}")
     later_blocks = _later_block_count(verdict, later, carrier_id)
     # A PR's baseRefOid can remain frozen after its target branch advances.
@@ -3869,7 +3949,9 @@ def latest_pass_verdict(work_object: str, reviewer_runtime: str) -> dict:
     repo, number = _split_work_object(work_object)
     candidates: list[tuple[int, dict]] = []
     for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
-        lines = VERDICT_LINE_RE.findall(str(comment.get("body", "")))
+        # Discovery is not authentication; the selected carrier is verified
+        # below. Untrusted malformed prose cannot poison candidate discovery.
+        lines = _verdict_lines(str(comment.get("body", "")), refuse_malformed=False)
         if len(lines) != 1:
             continue
         decision, line_object, head, base_name, base, reviewer, author = lines[0]

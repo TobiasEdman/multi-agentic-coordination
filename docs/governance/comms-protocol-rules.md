@@ -100,7 +100,25 @@ annan PR:s bärare — API:t säger var kommentaren verkligen bor),
 bärarmängden (`TRUSTED_COMMENT_AUTHORS`), `created_at` == `durable_ts`,
 och radens samtliga fält exakt-lika verdiktets — inklusive rollerna
 (sjätte varvet): en roll-svappad presentation är en annan rad. Prosa,
-delsträngar och negerad text ("no PASS") binder ingenting. Samma mönster
+delsträngar och negerad text ("no PASS") binder ingenting.
+
+Radslut (LF, CRLF, CR) och avslutande mellanslag/tabbar normaliseras.
+Beslutsraden ska stå separat, utan Markdown-omslag; citat, inline-kod,
+indragna kodrader och fenced code blocks är exempel, inte beslut.
+En betrodd bärare som börjar en fristående rad med `VERDICT PASS` eller
+`VERDICT BLOCK` men inte följer formatet avvisas som oläsbar evidens.
+Obetrodda kommentarer skapar inte beslut genom sådana rader.
+
+Redigerade betrodda verdikt avvisas när `updated_at` skiljer sig från
+`created_at`. Samma kontroll görs på senare betrodda kommentarer före
+parsning, även om en tidigare BLOCK-rad kan ha ersatts av prosa. Detta
+avvisar även redigerad betrodd prosa konservativt. Den lästa historiken
+bevisar inte att ingen kommentar raderats, ändrats inom tidsstämpelns
+upplösning eller ändrats efter kontrollen. Kontrollen skapar ingen
+immutabel händelselogg. Senare BLOCK ordnas efter kommentar-ID och binds
+till exakt objekt, head, base, baseRefName och oberoende granskarroll.
+
+Samma mönster
 för principal-grants (`GRANT <allow|deny> <klass> to <runtime>
 [object=<owner/repo#N>]`, författad av betrodd principal, servertid
 `created_at` == `granted_at`, oediterad, och objekt-scopade grants måste

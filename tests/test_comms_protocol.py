@@ -2520,6 +2520,137 @@ def test_r9_carrier_itself_is_not_a_later_block(monkeypatch, jit_sources):
     assert cp.gh_jit_snapshot(verdict, "codex", [])["later_blocks"] == 0
 
 
+@pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"])
+@pytest.mark.parametrize("trailing", ["", " ", "\t"])
+def test_verdict_line_whitespace_normalized(monkeypatch, jit_sources, ending, trailing):
+    _with_comment(monkeypatch, _comment(CANON + trailing + ending, GOOD_HTML, GOOD_ISSUE))
+    cp.verify_durable_verdict(_verdict())
+    block = _later_block_comment()
+    block["body"] = f"Review{ending}{block['body']}{trailing}{ending}Details"
+    assert cp._later_block_count(_verdict(), [block], 1) == 1
+
+
+@pytest.mark.parametrize("replacement", ["", "No BLOCK remains", "See another task"])
+def test_edited_trusted_later_comment_refused_before_parsing(replacement):
+    comment = _later_block_comment(body=replacement, updated_at=_iso(NOW))
+    with pytest.raises(cp.ProtocolError, match="edited trusted carrier"):
+        cp._later_block_count(_verdict(), [comment], 1)
+    comment["user"] = {"login": "untrusted-reviewer"}
+    assert cp._later_block_count(_verdict(), [comment], 1) == 0
+
+
+def test_unedited_trusted_later_prose_is_ignored():
+    comment = _later_block_comment(body="No BLOCK remains")
+    comment["updated_at"] = comment["created_at"]
+    assert cp._later_block_count(_verdict(), [comment], 1) == 0
+
+
+def test_edited_block_cannot_become_selected_pass(monkeypatch):
+    comment = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
+    comment.update(id=1, updated_at=_iso(NOW))
+    _with_comment(monkeypatch, comment, thread=[[comment]])
+    candidate = cp.latest_pass_verdict(WO, "codex")
+    with pytest.raises(cp.ProtocolError, match="edited trusted carrier"):
+        cp.verify_durable_verdict(candidate)
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "VERDICT BLOCK",
+        "VERDICT PASS wrong schema",
+        " VERDICT BLOCK",
+        CANON.replace("head=", "head ="),
+        CANON.replace(HEAD, "short"),
+        CANON + " unexpected=field",
+        CANON + "\nVERDICT BLOCK invalid",
+    ],
+)
+def test_trusted_malformed_machine_announcements_refused(monkeypatch, line):
+    _with_comment(monkeypatch, _comment(line, GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="malformed VERDICT"):
+        cp.verify_durable_verdict(_verdict())
+    comment = _later_block_comment(body=line)
+    with pytest.raises(cp.ProtocolError, match="malformed VERDICT"):
+        cp._later_block_count(_verdict(), [comment], 1)
+    comment["user"] = {"login": "untrusted-reviewer"}
+    assert cp._later_block_count(_verdict(), [comment], 1) == 0
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "> {line}",
+        "`{line}`",
+        "    {line}",
+        "\t{line}",
+        "```text\n{line}\n```",
+        "~~~\n{line}\n~~~",
+        "````\n```\n{line}\n````",
+        "  ```\n{line}\n  ```",
+        "- ```text\n  {line}\n  ```",
+        "1. ~~~\n   {line}\n   ~~~",
+        "10. ```text\n    {line}\n    ```",
+        "123456789. ```text\n           {line}\n           ```",
+        "10. ```text\n    {line}\n",  # A dedent also ends the list container.
+    ],
+)
+def test_markdown_examples_do_not_become_verdicts(monkeypatch, wrapper):
+    example = wrapper.format(line=CANON)
+    _with_comment(monkeypatch, _comment(example, GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="found 0"):
+        cp.verify_durable_verdict(_verdict())
+    block = _later_block_comment()
+    block["body"] = wrapper.format(line=block["body"])
+    assert cp._later_block_count(_verdict(), [block], 1) == 0
+    block["body"] += "\n" + _later_block_comment()["body"]
+    assert cp._later_block_count(_verdict(), [block], 1) == 1
+    # A real decision after the example still binds; closed fences do not
+    # suppress the rest of the review.
+    _with_comment(monkeypatch, _comment(example + "\n" + CANON, GOOD_HTML, GOOD_ISSUE))
+    cp.verify_durable_verdict(_verdict())
+
+
+@pytest.mark.parametrize("comment_id,expected", [(99, 0), (100, 0), (101, 1)])
+def test_fully_canonical_block_ordered_by_immutable_id(comment_id, expected):
+    block = _later_block_comment(comment_id)
+    assert cp._later_block_count(_verdict(), [block], 100) == expected
+
+
+@pytest.mark.parametrize("body", [None, 123, [], {}])
+def test_unreadable_verdict_body_is_protocol_error(monkeypatch, body):
+    _with_comment(monkeypatch, _comment(body, GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="unreadable verdict carrier body"):
+        cp.verify_durable_verdict(_verdict())
+    with pytest.raises(cp.ProtocolError, match="unreadable comment body"):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1)
+
+
+@pytest.mark.parametrize("comment", [None, [], 123])
+def test_unreadable_verdict_comment_is_protocol_error(monkeypatch, comment):
+    _with_comment(monkeypatch, comment)
+    with pytest.raises(cp.ProtocolError, match="unreadable verdict carrier comment"):
+        cp.verify_durable_verdict(_verdict())
+    with pytest.raises(cp.ProtocolError, match="unreadable comment in"):
+        cp._later_block_count(_verdict(), [comment], 1)
+
+
+def test_later_block_author_runtime_diagnostic():
+    comment = _later_block_comment()
+    comment["body"] = comment["body"].replace("author=claude", "author=unknown")
+    with pytest.raises(cp.ProtocolError, match="later BLOCK author must be one of.*unknown"):
+        cp._later_block_count(_verdict(), [comment], 1)
+
+
+@pytest.mark.parametrize("stamp", ["2026-09-09T00:55:00+13:00", "2026-09-08T07:25:00-04:30"])
+def test_comment_since_normalized_to_utc_and_encoded(jit_sources, stamp):
+    cp.gh_jit_snapshot(_verdict(durable_ts=stamp), "codex", [])
+    paths = [arg for call in jit_sources["calls"] for arg in call if "comments?since=" in arg]
+    assert paths == [
+        "repos/TobiasEdman/multi-agentic/issues/47/comments?since=2026-09-08T11%3A55%3A00Z&per_page=100"
+    ]
+
+
 # ------------- hook wiring: first active run_merge_gate consumer
 
 
