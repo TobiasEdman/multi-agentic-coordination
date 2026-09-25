@@ -28,11 +28,24 @@ PYTHONPATH=src uv run python scripts/sync_multimodel_continuity.py --apply
 PYTHONPATH=src uv run python scripts/sync_multimodel_continuity.py --verify
 ```
 
-The sync adds a Claude `Notification:idle_prompt` command hook with
-`asyncRewake: true`. Codex registers its exact local task address through the
-existing SessionStart inbox hook, and `tell` queues a body-free pointer with
-the supported `codex queue` command. Restart both runtimes after applying:
-hook configuration is loaded at session start.
+The sync adds a Claude `Stop` command hook with `asyncRewake: true` and no
+matcher. Each completed turn starts a deduplicated inbox watcher; after a
+message wakes a turn, its next `Stop` rearms the watcher. This replaces the
+managed `Notification:idle_prompt` registration, whose producer depends on
+the Claude interface. Unrelated user hooks are preserved.
+
+The watcher waits at most 24 hours within a live Claude session. Session
+teardown ends its wake capability; in particular, `claude -p` terminates remaining
+async hooks when the query finishes. Interrupted or failed turns may not emit
+`Stop`. A fresh completed turn is needed to arm the watcher again. Installer and
+isolated subprocess tests do not prove native delivery: verify in the target
+Claude interface that a completed turn starts the watcher, an idle message
+resumes a turn, and a second message resumes another turn after rearming.
+
+Codex registers its exact local task address through the existing SessionStart
+inbox hook, and `tell` queues a body-free pointer with the supported
+`codex queue` command. Restart both runtimes after applying: hook configuration
+is loaded at session start.
 
 Codex treats user hooks as untrusted until their exact definitions have been
 reviewed. After `--apply`, open `/hooks`, review the listed commands, and trust

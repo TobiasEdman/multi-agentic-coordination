@@ -68,7 +68,7 @@ HOOK_REGISTRATIONS = (
     ("SessionEnd", None, "session-inbox-ack.sh"),
     ("SessionEnd", None, "session-snapshot.sh"),
 )
-CLAUDE_WAKE_REGISTRATION = ("Notification", "idle_prompt", "session-inbox-wake.sh")
+CLAUDE_WAKE_REGISTRATION = ("Stop", None, "session-inbox-wake.sh")
 CLAUDE_WAKE_TIMEOUT_SECONDS = 24 * 60 * 60
 MANAGED_SKILLS = ("checkpoint", "recall", "tell", "handoff")
 GLOBAL_BLOCK = """## Shared multimodel continuity
@@ -276,7 +276,9 @@ def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
             None,
         )
         if matching is None:
-            matching = {"matcher": matcher, "hooks": []}
+            matching = {"hooks": []}
+            if matcher is not None:
+                matching["matcher"] = matcher
             groups.append(matching)
         matching["hooks"].append(
             {

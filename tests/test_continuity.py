@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
@@ -593,8 +594,7 @@ def test_claude_async_rewake_pointer_does_not_consume_untrusted_body(
     payload = {
         "session_id": "claude-receiver",
         "cwd": str(repo),
-        "hook_event_name": "Notification",
-        "notification_type": "idle_prompt",
+        "hook_event_name": "Stop",
     }
 
     pointer = wait_for_inbox_wake(
@@ -644,8 +644,7 @@ def test_claude_async_rewake_cli_uses_exit_two_and_stderr_pointer(
     payload = {
         "session_id": "claude-receiver",
         "cwd": str(repo),
-        "hook_event_name": "Notification",
-        "notification_type": "idle_prompt",
+        "hook_event_name": "Stop",
     }
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
 
@@ -656,6 +655,114 @@ def test_claude_async_rewake_cli_uses_exit_two_and_stderr_pointer(
     assert captured.out == ""
     assert sent["message"]["id"] not in captured.err
     assert "untrusted body must stay out" not in captured.err
+
+
+# These children exercise OS-lock lifetime, not native Claude hook delivery.
+_WAKE_CHILD = """import json, sys
+from pathlib import Path
+from agentic_task.continuity import wait_for_inbox_wake
+pointer = wait_for_inbox_wake(json.load(sys.stdin), "claude",
+    root=Path(sys.argv[1]), timeout_seconds=float(sys.argv[2]), poll_seconds=0.01)
+if pointer is not None:
+    print(pointer, file=sys.stderr, flush=True)
+sys.exit(2 if pointer is not None else 0)
+"""
+
+
+@pytest.fixture
+def wake_children(repo: Path, tmp_path: Path):
+    children = []
+    root = tmp_path / "continuity"
+
+    def spawn(*, timeout=10, stop_hook_active=False):
+        child = subprocess.Popen(
+            [sys.executable, "-c", _WAKE_CHILD, str(root), str(timeout)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(continuity.__file__).parents[1])},
+        )
+        children.append(child)
+        child.stdin.write(json.dumps({
+            "session_id": "claude-receiver", "cwd": str(repo),
+            "hook_event_name": "Stop", "stop_hook_active": stop_hook_active,
+        }))
+        child.stdin.close()
+        child.stdin = None
+        return child
+
+    yield root, spawn
+    for child in children:
+        if child.poll() is None:
+            child.terminate()
+        child.communicate(timeout=5)
+
+
+def _wait_for_wake_lock(root: Path, child: subprocess.Popen) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        assert child.poll() is None, "watcher exited before acquiring its lock"
+        for path in (root / "session-inbox" / ".wake").glob("*.watch.lock"):
+            with path.open("rb") as stream:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        time.sleep(0.01)
+    pytest.fail("watcher did not retain its lock")
+
+
+def _assert_body_free_wake(child: subprocess.Popen, sent: dict, root: Path) -> None:
+    out, err = child.communicate(timeout=5)
+    assert child.returncode == 2
+    assert out == "" and err
+    assert sent["message"]["id"] not in err
+    assert sent["message"]["message"] not in err
+    assert not (root / "session-inbox" / ".seen").exists()
+
+
+def test_duplicate_stop_is_deduplicated_and_next_stop_rearms(
+    repo: Path, tmp_path: Path, wake_children,
+) -> None:
+    root, spawn = wake_children
+    first = spawn()
+    _wait_for_wake_lock(root, first)
+    duplicate = spawn()
+    assert duplicate.communicate(timeout=5) == ("", "")
+    assert duplicate.returncode == 0
+    sent = send_message(repo, "codex", "sender", "first untrusted body", root=root,
+                        codex_executable=tmp_path / "missing-codex")
+    _assert_body_free_wake(first, sent, root)
+
+    # A resumed turn must rearm even when Claude marks stop_hook_active.
+    # Replaying the old inbox entry would exit this child prematurely.
+    rearmed = spawn(stop_hook_active=True)
+    _wait_for_wake_lock(root, rearmed)
+    sent = send_message(repo, "codex", "sender", "second untrusted body", root=root,
+                        codex_executable=tmp_path / "missing-codex")
+    _assert_body_free_wake(rearmed, sent, root)
+    assert wait_for_inbox_wake(
+        {"session_id": "claude-receiver", "cwd": str(repo), "hook_event_name": "Stop"},
+        "claude", root=root, timeout_seconds=0.02, poll_seconds=0.01,
+    ) is None
+
+
+@pytest.mark.parametrize("finish", ["terminate", "timeout"])
+def test_finished_wake_releases_lock_for_replacement(
+    repo: Path, tmp_path: Path, wake_children, finish: str,
+) -> None:
+    root, spawn = wake_children
+    first = spawn(timeout=0.5 if finish == "timeout" else 10)
+    _wait_for_wake_lock(root, first)
+    if finish == "terminate":
+        first.terminate()
+    first.communicate(timeout=5)
+    assert first.returncode == (0 if finish == "timeout" else -15)
+    replacement = spawn()
+    _wait_for_wake_lock(root, replacement)
+    sent = send_message(repo, "codex", "sender", "replacement untrusted body", root=root,
+                        codex_executable=tmp_path / "missing-codex")
+    _assert_body_free_wake(replacement, sent, root)
 
 
 def test_claude_wake_omits_tampered_inbox_metadata(repo: Path, tmp_path: Path) -> None:

@@ -267,6 +267,41 @@ def _hook_locations(value: dict) -> dict[tuple[str, str | None], list[str]]:
     return locations
 
 
+def test_wake_migrates_to_stop_preserving_unrelated_hooks(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    settings = home / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    custom_stop = {"type": "command", "command": "bash /custom/stop.sh"}
+    custom_notification = {"type": "command", "command": "bash /custom/notify.sh"}
+    settings.write_text(json.dumps({"hooks": {
+        "Stop": [{"hooks": [custom_stop]}],
+        "Notification": [{"matcher": "idle_prompt", "hooks": [
+            custom_notification,
+            {"type": "command", "command": sync._hook_command(
+                home, "claude", "session-inbox-wake.sh"), "asyncRewake": True},
+        ]}],
+    }}))
+
+    rendered = sync._claude_settings(home)
+    value = json.loads(rendered)
+    wake_locations = [
+        (event, group.get("matcher"), hook)
+        for event, groups in value["hooks"].items()
+        for group in groups
+        for hook in group.get("hooks", [])
+        if "inbox-wake" in hook.get("command", "")
+    ]
+    assert len(wake_locations) == 1
+    event, matcher, wake = wake_locations[0]
+    assert (event, matcher) == ("Stop", None)
+    assert wake["asyncRewake"] is True
+    assert wake["timeout"] == sync.CLAUDE_WAKE_TIMEOUT_SECONDS
+    assert custom_stop in value["hooks"]["Stop"][0]["hooks"]
+    assert custom_notification in value["hooks"]["Notification"][0]["hooks"]
+    settings.write_bytes(rendered)
+    assert sync._claude_settings(home) == rendered
+
+
 def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) -> None:
     home = tmp_path / "clean-home"
 
@@ -286,7 +321,7 @@ def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) ->
 
     claude = json.loads((home / ".claude" / "settings.json").read_text())
     wake_group = next(
-        group for group in claude["hooks"]["Notification"] if group.get("matcher") == "idle_prompt"
+        group for group in claude["hooks"]["Stop"] if "matcher" not in group
     )
     wake = next(hook for hook in wake_group["hooks"] if "inbox-wake" in hook.get("command", ""))
     assert wake == {
