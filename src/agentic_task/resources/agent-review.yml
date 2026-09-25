@@ -22,7 +22,7 @@ jobs:
       - name: Bind and verify exact review resources
         env:
           REVIEWED_SHA: ${{ github.event.pull_request.head.sha }}
-          VERIFIER_SHA256: 129b8d95ae3493b9b44a317394156cfb40ebf9aef13f49bd5cb69ecea9619ac5
+          VERIFIER_SHA256: b10e732d30f46740ff936fedcbc1a70c9b72ab7bca1602b013eac880afb59cd8
         run: |
           set -eu
           test "$(git rev-parse HEAD)" = "$REVIEWED_SHA"
