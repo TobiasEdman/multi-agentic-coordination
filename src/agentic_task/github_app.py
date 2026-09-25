@@ -54,9 +54,12 @@ COORDINATION_AUTHOR_PERMISSIONS: Mapping[str, str] = {
 EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
     "issues": "write", "pull_requests": "read", "metadata": "read",
 }
-# The live base is read through GET git/ref; no contents mutation is admitted.
+# Use PR write for timeline comments: live publication with PR read returned
+# HTTP 403, matching the discrepancy reported in rest-api-description#6994.
+# The transport still admits only one comment POST to the bound PR; it cannot
+# create/update/merge PRs. The live base GET needs contents:read, never write.
 OPERATOR_COMMENT_PERMISSIONS: Mapping[str, str] = {
-    "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "read",
+    "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write",
 }
 CLAIM_AUTHORITY_PERMISSIONS: Mapping[str, str] = {
     "contents": "write", "metadata": "read",
