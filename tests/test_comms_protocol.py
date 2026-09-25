@@ -5467,7 +5467,9 @@ def test_hidden_gate_id_erased_by_marker_projection_is_not_lost(monkeypatch):
         cp.authenticated_gates(WO)
 
 
-@pytest.mark.parametrize("login", ["untrusted-reviewer", *cp.TRUSTED_PRINCIPALS, *cp.RUNTIME_ACK_AUTHORS.values()])
+@pytest.mark.parametrize(
+    "login", ["untrusted-reviewer", *cp.TRUSTED_PRINCIPALS, *cp.RUNTIME_ACK_AUTHORS.values()]
+)
 def test_untrusted_canonical_pass_cannot_outrank_coordinator(monkeypatch, login):
     trusted = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
     trusted["id"] = 1
@@ -5479,7 +5481,9 @@ def test_untrusted_canonical_pass_cannot_outrank_coordinator(monkeypatch, login)
     cp.verify_durable_verdict(selected)
 
 
-@pytest.mark.parametrize("user", [None, {}, {"login": None}, {"login": []}, {"login": "untrusted-reviewer"}])
+@pytest.mark.parametrize(
+    "user", [None, {}, {"login": None}, {"login": []}, {"login": "untrusted-reviewer"}]
+)
 def test_noncarrier_pass_does_not_become_discovery_candidate(monkeypatch, user):
     spoof = _comment(CANON, GOOD_HTML, GOOD_ISSUE)
     spoof.update(id=999, user=user)
@@ -5500,8 +5504,12 @@ def test_newer_edited_trusted_pass_is_not_skipped_for_older_one(monkeypatch):
         cp.verify_durable_verdict(selected)
 
 
-@pytest.mark.parametrize("login", [*cp.TRUSTED_COMMENT_AUTHORS, *cp.TRUSTED_PRINCIPALS, *cp.RUNTIME_ACK_AUTHORS.values()])
-@pytest.mark.parametrize("mutation", ["backtick-head", "html-separator", "decision-colon", "uppercase-head"])
+@pytest.mark.parametrize(
+    "login", [*cp.TRUSTED_COMMENT_AUTHORS, *cp.TRUSTED_PRINCIPALS, *cp.RUNTIME_ACK_AUTHORS.values()]
+)
+@pytest.mark.parametrize(
+    "mutation", ["backtick-head", "html-separator", "decision-colon", "uppercase-head"]
+)
 def test_trusted_authors_share_malformed_verdict_refusal(jit_sources, login, mutation):
     block = _later_block_comment(user={"login": login})
     old, new = {
@@ -5516,3 +5524,282 @@ def test_trusted_authors_share_malformed_verdict_refusal(jit_sources, login, mut
         cp.gh_jit_snapshot(_verdict(), "codex", [])
     block["user"]["login"] = "untrusted-reviewer"
     assert cp.gh_jit_snapshot(_verdict(), "codex", [])["later_blocks"] == 0
+
+
+_PRESENTATION_WRAPPERS = [
+    "**{}**",
+    "_{}_",
+    "~~{}~~",
+    "`{}`",
+    '<b title="x > y">{}</b>',
+    "**<i>_{}_</i>**",
+]
+
+
+@pytest.mark.parametrize("wrapper", _PRESENTATION_WRAPPERS)
+def test_inline_presentation_cannot_erase_current_block(jit_sources, wrapper):
+    canonical = _later_block_comment()["body"]
+    for token in canonical.split()[:6]:
+        block = _later_block_comment(body=canonical.replace(token, wrapper.format(token), 1))
+        jit_sources["comments"] = [[block]]
+        with pytest.raises(cp.ProtocolError):
+            cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
+@pytest.mark.parametrize("wrapper", _PRESENTATION_WRAPPERS)
+def test_inline_presentation_cannot_erase_revocation(monkeypatch, wrapper):
+    canonical = "REVOKE merge to claude object=" + WO
+    grant, later = _principal_grant_with_history(monkeypatch, canonical, scope=WO)
+    for token in canonical.split():
+        later["body"] = canonical.replace(token, wrapper.format(token), 1)
+        with pytest.raises(cp.ProtocolError):
+            cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize("wrapper", _PRESENTATION_WRAPPERS)
+def test_inline_presentation_cannot_erase_gate(monkeypatch, wrapper):
+    comment = _gate_comment_json(10, "declared", "g1", "claude")
+    canonical = comment["body"]
+    _with_comments(monkeypatch, [comment])
+    for token in canonical.split():
+        comment["body"] = canonical.replace(token, wrapper.format(token), 1)
+        try:
+            gates = cp.authenticated_gates(WO)
+        except cp.ProtocolError:
+            continue
+        assert gates, comment["body"]
+
+
+@pytest.mark.parametrize("marker", [">>", "> - ", "> 12. ", "- > - ", " > > > "])
+def test_nested_layout_markers_cannot_erase_block(marker):
+    body = marker + ("\n" + marker).join(_later_block_comment()["body"].split())
+    with pytest.raises(cp.ProtocolError):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1)
+
+
+@pytest.mark.parametrize(
+    "mutation", ["object", "head", "branch", "base", "object-suffix", "head-suffix", "base-suffix"]
+)
+def test_presentation_refusal_keeps_unambiguous_tuples_separate(jit_sources, mutation):
+    canonical = _later_block_comment()["body"]
+    old, new = {
+        "object": (WO, "Other/project#47"),
+        "head": ("head=" + HEAD, "head=" + "d" * 40),
+        "branch": ("baseRefName=main", "baseRefName=main-other"),
+        "base": ("base=" + BASE, "base=" + "e" * 40),
+        "object-suffix": (WO, WO + "0"),
+        "head-suffix": ("head=" + HEAD, "head=" + HEAD + "0"),
+        "base-suffix": ("base=" + BASE, "base=" + BASE + "0"),
+    }[mutation]
+    block = _later_block_comment(body=canonical.replace(old, new).replace("BLOCK", "**BLOCK**"))
+    jit_sources["comments"] = [[block]]
+    assert cp.gh_jit_snapshot(_verdict(), "codex", [])["later_blocks"] == 0
+
+
+def test_presentation_scan_cannot_stitch_distinct_records(jit_sources):
+    canonical = _later_block_comment()["body"]
+    block = canonical.replace("base=" + BASE, "base=" + "e" * 40)
+    other = canonical.replace("head=" + HEAD, "head=" + "d" * 40)
+    body = (block + "\n" + other + "\n" + canonical.replace("BLOCK", "PASS")).replace(
+        "BLOCK", "**BLOCK**"
+    )
+    jit_sources["comments"] = [[_later_block_comment(body=body)]]
+    assert cp.gh_jit_snapshot(_verdict(), "codex", [])["later_blocks"] == 0
+
+
+@pytest.mark.parametrize("scope", ["Other/project#1", WO + "0"])
+def test_presentation_revocation_keeps_unrelated_explicit_scope(monkeypatch, scope):
+    grant, later = _principal_grant_with_history(
+        monkeypatch, f"**REVOKE** merge to claude object=**{scope}**", scope=WO
+    )
+    cp._verify_principal_grant(grant)
+    later["body"] = f"**REVOKE** merge to claude\nobject=**{scope}**"
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "VERDICT **BLOCK** {tuple}",
+        "<span data-note='VERDICT **BLOCK** {tuple}'>status</span>",
+        "VERDICT &#66;LOCK {tuple}",
+        "VERDICT&nbsp;**BLOCK** {tuple}",
+    ],
+)
+def test_presentation_markup_and_entities_preserve_veto(body):
+    fields = _later_block_comment()["body"].split("BLOCK ", 1)[1]
+    with pytest.raises(cp.ProtocolError):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=body.format(tuple=fields))], 1)
+
+
+@pytest.mark.parametrize("scope", [WO + "0", "Other/project#1"])
+@pytest.mark.parametrize("wrapper", ["**{}**", "<i>{}</i>", "`{}`"])
+def test_decorated_adjacent_scope_stays_with_its_revocation(monkeypatch, scope, wrapper):
+    assignment = wrapper.format("object=" + scope)
+    grant, later = _principal_grant_with_history(
+        monkeypatch, "REVOKE merge to claude " + assignment, scope=WO
+    )
+    if "<" in wrapper:
+        # The source-preserving stream cannot prove the tag's provenance
+        # after projection. A noncanonical HTML scope stays ambiguous.
+        with pytest.raises(cp.ProtocolError, match="revoked"):
+            cp._verify_principal_grant(grant)
+    else:
+        cp._verify_principal_grant(grant)
+    later["body"] = "REVOKE merge to claude; REVOKE merge to claude " + assignment
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+    later["body"] = "REVOKE merge to claude\n" + assignment
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize("wrapper", _PRESENTATION_WRAPPERS)
+@pytest.mark.parametrize("kind", ["VERDICT", "GRANT", "ACK", "GATE"])
+def test_presentation_projection_never_creates_positive_authority(kind, wrapper):
+    pattern, canonical = {
+        "VERDICT": (cp.VERDICT_LINE_RE, CANON),
+        "GRANT": (cp.GRANT_LINE_RE, "GRANT allow merge to claude"),
+        "ACK": (cp.ACK_LINE_RE, f"ACK i1 {WO} by codex intent_sha256={'a' * 64}"),
+        "GATE": (cp.GATE_LINE_RE, f"GATE cleared g1 {WO} by claude"),
+    }[kind]
+    assert cp._decision_lines(wrapper.format(canonical), pattern, kind) == []
+
+
+def test_presentation_literal_field_collision_refuses_conservatively():
+    body = _later_block_comment()["body"].replace("baseRefName=main", "baseRefName=_main_")
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation("REVOKE **merge** to claude", _authority("principal-direct"))
+
+
+def test_presentation_projection_preserves_physical_lines_and_decodes_once():
+    assert (
+        cp._tag_refusal_text("REVOKE merge to claude<x\n>object=Other/project#1").count("\n") == 1
+    )
+    assert "<b" in cp._tag_refusal_text("&lt;b&gt;BLOCK&lt;/b&gt;")
+    assert "&lt;" in cp._tag_refusal_text("&amp;lt;b&gt;")
+
+
+def test_removing_presentation_sources_reopens_production_gate(monkeypatch, jit_sources):
+    real = cp._refusal_sources
+
+    def before(body):
+        for source, normalize in real(body):
+            if normalize not in (cp._presentation_refusal_text, cp._tag_refusal_text):
+                yield source, normalize
+
+    block = _later_block_comment(body=_later_block_comment()["body"].replace("BLOCK", "**BLOCK**"))
+    jit_sources["comments"] = [[block]]
+    with pytest.raises(cp.ProtocolError):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+    monkeypatch.setattr(cp, "_refusal_sources", before)
+    snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    snapshot["read_at"] = _iso(NOW)
+    assert cp.evaluate_gate_readings(_verdict(), snapshot, NOW) == (True, [])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<i>REVOKE</i> merge to claude object={scope}",
+        "R&#69;VOKE merge to claude object={scope}",
+        "**REVOKE** merge to claude object=**{scope}**",
+        '<span title="**REVOKE** merge to claude object={scope}">status</span>',
+    ],
+)
+def test_presentation_revocation_binds_delimiters_in_target_scope(body):
+    scope = "Some_Owner/some_repo#47"
+    with pytest.raises(cp.ProtocolError):
+        cp._refuse_revocation(
+            body.format(scope=scope), _authority("principal-direct", work_object=scope)
+        )
+
+
+@pytest.mark.parametrize("login", ["untrusted-reviewer", "multi-agentic-reviewer-claude[bot]"])
+def test_presentation_gate_spoof_is_inert(monkeypatch, login):
+    comment = _gate_comment_json(10, "declared", "g1", "codex", login=login, edited=True)
+    comment["body"] = comment["body"].replace("GATE", "**GATE**")
+    _with_comments(monkeypatch, [comment])
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_presentation_block_from_untrusted_author_is_inert(jit_sources):
+    comment = _later_block_comment(user={"login": "untrusted-reviewer"})
+    comment["body"] = comment["body"].replace("BLOCK", "**BLOCK**")
+    jit_sources["comments"] = [[comment]]
+    assert cp.gh_jit_snapshot(_verdict(), "codex", [])["later_blocks"] == 0
+
+
+def test_presentation_scans_are_bounded_on_repeated_near_matches():
+    import subprocess
+    import sys
+
+    script = r"""
+from agentic_task import comms_protocol as cp
+wo = "TobiasEdman/multi-agentic#47"
+expected = ("BLOCK", wo, "a" * 40, "main", "b" * 40)
+for body in ("<x '<" * 10000, "<x>" * 20000, "&notAnEntity;" * 6000,
+             "> 1. " * 10000, "**VERDICT** **BLOCK** " * 2500):
+    assert not cp._noisy_block_present(body, expected)
+    for source, prepare in cp._refusal_sources(body):
+        assert cp._noisy_gate_candidates(source, prepare(wo)) == []
+record = {"subject":"merge", "granted_to":"claude", "work_object":wo}
+cp._refuse_revocation(("**REVOKE** merge to claude object=Other/repo#1 " * 1000), record)
+try:
+    cp._refuse_revocation("REVOKE merge to claude object=" + "X" * 5000 + "/repo#1", record)
+except cp.ProtocolError:
+    pass
+else:
+    raise AssertionError("scope budget exhaustion accepted")
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=15
+    )
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize(
+    "assignment",
+    [
+        "&lt;b&gt;object=Other/project#1&lt;/b&gt;",
+        "&amp;lt;b&amp;gt;object=Other/project#1&amp;lt;/b&amp;gt;",
+    ],
+)
+def test_encoded_tags_cannot_be_reinterpreted_to_narrow_revocation(monkeypatch, assignment):
+    grant, _ = _principal_grant_with_history(
+        monkeypatch, "**REVOKE** merge to claude " + assignment, scope=WO
+    )
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize(
+    "reference", ["&#000000000066;", "&#x000000000000042;", "&#" + "0" * 5000 + "66;", "&Bscr;"]
+)
+def test_full_numeric_entity_run_cannot_erase_veto(reference):
+    # Bscr is a compatibility B; numeric leading zeroes do not change B.
+    body = _later_block_comment()["body"].replace("BLOCK", reference + "LOCK")
+    with pytest.raises(cp.ProtocolError):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "**REVOKE** merge to claude <&#105;>object=Other/project#1",
+        "<span title='**REVOKE** merge to claude <i title=\"&quot;>object=Other/project#1\">'>",
+    ],
+)
+def test_entity_formed_tag_syntax_cannot_narrow_revocation(monkeypatch, body):
+    grant, _ = _principal_grant_with_history(monkeypatch, body, scope=WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+def test_noisy_numeric_scope_truncation_cannot_erase_malformed_tail():
+    body = "R\u034fEVOKE merge to claude object=Other/project#" + "1" * 5000 + "!"
+    with pytest.raises(cp.ProtocolError, match="unreadable explicit REVOKE scope"):
+        cp._refuse_revocation(body, _authority("principal-direct", work_object=WO))

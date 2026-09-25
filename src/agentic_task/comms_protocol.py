@@ -52,6 +52,7 @@ confirm theirs.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
@@ -1017,10 +1018,6 @@ def _ascii_refusal_text(body: str) -> str:
     return re.sub(r"[^\x20-\x7e]", "", body)
 
 
-def _spaced_ascii_refusal_text(body: str) -> str:
-    return _ascii_refusal_text(_refusal_text(body))
-
-
 _LINE_MARKER_RE = re.compile(r"^[ \t]*(?:[-*+>|]|\d{1,9}[.)])[ \t]*", re.MULTILINE)
 
 
@@ -1028,35 +1025,133 @@ def _pipe_refusal_text(value: str) -> str:
     return value.replace("|", " ")
 
 
+# Lexical presentation bytes are ambiguous only in refusal scans. A marker
+# can disappear inside a token or separate two tokens. Keep original text as
+# an independent view so removing a tag cannot hide a veto in its attributes.
+_PRESENTATION_MARKERS = str.maketrans({char: "\x00" for char in "*_~`|"})
+_CHARACTER_REFERENCE_RE = re.compile(r"&[A-Za-z][A-Za-z0-9]{0,31};?")
+_NESTED_LINE_MARKERS_RE = re.compile(r"^(?:[ \t]*(?:[-*+>|]|[0-9]{1,9}[.)])[ \t]*)+", re.MULTILINE)
+
+
+def _presentation_refusal_text(body: str, *, tags: bool = False, entities: bool = True) -> str:
+    """One bounded lexical pass, not a Markdown/HTML rendering model.
+
+    Consume each source character at most once. Quotes protect '>' inside
+    lexical tags; '<' restarts a malformed tag, so unmatched openers cannot
+    trigger repeated suffix scans. Entity decoding is one-pass: decoded '<'
+    is data, never a newly opened tag or entity. Original newlines survive tag removal.
+    Fields and bodies use identical transforms, but only bodies strip layout
+    prefixes. Meaningful delimiter collisions conservatively refuse.
+    """
+    result = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if (
+            tags
+            and char == "<"
+            and index + 1 < len(body)
+            and (
+                body[index + 1].isascii()
+                and (body[index + 1].isalpha() or body[index + 1] in "/!?")
+            )
+        ):
+            end = index + 1
+            quote = None
+            while end < len(body):
+                current = body[end]
+                if current == "<" and quote is None:
+                    break
+                if quote:
+                    if current == quote:
+                        quote = None
+                elif current in "\"'":
+                    quote = current
+                elif current == ">":
+                    break
+                end += 1
+            if end < len(body) and body[end] == ">" and quote is None:
+                result.append("\x00" + "".join(c for c in body[index : end + 1] if c in "\r\n"))
+                index = end + 1
+                continue
+            # Copy the already-scanned malformed span once. Its contents
+            # remain available to the independent non-tag projection too.
+            result.append(body[index:end].translate(_PRESENTATION_MARKERS))
+            index = end
+            continue
+        if char == "&":
+            if body.startswith("&#", index):
+                end = index + 2
+                radix = 10
+                digits = "0123456789"
+                if end < len(body) and body[end] in "xX":
+                    end += 1
+                    radix = 16
+                    digits += "abcdefABCDEF"
+                start = end
+                value = 0
+                while end < len(body) and body[end] in digits:
+                    # Consume all digits, including any number of leading
+                    # zeroes, without constructing an unbounded integer.
+                    value = min(0x110000, value * radix + int(body[end], radix))
+                    end += 1
+                if end > start:
+                    if end < len(body) and body[end] == ";":
+                        end += 1
+                    decoded = html.unescape(f"&#{value};")
+                    result.append(decoded.translate(_PRESENTATION_MARKERS))
+                    index = end
+                    continue
+            reference = _CHARACTER_REFERENCE_RE.match(body, index)
+            if reference:
+                decoded = html.unescape(reference[0])
+                # Append decoded data without rescanning it as source.
+                # Callers must preserve that one-pass boundary.
+                result.append(decoded.translate(_PRESENTATION_MARKERS))
+                index = reference.end()
+                continue
+        result.append(char.translate(_PRESENTATION_MARKERS))
+        index += 1
+    return "".join(result)
+
+
+def _tag_refusal_text(body: str) -> str:
+    return _presentation_refusal_text(body, tags=True)
+
+
 def _refusal_sources(body: str):
-    """Retain raw text alongside one bounded list/quote/table projection."""
+    """Raw source plus bounded layout and lexical presentation projections."""
     yield body, str
     physical = body.replace("\r\n", "\n").replace("\r", "\n")
     yield _pipe_refusal_text(_LINE_MARKER_RE.sub("", physical)), _pipe_refusal_text
+    layout = _NESTED_LINE_MARKERS_RE.sub("\x00", physical)
+    # Both are necessary: a tag can enclose a payload in its attributes, or
+    # interrupt tokens in surrounding text. No recursive renderer is used.
+    for normalize in (_presentation_refusal_text, _tag_refusal_text):
+        yield normalize(layout), normalize
 
 
 def _refusal_views(body: str, pattern: re.Pattern):
     """Yield negative-only scans and the matching field normalization.
 
-    The deletion views preserve ASCII separators and permit fields emptied
-    by deletion. Never use these views or relaxed patterns for authority.
     Raw and Cf scans remain independent so lossy views cannot erase vetoes.
+    The bounded noisy scanners cover ASCII deletion, including empty fields;
+    duplicating that work as more whole-text views provides no extra guard.
     """
-    erased_pattern = re.compile(pattern.pattern.replace(r"\S+", r"\S*"), pattern.flags)
     for source, prepare_field in _refusal_sources(body):
-        for normalize, probe in (
-            (str, pattern),
-            (_refusal_text, pattern),
-            (_ascii_refusal_text, erased_pattern),
-            (_spaced_ascii_refusal_text, erased_pattern),
-        ):
-            # Bind defaults: callers may retain all views before consuming
-            # their field transforms. Line-prefix markers belong to source
-            # layout, not to a field value such as the subject "-merge".
-            def normalize_field(value, norm=normalize, prepare=prepare_field):
-                return norm(prepare(value))
+        yield from _source_refusal_views(source, prepare_field, pattern)
 
-            yield normalize(source), normalize_field, probe
+
+def _source_refusal_views(source: str, prepare_field, pattern: re.Pattern):
+    for normalize, probe in (
+        (str, pattern),
+        (_refusal_text, pattern),
+    ):
+
+        def normalize_field(value, norm=normalize, prepare=prepare_field):
+            return norm(prepare(value))
+
+        yield normalize(source), normalize_field, probe
 
 
 # A marker can represent either inserted noise or a token separator. Keeping
@@ -1179,10 +1274,17 @@ def _refuse_noisy_revocation(physical: str, record: dict) -> None:
         subject = prepare(record["subject"])
         if prepare is _pipe_refusal_text:
             subject = subject.strip(" ")
-        _refuse_noisy_revocation_in_view(source, dict(record, subject=subject))
+        prepared = dict(record, subject=subject)
+        if record.get("work_object") is not None:
+            prepared["work_object"] = prepare(record["work_object"])
+        _refuse_noisy_revocation_in_view(
+            source, prepared, projected=prepare in (_presentation_refusal_text, _tag_refusal_text)
+        )
 
 
-def _refuse_noisy_revocation_in_view(physical: str, record: dict) -> None:
+def _refuse_noisy_revocation_in_view(
+    physical: str, record: dict, *, projected: bool = False
+) -> None:
     # An entirely erased subject leaves a single collapsed separator. The
     # raw view still retains it; this lossy view must not silently lose it.
     parts = ["REVOKE", "to", record["granted_to"]]
@@ -1191,7 +1293,7 @@ def _refuse_noisy_revocation_in_view(physical: str, record: dict) -> None:
     pattern = _NOISY_SEPARATOR.join(_noisy_literal(value) for value in parts)
     view = _noisy_refusal_text(physical)
     for match in re.finditer(pattern + r"(?![\w-])", view):
-        tail = view[match.end() :]
+        tail = _adjacent_revocation_scope(view, match.end(), project=not projected)
         scope = None
         scope_start = re.match(
             _NOISY_SEPARATOR + _noisy_literal("object") + r"[ \x00]*=" + r"[ \x00]*", tail
@@ -1305,10 +1407,39 @@ REVOKE_LINE_RE = re.compile(r"^REVOKE (\S+) to (\S+?)(?: object=(\S+))?$", re.MU
 # into an unscoped revocation. These probes only refuse; they grant nothing.
 _REVOKE_PREFIX_RE = re.compile(r"REVOKE (\S+) to (" + "|".join(KNOWN_RUNTIMES) + r")(?![\w-])")
 _REVOKE_SCOPE_RE = re.compile(
-    r"^[`\"']*("
+    r"^[`\"'\x00]*("
     + WORK_OBJECT_RE.pattern.removeprefix("^").removesuffix("$")
-    + r")(?=$|[\s`\"'>)}\]]|-->)"
+    + r")(?=$|[\s\x00`\"'>)}\]]|-->)"
 )
+
+
+def _adjacent_revocation_scope(view: str, offset: int, *, project: bool) -> str:
+    """Resolve only this occurrence's adjacent scope, never a later REVOKE.
+
+    Raw matching scopes win. Delimiters around an explicit unrelated scope
+    must not make a raw prefix look unscoped. Limit each tail probe to 4096
+    view characters; a cut token has a non-boundary sentinel and refuses
+    rather than accepting an incomplete scope. This also bounds repeated
+    REVOKE starts without repeatedly projecting the entire remaining body.
+    """
+    probe = view[offset : offset + 4096] + ("!" if len(view) - offset > 4096 else "")
+    explicit = None
+    # Never lex an already projected tail again: an entity can have formed
+    # a tag name, quote or delimiter. Original source may offer one-pass
+    # alternatives; transformed streams are parsed exactly as received.
+    candidates = (
+        (probe, _presentation_refusal_text(probe), _tag_refusal_text(probe))
+        if project
+        else (probe,)
+    )
+    for candidate in candidates:
+        start = re.match(r"[\s\x00]+object[\s\x00]*=[\s\x00]*", candidate)
+        if start:
+            if _REVOKE_SCOPE_RE.match(candidate[start.end() :]):
+                return candidate
+            if explicit is None:
+                explicit = candidate
+    return explicit if explicit is not None else probe
 
 
 def _refuse_revocation(body: str, record: dict) -> None:
@@ -1316,25 +1447,32 @@ def _refuse_revocation(body: str, record: dict) -> None:
     # to an existing unscoped REVOKE and silently narrow its scope.
     target_scope = record.get("work_object")
     for physical in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        for view, normalize, pattern in _refusal_views(physical, _REVOKE_PREFIX_RE):
-            for match in pattern.finditer(view):
-                if match.groups() != (
-                    normalize(record["subject"]),
-                    normalize(record["granted_to"]),
-                ):
-                    continue
-                tail = view[match.end() :]
-                scope = None
-                scope_start = re.match(r"\s+object\s*=\s*", tail)
-                if scope_start:
-                    scoped = _REVOKE_SCOPE_RE.match(tail[scope_start.end() :])
-                    _require(scoped is not None, "unreadable explicit REVOKE scope; refusing")
-                    scope = scoped[1]
-                _require(
-                    scope
-                    not in (None, normalize(target_scope) if target_scope is not None else None),
-                    "grant revoked by a later authenticated REVOKE on the same issue",
-                )
+        for source, prepare in _refusal_sources(physical):
+            projected = prepare in (_presentation_refusal_text, _tag_refusal_text)
+            for view, normalize, pattern in _source_refusal_views(
+                source, prepare, _REVOKE_PREFIX_RE
+            ):
+                for match in pattern.finditer(view):
+                    if match.groups() != (
+                        normalize(record["subject"]),
+                        normalize(record["granted_to"]),
+                    ):
+                        continue
+                    tail = _adjacent_revocation_scope(view, match.end(), project=not projected)
+                    scope = None
+                    scope_start = re.match(r"[\s\x00]+object[\s\x00]*=[\s\x00]*", tail)
+                    if scope_start:
+                        scoped = _REVOKE_SCOPE_RE.match(tail[scope_start.end() :])
+                        _require(scoped is not None, "unreadable explicit REVOKE scope; refusing")
+                        scope = scoped[1]
+                    _require(
+                        scope
+                        not in (
+                            None,
+                            normalize(target_scope) if target_scope is not None else None,
+                        ),
+                        "grant revoked by a later authenticated REVOKE on the same issue",
+                    )
         _refuse_noisy_revocation(physical, record)
 
 

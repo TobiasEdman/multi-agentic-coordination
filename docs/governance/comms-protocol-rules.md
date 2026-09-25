@@ -131,13 +131,13 @@ payload. En extra avvisningsvy tar bort en inledande list-/citatmarkör per
 fysisk rad (`-`, `*`, `+`, `>`, `|` eller högst nio siffror följda av punkt eller högerparentes)
 och ersätter tabellstrecket `|` med mellanslag. Det upptäcker även många
 uppdelade list- och tabellpayloads; det är ingen fullständig Markdown-parser.
-Råtexten bevaras som
-egen sökvy. Ytterligare avvisningsvyer tar bort Unicode-kategori `Cf` och
-förenklar blanktecken, eller tar bort tecken utanför utskrivbar ASCII
-(`U+0020`–`U+007E`), både direkt och efter blankteckenförenklingen. Fält som
-blir tomma vid borttagningen behåller sina avgränsare och kan fortfarande
-stoppa flödet. En separat mönsterkontroll tillåter borttagna tecken både inne
-i ord och som fältavgränsare, med aktuell tupel bunden i mönstret. I den
+Råtexten bevaras som egen sökvy. En avvisningsvy tar bort Unicode-kategori
+`Cf` och förenklar blanktecken. En separat begränsad mönsterkontroll
+behandlar tecken utanför utskrivbar ASCII (`U+0020`–`U+007E`) som möjlig
+infogad text eller fältavgränsare, med aktuell tupel bunden i mönstret.
+Fält som blir tomma behåller sina avgränsare och kan fortfarande stoppa
+flödet. De tidigare dubbla ASCII-borttagningsvyerna är borttagna; den
+begränsade kontrollen täcker samma beteende. I den
 kontrollen räcker BLOCK-inledningen och hela aktuell objekt/head/base-tupel
 för avvisning även om rollsvansen saknas eller är oklar. Långa
 avgränsarsekvenser begränsas; faktiska ASCII-mellanslag får inte försvinna.
@@ -145,12 +145,43 @@ REVOKE granskas per fysisk rad, och en möjlig gräns efter det aktuella
 objektnamnet får inte göra återkallelsen till ett annat objekts återkallelse.
 GATE-förekomster jämförs med råtextens autentiserade rad separat för varje vy.
 
+En gemensam lexikal kontroll hanterar dessutom presentationssyntax. Den
+markerar avgränsarna `*`, `_`, `~`, backtick och `|`, nästlade
+radmarkörer och kompletta HTML-taggar som möjlig infogad text eller
+avgränsare. Två begränsade strömmar behåller respektive neutraliserar
+taggar; då kan en dekorerad invändning i ett attribut inte försvinna när
+en annan vy tar bort taggen. Citat inne i taggar respekteras. Teckenreferenser
+avkodas en gång. Ingen transformerad svans tolkas igen som HTML eller
+teckenreferenser: även ett avkodat taggnamn eller citattecken måste förbli
+data. Numeriska referenser konsumeras helt, även med
+många inledande nollor, utan att bygga obegränsat stora heltal. Originalets fysiska
+radgränser finns kvar även genom taggar. Detta är en lexikal kontroll,
+inte en HTML-/Markdown-renderare. Den försöker inte tolka länkmål, CSS,
+bilder eller godtycklig visuell ekvivalens.
+
+BLOCK måste fortfarande innehålla hela den ordnade objekt/head/bas-tupeln
+i en sammanhängande kandidat. Delar från olika beslut får inte pusslas
+samman. En REVOKE-förekomst bedömer sin direkt anslutande objektscope innan
+den klassas som utan scope: `**object=Other/repo#1**` får inte förvandlas
+till en allmän återkallelse. En senare REVOKE eller nästa fysiska rad får
+inte leverera den första förekomstens scope. Varje sådan svanskontroll har
+en gräns på 4096 tecken per sökvy; en avklippt scope nekas som oläsbar.
+En HTML-dekorerad scope kan fortfarande avvisas som oklar även om den
+avser ett annat objekt. Kontrollen får inte tolka transformerad text igen
+för att försöka bevisa motsatsen. En ny ren kontrollpost krävs då.
+
 Alla dessa kontroller kan enbart avvisa; de ursprungliga byten krävs för ett
 giltigt beslut. Detta är begränsade, förlustbringande kontroller, inte en
 modell av GitHubs rendering eller ett löfte om generell Unicode-ekvivalens.
 Även meningsbärande Unicode kan försvinna: exempelvis kan `feature/å` och
 `feature/ö` bli samma avvisningstupel. En sådan kollision avvisas konservativt
-som oklar evidens och kan därför kräva manuell utredning. Ett BLOCK med
+som oklar evidens och kan därför kräva manuell utredning. Även bokstavliga
+presentationsavgränsare kan kollidera: `_main_` kan vara en annan branch
+eller formaterad `main`; `**merge**` kan vara ett annat ämne eller
+formaterad `merge`. Kontrollen avvisar konservativt även om den negativa
+raden syntaktiskt har en giltig fältform. Råtextens positiva beslut förblir
+exakt bundna och dessa vyer skapar aldrig PASS, GRANT, ACK eller en
+GATE-clear. Ett BLOCK med
 samma head/base men ett casefold-/NFKC-ekvivalent objektnamn avvisas som
 tvetydigt; detta är inte en generell detektor för visuellt lika tecken. Detta gäller
 både den valda PASS-kommentaren och senare kommentarer, även slutna exempel.
@@ -166,7 +197,12 @@ kräver ett nytt självständigt verifierat PASS med högre kommentar-ID än den
 tvetydiga kommentaren; ändrad head/base kräver PASS för den nya tupeln.
 En betrodd bärare som börjar en fristående rad med `VERDICT PASS` eller
 `VERDICT BLOCK` men inte följer formatet avvisas som oläsbar evidens.
-Obetrodda kommentarer skapar inte beslut genom sådana rader.
+Samma kontroll av felaktiga annonseringar gäller alla betrodda invändare;
+principalers och granskar-Appars BLOCK blir fortfarande en avvisning,
+inte en positiv VERDICT-bärare. Vid upptäckt av senaste PASS filtreras
+obehöriga avsändare före rangordning; en nyare redigerad betrodd bärare
+väljs fortfarande och avvisas vid verifiering. Obetrodda kommentarer
+skapar inte beslut genom sådana rader.
 
 Betrodda verdikt samt autentiserade GRANT-, ACK- och GATE-bärare kräver
 läsbara `created_at` och `updated_at`; saknade tidsstämplar bevisar inte en oförändrad kommentar.
