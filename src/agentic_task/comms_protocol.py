@@ -2055,9 +2055,11 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
 def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
     """Count source-bound canonical BLOCKs on the approved tuple.
 
-    The same carrier contract as verify_durable_verdict applies. Prose and
-    untrusted comments are not decisions. Coordinator publication authenticates
-    the carrier only; it does not separately prove reviewer-runtime identity.
+    Counting uses the same carrier contract as verify_durable_verdict.
+    Established reviewer/principal identities have a separate refusal-only
+    path: their objections cannot disappear, but their PASS cannot authorize.
+    Coordinator publication authenticates the carrier only; it does not
+    separately prove reviewer-runtime identity.
     """
     repo, number = _split_work_object(verdict["work_object"])
     expected = (
@@ -2068,6 +2070,7 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
         verdict["base_sha"],
     )
     count = 0
+    objection_authors = set(RUNTIME_ACK_AUTHORS.values()) | set(TRUSTED_PRINCIPALS)
     for comment in comments:
         _require(isinstance(comment, dict), "unreadable comment in later-verdict history")
         comment_id = comment.get("id")
@@ -2084,7 +2087,7 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
             isinstance(user, dict) and isinstance(user.get("login"), str) and bool(user["login"]),
             "later BLOCK carrier has unreadable author identity",
         )
-        if user["login"] not in TRUSTED_COMMENT_AUTHORS:
+        if user["login"] not in set(TRUSTED_COMMENT_AUTHORS) | objection_authors:
             continue
         # A trusted later comment may have held a BLOCK before an edit
         # removed the machine line. Check BEFORE parsing or tuple filtering.
@@ -2094,11 +2097,16 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
             parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
             "later BLOCK history contains an edited trusted carrier — refusing unknown history",
         )
+        if user["login"] not in TRUSTED_COMMENT_AUTHORS:
+            # No positive decision is recognized from this author. Passing no
+            # canonical lines makes both plain and hidden BLOCKs refuse; using
+            # parsed lines here would silently accept a plain objection.
+            _refuse_hidden_block(body, [], expected)
+            continue
         lines = _verdict_lines(body)
         _refuse_hidden_block(body, lines, expected)
         if not any(line[:5] == expected for line in lines):
             continue
-        _require(len(lines) == 1, "later BLOCK must carry exactly one canonical VERDICT line")
         reviewer, author = lines[0][5:]
         _validate_runtime(reviewer, "later BLOCK reviewer")
         _validate_runtime(author, "later BLOCK author")
@@ -2316,7 +2324,8 @@ def run_merge_gate(
     the JIT snapshot from authenticated responses, and evaluates the full
     gate. ``evaluate_gate_readings`` is the pure core — a PASS from it
     alone authorizes nothing (see the trust model in the module
-    docstring). Merge only on (True, [])."""
+    docstring). Merge only on (True, []). Unreadable gate or snapshot evidence
+    may raise ProtocolError; the tool hook catches it and denies the merge."""
     try:
         authenticate_runtime(
             runtime_credential["runtime"],

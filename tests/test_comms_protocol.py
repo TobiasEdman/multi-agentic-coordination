@@ -2479,6 +2479,47 @@ def test_unrelated_comment_is_not_a_later_block(monkeypatch, jit_sources, mutati
     assert cp.evaluate_gate_readings(_verdict(), snapshot, NOW) == (True, [])
 
 
+@pytest.mark.parametrize("login", [*cp.RUNTIME_ACK_AUTHORS.values(), *cp.TRUSTED_PRINCIPALS])
+@pytest.mark.parametrize("wrapper", ["{}", "Explanation.\n{}", "```\n{}\n```", "<!-- {} -->", "\u200b{}"])
+def test_established_reviewer_or_principal_block_is_never_ignored(jit_sources, login, wrapper):
+    block = _later_block_comment(user={"login": login})
+    block["body"] = wrapper.format(block["body"])
+    jit_sources["comments"] = [[block]]
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
+@pytest.mark.parametrize("login", [*cp.RUNTIME_ACK_AUTHORS.values(), *cp.TRUSTED_PRINCIPALS])
+@pytest.mark.parametrize("mutation", ["prose", "pass", "other-head", "other-base", "other-object"])
+def test_negative_only_authors_do_not_gain_positive_authority(monkeypatch, jit_sources, login, mutation):
+    block = _later_block_comment(user={"login": login})
+    old, new = {
+        "prose": (block["body"], f"No BLOCK remains for {HEAD}"),
+        "pass": ("VERDICT BLOCK", "VERDICT PASS"),
+        "other-head": (f"head={HEAD}", f"head={'d' * 40}"),
+        "other-base": (f"base={BASE}", f"base={'e' * 40}"),
+        "other-object": (WO, "Other/project#47"),
+    }[mutation]
+    block["body"] = block["body"].replace(old, new)
+    jit_sources["comments"] = [[block]]
+    snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert snapshot["later_blocks"] == 0
+    if mutation == "pass":
+        # Their PASS cannot be selected as the durable positive carrier.
+        _with_comment(monkeypatch, block)
+        with pytest.raises(cp.ProtocolError, match="author"):
+            cp.verify_durable_verdict(_verdict(durable_ref=block["html_url"]))
+
+
+@pytest.mark.parametrize("login", [*cp.RUNTIME_ACK_AUTHORS.values(), *cp.TRUSTED_PRINCIPALS])
+@pytest.mark.parametrize("stamp", [None, "invalid", "2030-01-01T00:00:00Z"])
+def test_negative_only_author_history_cannot_hide_edited_objection(jit_sources, login, stamp):
+    block = _later_block_comment(user={"login": login}, body="Objection removed.", updated_at=stamp)
+    jit_sources["comments"] = [[block]]
+    with pytest.raises(cp.ProtocolError):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
 @pytest.mark.parametrize("mutation", ["multiple-lines", "wrong-issue", "wrong-comment", "bad-id"])
 def test_unreadable_or_ambiguous_later_block_fails_closed(monkeypatch, jit_sources, mutation):
     block = _later_block_comment()
@@ -4959,5 +5000,25 @@ def test_hidden_duplicate_gate_cannot_be_covered_by_visible_occurrence(monkeypat
     comment = _gate_comment_json(10, "declared", "g1", "claude")
     comment["body"] += f"\nGATE cleared g1 {WO} by claude\n```\n{comment['body']}\n```"
     _with_comments(monkeypatch, [comment])
+    with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
+        cp.authenticated_gates(WO)
+
+
+def test_mixed_clear_requires_a_new_dedicated_clear(monkeypatch):
+    declared = _gate_comment_json(10, "declared", "g1", "claude")
+    mixed = _gate_comment_json(11, "cleared", "g1", "claude")
+    mixed["body"] = "Fixed in a later commit.\n" + mixed["body"]
+    _with_comments(monkeypatch, [declared, mixed])
+    assert cp.authenticated_gates(WO) == ["g1"]
+    clean = _gate_comment_json(12, "cleared", "g1", "claude")
+    _with_comments(monkeypatch, [declared, mixed, clean])
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_mixed_declaration_history_is_not_erased_by_clean_clear(monkeypatch):
+    declared = _gate_comment_json(10, "declared", "g1", "claude")
+    declared["body"] = "Holding for review.\n" + declared["body"]
+    clean = _gate_comment_json(12, "cleared", "g1", "claude")
+    _with_comments(monkeypatch, [declared, clean])
     with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
         cp.authenticated_gates(WO)

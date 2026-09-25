@@ -383,3 +383,20 @@ or selection is never performed.
 These local protections are the baseline layer. The fail-closed online write
 guard, signed policy, GitHub App, and worker identities are activated
 separately for governed autonomous sessions; see `deploy/README.md`.
+
+## Migrate control comments before upgrading
+
+VERDICT, GRANT, ACK and GATE comments now require one canonical nonblank physical
+line in a dedicated comment. Publish explanations separately. Existing comments
+that combine prose or Markdown with a control line no longer grant positive
+authority. An authorized publisher must publish a new dedicated control comment;
+editing the old comment cannot restore its original authenticated history.
+Control fields containing a literal `<` are unsupported, including otherwise
+valid Git branch names; use a supported target branch before requesting a verdict.
+
+A mixed-format GATE clear leaves the gate open; a new dedicated clear from its
+original owner can clear it. A hidden or edited authenticated GATE declaration
+instead makes historical state unprovable even after a clean clear or PASS. That
+case needs a separately authorized recovery mechanism, which this version does
+not provide. Do not delete comments or bypass the gate as a migration workaround.
+See [the control-comment contract](governance/comms-protocol-rules.md) for details.

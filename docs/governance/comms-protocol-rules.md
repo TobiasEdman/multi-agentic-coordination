@@ -132,6 +132,11 @@ tvetydigt; detta är inte en generell detektor för visuellt lika tecken. Detta 
 både den valda PASS-kommentaren och senare kommentarer, även slutna exempel.
 Exempel ska därför använda platshållare, aldrig aktuell tupel. Kontrollen
 ger inte exempel beslutsauktoritet; den avvisar en möjlig dold invändning.
+Senare kommentarer från etablerade granskar-App-identiteter och principaler
+kontrolleras också för matchande BLOCK, även när de inte får bära ett positivt
+VERDICT. Deras kompletta invändning avvisar läsningen; deras PASS skapar ingen
+ny auktoritet. Redigerad eller oläsbar tidshistorik från dessa identiteter kan
+inte tyst dölja en borttagen invändning.
 Orelaterad prosa utan beslutsauktoritet eller matchande BLOCK stoppar inte arbetet. Återupptagning
 kräver ett nytt självständigt verifierat PASS med högre kommentar-ID än den
 tvetydiga kommentaren; ändrad head/base kräver PASS för den nya tupeln.
