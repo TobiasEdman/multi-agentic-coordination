@@ -17,6 +17,10 @@ ledger exits 2; a missing ledger is `missing`, with a null watermark, rather
 than an assertion that there are no obligations. A valid ledger exits 0,
 even when it contains outstanding work or deadline violations.
 
+The watermark hashes the ordered, validated JSON records. Whitespace, JSON
+key order and trailing line separators do not change it. It binds the observed
+protocol state; it is not a byte-integrity checksum or authentication proof.
+
 The next step is derived from the existing roles:
 
 | Local state | Responsible party | Next protocol step |
@@ -60,6 +64,12 @@ take a write lock or create directories, and may similarly fail closed while
 a writer is appending. Re-read after the writer finishes before diagnosing
 corruption. All processes share a same-UID trust model: locks and watermarks
 do not prevent someone from replacing or deleting local files.
+
+A complete final JSON record remains valid if only its line terminator is
+missing. The next validated append, while holding the writer lock, preserves
+every old byte and adds the missing separator before the new record. A stale
+retry still refuses without modifying the file. Incomplete JSON or UTF-8 is
+refused unchanged; adding a separator does not salvage partial records.
 
 This increment provides a CLI consumer for local expectations. It does not
 yet schedule polling, send wake messages, persist newly detected violations,

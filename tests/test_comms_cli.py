@@ -54,6 +54,45 @@ def _status(call):
     return json.loads(result.output)
 
 
+@pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"", b"\r", b" \t"])
+def test_complete_tail_without_separator_remains_appendable(cli, ending):
+    call, write, path = cli
+    registered = _record("registered", "codex", work_object=WORK,
+                         addressee_runtime="claude", what="Granska ändringen")
+    initial = cp.ledger_watermark([])
+    assert write(registered, initial, initialize=True).exit_code == 0
+    watermark = _status(call)["watermark"]
+    before = path.read_bytes().removesuffix(b"\n") + ending
+    path.write_bytes(before)
+    assert _status(call)["watermark"] == watermark
+
+    # A lost response cannot duplicate the fully persisted record, even if
+    # the final newline was lost. A stale retry must not alter the old bytes.
+    assert write(registered, initial, initialize=True).exit_code == 2
+    assert path.read_bytes() == before
+
+    addressed = _record("addressed", "claude")
+    result = write(addressed, watermark)
+    assert result.exit_code == 0, result.output
+    assert path.read_bytes().startswith(before), "existing history must remain byte-for-byte"
+    assert cp.load_ledger(path) == [registered, addressed]
+    assert _status(call)["expectations"][0]["next_runtime"] == "codex"
+
+
+@pytest.mark.parametrize("tail", [b'{"schema_version":', b'\xc3'])
+def test_partial_tail_is_refused_without_repair(cli, tail):
+    call, write, path = cli
+    registered = _record("registered", "codex", work_object=WORK,
+                         addressee_runtime="claude", what="Review")
+    assert write(registered, cp.ledger_watermark([]), initialize=True).exit_code == 0
+    watermark = _status(call)["watermark"]
+    before = path.read_bytes() + tail
+    path.write_bytes(before)
+    assert call("status").exit_code == 2
+    assert write(_record("addressed", "claude"), watermark).exit_code == 2
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("author,reviewer", [("codex", "claude"), ("claude", "codex")])
 def test_round_trip_roles_closure_and_no_reopen(cli, author, reviewer):
     call, write, path = cli

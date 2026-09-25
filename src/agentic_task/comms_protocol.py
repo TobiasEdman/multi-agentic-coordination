@@ -675,7 +675,10 @@ def ledger_write_lock(path: Path):
 
 
 def ledger_watermark(records: list[dict]) -> str:
-    """Content identity for a previously observed, validated ledger snapshot."""
+    """Identity of ordered validated records, independent of JSON whitespace.
+
+    This binds protocol state, not the file's byte representation.
+    """
     content = json.dumps(records, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
@@ -710,8 +713,18 @@ def append_record(
         candidate = existing + [record]
         check_references(candidate)
         replay_expectations(candidate)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        payload = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        with path.open("ab+") as handle:
+            # A crash can leave a complete, replayable JSON record without
+            # its line terminator. Preserve those bytes and separate the next
+            # record. Partial JSON/UTF-8 already failed validation above.
+            handle.seek(0, os.SEEK_END)
+            separator = b""
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    separator = b"\n"
+            handle.write(separator + payload)
             handle.flush()
             os.fsync(handle.fileno())
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
