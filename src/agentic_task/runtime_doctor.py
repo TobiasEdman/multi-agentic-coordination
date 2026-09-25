@@ -162,6 +162,12 @@ def _console_script_ok(source: str) -> bool:
             ast.dump(ast.parse(prefix + simple)),
             ast.dump(ast.parse(prefix + uv_normalization + simple)),
             ast.dump(
+                ast.parse(
+                    prefix + "    if sys.argv[0].endswith('.exe'):\n"
+                    "        sys.argv[0] = sys.argv[0][:-4]\n" + simple
+                )
+            ),
+            ast.dump(
                 ast.parse(prefix + "    sys.argv[0] = sys.argv[0].removesuffix('.exe')\n" + simple)
             ),
         }
@@ -176,15 +182,13 @@ def _cli_package(executable: Path, reference: Path) -> list[Finding]:
     unverified. No .pth file, wrapper or sitecustomize is evaluated by doctor.
     """
     try:
-        launcher = _read(executable.resolve(strict=True)).decode("utf-8")
-        first = launcher.splitlines()[0]
+        launcher_bytes = _read(executable.resolve(strict=True))
+        first = launcher_bytes.split(b"\n", 1)[0].rstrip(b"\r").decode("utf-8")
         interpreter = first.removeprefix("#!")
         if (
             not first.startswith("#!/")
             or len(interpreter.split()) != 1
             or not _python_exists(interpreter)
-            or not os.access(executable, os.X_OK)
-            or not _console_script_ok(launcher)
         ):
             raise ValueError("unsupported entry point")
         prefix = Path(interpreter).parent.parent
@@ -194,21 +198,28 @@ def _cli_package(executable: Path, reference: Path) -> list[Finding]:
         if len(packages) != 1:
             raise ValueError("package missing or ambiguous; may be editable")
         installed = packages[0]
+        # A recognizable interpreter/package location is enough to reject
+        # self-comparison. Unknown generated launcher syntax must not bypass
+        # this refusal and reach byte comparisons against the installed tree.
+        if installed.resolve() == reference.resolve():
+            return [
+                Finding(
+                    "error",
+                    "runtime-reference-is-installed",
+                    f"{reference}: CLI reference and installed package are the same directory; "
+                    "run doctor from a separate reviewed source and select --runtime-cli explicitly",
+                )
+            ]
+        if not os.access(executable, os.X_OK) or not _console_script_ok(
+            launcher_bytes.decode("utf-8")
+        ):
+            raise ValueError("unsupported entry point")
     except (OSError, ValueError, UnicodeError, IndexError):
         return [
             Finding(
                 "error",
                 "runtime-cli-unverified",
                 f"{executable}: cannot statically identify one venv package; no launcher was executed",
-            )
-        ]
-    if installed.resolve() == reference.resolve():
-        return [
-            Finding(
-                "error",
-                "runtime-reference-is-installed",
-                f"{reference}: CLI reference and installed package are the same directory; "
-                "run doctor from a separate reviewed source and select --runtime-cli explicitly",
             )
         ]
     findings = []

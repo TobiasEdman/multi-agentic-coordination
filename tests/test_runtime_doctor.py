@@ -127,6 +127,7 @@ def test_old_cli_is_detected_separately_from_matching_hook_payload(installation)
         "hook-disabled",
         "missing-interpreter",
         "malformed-entry",
+        "malformed-hook",
     ],
 )
 @pytest.mark.parametrize("runtime", ["claude", "codex"])
@@ -136,7 +137,9 @@ def test_gate_route_changes_are_visible(installation, mutation, runtime):
     value = json.loads(path.read_text())
     entry = value["hooks"]["PreToolUse"][0]
     hook = entry["hooks"][0]
-    if mutation == "duplicate":
+    if mutation == "malformed-hook":
+        entry["hooks"] = ["not a hook object"]
+    elif mutation == "duplicate":
         entry["hooks"].append(dict(hook))
     elif mutation == "async":
         hook["async"] = True
@@ -365,7 +368,14 @@ def test_explicit_cli_overrides_uv_modified_path(installation, monkeypatch):
 
 @pytest.mark.parametrize(
     "mutation",
-    ["no-venv", "multiple-packages", "missing-python", "nonexec-entry", "broken-entry-link"],
+    [
+        "no-venv",
+        "multiple-packages",
+        "missing-python",
+        "interpreter-directory",
+        "nonexec-entry",
+        "broken-entry-link",
+    ],
 )
 def test_cli_route_failures_are_errors(installation, mutation):
     home, reference, package, entry, _ = installation
@@ -376,6 +386,10 @@ def test_cli_route_failures_are_errors(installation, mutation):
         other.mkdir(parents=True)
     elif mutation == "missing-python":
         entry.parent.joinpath("python").unlink()
+    elif mutation == "interpreter-directory":
+        interpreter = entry.parent / "python"
+        interpreter.unlink()
+        interpreter.mkdir()
     elif mutation == "nonexec-entry":
         entry.chmod(0o600)
     else:
@@ -496,4 +510,53 @@ def test_pip_console_script_is_inspected_without_execution(installation, modifie
         assert "runtime-reference-is-installed" in {
             f.code for f in rd.inspect_runtime(home, package, runtime_cli=entry)
         }
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "import sys\nfrom agentic_task.cli import main\nif __name__ == '__main__':\n"
+        "    if sys.argv[0].endswith('.exe'):\n        sys.argv[0] = sys.argv[0][:-4]\n"
+        "    sys.exit(main())\n",
+        "raise RuntimeError('unfamiliar installer syntax')\n",
+        "this is deliberately invalid Python!\n",
+        b"# coding: latin-1\n# non-UTF-8: \xe5\n",
+    ],
+)
+def test_self_reference_refused_before_launcher_syntax(installation, monkeypatch, body):
+    home, _, package, entry, marker = installation
+    entry.write_bytes(
+        f"#!{entry.parent / 'python'}\n".encode()
+        + (body if isinstance(body, bytes) else body.encode())
+    )
+
+    def unexpected(*args):
+        pytest.fail("Self-reference rejection must precede body recognition and all comparisons")
+
+    monkeypatch.setattr(rd, "_console_script_ok", unexpected)
+    monkeypatch.setattr(rd, "_compare", unexpected)
+    findings = rd.inspect_runtime(home, package, runtime_cli=entry)
+    assert "runtime-reference-is-installed" in {f.code for f in findings}
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("shape", ["pip25", "uv"])
+def test_generated_launcher_and_valid_symlink_are_inspected(installation, shape):
+    home, reference, _, entry, marker = installation
+    exe = "    if sys.argv[0].endswith('.exe'):\n        sys.argv[0] = sys.argv[0][:-4]\n"
+    if shape == "uv":
+        exe = (
+            "    if sys.argv[0].endswith('-script.pyw'):\n"
+            "        sys.argv[0] = sys.argv[0][:-11]\n" + exe.replace("    if ", "    elif ", 1)
+        )
+    entry.write_text(
+        f"#!{entry.parent / 'python'}\nimport sys\nfrom agentic_task.cli import main\n"
+        "if __name__ == '__main__':\n" + exe + "    sys.exit(main())\n"
+    )
+    real_entry = entry.with_name("real-entry")
+    entry.rename(real_entry)
+    entry.symlink_to(real_entry)
+    findings = rd.inspect_runtime(home, reference, runtime_cli=entry)
+    assert not any(f.severity == "error" for f in findings)
     assert not marker.exists()

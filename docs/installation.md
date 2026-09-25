@@ -118,7 +118,8 @@ this limit; the audit does not reconstruct the effective runtime configuration.
 Exit status is 1 for detected drift, missing files or unverified managed routes;
 2 for invalid command usage; 3 when static inspection has no errors but scope,
 release and native evidence remain incomplete. This diagnostic cannot certify
-operational readiness and currently never returns 0 with `--runtime-home`. It is not a new merge gate. Matching
+operational readiness and currently never returns 0 with `--runtime-home`.
+It is not a new merge gate. Matching
 files, migration receipts and local session records cannot establish trust or
 merge-gate enforcement through either runtime's actual tool path. Complete the
 reviewed installation and fresh native tests before treating the workflow as
