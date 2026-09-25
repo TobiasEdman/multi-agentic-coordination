@@ -2480,7 +2480,9 @@ def test_unrelated_comment_is_not_a_later_block(monkeypatch, jit_sources, mutati
 
 
 @pytest.mark.parametrize("login", [*cp.RUNTIME_ACK_AUTHORS.values(), *cp.TRUSTED_PRINCIPALS])
-@pytest.mark.parametrize("wrapper", ["{}", "Explanation.\n{}", "```\n{}\n```", "<!-- {} -->", "\u200b{}"])
+@pytest.mark.parametrize(
+    "wrapper", ["{}", "Explanation.\n{}", "```\n{}\n```", "<!-- {} -->", "\u200b{}"]
+)
 def test_established_reviewer_or_principal_block_is_never_ignored(jit_sources, login, wrapper):
     block = _later_block_comment(user={"login": login})
     block["body"] = wrapper.format(block["body"])
@@ -2491,7 +2493,9 @@ def test_established_reviewer_or_principal_block_is_never_ignored(jit_sources, l
 
 @pytest.mark.parametrize("login", [*cp.RUNTIME_ACK_AUTHORS.values(), *cp.TRUSTED_PRINCIPALS])
 @pytest.mark.parametrize("mutation", ["prose", "pass", "other-head", "other-base", "other-object"])
-def test_negative_only_authors_do_not_gain_positive_authority(monkeypatch, jit_sources, login, mutation):
+def test_negative_only_authors_do_not_gain_positive_authority(
+    monkeypatch, jit_sources, login, mutation
+):
     block = _later_block_comment(user={"login": login})
     old, new = {
         "prose": (block["body"], f"No BLOCK remains for {HEAD}"),
@@ -5022,3 +5026,330 @@ def test_mixed_declaration_history_is_not_erased_by_clean_clear(monkeypatch):
     _with_comments(monkeypatch, [declared, clean])
     with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
         cp.authenticated_gates(WO)
+
+
+# Regression probes are parser evidence, not claims about GitHub rendering.
+_NON_CF_REFUSAL_CHARS = [
+    "\x00",
+    "\x01",
+    "\x0b",
+    "\x0c",
+    "\x7f",
+    "\x85",
+    "\xa0",
+    "\xb7",
+    "\u0301",
+    "\u034f",
+    "\u0489",
+    "\u115f",
+    "\u1160",
+    "\u1680",
+    "\u17b4",
+    "\u17b5",
+    "\u1ab0",
+    "\u2000",
+    "\u2009",
+    "\u202f",
+    "\u205f",
+    "\u2422",
+    "\u2800",
+    "\u3000",
+    "\u3164",
+    "\ufe00",
+    "\ufe01",
+    "\ufe0f",
+    "\uffa0",
+    "\U000e0100",
+]
+
+
+@pytest.mark.parametrize("char", _NON_CF_REFUSAL_CHARS)
+def test_non_cf_insertion_never_erases_current_block(char):
+    canonical = _later_block_comment()["body"]
+    for offset in range(len(canonical) + 1):
+        body = canonical[:offset] + char + canonical[offset:]
+        try:
+            count = cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1)
+        except cp.ProtocolError:
+            continue
+        assert count > 0, (ascii(char), offset, body)
+
+
+@pytest.mark.parametrize("char", _NON_CF_REFUSAL_CHARS)
+def test_non_cf_insertion_never_erases_gate_declaration(monkeypatch, char):
+    comment = _gate_comment_json(10, "declared", "g1", "claude")
+    canonical = comment["body"]
+    _with_comments(monkeypatch, [comment])
+    for offset in range(len(canonical) + 1):
+        comment["body"] = canonical[:offset] + char + canonical[offset:]
+        try:
+            gates = cp.authenticated_gates(WO)
+        except cp.ProtocolError:
+            continue
+        assert gates, (ascii(char), offset, comment["body"])
+
+
+@pytest.mark.parametrize("char", _NON_CF_REFUSAL_CHARS)
+def test_non_cf_insertion_never_erases_principal_revocation(monkeypatch, char):
+    canonical = "REVOKE merge to claude object=" + WO
+    grant, later = _principal_grant_with_history(monkeypatch, canonical, scope=WO)
+    for offset in range(len(canonical) + 1):
+        later["body"] = canonical[:offset] + char + canonical[offset:]
+        with pytest.raises(cp.ProtocolError, match="revoked|scope"):
+            cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize("branch", ["å", "\u034f", "feature/å"])
+def test_non_cf_block_preserves_unicode_branch_binding(branch):
+    verdict = _verdict(base_ref_name=branch)
+    canonical = _later_block_comment()["body"].replace("baseRefName=main", "baseRefName=" + branch)
+    assert cp._later_block_count(verdict, [_later_block_comment(body=canonical)], 1) == 1
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(verdict, [_later_block_comment(body="VER\u034f" + canonical[3:])], 1)
+
+
+@pytest.mark.parametrize("gate_id", ["å", "\u034f", "g-å"])
+def test_unicode_gate_id_survives_refusal_views_and_owner_clear(monkeypatch, gate_id):
+    declared = _gate_comment_json(10, "declared", gate_id, "claude")
+    cleared = _gate_comment_json(11, "cleared", gate_id, "claude")
+    _with_comments(monkeypatch, [declared])
+    assert cp.authenticated_gates(WO) == [gate_id]
+    _with_comments(monkeypatch, [declared, cleared])
+    assert cp.authenticated_gates(WO) == []
+    declared["body"] = declared["body"].replace("GATE", "GA\u034fTE")
+    with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
+        cp.authenticated_gates(WO)
+
+
+@pytest.mark.parametrize("subject", ["å", "\u034f", "merge-å"])
+def test_revocation_preserves_unicode_subject(subject):
+    record = _authority("principal-direct", subject=subject)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation(f"REV\u034fOKE {subject} to claude", record)
+
+
+@pytest.mark.parametrize("infix", ["\u034f", "\xa0"])
+def test_infix_and_unicode_separator_cannot_erase_block(infix):
+    body = _later_block_comment()["body"].replace("VERDICT", "VER" + infix + "DICT")
+    body = body.replace("BLOCK ", "BLOCK\xa0")
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1)
+
+
+@pytest.mark.parametrize("infix", ["\u034f", "\xa0"])
+def test_infix_and_unicode_separator_cannot_erase_gate(monkeypatch, infix):
+    comment = _gate_comment_json(10, "declared", "g1", "claude")
+    comment["body"] = (
+        comment["body"].replace("GATE", "GA" + infix + "TE").replace("declared ", "declared\xa0")
+    )
+    _with_comments(monkeypatch, [comment])
+    with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
+        cp.authenticated_gates(WO)
+
+
+@pytest.mark.parametrize("infix", ["\u034f", "\xa0"])
+def test_infix_and_unicode_separator_cannot_erase_revocation(infix):
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation(
+            "REV" + infix + "OKE merge\xa0to claude", _authority("principal-direct")
+        )
+
+
+@pytest.mark.parametrize("char", ["\u034f", "\u3164", "\ufe0f", "\xa0", "\x0b"])
+@pytest.mark.parametrize("kind", ["VERDICT", "GRANT", "ACK", "GATE"])
+def test_non_cf_refusal_views_never_create_positive_control(kind, char):
+    pattern, canonical = {
+        "VERDICT": (cp.VERDICT_LINE_RE, CANON),
+        "GRANT": (cp.GRANT_LINE_RE, "GRANT allow merge to claude"),
+        "ACK": (cp.ACK_LINE_RE, f"ACK i1 {WO} by codex intent_sha256={'a' * 64}"),
+        "GATE": (cp.GATE_LINE_RE, f"GATE cleared g1 {WO} by claude"),
+    }[kind]
+    assert cp._decision_lines(canonical[:2] + char + canonical[2:], pattern, kind) == []
+
+
+@pytest.mark.parametrize(
+    "label,pattern,body",
+    [
+        ("GRANT", cp.GRANT_LINE_RE, "GRANT allow <details> to claude"),
+        ("VERDICT", cp.VERDICT_LINE_RE, CANON.replace("baseRefName=main", "baseRefName=<details>")),
+    ],
+)
+def test_matching_single_line_control_cannot_contain_literal_angle(label, pattern, body):
+    assert pattern.fullmatch(body)
+    with pytest.raises(cp.ProtocolError, match="plain-text control line"):
+        cp._decision_lines(body, pattern, label)
+    assert cp._decision_lines(body, pattern, label, refuse_malformed=False) == []
+
+
+@pytest.mark.parametrize("bad_id", [None, "10", True, 0, -1, 10.0])
+def test_malformed_later_principal_id_cannot_hide_revocation(monkeypatch, bad_id):
+    grant, later = _principal_grant_with_history(monkeypatch, "REVOKE merge to claude")
+    later["id"] = bad_id
+    with pytest.raises(cp.ProtocolError, match="comment id"):
+        cp._verify_principal_grant(grant)
+
+
+def test_normalized_gate_runtime_cannot_enter_raw_transition_replay(monkeypatch):
+    # The refusal view authenticates this possible clear, but the raw actor
+    # cannot acquire that identity and must never enter transition replay.
+    declared = _gate_comment_json(10, "declared", "g1", "claude")
+    cleared = _gate_comment_json(
+        11, "cleared", "g1", "cla\u200bude", login=cp.RUNTIME_ACK_AUTHORS["claude"]
+    )
+    _with_comments(monkeypatch, [declared, cleared])
+    assert cp.authenticated_gates(WO) == ["g1"]
+
+
+@pytest.mark.parametrize("explicit_null", [False, True])
+def test_optional_grant_scope_is_consistent_in_all_refusal_views(explicit_null):
+    record = _authority("principal-direct")
+    if explicit_null:
+        record["work_object"] = None
+    cp.validate_record(record)
+    cp._refuse_revocation("REVOKE merge to claude object=Other/project#1", record)
+    cp._refuse_revocation("REV\xa0OKE merge\xa0to claude object=Other/project#1", record)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation("REV\xa0OKE merge\xa0to claude", record)
+
+
+@pytest.mark.parametrize("char", ["\u200b", "\u034f"])
+def test_normalized_declaring_runtime_never_becomes_raw_gate_authority(monkeypatch, char):
+    comment = _gate_comment_json(10, "declared", "g1", "claude")
+    comment["body"] = comment["body"].replace("by claude", "by clau" + char + "de")
+    _with_comments(monkeypatch, [comment])
+    with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
+        cp.authenticated_gates(WO)
+
+
+def test_unicode_fields_that_collide_under_deletion_refuse_conservatively():
+    body = _later_block_comment()["body"].replace("baseRefName=main", "baseRefName=feature/ö")
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(
+            _verdict(base_ref_name="feature/å"), [_later_block_comment(body=body)], 1
+        )
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation(
+            "REVOKE merge-ö to claude", _authority("principal-direct", subject="merge-å")
+        )
+
+
+@pytest.mark.parametrize("suffix", ["\xa00", "\u034f0", "\u31640", " \xa0 0"])
+def test_noisy_scope_boundary_cannot_narrow_revocation(monkeypatch, suffix):
+    body = "REV\xa0OKE merge\xa0to claude object=" + WO + suffix
+    grant, _ = _principal_grant_with_history(monkeypatch, body, scope=WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+def test_noisy_unrelated_scope_and_next_line_scope_are_distinct(monkeypatch):
+    prefix = "REV\xa0OKE merge\xa0to claude"
+    grant, later = _principal_grant_with_history(
+        monkeypatch, prefix + " object=" + WO + "0", scope=WO
+    )
+    cp._verify_principal_grant(grant)
+    later["body"] = prefix + "\nobject=" + WO + "0"
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize("alias", [WO.lower(), WO.replace("T", "Ｔ"), WO.replace("i", "ⅈ", 1)])
+def test_noisy_equivalent_object_block_is_not_lost(alias):
+    body = (
+        _later_block_comment()["body"]
+        .replace("VERDICT", "VER\xa0DICT")
+        .replace("BLOCK " + WO, "BLOCK\xa0" + alias)
+    )
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK|equivalent work object"):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1)
+
+
+@pytest.mark.parametrize("unicode_field", ["å", "\u034f", "feature/å"])
+def test_all_unicode_separators_and_emptied_fields_still_refuse(monkeypatch, unicode_field):
+    body = (
+        _later_block_comment()["body"]
+        .replace("VERDICT", "VER\xa0DICT")
+        .replace("baseRefName=main", "baseRefName=" + unicode_field)
+        .replace(" ", "\xa0")
+    )
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(
+            _verdict(base_ref_name=unicode_field), [_later_block_comment(body=body)], 1
+        )
+    comment = _gate_comment_json(10, "declared", unicode_field, "claude")
+    comment["body"] = comment["body"].replace("GATE", "GA\xa0TE").replace(" ", "\xa0")
+    _with_comments(monkeypatch, [comment])
+    with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
+        cp.authenticated_gates(WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation(
+            f"REV\xa0OKE {unicode_field} to claude".replace(" ", "\xa0"),
+            _authority("principal-direct", subject=unicode_field),
+        )
+
+
+def test_noisy_controls_from_untrusted_authors_ignore_bad_timestamps(monkeypatch):
+    block = _later_block_comment(
+        body=_later_block_comment()["body"]
+        .replace("VERDICT", "VER\xa0DICT")
+        .replace("BLOCK ", "BLOCK\xa0")
+    )
+    block["user"] = {"login": "untrusted"}
+    block["updated_at"] = "not-a-time"
+    assert cp._later_block_count(_verdict(), [block], 1) == 0
+    gate = _gate_comment_json(10, "declared", "g1", "claude", login="untrusted")
+    gate["body"] = gate["body"].replace("GATE", "GA\xa0TE").replace("declared ", "declared\xa0")
+    gate["updated_at"] = "not-a-time"
+    _with_comments(monkeypatch, [gate])
+    assert cp.authenticated_gates(WO) == []
+
+
+def test_noisy_gate_scan_is_bounded_on_long_near_matches():
+    import subprocess
+    import sys
+
+    script = r"""
+from agentic_task import comms_protocol as cp
+wo = "TobiasEdman/multi-agentic#47"
+for run in (" " * 60000, "\xa0" * 60000, " \xa0" * 30000):
+    assert cp._noisy_gate_candidates("GATE declared" + run + "wrong-object by claude", wo) == []
+for ending in ("wrong", wo + " by nobody", wo + "\xa0by\xa0claude",
+               " extra " + wo + " by claude", " extra extra " + wo + " by claude"):
+    body = "GATE\xa0declared\xa0" * 4000 + ending
+    found = cp._noisy_gate_candidates(body, wo)
+    assert bool(found) == (ending.endswith("claude") and not ending.startswith(" extra extra"))
+expected = ("BLOCK", wo, "a" * 40, "main", "b" * 40)
+prefix = "\xa0".join(("VERDICT", "BLOCK", wo, "head=" + expected[2],
+                        "baseRefName=main", "base=" + expected[4], "reviewer=x")) + "\xa0"
+for ending in ("wrong", " extra author=claude"):
+    assert cp._noisy_block_present(prefix * 400 + ending, expected)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=10
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_noisy_casefold_alias_keeps_tuple_binding():
+    obj = "StraSSe/project#47"
+    alias = "Straße/project#47"
+    body = (
+        _later_block_comment()["body"]
+        .replace(WO, alias)
+        .replace("VERDICT", "VER\xa0DICT")
+        .replace("BLOCK ", "BLOCK\xa0")
+    )
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK|equivalent work object"):
+        cp._later_block_count(_verdict(work_object=obj), [_later_block_comment(body=body)], 1)
+    unrelated = body.replace(HEAD, "a" * 40)
+    assert (
+        cp._later_block_count(_verdict(work_object=obj), [_later_block_comment(body=unrelated)], 1)
+        == 0
+    )
+
+
+@pytest.mark.parametrize("scope_syntax", ["object=", "object = ", "ob\xa0ject\xa0=\xa0"])
+def test_noisy_revocation_preserves_unrelated_scope_syntax(scope_syntax):
+    record = _authority("principal-direct", work_object=WO)
+    cp._refuse_revocation("REV\xa0OKE merge\xa0to claude " + scope_syntax + WO + "0", record)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation("REV\xa0OKE merge\xa0to claude " + scope_syntax + WO, record)

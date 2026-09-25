@@ -59,6 +59,7 @@ import shlex
 import sys
 import unicodedata
 from collections import Counter
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -425,13 +426,17 @@ def authenticated_gates(work_object: str) -> list[str]:
         body = str(comment.get("body", ""))
         # Broad candidates only identify which authenticated history may be
         # ambiguous. They never create a transition or clear a gate.
-        views = (body, _refusal_text(body))
-        lines = [line for view in views for line in _GATE_PAYLOAD_RE.findall(view)]
-        if not lines:
-            continue
+        views = list(_refusal_views(body, _GATE_PAYLOAD_RE))
+        matching = [
+            line
+            for view, normalize, pattern in views
+            for line in pattern.findall(view)
+            if line[2] == normalize(work_object)
+        ]
+        noisy_lines = _noisy_gate_candidates(body, work_object)
+        matching.extend(noisy_lines)
         # Only lines naming THIS work object can move its gate state; an
         # unrelated comment is skipped whether or not it was edited.
-        matching = [line for line in lines if line[2] == work_object]
         if not matching:
             continue
         author = comment.get("user", {}).get("login")
@@ -485,17 +490,17 @@ def authenticated_gates(work_object: str) -> list[str]:
             and author
             in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
         ]
-        for index, view in enumerate(views):
+        for view, normalize, pattern in views:
             visible_counts = Counter(
-                (event, _refusal_text(gate_id) if index else gate_id, runtime)
+                (event, normalize(gate_id), normalize(runtime))
                 for event, gate_id, runtime in visible_authenticated
                 if event == "declared"
             )
             negative_counts = Counter(
                 (event, gate_id, runtime)
-                for event, gate_id, line_object, runtime in _GATE_PAYLOAD_RE.findall(view)
+                for event, gate_id, line_object, runtime in pattern.findall(view)
                 if event == "declared"
-                and line_object == work_object
+                and line_object == normalize(work_object)
                 and author
                 in (
                     TRUSTED_PRINCIPALS
@@ -507,6 +512,22 @@ def authenticated_gates(work_object: str) -> list[str]:
                 not (negative_counts - visible_counts),
                 "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
             )
+        noisy_counts = Counter(
+            (event, gate_id, runtime)
+            for event, gate_id, _, runtime in noisy_lines
+            if event == "declared"
+            and author
+            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
+        )
+        visible_noisy_counts = Counter(
+            (event, _ascii_refusal_text(gate_id), runtime)
+            for event, gate_id, runtime in visible_authenticated
+            if event == "declared"
+        )
+        _require(
+            not (noisy_counts - visible_noisy_counts),
+            "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
+        )
         for event, gate_id, runtime in visible_authenticated:
             transitions.append((comment_id, event, gate_id, runtime))
     return _replay_gate_transitions(transitions, work_object)
@@ -949,6 +970,179 @@ def _refusal_text(body: str) -> str:
     return " ".join("".join(char for char in body if unicodedata.category(char) != "Cf").split())
 
 
+def _ascii_refusal_text(body: str) -> str:
+    """Delete characters outside printable ASCII without erasing field separators.
+
+    In particular, a Unicode-only field becomes empty, not a missing field:
+    ``REVOKE å to claude`` must retain the two spaces around its subject.
+    This is a bounded, lossy refusal check, not a rendering model.
+    """
+    return re.sub(r"[^\x20-\x7e]", "", body)
+
+
+def _spaced_ascii_refusal_text(body: str) -> str:
+    return _ascii_refusal_text(_refusal_text(body))
+
+
+def _refusal_views(body: str, pattern: re.Pattern):
+    """Yield negative-only scans and the matching field normalization.
+
+    The deletion views preserve ASCII separators and permit fields emptied
+    by deletion. Never use these views or relaxed patterns for authority.
+    Raw and Cf scans remain independent so lossy views cannot erase vetoes.
+    """
+    erased_pattern = re.compile(pattern.pattern.replace(r"\S+", r"\S*"), pattern.flags)
+    for normalize, probe in (
+        (str, pattern),
+        (_refusal_text, pattern),
+        (_ascii_refusal_text, erased_pattern),
+        (_spaced_ascii_refusal_text, erased_pattern),
+    ):
+        yield normalize(body), normalize, probe
+
+
+# A marker can represent either inserted noise or a token separator. Keeping
+# both interpretations closes mixed NBSP-in-word/NBSP-as-separator cases that
+# no fixed combination of deletion and whitespace folding can represent.
+_NOISY_SEPARATOR = r"[ \x00]+"
+
+
+def _noisy_refusal_text(body: str) -> str:
+    # Two markers retain two boundaries around an erased positional field.
+    # Capping runs also bounds ambiguity; real ASCII spaces are never noise.
+    marked = re.sub(r"[^\x20-\x7e]+", "\x00", body)
+    # Bound ambiguous separator partitions, including alternating space/noise
+    # runs. An actual ASCII space always remains mandatory, never deletable.
+    return re.sub(
+        r"[ \x00]+",
+        lambda match: (" " if " " in match[0] else "") + ("\x00\x00" if "\x00" in match[0] else ""),
+        marked,
+    )
+
+
+def _noisy_literal(value: str) -> str:
+    # Possessive gaps cannot consume the next printable ASCII literal.
+    return r"\x00{0,2}+".join(re.escape(char) for char in _ascii_refusal_text(value))
+
+
+def _noisy_block_present(body: str, expected: tuple[str, ...]) -> bool:
+    _, work_object, head, branch, base = expected
+    fixed = (
+        "VERDICT",
+        "BLOCK",
+        work_object,
+        "head=" + head,
+        "baseRefName=" + branch,
+        "base=" + base,
+    )
+    parts = [_noisy_literal(value) for value in fixed]
+    # A case-only alias is still an ambiguous work object, as in the raw scan.
+    parts[2] = "(?i:" + parts[2] + ")"
+    prefix = _NOISY_SEPARATOR.join(parts)
+    # The negative verb and exact current work tuple already make an
+    # ambiguous veto. Do not scan unconstrained role tails repeatedly.
+    pattern = prefix + r"(?![0-9a-f])"
+    # Preserve compatibility-object detection without turning NBSP inside a
+    # keyword into an undeletable ASCII space before the noise scan.
+    compatible_chars = []
+    for char in body:
+        normalized = char if char.isspace() else unicodedata.normalize("NFKC", char)
+        if not normalized.isascii() and normalized.casefold().isascii():
+            normalized = normalized.casefold()
+        compatible_chars.append(normalized)
+    compatible = "".join(compatible_chars)
+    return any(
+        re.search(pattern, _noisy_refusal_text(view)) is not None for view in (body, compatible)
+    )
+
+
+def _noisy_gate_candidates(body: str, work_object: str) -> list[tuple[str, str, str, str]]:
+    view = _noisy_refusal_text(body)
+    spaces = [index for index, char in enumerate(view) if char == " "]
+    candidates = []
+    for event in ("declared", "cleared"):
+        prefix = _noisy_literal("GATE") + _NOISY_SEPARATOR + _noisy_literal(event)
+        # Prefilter starts once, not once for every possible object suffix.
+        ends = [
+            match.end()
+            for match in re.finditer(prefix, view)
+            if match.end() < len(view) and view[match.end()] in " \x00"
+        ]
+        for runtime in KNOWN_RUNTIMES:
+            suffix = (
+                _NOISY_SEPARATOR.join(
+                    (
+                        _noisy_literal(work_object),
+                        _noisy_literal("by"),
+                        _noisy_literal(runtime),
+                    )
+                )
+                + r"(?![\w-])"
+            )
+            count = 0
+            for match in re.finditer(suffix, view):
+                stop = match.start()
+                if stop == 0 or view[stop - 1] not in " \x00":
+                    continue
+                right = stop
+                while right and view[right - 1] in " \x00":
+                    right -= 1
+                index = bisect_right(ends, stop - 2) - 1
+                while index >= 0:
+                    start = ends[index]
+                    left = start
+                    while left < stop and view[left] in " \x00":
+                        left += 1
+                    # An ASCII space inside the free ID blocks this start
+                    # and every earlier start; marker-only gaps stay ambiguous.
+                    if left < right and bisect_left(spaces, left) != bisect_left(spaces, right):
+                        break
+                    gate_id = _ascii_refusal_text(view[left:right]) if left < right else ""
+                    candidates.append((event, gate_id, work_object, runtime))
+                    count += 1
+                    # One raw control line can cover at most one occurrence.
+                    if count == 2:
+                        break
+                    index -= 1
+                if count == 2:
+                    break
+    return candidates
+
+
+def _refuse_noisy_revocation(physical: str, record: dict) -> None:
+    pattern = _NOISY_SEPARATOR.join(
+        _noisy_literal(value) for value in ("REVOKE", record["subject"], "to", record["granted_to"])
+    )
+    view = _noisy_refusal_text(physical)
+    for match in re.finditer(pattern + r"(?![\w-])", view):
+        tail = view[match.end() :]
+        scope = None
+        scope_start = re.match(
+            _NOISY_SEPARATOR + _noisy_literal("object") + r"[ \x00]*=" + r"[ \x00]*", tail
+        )
+        if scope_start:
+            scoped_tail = tail[scope_start.end() :]
+            target_scope = record.get("work_object")
+            if target_scope is not None:
+                # A marker can terminate the scope as well as disappear.
+                # Check the live scope before deleting noise ("#47 NBSP 0"
+                # must not turn into an unrelated "#470" and revive a grant).
+                target = (
+                    r"[ \x00`\"']*" + _noisy_literal(target_scope) + r"(?=$|[ \x00`\"'>)}\]]|-->)"
+                )
+                _require(
+                    re.match(target, scoped_tail) is None,
+                    "grant revoked by a later authenticated REVOKE on the same issue",
+                )
+            scoped = _REVOKE_SCOPE_RE.match(_ascii_refusal_text(scoped_tail).lstrip())
+            _require(scoped is not None, "unreadable explicit REVOKE scope; refusing")
+            scope = scoped[1]
+        _require(
+            scope not in (None, record.get("work_object")),
+            "grant revoked by a later authenticated REVOKE on the same issue",
+        )
+
+
 def _decision_lines(
     body: str, pattern: re.Pattern, label: str, *, refuse_malformed: bool = True
 ) -> list[tuple[str, ...]]:
@@ -999,11 +1193,10 @@ def _refuse_hidden_block(
     current-tuple BLOCK in an example is ambiguous; use placeholder tuples.
     Prose without that payload is inert.
     """
-    normalized_expected = tuple(_refusal_text(value) for value in expected)
-    views = ((body, expected), (_refusal_text(body), normalized_expected))
     hidden = False
-    for text, target in views:
-        for line in _VERDICT_PAYLOAD_RE.findall(text):
+    for text, normalize, pattern in _refusal_views(body, _VERDICT_PAYLOAD_RE):
+        target = tuple(normalize(value) for value in expected)
+        for line in pattern.findall(text):
             if line[0] != "BLOCK" or line[2:5] != target[2:5]:
                 continue
             _require(
@@ -1013,6 +1206,7 @@ def _refuse_hidden_block(
                 "BLOCK names a non-canonical equivalent work object; refusing ambiguous evidence",
             )
             hidden |= line[:5] == target
+    hidden |= _noisy_block_present(body, expected)
     _require(
         any(line[:5] == expected for line in lines) or not hidden,
         "trusted carrier contains a hidden BLOCK for this tuple — refusing ambiguous evidence",
@@ -1041,10 +1235,14 @@ _REVOKE_SCOPE_RE = re.compile(
 def _refuse_revocation(body: str, record: dict) -> None:
     # Never join physical lines: doing so can attach a following object= line
     # to an existing unscoped REVOKE and silently narrow its scope.
+    target_scope = record.get("work_object")
     for physical in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        for view in (physical, _refusal_text(physical)):
-            for match in _REVOKE_PREFIX_RE.finditer(view):
-                if match.groups() != (record["subject"], record["granted_to"]):
+        for view, normalize, pattern in _refusal_views(physical, _REVOKE_PREFIX_RE):
+            for match in pattern.finditer(view):
+                if match.groups() != (
+                    normalize(record["subject"]),
+                    normalize(record["granted_to"]),
+                ):
                     continue
                 tail = view[match.end() :]
                 scope = None
@@ -1054,9 +1252,11 @@ def _refuse_revocation(body: str, record: dict) -> None:
                     _require(scoped is not None, "unreadable explicit REVOKE scope; refusing")
                     scope = scoped[1]
                 _require(
-                    scope not in (None, record.get("work_object")),
+                    scope
+                    not in (None, normalize(target_scope) if target_scope is not None else None),
                     "grant revoked by a later authenticated REVOKE on the same issue",
                 )
+        _refuse_noisy_revocation(physical, record)
 
 
 # Round 9: gate transitions are authenticated like acks — a ledger row

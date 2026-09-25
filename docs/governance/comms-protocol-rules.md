@@ -107,7 +107,10 @@ kommentarer kräver exakt en kanonisk fysisk textrad. Tomma rader före/efter,
 LF/CRLF/CR och avslutande ASCII-mellanslag/tabbar tillåts. Andra rader,
 förklaringar, citat, kodblock, HTML och Markdown tillhör en separat kommentar.
 En beslutsrad får inte innehålla ett bokstavligt `<`. HTML-entiteter eller
-Unicode-normalisering får aldrig skapa ett positivt beslut.
+Unicode-normalisering får aldrig skapa ett positivt beslut. Inledande
+mellanslag, BOM, avslutande NBSP och extra rader med endast NBSP eller
+nollbreddstecken ingår inte i formatet. Skriv en ny ren kontrollpost om
+verifieraren rapporterar att den saknar en kanonisk rad.
 
 Detta ersätter det tidigare formatet där prosa och beslutsrad kunde samsas
 som bärare. En separat behörig publicerare skriver förklaringen först och
@@ -123,10 +126,28 @@ här. På samma sätt kan oklar principal-historik kräva en ny grant efter den
 oklara kommentaren. Blanda inte ihop formatkorrigering med historikåterställning.
 En betrodd bärare med en komplett BLOCK-payload för aktuell objekt/head/base-tupel
 som inte blir en kanonisk rad avvisas som tvetydig evidens. Sökningen hittar
-även citat, inline-kod, textprefix och Unicode-prefix. Utöver råtexten används en avvisningsvy där osynliga Unicode-
-formattecken tas bort och blanktecken förenklas; originalets negativa träffar
-bevaras alltid. Denna vy används enbart i avvisningskontrollen;
-de ursprungliga byten krävs fortfarande för ett giltigt beslut. Ett BLOCK med
+även citat, inline-kod, textprefix och Unicode-prefix runt en sammanhängande
+payload. Den tar inte bort Markdown-markörer mellan payloadens fält, såsom
+separata tabellceller eller punktlistor; de är inte kontrollformatet. Råtexten bevaras som
+egen sökvy. Ytterligare avvisningsvyer tar bort Unicode-kategori `Cf` och
+förenklar blanktecken, eller tar bort tecken utanför utskrivbar ASCII
+(`U+0020`–`U+007E`), både direkt och efter blankteckenförenklingen. Fält som
+blir tomma vid borttagningen behåller sina avgränsare och kan fortfarande
+stoppa flödet. En separat mönsterkontroll tillåter borttagna tecken både inne
+i ord och som fältavgränsare, med aktuell tupel bunden i mönstret. I den
+kontrollen räcker BLOCK-inledningen och hela aktuell objekt/head/base-tupel
+för avvisning även om rollsvansen saknas eller är oklar. Långa
+avgränsarsekvenser begränsas; faktiska ASCII-mellanslag får inte försvinna.
+REVOKE granskas per fysisk rad, och en möjlig gräns efter det aktuella
+objektnamnet får inte göra återkallelsen till ett annat objekts återkallelse.
+GATE-förekomster jämförs med råtextens autentiserade rad separat för varje vy.
+
+Alla dessa kontroller kan enbart avvisa; de ursprungliga byten krävs för ett
+giltigt beslut. Detta är begränsade, förlustbringande kontroller, inte en
+modell av GitHubs rendering eller ett löfte om generell Unicode-ekvivalens.
+Även meningsbärande Unicode kan försvinna: exempelvis kan `feature/å` och
+`feature/ö` bli samma avvisningstupel. En sådan kollision avvisas konservativt
+som oklar evidens och kan därför kräva manuell utredning. Ett BLOCK med
 samma head/base men ett casefold-/NFKC-ekvivalent objektnamn avvisas som
 tvetydigt; detta är inte en generell detektor för visuellt lika tecken. Detta gäller
 både den valda PASS-kommentaren och senare kommentarer, även slutna exempel.
