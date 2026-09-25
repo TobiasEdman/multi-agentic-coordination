@@ -5498,3 +5498,21 @@ def test_newer_edited_trusted_pass_is_not_skipped_for_older_one(monkeypatch):
     assert selected["durable_ref"] == newer["html_url"]
     with pytest.raises(cp.ProtocolError, match="edited trusted carrier"):
         cp.verify_durable_verdict(selected)
+
+
+@pytest.mark.parametrize("login", [*cp.TRUSTED_COMMENT_AUTHORS, *cp.TRUSTED_PRINCIPALS, *cp.RUNTIME_ACK_AUTHORS.values()])
+@pytest.mark.parametrize("mutation", ["backtick-head", "html-separator", "decision-colon", "uppercase-head"])
+def test_trusted_authors_share_malformed_verdict_refusal(jit_sources, login, mutation):
+    block = _later_block_comment(user={"login": login})
+    old, new = {
+        "backtick-head": (f"head={HEAD}", f"head=`{HEAD}`"),
+        "html-separator": (" baseRefName=", "<br>baseRefName="),
+        "decision-colon": ("BLOCK ", "BLOCK: "),
+        "uppercase-head": (f"head={HEAD}", f"head={HEAD.upper()}"),
+    }[mutation]
+    block["body"] = block["body"].replace(old, new)
+    jit_sources["comments"] = [[block]]
+    with pytest.raises(cp.ProtocolError, match="malformed VERDICT"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+    block["user"]["login"] = "untrusted-reviewer"
+    assert cp.gh_jit_snapshot(_verdict(), "codex", [])["later_blocks"] == 0

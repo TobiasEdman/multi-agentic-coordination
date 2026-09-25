@@ -2364,13 +2364,15 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
             parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
             "later BLOCK history contains an edited trusted carrier — refusing unknown history",
         )
+        # Malformed announcements must refuse for every trusted objector,
+        # before distinguishing authoritative carriers from objections.
+        lines = _verdict_lines(body)
         if user["login"] not in TRUSTED_COMMENT_AUTHORS:
             # No positive decision is recognized from this author. Passing no
             # canonical lines makes both plain and hidden BLOCKs refuse; using
             # parsed lines here would silently accept a plain objection.
             _refuse_hidden_block(body, [], expected)
             continue
-        lines = _verdict_lines(body)
         _refuse_hidden_block(body, lines, expected)
         if not any(_verdict_key(line) == expected for line in lines):
             continue
