@@ -1,0 +1,198 @@
+"""Exercise the CLI and real append/replay boundary in a disposable Git repo."""
+
+import json
+import subprocess
+from datetime import datetime, timedelta, timezone
+
+import pytest
+from typer.testing import CliRunner
+
+from agentic_task import comms_protocol as cp
+from agentic_task.cli import app
+from agentic_task.continuity import repository_identity
+
+NOW = datetime.now(timezone.utc) - timedelta(minutes=30)
+WORK = "Example/project#3"
+
+
+def _record(event, actor, **extra):
+    value = {
+        "schema_version": "1", "kind": "expectation", "event": event,
+        "expectation_id": "review-1", "ts": NOW.isoformat(), "from_runtime": actor,
+    }
+    value.update(extra)
+    return value
+
+
+@pytest.fixture
+def cli(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    root = tmp_path / "continuity"
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", root)
+    path = cp.ledger_path(root, repository_identity(repo)["key"])
+    runner = CliRunner()
+
+    def call(*args):
+        return runner.invoke(app, ["comms", args[0], str(repo), *args[1:]])
+
+    def write(value, watermark, initialize=False, runtime=None):
+        source = tmp_path / "input.json"
+        source.write_text(json.dumps(value))
+        args = ["record", "--record", str(source), "--runtime", runtime or value["from_runtime"],
+                "--if-watermark", watermark]
+        if initialize:
+            args.append("--initialize")
+        return call(*args)
+
+    return call, write, path
+
+
+def _status(call):
+    result = call("status")
+    assert result.exit_code == 0, result.output
+    return json.loads(result.output)
+
+
+@pytest.mark.parametrize("author,reviewer", [("codex", "claude"), ("claude", "codex")])
+def test_round_trip_roles_closure_and_no_reopen(cli, author, reviewer):
+    call, write, path = cli
+    missing = call("status")
+    assert missing.exit_code == 2
+    empty = json.loads(missing.output)
+    assert empty["ledger_state"] == "missing"
+    assert empty["watermark"] is None
+    assert not path.parent.exists(), "read-only status must not create missing state"
+    registered = _record("registered", author, work_object=WORK,
+                         addressee_runtime=reviewer, what="Review exact PR tuple")
+    assert write(registered, empty["initial_watermark"]).exit_code == 2
+    appended = write(registered, empty["initial_watermark"], initialize=True)
+    assert appended.exit_code == 0, appended.output
+    assert json.loads(appended.output)["execution_verified"] is False
+    first = _status(call)
+    row = first["expectations"][0]
+    assert (row["next_runtime"], row["next_protocol_step"]) == (reviewer, "address")
+    # Same lost-response retry cannot append again, even with initialization.
+    assert write(registered, empty["initial_watermark"], initialize=True).exit_code == 2
+    assert len(cp.load_ledger(path)) == 1
+    addressed = _record("addressed", reviewer)
+    assert write(addressed, first["watermark"]).exit_code == 0
+    second = _status(call)
+    row = second["expectations"][0]
+    assert (row["next_runtime"], row["next_protocol_step"]) == (author, "verify_result")
+    assert row["completion_verified"] is False
+    resolved = _record("resolved", author)
+    assert write(resolved, first["watermark"]).exit_code == 2  # stale observation
+    assert write(resolved, second["watermark"]).exit_code == 0
+    terminal = _status(call)
+    assert terminal["expectations"][0]["next_protocol_step"] is None
+    assert terminal["expectations"][0]["completion_verified"] is False
+    assert write(addressed, terminal["watermark"]).exit_code == 2
+    assert len(cp.load_ledger(path)) == 3
+
+
+def test_flip_requires_registrant_rearm_and_keeps_violation(cli):
+    call, write, path = cli
+    registered = _record("registered", "codex", work_object=WORK,
+                         addressee_runtime="claude", what="Review")
+    assert write(registered, cp.ledger_watermark([]), initialize=True).exit_code == 0
+    flip = {"schema_version": "1", "kind": "actionability_flip", "flip_id": "green-1",
+            "work_object": WORK, "description": "CI red to green", "ts": NOW.isoformat(),
+            "from_runtime": "codex"}
+    assert write(flip, _status(call)["watermark"]).exit_code == 0
+    waiting = _status(call)
+    assert waiting["expectations"][0]["pending_flip_ids"] == ["green-1"]
+    assert waiting["expectations"][0]["next_runtime"] == "codex"
+    assert waiting["expectations"][0]["next_protocol_step"] == "rearm"
+    assert len(waiting["missed_rearms"]) == 1
+    rearm = _record("rearmed", "claude", flip_id="green-1")
+    before = path.read_bytes()
+    assert write(rearm, waiting["watermark"]).exit_code == 2
+    assert path.read_bytes() == before
+    rearm.update(from_runtime="codex", ts=datetime.now(timezone.utc).isoformat())
+    assert write(rearm, waiting["watermark"]).exit_code == 0
+    after = _status(call)
+    assert after["expectations"][0]["pending_flip_ids"] == []
+    assert after["expectations"][0]["next_runtime"] == "claude"
+    assert len(after["missed_rearms"]) == 1, "late rearm must not erase missed deadline"
+
+
+def test_missing_or_corrupt_cache_cannot_report_clear(cli):
+    call, write, path = cli
+    registration = _record("registered", "codex", work_object=WORK,
+                           addressee_runtime="claude", what="Review")
+    assert write(registration, cp.ledger_watermark([]), initialize=True).exit_code == 0
+    state = _status(call)
+    path.unlink()
+    assert call("status").exit_code == 2
+    assert write(_record("resolved", "codex"), state["watermark"]).exit_code == 2
+    path.write_text('{"partial":')
+    assert call("status").exit_code == 2
+    before = path.read_bytes()
+    assert write(registration, cp.ledger_watermark([]), initialize=True).exit_code == 2
+    assert path.read_bytes() == before
+
+
+def test_declared_runtime_must_match_record(cli):
+    call, write, path = cli
+    registered = _record("registered", "codex", work_object=WORK,
+                         addressee_runtime="claude", what="Review")
+    result = write(registered, cp.ledger_watermark([]), initialize=True, runtime="claude")
+    assert result.exit_code == 2
+    assert "does not match" in result.output
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("field,bad", [
+    ("kind", []), ("kind", {}), ("expectation_id", ["review-1"]),
+    ("expectation_id", 1), ("what", {"description": "Review"}),
+])
+def test_malformed_record_has_diagnostic_without_write(cli, field, bad):
+    _, write, path = cli
+    registered = _record("registered", "codex", work_object=WORK,
+                         addressee_runtime="claude", what="Review")
+    registered[field] = bad
+    result = write(registered, cp.ledger_watermark([]), initialize=True, runtime="codex")
+    assert result.exit_code == 2
+    assert result.output.startswith("comms:")
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("extra", [
+    {"kind": "actionability_flip", "flip_id": ["f1"], "description": "CI green"},
+    {"kind": "expectation", "event": "rearmed", "flip_id": ["f1"]},
+    {"kind": "intent", "intent_id": ["i1"], "scope": "docs/*", "expected_effect": "Review",
+     "addressee_runtime": "claude", "reversible": True},
+    {"kind": "ack", "intent_id": ["i1"]},
+    {"kind": "objection", "intent_id": ["i1"]},
+    {"kind": "gate", "event": "declared", "gate_id": ["g1"], "description": "Block",
+     "evidence_ref": "https://github.com/Example/project/issues/3#issuecomment-1"},
+])
+def test_unhashable_identifier_rejected_on_write_and_read(cli, extra):
+    call, write, path = cli
+    malformed = _record("registered", "codex", work_object=WORK,
+                        addressee_runtime="claude", what="Review")
+    malformed.update(extra)
+    result = write(malformed, cp.ledger_watermark([]), initialize=True)
+    assert result.exit_code == 2
+    assert "non-empty string" in result.output
+    assert not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(malformed) + "\n")
+    before = path.read_bytes()
+    result = call("status")
+    assert result.exit_code == 2
+    assert "non-empty string" in result.output
+    assert path.read_bytes() == before
+
+
+def test_malformed_kind_in_stored_history_fails_with_diagnostic(cli):
+    call, _, path = cli
+    path.parent.mkdir(parents=True)
+    bad = _record("registered", "codex", kind=[])
+    path.write_text(json.dumps(bad) + "\n")
+    before = path.read_bytes()
+    result = call("status")
+    assert result.exit_code == 2
+    assert "unknown record kind" in result.output
+    assert path.read_bytes() == before

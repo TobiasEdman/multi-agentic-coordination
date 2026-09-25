@@ -48,6 +48,7 @@ from agentic_task.claim_state import (
 )
 from agentic_task.coordination import paths_overlap
 from agentic_task.channels import load_inventory, render_inventory
+from agentic_task.comms_cli import comms_app
 from agentic_task.doctor import findings_as_json, run_doctor
 from agentic_task.dryrun import dry_run
 from agentic_task.github_integration import GitHubError, GitHubTargetMoved
@@ -214,6 +215,7 @@ receipt_app = typer.Typer(
 app.add_typer(receipt_app, name="receipt")
 app.add_typer(authorship_app, name="author")
 app.add_typer(acceptance_app, name="acceptance")
+app.add_typer(comms_app, name="comms")
 register_governance_cli(app)
 
 
