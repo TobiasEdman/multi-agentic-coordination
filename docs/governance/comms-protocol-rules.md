@@ -102,16 +102,37 @@ och radens samtliga fält exakt-lika verdiktets — inklusive rollerna
 (sjätte varvet): en roll-svappad presentation är en annan rad. Prosa,
 delsträngar och negerad text ("no PASS") binder ingenting.
 
-Radslut (LF, CRLF, CR) och avslutande mellanslag/tabbar normaliseras.
-Beslutsraden ska stå separat, utan Markdown-omslag; citat, inline-kod,
-indragna kodrader och fenced code blocks är exempel, inte beslut.
+**Kontrollkommentaren är en egen post:** VERDICT, GRANT, ACK och GATE i
+kommentarer kräver exakt en kanonisk fysisk textrad. Tomma rader före/efter,
+LF/CRLF/CR och avslutande ASCII-mellanslag/tabbar tillåts. Andra rader,
+förklaringar, citat, kodblock, HTML och Markdown tillhör en separat kommentar.
+En beslutsrad får inte innehålla ett bokstavligt `<`. HTML-entiteter eller
+Unicode-normalisering får aldrig skapa ett positivt beslut.
+
+Detta ersätter det tidigare formatet där prosa och beslutsrad kunde samsas
+som bärare. En separat behörig publicerare skriver förklaringen först och
+kontrollposten separat. Befintliga blandade kommentarer ger inte längre
+positiv auktoritet. Det är en avsiktlig protokolländring i alpha, ingen
+modell av GitHubs rendering. Granskarprompten ger ingen ny rätt att publicera.
+
+En ny ren kontrollpost korrigerar ett ogiltigt positivt belägg, men raderar
+inte historiken. En dold eller redigerad autentiserad GATE-deklaration stoppar
+fortsatt historikläsningen även efter en senare ren clear eller PASS.
+Den situationen kräver en separat behörig återställningsväg, som inte införs
+här. På samma sätt kan oklar principal-historik kräva en ny grant efter den
+oklara kommentaren. Blanda inte ihop formatkorrigering med historikåterställning.
 En betrodd bärare med en komplett BLOCK-payload för aktuell objekt/head/base-tupel
 som inte blir en kanonisk rad avvisas som tvetydig evidens. Sökningen hittar
-även citat, inline-kod, textprefix och Unicode-prefix. Detta gäller
+även citat, inline-kod, textprefix och Unicode-prefix. Utöver råtexten används en avvisningsvy där osynliga Unicode-
+formattecken tas bort och blanktecken förenklas; originalets negativa träffar
+bevaras alltid. Denna vy används enbart i avvisningskontrollen;
+de ursprungliga byten krävs fortfarande för ett giltigt beslut. Ett BLOCK med
+samma head/base men ett casefold-/NFKC-ekvivalent objektnamn avvisas som
+tvetydigt; detta är inte en generell detektor för visuellt lika tecken. Detta gäller
 både den valda PASS-kommentaren och senare kommentarer, även slutna exempel.
 Exempel ska därför använda platshållare, aldrig aktuell tupel. Kontrollen
 ger inte exempel beslutsauktoritet; den avvisar en möjlig dold invändning.
-Oavslutade kodblock utan sådan BLOCK stoppar inte arbetet. Återupptagning
+Orelaterad prosa utan beslutsauktoritet eller matchande BLOCK stoppar inte arbetet. Återupptagning
 kräver ett nytt självständigt verifierat PASS med högre kommentar-ID än den
 tvetydiga kommentaren; ändrad head/base kräver PASS för den nya tupeln.
 En betrodd bärare som börjar en fristående rad med `VERDICT PASS` eller
@@ -127,7 +148,9 @@ avvisar även redigerad betrodd prosa konservativt. Den lästa historiken
 bevisar inte att ingen kommentar raderats, ändrats inom tidsstämpelns
 upplösning eller ändrats efter kontrollen. Kontrollen skapar ingen
 immutabel händelselogg. Senare BLOCK ordnas efter kommentar-ID och binds
-till exakt objekt, head, base, baseRefName och oberoende granskarroll.
+till exakt objekt, head, base, baseRefName och oberoende granskarroll. Hela
+kommentarhistoriken pagineras före ID-jämförelsen, utan tidsstämpelfilter som
+kan tappa kommentarer från samma sekund.
 
 **Öppen kritisk risk — raderad BLOCK:** en borttagen kommentar saknas i
 den levande listan; tidsstämpelkontrollen stänger inte den vägen. Codex äger
@@ -145,10 +168,12 @@ för principal-grants (`GRANT <allow|deny> <klass> to <runtime>
 bo på sitt objekts egen issue) och för ack på irreversibla handlingar
 (`ACK <intent_id> <owner/repo#N> by <runtime> intent_sha256=<digest>` —
 motpart, objekt, immutabel intent-digest, servertid och bärande issue
-bundna; aktörsfri replay är död). Markdown-reglerna ovan gäller bara
-VERDICT. GRANT-, ACK- och GATE-rader hittas fortfarande med ankare i rå
-kommentartext, även inuti kodblock; sådana exempel ska inte använda
-verkliga auktoritetsfält. Repo-policy-grants kräver dessutom
+bundna; aktörsfri replay är död). De positiva kommentarbesluten använder samma
+textfilter. Ett dolt GATE-cleared-exempel kan därför inte häva en deklaration.
+Flera kontrollrader i samma kommentar är inte en giltig övergång. En möjlig dold deklaration från rätt autentiserad avsändare
+avvisas i stället för att försvinna till noll öppna grindar. Obetrodda
+avsändares exempel påverkar inte grindarna. Repo-policy-grants läses fortsatt
+som bokstavliga, förankrade rader i versionshanterade policybytes och kräver dessutom
 (sjätte varvet) att GRANT-raden står SEMANTISKT i policybytes vid
 `commit_sha` OCH kvarstår ANKRAD (sjunde varvet: `REVOKED: GRANT …` är
 ingen grant-rad) vid skyddade branch-tippen — som härleds och färskas ur
@@ -156,7 +181,15 @@ remotens symref HEAD inuti gränsen, aldrig väljs av anroparen. Borttagen
 rad är återkallelse, läst ur git. Livscykeln är källbunden: expiry står
 I raden (`expires=<RFC3339>`; frånvaro = stående) och senare
 autentiserade `REVOKE <klass> to <runtime>`-rader på samma issue
-efterfrågas aktivt. Mergerns identitet AUTENTISERAS (sjunde varvet):
+efterfrågas aktivt. Senare återkallelser ordnas efter kommentar-ID. Alla senare
+betrodda principal-kommentarer måste ha läsbara, lika tidsstämplar före
+texttolkning; även redigerad prosa kan ha ersatt en återkallelse och avvisas.
+En matchande återkallelse upphör inte genom citat, HTML eller osynliga
+formattecken. En uttrycklig men oläsbar objektscope avvisas; den får
+aldrig tolkas som en frånvarande scope. Fysiska radgränser bevaras så att en
+efterföljande object-rad inte kan ändra en befintlig återkallelses scope.
+Denna konservativa avvisning ger aldrig positiv auktoritet.
+Mergerns identitet AUTENTISERAS (sjunde varvet):
 exekverande runtime bevisar sig med sin egen reviewer-App-nyckel
 (task 0007; RS256-JWT → GET /app → slugmatchning i
 `RUNTIME_APP_SLUGS`) och måste VARA bärarens granskare; en ack "by

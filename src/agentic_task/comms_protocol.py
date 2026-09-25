@@ -57,6 +57,8 @@ import os
 import re
 import shlex
 import sys
+import unicodedata
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -421,7 +423,10 @@ def authenticated_gates(work_object: str) -> list[str]:
     transitions: list[tuple[int, str, str, str]] = []
     for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
         body = str(comment.get("body", ""))
-        lines = GATE_LINE_RE.findall(body)
+        # Broad candidates only identify which authenticated history may be
+        # ambiguous. They never create a transition or clear a gate.
+        views = (body, _refusal_text(body))
+        lines = [line for view in views for line in _GATE_PAYLOAD_RE.findall(view)]
         if not lines:
             continue
         # Only lines naming THIS work object can move its gate state; an
@@ -472,7 +477,37 @@ def authenticated_gates(work_object: str) -> list[str]:
                 "an authenticated GATE carrier for this work object has been "
                 "edited; gate state is unprovable — refusing"
             )
-        for event, gate_id, runtime in authenticated:
+        visible = _decision_lines(body, GATE_LINE_RE, "GATE")
+        visible_authenticated = [
+            (event, gate_id, runtime)
+            for event, gate_id, line_object, runtime in visible
+            if line_object == work_object
+            and author
+            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
+        ]
+        for index, view in enumerate(views):
+            visible_counts = Counter(
+                (event, _refusal_text(gate_id) if index else gate_id, runtime)
+                for event, gate_id, runtime in visible_authenticated
+                if event == "declared"
+            )
+            negative_counts = Counter(
+                (event, gate_id, runtime)
+                for event, gate_id, line_object, runtime in _GATE_PAYLOAD_RE.findall(view)
+                if event == "declared"
+                and line_object == work_object
+                and author
+                in (
+                    TRUSTED_PRINCIPALS
+                    if runtime == "human"
+                    else (RUNTIME_ACK_AUTHORS.get(runtime),)
+                )
+            )
+            _require(
+                not (negative_counts - visible_counts),
+                "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
+            )
+        for event, gate_id, runtime in visible_authenticated:
             transitions.append((comment_id, event, gate_id, runtime))
     return _replay_gate_transitions(transitions, work_object)
 
@@ -906,64 +941,57 @@ VERDICT_LINE_RE = re.compile(
 _VERDICT_PAYLOAD_RE = re.compile(
     "(?=" + VERDICT_LINE_RE.pattern.removeprefix("^").removesuffix("$") + ")"
 )
-_VERDICT_ANNOUNCEMENT_RE = re.compile(r"^[ \t]*VERDICT[ \t]+(?:PASS|BLOCK)\b")
+_VERDICT_ANNOUNCEMENT_RE = re.compile(r"^\s*VERDICT\s+(?:PASS|BLOCK)\b")
+
+
+def _refusal_text(body: str) -> str:
+    """A lossy view for refusing ambiguous evidence, NEVER for authority."""
+    return " ".join("".join(char for char in body if unicodedata.category(char) != "Cf").split())
+
+
+def _decision_lines(
+    body: str, pattern: re.Pattern, label: str, *, refuse_malformed: bool = True
+) -> list[tuple[str, ...]]:
+    """A positive carrier is one canonical physical line, plus blank lines.
+
+    Explanations belong in a separate comment. Parsing source text as a
+    Markdown document cannot establish whether a line is hidden in a title,
+    code span or HTML. No lossy Unicode view ever creates positive authority.
+    """
+    _require(isinstance(body, str), f"unreadable {label.lower()} carrier body")
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip(" \t") for line in normalized.split("\n") if line.strip(" \t")]
+    announcement = (
+        _VERDICT_ANNOUNCEMENT_RE if label == "VERDICT" else re.compile(r"^\s*" + label + r"\s+")
+    )
+    if refuse_malformed:
+        for line in lines:
+            if not line.startswith(("    ", "\t")) and announcement.match(_refusal_text(line)):
+                _require(
+                    pattern.fullmatch(line) is not None
+                    or pattern.fullmatch(_refusal_text(line)) is not None,
+                    f"trusted carrier announces a malformed {label}",
+                )
+    if len(lines) != 1:
+        return []
+    line = lines[0]
+    matched = pattern.fullmatch(line)
+    # Field-level source/role validation follows at each authenticated consumer.
+    # Even a grammatically matching line may not contain HTML delimiter bytes.
+    if matched and "<" in line:
+        if refuse_malformed:
+            raise ProtocolError(f"{label} requires a plain-text control line without '<'")
+        return []
+    return [matched.groups()] if matched else []
 
 
 def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[str, ...]]:
-    """Normalize line endings/trailing whitespace, not prose into authority.
-
-    A trusted carrier's machine-record prefix is a commitment to the schema.
-    Refuse malformed announcements even alongside a valid line. Quoted prose
-    and Markdown examples are not canonical verdict announcements.
-    """
-    _require(isinstance(body, str), "unreadable verdict carrier body")
-    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
-    lines = []
-    fence = None
-    for raw in normalized.split("\n"):
-        line = raw.rstrip(" \t")
-        if fence is not None:
-            char, width, container_indent = fence
-            if re.fullmatch(
-                " {"
-                + str(container_indent)
-                + ","
-                + str(container_indent + 3)
-                + "}"
-                + re.escape(char)
-                + "{"
-                + str(width)
-                + r",}",
-                line.expandtabs(4),
-            ):
-                fence = None
-                continue
-            if (
-                container_indent
-                and line
-                and not line.expandtabs(4).startswith(" " * container_indent)
-            ):
-                # A dedent ends the list container and its fenced example.
-                fence = None
-            else:
-                continue
-        opening = re.match(r"^( {0,3})((?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$", line)
-        if opening and not (opening[3][0] == "`" and "`" in opening[4]):
-            indent = len((opening[1] + opening[2]).expandtabs(4)) if opening[2] else 0
-            fence = (opening[3][0], len(opening[3]), indent)
-            continue
-        if line.startswith(("    ", "\t")):
-            continue  # Indented Markdown code is an example, not a decision.
-        if refuse_malformed and _VERDICT_ANNOUNCEMENT_RE.match(line):
-            _require(
-                VERDICT_LINE_RE.fullmatch(line) is not None,
-                "trusted carrier announces a malformed VERDICT; refusing unknown evidence",
-            )
-        lines.append(line)
-    return VERDICT_LINE_RE.findall("\n".join(lines))
+    return _decision_lines(body, VERDICT_LINE_RE, "VERDICT", refuse_malformed=refuse_malformed)
 
 
-def _refuse_hidden_block(body: str, lines: list[tuple[str, ...]], expected: tuple[str, ...]) -> None:
+def _refuse_hidden_block(
+    body: str, lines: list[tuple[str, ...]], expected: tuple[str, ...]
+) -> None:
     """Refuse a possible veto lost by formatting, without granting authority.
 
     Unlike positive authority parsing, this scan searches for a complete
@@ -971,11 +999,22 @@ def _refuse_hidden_block(body: str, lines: list[tuple[str, ...]], expected: tupl
     current-tuple BLOCK in an example is ambiguous; use placeholder tuples.
     Prose without that payload is inert.
     """
-    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
-    broad = _VERDICT_PAYLOAD_RE.findall(normalized)
+    normalized_expected = tuple(_refusal_text(value) for value in expected)
+    views = ((body, expected), (_refusal_text(body), normalized_expected))
+    hidden = False
+    for text, target in views:
+        for line in _VERDICT_PAYLOAD_RE.findall(text):
+            if line[0] != "BLOCK" or line[2:5] != target[2:5]:
+                continue
+            _require(
+                line[1] == target[1]
+                or unicodedata.normalize("NFKC", line[1]).casefold()
+                != unicodedata.normalize("NFKC", target[1]).casefold(),
+                "BLOCK names a non-canonical equivalent work object; refusing ambiguous evidence",
+            )
+            hidden |= line[:5] == target
     _require(
-        any(line[:5] == expected for line in lines)
-        or not any(line[:5] == expected for line in broad),
+        any(line[:5] == expected for line in lines) or not hidden,
         "trusted carrier contains a hidden BLOCK for this tuple — refusing ambiguous evidence",
     )
 
@@ -989,9 +1028,43 @@ GRANT_LINE_RE = re.compile(
     r"^GRANT (allow|deny) (\S+) to (\S+?)(?: object=(\S+?))?(?: expires=(\S+))?$", re.MULTILINE
 )
 REVOKE_LINE_RE = re.compile(r"^REVOKE (\S+) to (\S+?)(?: object=(\S+))?$", re.MULTILINE)
+# Prefix and scope are separate so an unreadable explicit scope cannot turn
+# into an unscoped revocation. These probes only refuse; they grant nothing.
+_REVOKE_PREFIX_RE = re.compile(r"REVOKE (\S+) to (" + "|".join(KNOWN_RUNTIMES) + r")(?![\w-])")
+_REVOKE_SCOPE_RE = re.compile(
+    r"^[`\"']*("
+    + WORK_OBJECT_RE.pattern.removeprefix("^").removesuffix("$")
+    + r")(?=$|[\s`\"'>)}\]]|-->)"
+)
+
+
+def _refuse_revocation(body: str, record: dict) -> None:
+    # Never join physical lines: doing so can attach a following object= line
+    # to an existing unscoped REVOKE and silently narrow its scope.
+    for physical in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        for view in (physical, _refusal_text(physical)):
+            for match in _REVOKE_PREFIX_RE.finditer(view):
+                if match.groups() != (record["subject"], record["granted_to"]):
+                    continue
+                tail = view[match.end() :]
+                scope = None
+                scope_start = re.match(r"\s+object\s*=\s*", tail)
+                if scope_start:
+                    scoped = _REVOKE_SCOPE_RE.match(tail[scope_start.end() :])
+                    _require(scoped is not None, "unreadable explicit REVOKE scope; refusing")
+                    scope = scoped[1]
+                _require(
+                    scope not in (None, record.get("work_object")),
+                    "grant revoked by a later authenticated REVOKE on the same issue",
+                )
+
+
 # Round 9: gate transitions are authenticated like acks — a ledger row
 # claiming "from_runtime" proves nothing on its own.
 GATE_LINE_RE = re.compile(r"^GATE (declared|cleared) (\S+) (\S+) by (\S+)$", re.MULTILINE)
+_GATE_PAYLOAD_RE = re.compile(
+    r"(?=GATE (declared|cleared) (\S+) (\S+) by (" + "|".join(KNOWN_RUNTIMES) + r")(?![\w-]))"
+)
 
 
 def intent_digest(intent: dict) -> str:
@@ -1181,7 +1254,7 @@ def _verify_principal_grant(record: dict) -> None:
         parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
         "principal evidence has been edited — dead",
     )
-    lines = GRANT_LINE_RE.findall(comment.get("body", ""))
+    lines = _decision_lines(comment.get("body", ""), GRANT_LINE_RE, "GRANT")
     _require(
         len(lines) == 1, f"principal evidence must carry exactly one GRANT line, found {len(lines)}"
     )
@@ -1218,22 +1291,23 @@ def _verify_principal_grant(record: dict) -> None:
     )
     _require(issue_match is not None, "evidence comment carries no parsable issue_url")
     thread = _gh_json_all(f"{issue_match.group(1)}/comments")
+    carrier_id = int(match.group(2))
     for later in thread:
         if later.get("user", {}).get("login") not in TRUSTED_PRINCIPALS:
             continue
-        if parse_ts(later.get("created_at")) <= parse_ts(comment["created_at"]):
+        later_id = later.get("id")
+        _require(type(later_id) is int and later_id > 0, "unreadable principal history comment id")
+        if later_id <= carrier_id:
             continue
-        for rev_subject, rev_granted_to, rev_object in REVOKE_LINE_RE.findall(
-            later.get("body", "")
-        ):
-            _require(
-                not (
-                    rev_subject == record["subject"]
-                    and rev_granted_to == record["granted_to"]
-                    and (rev_object or None) in (None, record.get("work_object"))
-                ),
-                "grant revoked by a later authenticated REVOKE on the same issue",
-            )
+        # Any edited trusted later carrier could have contained a REVOKE.
+        # Checking only bodies which still contain one resurrects authority.
+        _require(
+            parse_ts(later.get("updated_at")) == parse_ts(later.get("created_at")),
+            "principal history contains an edited trusted carrier; grant state is unprovable",
+        )
+        body = later.get("body")
+        _require(isinstance(body, str), "unreadable principal history body")
+        _refuse_revocation(body, record)
 
 
 def _grant_verified(record: dict, repo_root: Path | None) -> bool:
@@ -1899,7 +1973,7 @@ def _verify_durable_gate(record: dict) -> None:
         record["work_object"],
         record["ts"],
     )
-    lines = GATE_LINE_RE.findall(comment.get("body", ""))
+    lines = _decision_lines(comment.get("body", ""), GATE_LINE_RE, "GATE")
     _require(len(lines) == 1, f"gate evidence must carry exactly one GATE line, found {len(lines)}")
     event, gate_id, work_object, runtime = lines[0]
     _require(
@@ -1943,7 +2017,7 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
         parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
         "ack evidence has been edited — dead",
     )
-    lines = ACK_LINE_RE.findall(comment.get("body", ""))
+    lines = _decision_lines(comment.get("body", ""), ACK_LINE_RE, "ACK")
     _require(len(lines) == 1, f"ack evidence must carry exactly one ACK line, found {len(lines)}")
     line_intent, line_object, line_runtime, line_digest = lines[0]
     _require(
@@ -2075,11 +2149,9 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # created_at comparison. Order by the immutable comment id instead, and
     # exclude the carrier itself rather than everything sharing its second.
     carrier_id = int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
-    since = quote(
-        parse_ts(verdict["durable_ts"]).astimezone(timezone.utc).isoformat().replace("+00:00", "Z"),
-        safe="",
-    )
-    later = _gh_json_all(f"repos/{repo}/issues/{number}/comments?since={since}")
+    # A timestamp API filter can discard same-second records before id ordering
+    # ever sees them. Fetch all pages and filter solely by immutable comment id.
+    later = _gh_json_all(f"repos/{repo}/issues/{number}/comments")
     later_blocks = _later_block_count(verdict, later, carrier_id)
     # A PR's baseRefOid can remain frozen after its target branch advances.
     # Bind approval to the live branch tip, read last to reduce staleness.
