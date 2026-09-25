@@ -117,7 +117,7 @@ def _gate_configuration(home: Path, runtime: str) -> list[Finding]:
                 raise ValueError("malformed hook entry")
             for hook in entry["hooks"]:
                 if not isinstance(hook, dict) or not isinstance(hook.get("command"), str):
-                    continue
+                    raise ValueError("malformed hook")
                 words = shlex.split(hook["command"])
                 if payload not in words:
                     continue

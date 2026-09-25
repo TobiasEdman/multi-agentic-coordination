@@ -565,7 +565,11 @@ def test_generated_launcher_and_valid_symlink_are_inspected(installation, shape)
 @pytest.mark.parametrize("route", ["missing", "wrapper"])
 @pytest.mark.parametrize("drift", [False, True])
 def test_unidentified_cli_keeps_error_and_available_payload_checks(
-    installation, monkeypatch, tmp_path, route, drift,
+    installation,
+    monkeypatch,
+    tmp_path,
+    route,
+    drift,
 ):
     import agentic_task.cli as cli
 
@@ -579,10 +583,38 @@ def test_unidentified_cli_keeps_error_and_available_payload_checks(
     original = rd.inspect_runtime
     monkeypatch.setattr(cli, "run_doctor", lambda repo: [])
     monkeypatch.setattr(rd, "inspect_runtime", lambda home: original(home, reference))
-    result = CliRunner().invoke(app, ["doctor", str(tmp_path), "--json", "--runtime-home", str(home)])
+    result = CliRunner().invoke(
+        app, ["doctor", str(tmp_path), "--json", "--runtime-home", str(home)]
+    )
     assert result.exit_code == 1, result.output
     findings = {item["code"] for item in json.loads(result.output)}
     assert ("runtime-cli-missing" if route == "missing" else "runtime-cli-unverified") in findings
     assert ("runtime-file-drift" in findings) is drift
     assert "runtime-release-unverified" in findings
     assert not marker.exists()
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("junk", ["junk", None, [1, 2], {"command": 123}, {"type": "command"}])
+@pytest.mark.parametrize("position", [0, 1])
+def test_malformed_hook_beside_valid_gate_is_not_hidden(installation, runtime, junk, position):
+    home = installation[0]
+    path = home / (".codex/hooks.json" if runtime == "codex" else ".claude/settings.json")
+    value = json.loads(path.read_text())
+    value["hooks"]["PreToolUse"][0]["hooks"].insert(position, junk)
+    path.write_text(json.dumps(value))
+    assert "runtime-gate-config-unverified" in codes(installation)
+    assert not installation[-1].exists()
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_valid_unrelated_hook_does_not_mask_or_duplicate_managed_gate(installation, runtime):
+    home = installation[0]
+    path = home / (".codex/hooks.json" if runtime == "codex" else ".claude/settings.json")
+    value = json.loads(path.read_text())
+    value["hooks"]["PreToolUse"][0]["hooks"].append(
+        {"type": "command", "command": "echo unrelated"}
+    )
+    path.write_text(json.dumps(value))
+    assert "runtime-gate-config-unverified" not in codes(installation)
+    assert not installation[-1].exists()
