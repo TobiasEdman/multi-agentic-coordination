@@ -2592,7 +2592,7 @@ def test_trusted_malformed_machine_announcements_refused(monkeypatch, line):
         "1. ~~~\n   {line}\n   ~~~",
         "10. ```text\n    {line}\n    ```",
         "123456789. ```text\n           {line}\n           ```",
-        "10. ```text\n    {line}\n",  # A dedent also ends the list container.
+        "10. ```text\n    {line}\n\nParagraph",  # Dedent ends the list container.
     ],
 )
 def test_markdown_examples_do_not_become_verdicts(monkeypatch, wrapper):
@@ -2609,6 +2609,38 @@ def test_markdown_examples_do_not_become_verdicts(monkeypatch, wrapper):
     # suppress the rest of the review.
     _with_comment(monkeypatch, _comment(example + "\n" + CANON, GOOD_HTML, GOOD_ISSUE))
     cp.verify_durable_verdict(_verdict())
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        "```\n{line}",
+        "~~~\n{line}",
+        "````\n{line}\n```",
+        "~~~\n{line}\n```",
+        "```python\n{line}\n~~~",
+        "10. ```text\n    {line}",
+    ],
+)
+def test_unterminated_fence_cannot_hide_trusted_block(monkeypatch, jit_sources, wrapper):
+    block = _later_block_comment()
+    block["body"] = wrapper.format(line=block["body"])
+    jit_sources["comments"] = [[block]]
+    with pytest.raises(cp.ProtocolError, match="unterminated code fence"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+    # Even a valid PASS before the ambiguous example cannot become authority.
+    body = CANON + "\n" + block["body"]
+    _with_comment(monkeypatch, _comment(body, GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="unterminated code fence"):
+        cp.verify_durable_verdict(_verdict())
+
+    # Discovery alone remains permissive; only authenticated use is strict.
+    assert cp._verdict_lines(body, refuse_malformed=False) == [
+        cp.VERDICT_LINE_RE.fullmatch(CANON).groups()
+    ]
+    block["user"] = {"login": "untrusted-reviewer"}
+    assert cp._later_block_count(_verdict(), [block], 1) == 0
 
 
 @pytest.mark.parametrize("comment_id,expected", [(99, 0), (100, 0), (101, 1)])

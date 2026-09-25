@@ -910,6 +910,7 @@ def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[st
     A trusted carrier's machine-record prefix is a commitment to the schema.
     Refuse malformed announcements even alongside a valid line. Quoted prose
     and Markdown examples are not canonical verdict announcements.
+    An unterminated fence leaves trusted evidence ambiguous and is refused.
     """
     _require(isinstance(body, str), "unreadable verdict carrier body")
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
@@ -955,6 +956,11 @@ def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[st
                 "trusted carrier announces a malformed VERDICT; refusing unknown evidence",
             )
         lines.append(line)
+    if refuse_malformed:
+        _require(
+            fence is None,
+            "unterminated code fence in trusted carrier body; refusing ambiguous evidence",
+        )
     return VERDICT_LINE_RE.findall("\n".join(lines))
 
 

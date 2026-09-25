@@ -105,6 +105,8 @@ delsträngar och negerad text ("no PASS") binder ingenting.
 Radslut (LF, CRLF, CR) och avslutande mellanslag/tabbar normaliseras.
 Beslutsraden ska stå separat, utan Markdown-omslag; citat, inline-kod,
 indragna kodrader och fenced code blocks är exempel, inte beslut.
+En betrodd bärare med ett oavslutat fenced code block avvisas som
+tvetydig evidens; en möjlig BLOCK-rad får inte försvinna tyst i blocket.
 En betrodd bärare som börjar en fristående rad med `VERDICT PASS` eller
 `VERDICT BLOCK` men inte följer formatet avvisas som oläsbar evidens.
 Obetrodda kommentarer skapar inte beslut genom sådana rader.
