@@ -2681,6 +2681,15 @@ def test_markdown_examples_do_not_become_verdicts(monkeypatch, wrapper):
         "<script>\n```\n</script>\n{line}",
         "<textarea>\n```\n</textarea>\n{line}",
         "<!--\n```\n-->\n{line}",
+        "\f{line}",
+        "\x85{line}",
+        "\u2028{line}",
+        "\u2029{line}",
+        "\ufeff{line}",
+        "\u200b{line}",
+        "> {line}",
+        "`{line}`",
+        "Example: {line}",
     ],
 )
 def test_hidden_current_tuple_block_is_ambiguous(monkeypatch, jit_sources, wrapper):
@@ -2755,6 +2764,46 @@ def test_selected_verdict_rejects_unreadable_author(monkeypatch, user):
     _with_comment(monkeypatch, comment)
     with pytest.raises(cp.ProtocolError, match="unreadable verdict carrier author identity"):
         cp.verify_durable_verdict(_verdict())
+
+
+@pytest.mark.parametrize("carrier", ["grant", "ack", "gate"])
+@pytest.mark.parametrize("updated", ["absent", None])
+def test_all_authenticated_evidence_requires_update_time(monkeypatch, carrier, updated):
+    if carrier == "grant":
+        record = _authority("principal-direct")
+        record["channel_evidence"] = {
+            "channel": "github", "ref": GOOD_HTML, "principal": "TobiasEdman"
+        }
+        comment = _comment("GRANT allow merge to claude", GOOD_HTML, GOOD_ISSUE,
+                           login="TobiasEdman", created=record["granted_at"])
+
+        def verify():
+            cp._verify_principal_grant(record)
+    elif carrier == "ack":
+        intent = _intent(reversible=False)
+        record = _ack()
+        record["evidence_ref"] = GOOD_HTML
+        body = f"ACK i1 {WO} by codex intent_sha256={cp.intent_digest(intent)}"
+        comment = _comment(body, GOOD_HTML, GOOD_ISSUE,
+                           login=cp.RUNTIME_ACK_AUTHORS["codex"], created=record["ts"])
+
+        def verify():
+            cp._verify_durable_ack(record, intent)
+    else:
+        record = _gate("declared", "g1", 0, runtime="codex")
+        record["evidence_ref"] = GOOD_HTML
+        comment = _gate_comment("declared", "g1", "codex", record["ts"])
+
+        def verify():
+            cp._verify_durable_gate(record)
+    _with_comment(monkeypatch, comment)
+    verify()  # A readable, unedited carrier is usable.
+    if updated == "absent":
+        comment.pop("updated_at")
+    else:
+        comment["updated_at"] = updated
+    with pytest.raises(cp.ProtocolError, match="timestamp"):
+        verify()
 
 
 @pytest.mark.parametrize("comment_id,expected", [(99, 0), (100, 0), (101, 1)])
@@ -4488,3 +4537,31 @@ def test_later_block_with_invalid_or_conflicting_roles_fails_closed(jit_sources,
     jit_sources["comments"] = [[block]]
     with pytest.raises(cp.ProtocolError, match="later BLOCK"):
         cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
+def test_overlapping_payload_cannot_hide_current_block(monkeypatch):
+    unrelated = CANON.replace(HEAD, "d" * 40)
+    hidden = "> " + unrelated + _later_block_comment()["body"]
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=hidden)], 1)
+    _with_comment(monkeypatch, _comment(CANON + "\n" + hidden, GOOD_HTML, GOOD_ISSUE))
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp.verify_durable_verdict(_verdict())
+
+
+@pytest.mark.parametrize("body,found", [
+    ("- ```\n  content\n```\n{line}\n```", False),
+    ("```\n    ```\n{line}\n```", False),
+    ("- ```\n\tcontent\n  ```\n{line}", True),
+    ("-\t```\n  ```\n{line}\n```", False),
+    ("  - ```\n  ```\n{line}\n```", False),
+])
+def test_fence_container_boundaries_preserve_verdict_visibility(body, found):
+    parsed = cp._verdict_lines(body.format(line=CANON))
+    assert parsed == ([cp.VERDICT_LINE_RE.fullmatch(CANON).groups()] if found else [])
+
+
+def test_tab_indented_fence_close_exposes_malformed_announcement():
+    body = CANON + "\n- ```\n  content\n\t```\n  VERDICT PASS malformed"
+    with pytest.raises(cp.ProtocolError, match="malformed VERDICT"):
+        cp._verdict_lines(body)

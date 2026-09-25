@@ -900,6 +900,12 @@ VERDICT_LINE_RE = re.compile(
     r" reviewer=(\S+) author=(\S+)$",
     re.MULTILINE,
 )
+# This unanchored scan can only refuse ambiguous evidence; it never grants
+# authority. Overlapping starts cannot be consumed by a preceding payload's
+# final field. It sees payloads hidden by any wrapper or prefix.
+_VERDICT_PAYLOAD_RE = re.compile(
+    "(?=" + VERDICT_LINE_RE.pattern.removeprefix("^").removesuffix("$") + ")"
+)
 _VERDICT_ANNOUNCEMENT_RE = re.compile(r"^[ \t]*VERDICT[ \t]+(?:PASS|BLOCK)\b")
 
 
@@ -960,12 +966,13 @@ def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[st
 def _refuse_hidden_block(body: str, lines: list[tuple[str, ...]], expected: tuple[str, ...]) -> None:
     """Refuse a possible veto lost by formatting, without granting authority.
 
-    Unlike positive authority parsing, this conservative scan includes indented
-    code and list contents. An exact current-tuple BLOCK in an example is
-    ambiguous; use placeholder tuples in examples. Unrelated prose is inert.
+    Unlike positive authority parsing, this scan searches for a complete
+    payload anywhere, including quotes, code and Unicode prefixes. An exact
+    current-tuple BLOCK in an example is ambiguous; use placeholder tuples.
+    Prose without that payload is inert.
     """
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
-    broad = VERDICT_LINE_RE.findall("\n".join(line.strip(" \t") for line in normalized.split("\n")))
+    broad = _VERDICT_PAYLOAD_RE.findall(normalized)
     _require(
         any(line[:5] == expected for line in lines)
         or not any(line[:5] == expected for line in broad),
@@ -1170,11 +1177,10 @@ def _verify_principal_grant(record: dict) -> None:
         parse_ts(comment.get("created_at")) == parse_ts(record["granted_at"]),
         "granted_at does not match the evidence comment's server-side created_at",
     )
-    if comment.get("updated_at") is not None:
-        _require(
-            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
-            "principal evidence has been edited — dead",
-        )
+    _require(
+        parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+        "principal evidence has been edited — dead",
+    )
     lines = GRANT_LINE_RE.findall(comment.get("body", ""))
     _require(
         len(lines) == 1, f"principal evidence must carry exactly one GRANT line, found {len(lines)}"
@@ -1875,11 +1881,10 @@ def _authenticated_comment(ref: str, actor: str, work_object: str, stamp: str) -
         parse_ts(comment.get("created_at")) == parse_ts(stamp),
         "record ts does not match the evidence comment's server-side created_at",
     )
-    if comment.get("updated_at") is not None:
-        _require(
-            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
-            "evidence has been edited — dead",
-        )
+    _require(
+        parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+        "evidence has been edited — dead",
+    )
     return comment
 
 
@@ -1934,11 +1939,10 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
         parse_ts(comment.get("created_at")) == parse_ts(ack["ts"]),
         "ack ts does not match the evidence comment's server-side created_at",
     )
-    if comment.get("updated_at") is not None:
-        _require(
-            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
-            "ack evidence has been edited — dead",
-        )
+    _require(
+        parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+        "ack evidence has been edited — dead",
+    )
     lines = ACK_LINE_RE.findall(comment.get("body", ""))
     _require(len(lines) == 1, f"ack evidence must carry exactly one ACK line, found {len(lines)}")
     line_intent, line_object, line_runtime, line_digest = lines[0]

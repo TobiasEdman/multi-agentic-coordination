@@ -105,8 +105,9 @@ delsträngar och negerad text ("no PASS") binder ingenting.
 Radslut (LF, CRLF, CR) och avslutande mellanslag/tabbar normaliseras.
 Beslutsraden ska stå separat, utan Markdown-omslag; citat, inline-kod,
 indragna kodrader och fenced code blocks är exempel, inte beslut.
-En betrodd bärare med en exakt BLOCK-rad för aktuell objekt/head/base-tupel
-som döljs av kodblock eller indrag avvisas som tvetydig evidens. Detta gäller
+En betrodd bärare med en komplett BLOCK-payload för aktuell objekt/head/base-tupel
+som inte blir en kanonisk rad avvisas som tvetydig evidens. Sökningen hittar
+även citat, inline-kod, textprefix och Unicode-prefix. Detta gäller
 både den valda PASS-kommentaren och senare kommentarer, även slutna exempel.
 Exempel ska därför använda platshållare, aldrig aktuell tupel. Kontrollen
 ger inte exempel beslutsauktoritet; den avvisar en möjlig dold invändning.
@@ -117,8 +118,8 @@ En betrodd bärare som börjar en fristående rad med `VERDICT PASS` eller
 `VERDICT BLOCK` men inte följer formatet avvisas som oläsbar evidens.
 Obetrodda kommentarer skapar inte beslut genom sådana rader.
 
-Betrodda verdikt och autentiserade GATE-bärare kräver läsbara `created_at`
-och `updated_at`; saknade tidsstämplar bevisar inte en oförändrad kommentar.
+Betrodda verdikt samt autentiserade GRANT-, ACK- och GATE-bärare kräver
+läsbara `created_at` och `updated_at`; saknade tidsstämplar bevisar inte en oförändrad kommentar.
 Redigerade betrodda verdikt avvisas när tidsstämplarna skiljer sig åt.
 Samma kontroll görs på senare betrodda kommentarer före
 parsning, även om en tidigare BLOCK-rad kan ha ersatts av prosa. Detta
@@ -137,14 +138,17 @@ Behörighets- och principal-policyändringar kräver eget godkännande. Risken
 är inte åtgärdad av dessa parsar- och tidsstämpelrättelser; se även den
 redan dokumenterade förutsättningen om grind-raderingsresistens nedan.
 
-Samma mönster
+Samma käll-, identitets- och tidsstämpelbindning gäller
 för principal-grants (`GRANT <allow|deny> <klass> to <runtime>
 [object=<owner/repo#N>]`, författad av betrodd principal, servertid
 `created_at` == `granted_at`, oediterad, och objekt-scopade grants måste
 bo på sitt objekts egen issue) och för ack på irreversibla handlingar
 (`ACK <intent_id> <owner/repo#N> by <runtime> intent_sha256=<digest>` —
 motpart, objekt, immutabel intent-digest, servertid och bärande issue
-bundna; aktörsfri replay är död). Repo-policy-grants kräver dessutom
+bundna; aktörsfri replay är död). Markdown-reglerna ovan gäller bara
+VERDICT. GRANT-, ACK- och GATE-rader hittas fortfarande med ankare i rå
+kommentartext, även inuti kodblock; sådana exempel ska inte använda
+verkliga auktoritetsfält. Repo-policy-grants kräver dessutom
 (sjätte varvet) att GRANT-raden står SEMANTISKT i policybytes vid
 `commit_sha` OCH kvarstår ANKRAD (sjunde varvet: `REVOKED: GRANT …` är
 ingen grant-rad) vid skyddade branch-tippen — som härleds och färskas ur
