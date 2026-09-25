@@ -433,8 +433,11 @@ def authenticated_gates(work_object: str) -> list[str]:
             for line in pattern.findall(view)
             if line[2] == normalize(work_object)
         ]
-        noisy_lines = _noisy_gate_candidates(body, work_object)
-        matching.extend(noisy_lines)
+        noisy_views = [
+            (_noisy_gate_candidates(source, prepare(work_object)), prepare)
+            for source, prepare in _refusal_sources(body)
+        ]
+        matching.extend(line for lines, _ in noisy_views for line in lines)
         # Only lines naming THIS work object can move its gate state; an
         # unrelated comment is skipped whether or not it was edited.
         if not matching:
@@ -512,22 +515,27 @@ def authenticated_gates(work_object: str) -> list[str]:
                 not (negative_counts - visible_counts),
                 "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
             )
-        noisy_counts = Counter(
-            (event, gate_id, runtime)
-            for event, gate_id, _, runtime in noisy_lines
-            if event == "declared"
-            and author
-            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
-        )
-        visible_noisy_counts = Counter(
-            (event, _ascii_refusal_text(gate_id), runtime)
-            for event, gate_id, runtime in visible_authenticated
-            if event == "declared"
-        )
-        _require(
-            not (noisy_counts - visible_noisy_counts),
-            "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
-        )
+        for noisy_lines, prepare in noisy_views:
+            noisy_counts = Counter(
+                (event, gate_id, runtime)
+                for event, gate_id, _, runtime in noisy_lines
+                if event == "declared"
+                and author
+                in (
+                    TRUSTED_PRINCIPALS
+                    if runtime == "human"
+                    else (RUNTIME_ACK_AUTHORS.get(runtime),)
+                )
+            )
+            visible_noisy_counts = Counter(
+                (event, _ascii_refusal_text(prepare(gate_id)).strip(" "), runtime)
+                for event, gate_id, runtime in visible_authenticated
+                if event == "declared"
+            )
+            _require(
+                not (noisy_counts - visible_noisy_counts),
+                "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
+            )
         for event, gate_id, runtime in visible_authenticated:
             transitions.append((comment_id, event, gate_id, runtime))
     return _replay_gate_transitions(transitions, work_object)
@@ -1013,6 +1021,20 @@ def _spaced_ascii_refusal_text(body: str) -> str:
     return _ascii_refusal_text(_refusal_text(body))
 
 
+_LINE_MARKER_RE = re.compile(r"^[ \t]*(?:[-*+>|]|\d{1,9}[.)])[ \t]*", re.MULTILINE)
+
+
+def _pipe_refusal_text(value: str) -> str:
+    return value.replace("|", " ")
+
+
+def _refusal_sources(body: str):
+    """Retain raw text alongside one bounded list/quote/table projection."""
+    yield body, str
+    physical = body.replace("\r\n", "\n").replace("\r", "\n")
+    yield _pipe_refusal_text(_LINE_MARKER_RE.sub("", physical)), _pipe_refusal_text
+
+
 def _refusal_views(body: str, pattern: re.Pattern):
     """Yield negative-only scans and the matching field normalization.
 
@@ -1021,13 +1043,20 @@ def _refusal_views(body: str, pattern: re.Pattern):
     Raw and Cf scans remain independent so lossy views cannot erase vetoes.
     """
     erased_pattern = re.compile(pattern.pattern.replace(r"\S+", r"\S*"), pattern.flags)
-    for normalize, probe in (
-        (str, pattern),
-        (_refusal_text, pattern),
-        (_ascii_refusal_text, erased_pattern),
-        (_spaced_ascii_refusal_text, erased_pattern),
-    ):
-        yield normalize(body), normalize, probe
+    for source, prepare_field in _refusal_sources(body):
+        for normalize, probe in (
+            (str, pattern),
+            (_refusal_text, pattern),
+            (_ascii_refusal_text, erased_pattern),
+            (_spaced_ascii_refusal_text, erased_pattern),
+        ):
+            # Bind defaults: callers may retain all views before consuming
+            # their field transforms. Line-prefix markers belong to source
+            # layout, not to a field value such as the subject "-merge".
+            def normalize_field(value, norm=normalize, prepare=prepare_field):
+                return norm(prepare(value))
+
+            yield normalize(source), normalize_field, probe
 
 
 # A marker can represent either inserted noise or a token separator. Keeping
@@ -1055,6 +1084,13 @@ def _noisy_literal(value: str) -> str:
 
 
 def _noisy_block_present(body: str, expected: tuple[str, ...]) -> bool:
+    return any(
+        _noisy_block_in_view(source, tuple(prepare(value) for value in expected))
+        for source, prepare in _refusal_sources(body)
+    )
+
+
+def _noisy_block_in_view(body: str, expected: tuple[str, ...]) -> bool:
     _, work_object, head, branch, base = expected
     fixed = (
         "VERDICT",
@@ -1116,7 +1152,7 @@ def _noisy_gate_candidates(body: str, work_object: str) -> list[tuple[str, str, 
                 right = stop
                 while right and view[right - 1] in " \x00":
                     right -= 1
-                index = bisect_right(ends, stop - 2) - 1
+                index = bisect_right(ends, stop - 1) - 1
                 while index >= 0:
                     start = ends[index]
                     left = start
@@ -1139,9 +1175,20 @@ def _noisy_gate_candidates(body: str, work_object: str) -> list[tuple[str, str, 
 
 
 def _refuse_noisy_revocation(physical: str, record: dict) -> None:
-    pattern = _NOISY_SEPARATOR.join(
-        _noisy_literal(value) for value in ("REVOKE", record["subject"], "to", record["granted_to"])
-    )
+    for source, prepare in _refusal_sources(physical):
+        subject = prepare(record["subject"])
+        if prepare is _pipe_refusal_text:
+            subject = subject.strip(" ")
+        _refuse_noisy_revocation_in_view(source, dict(record, subject=subject))
+
+
+def _refuse_noisy_revocation_in_view(physical: str, record: dict) -> None:
+    # An entirely erased subject leaves a single collapsed separator. The
+    # raw view still retains it; this lossy view must not silently lose it.
+    parts = ["REVOKE", "to", record["granted_to"]]
+    if _ascii_refusal_text(record["subject"]):
+        parts.insert(1, record["subject"])
+    pattern = _NOISY_SEPARATOR.join(_noisy_literal(value) for value in parts)
     view = _noisy_refusal_text(physical)
     for match in re.finditer(pattern + r"(?![\w-])", view):
         tail = view[match.end() :]

@@ -121,14 +121,17 @@ modell av GitHubs rendering. Granskarprompten ger ingen ny rätt att publicera.
 En ny ren kontrollpost korrigerar ett ogiltigt positivt belägg, men raderar
 inte historiken. En dold eller redigerad autentiserad GATE-deklaration stoppar
 fortsatt historikläsningen även efter en senare ren clear eller PASS.
-Den situationen kräver en separat behörig återställningsväg, som inte införs
-här. På samma sätt kan oklar principal-historik kräva en ny grant efter den
+Den situationen kvarstår utan tidsgräns och kräver en separat behörig
+återställningsväg, som inte införs här. På samma sätt kan oklar principal-historik kräva en ny grant efter den
 oklara kommentaren. Blanda inte ihop formatkorrigering med historikåterställning.
 En betrodd bärare med en komplett BLOCK-payload för aktuell objekt/head/base-tupel
 som inte blir en kanonisk rad avvisas som tvetydig evidens. Sökningen hittar
 även citat, inline-kod, textprefix och Unicode-prefix runt en sammanhängande
-payload. Den tar inte bort Markdown-markörer mellan payloadens fält, såsom
-separata tabellceller eller punktlistor; de är inte kontrollformatet. Råtexten bevaras som
+payload. En extra avvisningsvy tar bort en inledande list-/citatmarkör per
+fysisk rad (`-`, `*`, `+`, `>`, `|` eller högst nio siffror följda av punkt eller högerparentes)
+och ersätter tabellstrecket `|` med mellanslag. Det upptäcker även många
+uppdelade list- och tabellpayloads; det är ingen fullständig Markdown-parser.
+Råtexten bevaras som
 egen sökvy. Ytterligare avvisningsvyer tar bort Unicode-kategori `Cf` och
 förenklar blanktecken, eller tar bort tecken utanför utskrivbar ASCII
 (`U+0020`–`U+007E`), både direkt och efter blankteckenförenklingen. Fält som
