@@ -5353,3 +5353,31 @@ def test_noisy_revocation_preserves_unrelated_scope_syntax(scope_syntax):
     cp._refuse_revocation("REV\xa0OKE merge\xa0to claude " + scope_syntax + WO + "0", record)
     with pytest.raises(cp.ProtocolError, match="revoked"):
         cp._refuse_revocation("REV\xa0OKE merge\xa0to claude " + scope_syntax + WO, record)
+
+
+@pytest.mark.parametrize("mutation", ["inserted", "unnamed", "reordered"])
+def test_verdict_grammar_drift_cannot_silently_drop_block(monkeypatch, mutation):
+    import re
+
+    pattern = cp.VERDICT_LINE_RE.pattern
+    body = _later_block_comment()["body"]
+    if mutation == "inserted":
+        pattern = pattern.replace(" head=", " protocol=(v2) head=")
+        body = body.replace(" head=", " protocol=v2 head=")
+    elif mutation == "unnamed":
+        pattern = pattern.replace("?P<head_sha>", "")
+    else:
+        pattern = (
+            pattern.replace("?P<head_sha>", "?P<temporary>")
+            .replace("?P<base_sha>", "?P<head_sha>")
+            .replace("?P<temporary>", "?P<base_sha>")
+        )
+    monkeypatch.setattr(cp, "VERDICT_LINE_RE", re.compile(pattern, re.MULTILINE))
+    with pytest.raises(cp.ProtocolError, match="declared field schema"):
+        cp._later_block_count(_verdict(), [_later_block_comment(body=body)], 1)
+    # Reviewer/principal objections bypass positive discovery, but must also
+    # fail closed if the payload contract changes.
+    comment = _later_block_comment(body=body)
+    comment["user"] = {"login": cp.TRUSTED_PRINCIPALS[0]}
+    with pytest.raises(cp.ProtocolError, match="declared field schema"):
+        cp._later_block_count(_verdict(), [comment], 1)

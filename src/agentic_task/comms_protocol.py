@@ -951,11 +951,40 @@ RUNTIME_ACK_AUTHORS = {
 }
 # Round 6: the carrier binds the roles too — a role-swapped verdict is a
 # different line and fails exact-match.
+_VERDICT_KEY_FIELDS = ("decision", "work_object", "head_sha", "base_ref_name", "base_sha")
+_VERDICT_FIELDS = (*_VERDICT_KEY_FIELDS, "reviewer_runtime", "author_runtime")
 VERDICT_LINE_RE = re.compile(
-    r"^VERDICT (PASS|BLOCK) (\S+) head=([0-9a-f]{40}) baseRefName=(\S+) base=([0-9a-f]{40})"
-    r" reviewer=(\S+) author=(\S+)$",
+    r"^VERDICT (?P<decision>PASS|BLOCK) (?P<work_object>\S+) head=(?P<head_sha>[0-9a-f]{40})"
+    r" baseRefName=(?P<base_ref_name>\S+) base=(?P<base_sha>[0-9a-f]{40})"
+    r" reviewer=(?P<reviewer_runtime>\S+) author=(?P<author_runtime>\S+)$",
     re.MULTILINE,
 )
+
+
+def _check_verdict_schema() -> None:
+    _require(
+        VERDICT_LINE_RE.groups == len(_VERDICT_FIELDS)
+        and VERDICT_LINE_RE.groupindex
+        == {name: index + 1 for index, name in enumerate(_VERDICT_FIELDS)},
+        "VERDICT grammar differs from its declared field schema; refusing",
+    )
+
+
+def _verdict_fields(line: tuple[str, ...]) -> dict[str, str]:
+    _check_verdict_schema()
+    _require(len(line) == len(_VERDICT_FIELDS), "VERDICT payload has an unexpected field count")
+    return {name: line[VERDICT_LINE_RE.groupindex[name] - 1] for name in _VERDICT_FIELDS}
+
+
+def _verdict_key(line: tuple[str, ...]) -> tuple[str, ...]:
+    fields = _verdict_fields(line)
+    return tuple(fields[name] for name in _VERDICT_KEY_FIELDS)
+
+
+def _expected_verdict_key(verdict: dict, decision: str = "BLOCK") -> tuple[str, ...]:
+    return tuple(decision if name == "decision" else verdict[name] for name in _VERDICT_KEY_FIELDS)
+
+
 # This unanchored scan can only refuse ambiguous evidence; it never grants
 # authority. Overlapping starts cannot be consumed by a preceding payload's
 # final field. It sees payloads hidden by any wrapper or prefix.
@@ -1180,6 +1209,7 @@ def _decision_lines(
 
 
 def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[str, ...]]:
+    _check_verdict_schema()
     return _decision_lines(body, VERDICT_LINE_RE, "VERDICT", refuse_malformed=refuse_malformed)
 
 
@@ -1193,11 +1223,13 @@ def _refuse_hidden_block(
     current-tuple BLOCK in an example is ambiguous; use placeholder tuples.
     Prose without that payload is inert.
     """
+    _check_verdict_schema()
     hidden = False
     for text, normalize, pattern in _refusal_views(body, _VERDICT_PAYLOAD_RE):
         target = tuple(normalize(value) for value in expected)
         for line in pattern.findall(text):
-            if line[0] != "BLOCK" or line[2:5] != target[2:5]:
+            key = _verdict_key(line)
+            if key[0] != "BLOCK" or key[2:] != target[2:]:
                 continue
             _require(
                 line[1] == target[1]
@@ -1205,10 +1237,10 @@ def _refuse_hidden_block(
                 != unicodedata.normalize("NFKC", target[1]).casefold(),
                 "BLOCK names a non-canonical equivalent work object; refusing ambiguous evidence",
             )
-            hidden |= line[:5] == target
+            hidden |= key == target
     hidden |= _noisy_block_present(body, expected)
     _require(
-        any(line[:5] == expected for line in lines) or not hidden,
+        any(_verdict_key(line) == expected for line in lines) or not hidden,
         "trusted carrier contains a hidden BLOCK for this tuple — refusing ambiguous evidence",
     )
 
@@ -2090,13 +2122,7 @@ def verify_durable_verdict(verdict: dict) -> None:
     _refuse_hidden_block(
         body,
         lines,
-        (
-            "BLOCK",
-            verdict["work_object"],
-            verdict["head_sha"],
-            verdict["base_ref_name"],
-            verdict["base_sha"],
-        ),
+        _expected_verdict_key(verdict),
     )
     _require(
         len(lines) == 1,
@@ -2262,13 +2288,7 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
     separately prove reviewer-runtime identity.
     """
     repo, number = _split_work_object(verdict["work_object"])
-    expected = (
-        "BLOCK",
-        verdict["work_object"],
-        verdict["head_sha"],
-        verdict["base_ref_name"],
-        verdict["base_sha"],
-    )
+    expected = _expected_verdict_key(verdict)
     count = 0
     objection_authors = set(RUNTIME_ACK_AUTHORS.values()) | set(TRUSTED_PRINCIPALS)
     for comment in comments:
@@ -2305,9 +2325,10 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
             continue
         lines = _verdict_lines(body)
         _refuse_hidden_block(body, lines, expected)
-        if not any(line[:5] == expected for line in lines):
+        if not any(_verdict_key(line) == expected for line in lines):
             continue
-        reviewer, author = lines[0][5:]
+        fields = _verdict_fields(lines[0])
+        reviewer, author = fields["reviewer_runtime"], fields["author_runtime"]
         _validate_runtime(reviewer, "later BLOCK reviewer")
         _validate_runtime(author, "later BLOCK author")
         _require(
