@@ -65,6 +65,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from markdown_it import MarkdownIt
+
 SCHEMA_VERSION = "1"
 
 # US-COMMS-07 criterion 2: an actionability flip must be re-signalled to the
@@ -1119,6 +1121,51 @@ def _tag_refusal_text(body: str) -> str:
     return _presentation_refusal_text(body, tags=True)
 
 
+# Presentation syntax is open-ended: six review rounds each closed one
+# enumerated set (whitespace, fences, wrappers, invisibles, line markers,
+# inline emphasis) and the next round found another. Rendering answers the
+# question the enumerations approximate — what a reader actually sees — so
+# anything that renders back to the payload is caught without naming it.
+# Refusal only; authority still requires a raw-byte fullmatch.
+_RENDERER = MarkdownIt("commonmark")
+_RENDER_TEXT_TOKENS = frozenset({"text", "code_inline", "fence", "code_block", "html_block"})
+
+
+def _rendered_refusal_text(value: str) -> str:
+    """Visible text of ``value`` as CommonMark, with erased markup marked.
+
+    Each removed construct leaves one ``\x00`` so the noisy scan can bridge
+    it exactly like a stripped lexical marker: markup that separates two
+    tokens and markup that vanishes inside one are both representable.
+    Never used to grant authority.
+    """
+    pieces: list[str] = []
+
+    def walk(tokens) -> None:
+        for token in tokens:
+            if token.type == "inline":
+                walk(token.children or [])
+            elif token.type == "image":
+                # A broken image shows its alt text, so the alt is visible
+                # text for this purpose, not a removed construct.
+                pieces.append("\x00")
+                walk(token.children or [])
+                pieces.append("\x00")
+            elif token.type in _RENDER_TEXT_TOKENS:
+                pieces.append(token.content)
+            elif token.type in {"softbreak", "hardbreak"}:
+                pieces.append("\n")
+            else:
+                pieces.append("\x00")
+
+    try:
+        walk(_RENDERER.parse(value))
+    except (ValueError, RecursionError):
+        # A body the renderer refuses is not evidence of absence.
+        return value
+    return "".join(pieces)
+
+
 def _refusal_sources(body: str):
     """Raw source plus bounded layout and lexical presentation projections."""
     yield body, str
@@ -1129,6 +1176,7 @@ def _refusal_sources(body: str):
     # interrupt tokens in surrounding text. No recursive renderer is used.
     for normalize in (_presentation_refusal_text, _tag_refusal_text):
         yield normalize(layout), normalize
+    yield _rendered_refusal_text(physical), _rendered_refusal_text
 
 
 def _refusal_views(body: str, pattern: re.Pattern):

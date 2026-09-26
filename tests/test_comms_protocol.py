@@ -5688,7 +5688,11 @@ def test_removing_presentation_sources_reopens_production_gate(monkeypatch, jit_
 
     def before(body):
         for source, normalize in real(body):
-            if normalize not in (cp._presentation_refusal_text, cp._tag_refusal_text):
+            if normalize not in (
+                cp._presentation_refusal_text,
+                cp._tag_refusal_text,
+                cp._rendered_refusal_text,
+            ):
                 yield source, normalize
 
     block = _later_block_comment(body=_later_block_comment()["body"].replace("BLOCK", "**BLOCK**"))
@@ -5699,6 +5703,76 @@ def test_removing_presentation_sources_reopens_production_gate(monkeypatch, jit_
     snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
     snapshot["read_at"] = _iso(NOW)
     assert cp.evaluate_gate_readings(_verdict(), snapshot, NOW) == (True, [])
+
+
+@pytest.mark.parametrize(
+    "decorate",
+    [
+        pytest.param(lambda line: line.replace("BLOCK", "[BLOCK](https://x.test/y)", 1), id="link"),
+        pytest.param(
+            lambda line: line.replace("BLOCK", "[BLOCK][1]", 1) + "\n\n[1]: https://x.test/y",
+            id="reference-link",
+        ),
+        pytest.param(
+            lambda line: line.replace("BLOCK", "[BLOCK][]", 1) + "\n\n[BLOCK]: https://x.test/y",
+            id="collapsed-reference",
+        ),
+        pytest.param(lambda line: line.replace("BLOCK", "![BLOCK](x.png)", 1), id="image-alt-text"),
+        pytest.param(
+            lambda line: line.replace("VERDICT", "[VERDICT](https://x.test/y)", 1), id="link-label"
+        ),
+    ],
+)
+def test_linked_decision_cannot_hide_a_veto(jit_sources, decorate):
+    """A decision wrapped in link syntax renders as the decision a reader sees.
+
+    Each body below renders on GitHub as an ordinary VERDICT BLOCK line for
+    the bound tuple, so it must refuse rather than count zero.
+    """
+    block = _later_block_comment(body=decorate(_later_block_comment()["body"]))
+    jit_sources["comments"] = [[block]]
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+
+
+def test_removing_the_rendered_source_reopens_the_gate_for_a_linked_veto(monkeypatch, jit_sources):
+    """The rendered projection alone carries the link class.
+
+    The lexical projections keep '[' and ']', so without this source a linked
+    decision is silently not a veto. Asserting that here means a future edit
+    to _rendered_refusal_text cannot pass CI unnoticed.
+    """
+    real = cp._refusal_sources
+
+    def without_rendered(body):
+        for source, normalize in real(body):
+            if normalize is not cp._rendered_refusal_text:
+                yield source, normalize
+
+    linked = _later_block_comment()["body"].replace("BLOCK", "[BLOCK](https://x.test/y)", 1)
+    jit_sources["comments"] = [[_later_block_comment(body=linked)]]
+    with pytest.raises(cp.ProtocolError):
+        cp.gh_jit_snapshot(_verdict(), "codex", [])
+    monkeypatch.setattr(cp, "_refusal_sources", without_rendered)
+    snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    snapshot["read_at"] = _iso(NOW)
+    assert cp.evaluate_gate_readings(_verdict(), snapshot, NOW) == (True, [])
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Linking [another PR](https://x.test/y) for context, no decision here.",
+        "See [the run](https://x.test/ci) and ![chart](chart.png) — still no decision.",
+        "| PR | head | state |\n|---|---|---|\n| 110 | abc123 | open |",
+    ],
+)
+def test_rendered_source_does_not_refuse_ordinary_commentary(jit_sources, body):
+    """Links and images that carry no bound payload must stay inert."""
+    jit_sources["comments"] = [[_later_block_comment(body=body)]]
+    snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    snapshot["read_at"] = _iso(NOW)
+    assert snapshot["later_blocks"] == 0
 
 
 @pytest.mark.parametrize(
