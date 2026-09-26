@@ -1163,10 +1163,31 @@ def _rendered_refusal_text(value: str) -> str:
     except (ValueError, RecursionError):
         # A body the renderer refuses is not evidence of absence.
         return value
-    return "".join(pieces)
+    # A sentinel touching real whitespace is redundant: the separator already
+    # marks that boundary, and leaving it there breaks patterns that require a
+    # literal space. Sentinels inside a token are kept, so a construct that
+    # vanished mid-token is still bridgeable by the noisy scan.
+    # Outer sentinels come from the enclosing block, not from hidden markup,
+    # and a bare field value renders wrapped in them — so a prepared field
+    # could never equal the same token captured from a body. Strip the edges;
+    # sentinels inside a token still mark a construct that vanished there.
+    return re.sub(r"\x00*([ \n])\x00*", r"\1", "".join(pieces)).strip("\x00")
 
 
-def _refusal_sources(body: str):
+# A physical-line scan cannot see a reference definition that sits on a later
+# line, so a reference-style decision renders as literal brackets and escapes.
+# Definitions emit no rendered text of their own, so carrying them alongside a
+# single line restores resolution without joining content lines — joining them
+# could attach a following object= line and silently narrow an unscoped scope.
+_REFERENCE_DEFINITION_RE = re.compile(r"(?m)^ {0,3}\[[^\]\n]{1,200}\]:[^\n]*$")
+
+
+def _reference_definitions(body: str) -> str:
+    found = _REFERENCE_DEFINITION_RE.findall(body.replace("\r\n", "\n").replace("\r", "\n"))
+    return "\n\n" + "\n".join(found) if found else ""
+
+
+def _refusal_sources(body: str, *, definitions: str = ""):
     """Raw source plus bounded layout and lexical presentation projections."""
     yield body, str
     physical = body.replace("\r\n", "\n").replace("\r", "\n")
@@ -1176,7 +1197,7 @@ def _refusal_sources(body: str):
     # interrupt tokens in surrounding text. No recursive renderer is used.
     for normalize in (_presentation_refusal_text, _tag_refusal_text):
         yield normalize(layout), normalize
-    yield _rendered_refusal_text(physical), _rendered_refusal_text
+    yield _rendered_refusal_text(physical + definitions), _rendered_refusal_text
 
 
 def _refusal_views(body: str, pattern: re.Pattern):
@@ -1317,8 +1338,8 @@ def _noisy_gate_candidates(body: str, work_object: str) -> list[tuple[str, str, 
     return candidates
 
 
-def _refuse_noisy_revocation(physical: str, record: dict) -> None:
-    for source, prepare in _refusal_sources(physical):
+def _refuse_noisy_revocation(physical: str, record: dict, *, definitions: str = "") -> None:
+    for source, prepare in _refusal_sources(physical, definitions=definitions):
         subject = prepare(record["subject"])
         if prepare is _pipe_refusal_text:
             subject = subject.strip(" ")
@@ -1326,7 +1347,10 @@ def _refuse_noisy_revocation(physical: str, record: dict) -> None:
         if record.get("work_object") is not None:
             prepared["work_object"] = prepare(record["work_object"])
         _refuse_noisy_revocation_in_view(
-            source, prepared, projected=prepare in (_presentation_refusal_text, _tag_refusal_text)
+            source,
+            prepared,
+            projected=prepare
+            in (_presentation_refusal_text, _tag_refusal_text, _rendered_refusal_text),
         )
 
 
@@ -1494,9 +1518,14 @@ def _refuse_revocation(body: str, record: dict) -> None:
     # Never join physical lines: doing so can attach a following object= line
     # to an existing unscoped REVOKE and silently narrow its scope.
     target_scope = record.get("work_object")
+    definitions = _reference_definitions(body)
     for physical in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        for source, prepare in _refusal_sources(physical):
-            projected = prepare in (_presentation_refusal_text, _tag_refusal_text)
+        for source, prepare in _refusal_sources(physical, definitions=definitions):
+            projected = prepare in (
+                _presentation_refusal_text,
+                _tag_refusal_text,
+                _rendered_refusal_text,
+            )
             for view, normalize, pattern in _source_refusal_views(
                 source, prepare, _REVOKE_PREFIX_RE
             ):
@@ -1521,7 +1550,7 @@ def _refuse_revocation(body: str, record: dict) -> None:
                         ),
                         "grant revoked by a later authenticated REVOKE on the same issue",
                     )
-        _refuse_noisy_revocation(physical, record)
+        _refuse_noisy_revocation(physical, record, definitions=definitions)
 
 
 # Round 9: gate transitions are authenticated like acks — a ledger row

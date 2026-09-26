@@ -5792,6 +5792,54 @@ def test_presentation_revocation_binds_delimiters_in_target_scope(body):
         )
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(
+            "[REVOKE][r] merge to claude\n\n[r]: https://example.test/", id="reference-link"
+        ),
+        pytest.param(
+            "[REVOKE][] merge to claude\n\n[REVOKE]: https://example.test/", id="collapsed"
+        ),
+        pytest.param(
+            "REVOKE [merge][r] to claude\n\n[r]: https://example.test/", id="reference-subject"
+        ),
+    ],
+)
+def test_reference_style_revocation_is_not_hidden_by_line_scanning(body):
+    """A definition on a later line must still resolve the reference.
+
+    The revocation scan walks physical lines so a following object= line
+    cannot silently narrow an unscoped revocation. Rendering a line alone
+    loses the document's reference definitions, which would leave these
+    bodies as literal brackets and let the grant survive.
+    """
+    with pytest.raises(cp.ProtocolError):
+        cp._refuse_revocation(body, _authority("principal-direct"))
+
+
+def test_rendered_revocation_tail_is_not_reprojected_as_tags():
+    """Entity text in a rendered stream is data, not a scope declaration.
+
+    Rendering decodes the entities to literal angle-bracket text. Treating
+    that decoded tail as markup again would attach the unrelated scope and
+    leave the real grant active.
+    """
+    scope = "TobiasEdman/multi-agentic#47"
+    body = (
+        "[REVOKE](https://example.test/) merge to claude &lt;i&gt;object=Other/project#1&lt;/i&gt;"
+    )
+    with pytest.raises(cp.ProtocolError):
+        cp._refuse_revocation(body, _authority("principal-direct", work_object=scope))
+
+
+def test_revocation_scoped_to_another_object_leaves_this_grant_active():
+    """Control for the two cases above: a genuine foreign scope must not refuse."""
+    scope = "TobiasEdman/multi-agentic#47"
+    body = "[REVOKE](https://example.test/) merge to claude <i>object=Other/project#1</i>"
+    cp._refuse_revocation(body, _authority("principal-direct", work_object=scope))
+
+
 @pytest.mark.parametrize("login", ["untrusted-reviewer", "multi-agentic-reviewer-claude[bot]"])
 def test_presentation_gate_spoof_is_inert(monkeypatch, login):
     comment = _gate_comment_json(10, "declared", "g1", "codex", login=login, edited=True)
