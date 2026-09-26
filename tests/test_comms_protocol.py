@@ -5840,6 +5840,44 @@ def test_revocation_scoped_to_another_object_leaves_this_grant_active():
     cp._refuse_revocation(body, _authority("principal-direct", work_object=scope))
 
 
+@pytest.mark.parametrize(
+    "destination",
+    [
+        pytest.param("\n  https://example.test/", id="next-line"),
+        pytest.param("\n  <https://example.test/>", id="next-line-angle"),
+    ],
+)
+def test_multiline_reference_destination_still_resolves(destination):
+    """Reference context comes from the parser, not a single-line regex.
+
+    A destination is allowed on the line after its label, so reconstructing
+    definitions by matching one line drops the destination and the reference
+    never resolves -- leaving a visible revocation unrefused.
+    """
+    body = f"[REVOKE][r] merge to claude\n\n[r]:{destination}"
+    with pytest.raises(cp.ProtocolError):
+        cp._refuse_revocation(body, _authority("principal-direct"))
+
+
+@pytest.mark.parametrize("branch", ["#", ">", "---", "main"])
+def test_bound_fields_are_normalized_as_inline_tokens(branch):
+    """A bound field is a token in a line, never a document of its own.
+
+    Branch names like ``#`` or ``>`` are valid Git refs and survive inline,
+    but parsing one as a document deletes it entirely -- so the prepared
+    field could not match its own appearance in the body and a linked
+    decision escaped.
+    """
+    verdict = _verdict(base_ref_name=branch)
+    line = (
+        f"VERDICT BLOCK {WO} head={HEAD} baseRefName={branch} base={BASE} "
+        "reviewer=codex author=claude"
+    )
+    block = _later_block_comment(body=line.replace("BLOCK", "[BLOCK](https://example.test/)", 1))
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(verdict, [block], 1)
+
+
 @pytest.mark.parametrize("login", ["untrusted-reviewer", "multi-agentic-reviewer-claude[bot]"])
 def test_presentation_gate_spoof_is_inert(monkeypatch, login):
     comment = _gate_comment_json(10, "declared", "g1", "codex", login=login, edited=True)

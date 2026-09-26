@@ -1131,18 +1131,20 @@ _RENDERER = MarkdownIt("commonmark")
 _RENDER_TEXT_TOKENS = frozenset({"text", "code_inline", "fence", "code_block", "html_block"})
 
 
-def _rendered_refusal_text(value: str) -> str:
-    """Visible text of ``value`` as CommonMark, with erased markup marked.
+def _collapse_render_sentinels(text: str) -> str:
+    # A sentinel touching real whitespace is redundant: the separator already
+    # marks that boundary, and leaving it there breaks patterns that require a
+    # literal space. Outer sentinels come from the enclosing block rather than
+    # from hidden markup. Sentinels inside a token are kept, so a construct
+    # that vanished mid-token is still bridgeable by the noisy scan.
+    return re.sub(r"\x00*([ \n])\x00*", r"\1", text).strip("\x00")
 
-    Each removed construct leaves one ``\x00`` so the noisy scan can bridge
-    it exactly like a stripped lexical marker: markup that separates two
-    tokens and markup that vanishes inside one are both representable.
-    Never used to grant authority.
-    """
+
+def _render_tokens(tokens) -> str:
     pieces: list[str] = []
 
-    def walk(tokens) -> None:
-        for token in tokens:
+    def walk(items) -> None:
+        for token in items:
             if token.type == "inline":
                 walk(token.children or [])
             elif token.type == "image":
@@ -1158,36 +1160,52 @@ def _rendered_refusal_text(value: str) -> str:
             else:
                 pieces.append("\x00")
 
+    walk(tokens)
+    return _collapse_render_sentinels("".join(pieces))
+
+
+def _rendered_refusal_text(value: str) -> str:
+    """Visible text of a bound FIELD, parsed inline.
+
+    A field is a token inside a line, never a document: parsing it as one
+    would delete a value that is only block-significant in isolation, such
+    as a branch named ``#`` or ``>``. Never used to grant authority.
+    """
     try:
-        walk(_RENDERER.parse(value))
+        return _render_tokens(_RENDERER.parseInline(value, {}))
     except (ValueError, RecursionError):
-        # A body the renderer refuses is not evidence of absence.
         return value
-    # A sentinel touching real whitespace is redundant: the separator already
-    # marks that boundary, and leaving it there breaks patterns that require a
-    # literal space. Sentinels inside a token are kept, so a construct that
-    # vanished mid-token is still bridgeable by the noisy scan.
-    # Outer sentinels come from the enclosing block, not from hidden markup,
-    # and a bare field value renders wrapped in them — so a prepared field
-    # could never equal the same token captured from a body. Strip the edges;
-    # sentinels inside a token still mark a construct that vanished there.
-    return re.sub(r"\x00*([ \n])\x00*", r"\1", "".join(pieces)).strip("\x00")
+
+
+def _rendered_body_text(body: str, references: dict | None = None) -> str:
+    """Visible text of a BODY as CommonMark, with erased markup marked.
+
+    ``references`` carries the whole document's resolved link references so a
+    single physical line can still resolve one. Never grants authority.
+    """
+    try:
+        return _render_tokens(_RENDERER.parse(body, dict(references or {})))
+    except (ValueError, RecursionError):
+        return body
 
 
 # A physical-line scan cannot see a reference definition that sits on a later
 # line, so a reference-style decision renders as literal brackets and escapes.
-# Definitions emit no rendered text of their own, so carrying them alongside a
-# single line restores resolution without joining content lines — joining them
-# could attach a following object= line and silently narrow an unscoped scope.
-_REFERENCE_DEFINITION_RE = re.compile(r"(?m)^ {0,3}\[[^\]\n]{1,200}\]:[^\n]*$")
+# Reconstructing definitions with a regex loses multiline destinations, so the
+# resolved environment comes from the parser itself. Reusing it for one line
+# restores resolution without joining content lines -- joining them could
+# attach a following object= line and silently narrow an unscoped scope.
+def _reference_environment(body: str) -> dict:
+    env: dict = {}
+    try:
+        _RENDERER.parse(body.replace("\r\n", "\n").replace("\r", "\n"), env)
+    except (ValueError, RecursionError):
+        return {}
+    references = env.get("references")
+    return {"references": dict(references)} if isinstance(references, dict) else {}
 
 
-def _reference_definitions(body: str) -> str:
-    found = _REFERENCE_DEFINITION_RE.findall(body.replace("\r\n", "\n").replace("\r", "\n"))
-    return "\n\n" + "\n".join(found) if found else ""
-
-
-def _refusal_sources(body: str, *, definitions: str = ""):
+def _refusal_sources(body: str, *, references: dict | None = None):
     """Raw source plus bounded layout and lexical presentation projections."""
     yield body, str
     physical = body.replace("\r\n", "\n").replace("\r", "\n")
@@ -1197,7 +1215,7 @@ def _refusal_sources(body: str, *, definitions: str = ""):
     # interrupt tokens in surrounding text. No recursive renderer is used.
     for normalize in (_presentation_refusal_text, _tag_refusal_text):
         yield normalize(layout), normalize
-    yield _rendered_refusal_text(physical + definitions), _rendered_refusal_text
+    yield _rendered_body_text(physical, references), _rendered_refusal_text
 
 
 def _refusal_views(body: str, pattern: re.Pattern):
@@ -1338,8 +1356,10 @@ def _noisy_gate_candidates(body: str, work_object: str) -> list[tuple[str, str, 
     return candidates
 
 
-def _refuse_noisy_revocation(physical: str, record: dict, *, definitions: str = "") -> None:
-    for source, prepare in _refusal_sources(physical, definitions=definitions):
+def _refuse_noisy_revocation(
+    physical: str, record: dict, *, references: dict | None = None
+) -> None:
+    for source, prepare in _refusal_sources(physical, references=references):
         subject = prepare(record["subject"])
         if prepare is _pipe_refusal_text:
             subject = subject.strip(" ")
@@ -1518,9 +1538,9 @@ def _refuse_revocation(body: str, record: dict) -> None:
     # Never join physical lines: doing so can attach a following object= line
     # to an existing unscoped REVOKE and silently narrow its scope.
     target_scope = record.get("work_object")
-    definitions = _reference_definitions(body)
+    references = _reference_environment(body)
     for physical in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        for source, prepare in _refusal_sources(physical, definitions=definitions):
+        for source, prepare in _refusal_sources(physical, references=references):
             projected = prepare in (
                 _presentation_refusal_text,
                 _tag_refusal_text,
@@ -1550,7 +1570,7 @@ def _refuse_revocation(body: str, record: dict) -> None:
                         ),
                         "grant revoked by a later authenticated REVOKE on the same issue",
                     )
-        _refuse_noisy_revocation(physical, record, definitions=definitions)
+        _refuse_noisy_revocation(physical, record, references=references)
 
 
 # Round 9: gate transitions are authenticated like acks — a ledger row
