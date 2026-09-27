@@ -1953,22 +1953,42 @@ time.sleep(15)
 def test_wake_budget_bounds_unattended_chain_and_recovers(repo, tmp_path, monkeypatch):
     root = tmp_path / 'continuity'
     payload = {'session_id': 'receiver', 'cwd': str(repo)}
-    monkeypatch.setattr(continuity, 'INBOX_WAKE_MAX_PER_WINDOW', 2)
-    for index in range(3):
+    started = time.time()
+    clock = [started]
+    monkeypatch.setattr(continuity.time, 'time', lambda: clock[0])
+
+    def send(index):
         send_message(repo, 'codex', 'sender', f'message {index}', root=root,
                      codex_executable=tmp_path / 'missing-codex')
-        pointer = wait_for_inbox_wake(payload, 'claude', root=root,
-                                     timeout_seconds=0.03, poll_seconds=0.01)
-        assert (pointer is not None) == (index < 2)
+
+    def poll():
+        return wait_for_inbox_wake(payload, 'claude', root=root,
+                                   timeout_seconds=0.03, poll_seconds=0.01)
+
+    # Exercise the documented eight-per-ten-minute contract without replacing
+    # either production limit or deriving the expectations from those limits.
+    for index in range(8):
+        clock[0] = started + index * 30
+        send(index)
+        assert poll() is not None
+
+    clock[0] = started + 599
+    send(8)
+    assert poll() is None
+
+    # Only the oldest notification expires at this boundary. The pending ninth
+    # message must remain available without another send or manual state edit.
+    clock[0] = started + 600
+    assert poll() is not None
+    send(9)
+    assert poll() is None
+
+    # Recovery is a rolling window, not a reset of the entire session budget.
+    clock[0] = started + 629.999
+    assert poll() is None
+    clock[0] = started + 630
+    assert poll() is not None
     wake = root / 'session-inbox' / '.wake'
-    cursor = next(path for path in wake.glob('*.json')
-                  if not path.name.endswith(('.budget.json', '.status.json')))
-    assert len(json.loads(cursor.read_text())['seen']) == 2
-    budget = next(wake.glob('*.budget.json'))
-    budget.write_text(json.dumps([time.time() - 601, time.time() - 601]))
-    assert wait_for_inbox_wake(payload, 'claude', root=root,
-                              timeout_seconds=0.1, poll_seconds=0.01) is not None
-    assert len(json.loads(cursor.read_text())['seen']) == 3
     assert json.loads(next(wake.glob('*.status.json')).read_text())['state'] == 'notified'
 
 
