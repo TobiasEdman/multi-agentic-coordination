@@ -327,7 +327,8 @@ class GitHubAppTransport(_GitHubJSONTransport):
         self._sender = sender or (
             BoundedGitHubSender(max_response_bytes=max_response_bytes)
             if access_profile in {
-                "effect-comment", "merge-observer", "claim-authority", "operator-comment"
+                "effect-comment", "merge-observer", "claim-authority", "operator-comment",
+                "pull-integration",
             }
             else _default_https_sender
         )
@@ -1527,6 +1528,8 @@ class PullIntegrationTransport(GitHubAppTransport):
                 or not re.fullmatch(_SHA_PATTERN, result["sha"])):
             raise GitHubError("pull_integration_unconfirmed")
         commit = self._get(f"{target.prefix}/git/commits/{result['sha']}")
+        if commit.get("sha") != result["sha"]:
+            raise GitHubError("pull_integration_unconfirmed")
         parents = commit.get("parents")
         observed = (
             [parent.get("sha") for parent in parents if isinstance(parent, Mapping)]

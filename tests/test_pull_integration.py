@@ -322,3 +322,34 @@ def test_a_wrongly_scoped_token_is_still_revoked():
         publisher.open_publisher()
     publisher.close_publisher()
     assert sender.calls[-1][:2] == ("DELETE", "/installation/token")
+
+
+def test_production_default_sender_is_the_bounded_transport():
+    """Without an explicit sender this profile must not fall through.
+
+    The default urllib sender does not enforce the bounded read the way
+    BoundedGitHubSender does, so a trickled response body can outlast the
+    stated timeout and delay reconciliation and revocation.
+    """
+    from agentic_task.github_app import BoundedGitHubSender
+
+    publisher = PullIntegrationTransport(
+        target(),
+        private_key_pem=KEY,
+        jwt_encoder=lambda *_: "jwt-test-secret",
+        clock=lambda: NOW,
+    )
+    try:
+        assert isinstance(publisher._sender, BoundedGitHubSender)
+    finally:
+        publisher.close()
+
+
+def test_a_readback_commit_for_another_object_is_not_confirmation():
+    sender = Sender()
+    sender.commit = {"sha": "e" * 40, "parents": [{"sha": BASE}, {"sha": HEAD}]}
+    publisher = transport(sender)
+    publisher.open_publisher()
+    with pytest.raises(GitHubError) as error:
+        publisher.integrate(commit_message=MESSAGE)
+    assert error.value.code == "pull_integration_unconfirmed"
