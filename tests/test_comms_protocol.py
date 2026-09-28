@@ -5688,11 +5688,9 @@ def test_removing_presentation_sources_reopens_production_gate(monkeypatch, jit_
 
     def before(body):
         for source, normalize in real(body):
-            if normalize not in (
-                cp._presentation_refusal_text,
-                cp._tag_refusal_text,
-                cp._rendered_refusal_text,
-            ):
+            # Every projected field normalization, so adding one cannot make
+            # this control vacuous by leaving a projected source behind.
+            if normalize not in cp._PROJECTED_FIELD_PROJECTIONS:
                 yield source, normalize
 
     block = _later_block_comment(body=_later_block_comment()["body"].replace("BLOCK", "**BLOCK**"))
@@ -5740,13 +5738,15 @@ def test_removing_the_rendered_source_reopens_the_gate_for_a_linked_veto(monkeyp
 
     The lexical projections keep '[' and ']', so without this source a linked
     decision is silently not a veto. Asserting that here means a future edit
-    to _rendered_refusal_text cannot pass CI unnoticed.
+    to the rendered field projections cannot pass CI unnoticed.
     """
     real = cp._refusal_sources
 
     def without_rendered(body):
         for source, normalize in real(body):
-            if normalize is not cp._rendered_refusal_text:
+            # Drop every rendered pairing, so adding one later cannot leave a
+            # rendered source behind and make this control vacuous.
+            if normalize not in cp._RENDERED_FIELD_PROJECTIONS:
                 yield source, normalize
 
     linked = _later_block_comment()["body"].replace("BLOCK", "[BLOCK](https://x.test/y)", 1)

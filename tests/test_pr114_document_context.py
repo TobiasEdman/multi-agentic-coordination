@@ -1,0 +1,519 @@
+"""Refusal regressions for document context and literal bound field values.
+
+Two escapes reached the production paths of PR114 after the per-line rendered
+projection landed:
+
+* ``_refuse_revocation`` walks physical lines, so a line that the document
+  renders as paragraph continuation or list content was re-read as a block of
+  its own. An indented continuation became an indented CODE block, which keeps
+  link syntax literal, and a visible revocation was accepted.
+* ``_refuse_hidden_block`` prepares each bound field with ``parseInline``, so a
+  value whose own characters are markup — ``_main_``, or a branch containing
+  literal backticks — could not match the code span that shows it verbatim.
+
+Two further findings are covered here. Forcing one spelling per SOURCE onto
+every bound field of a tuple is a limitation that predates this work: a bare
+``TobiasEdman/_repo_#1`` beside a code-spanned ``_main_`` needs the rendered
+reading for one field and the literal reading for the other, and neither
+single projection reads both. Supplying the literal spelling as a second
+source pairing, however, was a regression introduced while closing the escape
+above: it made the gate declaration counter compare a rendered scan against a
+literally spelled canonical id, so an authenticated ``GATE declared _g_`` read
+as a hidden declaration that no later canonical clear can repair. Readings are
+now resolved per field, which answers both.
+
+All of these are refusal-only readings. The controls below are as load-bearing
+as the regressions: a genuine code block must stay inert, a scope on a later
+physical line must still not attach to an earlier unscoped revocation, an
+unrelated code-spanned branch or work object must not refuse, a genuinely
+additional hidden declaration must still refuse, and a rendered tail must
+still never be lexed as markup a second time.
+"""
+
+import time
+
+import pytest
+from markdown_it import MarkdownIt
+
+import test_comms_protocol as f
+from agentic_task import comms_protocol as cp
+
+RENDERER = MarkdownIt("commonmark")
+LINK = "[REVOKE](https://example.test/)"
+# A work object whose own characters are emphasis markup, so its rendered and
+# literal readings differ. Used to keep the noisy scanners honest.
+MARKUP_WO = "TobiasEdman/_repo_#1"
+
+
+def _branch_block_body(field):
+    """The canonical later BLOCK with a linked decision and a code-span branch."""
+    return (
+        f._later_block_comment()["body"]
+        .replace("VERDICT BLOCK", "VERDICT [BLOCK](https://example.test/)")
+        .replace("baseRefName=main", "baseRefName=" + field)
+    )
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(f"Note:\n    {LINK} merge to claude", id="lazy-continuation"),
+        pytest.param(f"- context\n\n    {LINK} merge to claude", id="list-content"),
+        pytest.param(
+            "Note:\n    [REVOKE][r] merge to claude\n\n[r]: https://example.test/",
+            id="continuation-plus-global-reference",
+        ),
+        pytest.param(
+            "Note:\n    [REVOKE][r] merge to claude\n\n[r]:\n  https://example.test/",
+            id="continuation-plus-multiline-destination",
+        ),
+        pytest.param(f"Note:\n\t{LINK} merge to claude", id="tab-indented-continuation"),
+    ],
+)
+def test_document_context_revocation_is_not_hidden_by_line_scanning(monkeypatch, body):
+    """A continuation line must project with the context the document gives it."""
+    assert '<a href="https://example.test/">REVOKE</a> merge to claude' in RENDERER.render(body)
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+def test_genuine_code_block_line_stays_inert(monkeypatch):
+    """Context, not indentation, decides: a real code block shows its syntax.
+
+    With a blank line before it the indented line is an indented code block
+    rather than a continuation, so a reader sees literal brackets and there is
+    no visible revocation to refuse. Rendering every line inline regardless of
+    context would lose this distinction.
+    """
+    body = f"Sample of the syntax:\n\n    {LINK} merge to claude"
+    rendered = RENDERER.render(body)
+    assert "<code>" in rendered and "<a href" not in rendered
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    cp._verify_principal_grant(grant)
+
+
+def test_continuation_keeps_its_own_adjacent_scope(monkeypatch):
+    """A scope on the continuation line itself still binds to that revocation."""
+    grant, _ = f._principal_grant_with_history(
+        monkeypatch, f"Note:\n    {LINK} merge to claude object=Other/project#1", scope=f.WO
+    )
+    cp._verify_principal_grant(grant)
+
+
+def test_following_scope_line_inside_one_paragraph_cannot_narrow_revocation(monkeypatch):
+    """Document context must not become line joining.
+
+    Both lines belong to one rendered paragraph, but the scope sits on a later
+    physical line, so the revocation above it stays unscoped and kills the
+    grant. Joining the paragraph's lines would silently narrow it instead.
+    """
+    body = f"Note:\n    {LINK} merge to claude\n    object=Other/project#1"
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+def test_removing_inline_document_context_reopens_the_gate(monkeypatch):
+    """The inline context is what closes the continuation escape, not the references."""
+    real = cp._document_context
+
+    def without_inline_lines(body):
+        references, _ = real(body)
+        return references, frozenset()
+
+    grant, _ = f._principal_grant_with_history(
+        monkeypatch, f"Note:\n    {LINK} merge to claude", scope=f.WO
+    )
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+    monkeypatch.setattr(cp, "_document_context", without_inline_lines)
+    cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize(
+    ("branch", "field"),
+    [
+        pytest.param("_main_", "`_main_`", id="emphasis-characters"),
+        pytest.param("`main`", "`` `main` ``", id="literal-backticks"),
+        pytest.param("main", "`main`", id="plain-name-control"),
+    ],
+)
+def test_code_spanned_bound_branch_cannot_hide_a_veto(branch, field):
+    """A code span shows the bound value verbatim; the field must match it.
+
+    ``parseInline`` of the field deletes the emphasis or span delimiters, so
+    the rendered source has to be read against the literal spelling too. All
+    three names pass ``git check-ref-format``.
+    """
+    body = _branch_block_body(field)
+    rendered = RENDERER.render(body)
+    assert '<a href="https://example.test/">BLOCK</a>' in rendered
+    assert f"baseRefName=<code>{branch}</code>" in rendered
+    verdict = f._verdict(base_ref_name=branch)
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(verdict, [f._later_block_comment(body=body)], 1)
+
+
+@pytest.mark.parametrize("field", ["`_other_`", "`` `other` ``", "`main-other`"])
+def test_unrelated_code_spanned_branch_is_not_a_veto(field):
+    """The literal reading matches a bound value, not any code span."""
+    verdict = f._verdict(base_ref_name="_main_")
+    block = f._later_block_comment(body=_branch_block_body(field))
+    assert cp._later_block_count(verdict, [block], 1) == 0
+
+
+def test_removing_the_literal_field_reading_reopens_the_gate(monkeypatch):
+    """The rendered reading alone cannot see a value its own parse deletes."""
+    verdict = f._verdict(base_ref_name="_main_")
+    block = f._later_block_comment(body=_branch_block_body("`_main_`"))
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(verdict, [block], 1)
+    # Leave the rendered SOURCE in place and drop only its second field
+    # reading, so the loss cannot be attributed to losing the source.
+    monkeypatch.setattr(cp, "_FIELD_READINGS", {})
+    assert cp._later_block_count(verdict, [block], 1) == 0
+
+
+def test_mixed_bound_fields_each_use_their_own_reading():
+    """One projection per SOURCE, one reading per FIELD.
+
+    The work object is emphasised in bare prose, so only its rendered spelling
+    appears; the branch is code-spanned, so only its literal spelling does.
+    Forcing both fields onto a single projection missed this veto entirely.
+    """
+    work_object = "TobiasEdman/_repo_#1"
+    repo, number = work_object.split("#")
+    body = _branch_block_body("`_main_`").replace(f.WO, work_object)
+    rendered = RENDERER.render(body)
+    assert "TobiasEdman/<em>repo</em>#1" in rendered
+    assert "baseRefName=<code>_main_</code>" in rendered
+    block = f._later_block_comment(
+        body=body,
+        html_url=f"https://github.com/{repo}/pull/{number}#issuecomment-101",
+        issue_url=f"https://api.github.com/repos/{repo}/issues/{number}",
+    )
+    verdict = f._verdict(work_object=work_object, base_ref_name="_main_")
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(verdict, [block], 1)
+
+
+@pytest.mark.parametrize(
+    ("other_object", "other_branch"),
+    [
+        pytest.param("TobiasEdman/_repo_#2", "_main_", id="foreign-object"),
+        pytest.param("TobiasEdman/_repo_#1", "_other_", id="foreign-branch"),
+    ],
+)
+def test_per_field_readings_do_not_match_an_unrelated_tuple(other_object, other_branch):
+    """Readings widen a field's spellings, never the set of tuples matched."""
+    body = _branch_block_body("`_main_`").replace(f.WO, "TobiasEdman/_repo_#1")
+    repo, number = other_object.split("#")
+    block = f._later_block_comment(
+        body=body,
+        html_url=f"https://github.com/{repo}/pull/{number}#issuecomment-101",
+        issue_url=f"https://api.github.com/repos/{repo}/issues/{number}",
+    )
+    verdict = f._verdict(work_object=other_object, base_ref_name=other_branch)
+    assert cp._later_block_count(verdict, [block], 1) == 0
+
+
+def test_literal_field_reading_never_makes_a_rendered_source_raw():
+    """A literal reading must stay a reading and never become a raw source.
+
+    Yielding the rendered stream paired with ``str`` would let an already
+    projected tail be lexed as markup a second time, so its decoded ``<i>``
+    text would attach the foreign scope and leave the revoked grant alive.
+    """
+    assert cp._rendered_literal_text not in cp._PROJECTED_FIELD_PROJECTIONS
+    assert cp._rendered_literal_text not in cp._RENDERED_FIELD_PROJECTIONS
+    assert str not in cp._RENDERED_FIELD_PROJECTIONS
+    assert set(cp._RENDERED_FIELD_PROJECTIONS) <= set(cp._PROJECTED_FIELD_PROJECTIONS)
+    assert cp._FIELD_READINGS[cp._rendered_refusal_text] == (
+        cp._rendered_refusal_text,
+        cp._rendered_literal_text,
+    )
+    body = f"{LINK} merge to claude &lt;i&gt;object=Other/project#1&lt;/i&gt;"
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation(body, f._authority("principal-direct", work_object=f.WO))
+    # Control: a real tag, not an entity-encoded one, does carry the scope.
+    cp._refuse_revocation(
+        f"{LINK} merge to claude <i>object=Other/project#1</i>",
+        f._authority("principal-direct", work_object=f.WO),
+    )
+
+
+@pytest.mark.parametrize(
+    "gate_id",
+    [
+        pytest.param("g1", id="ordinary-id-control"),
+        pytest.param("_g_", id="emphasis-characters"),
+        pytest.param("`g`", id="literal-backticks"),
+    ],
+)
+def test_canonical_gate_declaration_is_accounted_for_under_its_own_readings(monkeypatch, gate_id):
+    """A canonical declaration is not a hidden one, whatever its id spells.
+
+    The declaration counter compares a scan of the rendered source against the
+    canonical line's fields. Reading the id with one fixed spelling made an
+    authenticated ``GATE declared _g_`` — or a backticked id — look like an
+    extra hidden declaration. That is unrepairable: a later canonical clear
+    never replays, because the refusal happens on the earlier declaration.
+    """
+    declared = f._gate_comment_json(41, "declared", gate_id, "codex")
+    f._with_comments(monkeypatch, [declared])
+    assert cp.authenticated_gates(f.WO) == [gate_id]
+    cleared = f._gate_comment_json(42, "cleared", gate_id, "codex")
+    f._with_comments(monkeypatch, [declared, cleared])
+    assert cp.authenticated_gates(f.WO) == []
+
+
+@pytest.mark.parametrize("gate_id", ["g1", "_g_", "`g`"])
+def test_additional_hidden_gate_declaration_still_refuses(monkeypatch, gate_id):
+    """Accounting for the canonical line must not account for a second one.
+
+    The fenced copy is not visible as a control line, so a declaration hidden
+    beside a canonical one — including one whose id is markup — is still an
+    unknown gate state. This is the control that keeps the fix from degrading
+    into ignoring rendered hidden declarations.
+    """
+    comment = f._gate_comment_json(41, "declared", gate_id, "codex")
+    comment["body"] += f"\nGATE cleared {gate_id} {f.WO} by codex\n```\n{comment['body']}\n```"
+    f._with_comments(monkeypatch, [comment])
+    with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
+        cp.authenticated_gates(f.WO)
+
+
+def test_gate_declaration_for_a_foreign_object_is_not_this_object_s_gate(monkeypatch):
+    """Per-field readings must not make an unrelated work object matching."""
+    foreign = f._gate_comment_json(41, "declared", "_g_", "codex", obj="TobiasEdman/_repo_#1")
+    f._with_comments(monkeypatch, [foreign])
+    assert cp.authenticated_gates(f.WO) == []
+
+
+def test_document_context_reports_inline_lines_and_references():
+    """The context comes from the parser, not from a line-shaped regex."""
+    references, inline_lines = cp._document_context(
+        "Note:\n    [REVOKE][r] merge to claude\n\n[r]:\n  https://example.test/"
+    )
+    assert inline_lines == frozenset({0, 1})
+    # The label is normalized by the parser; the point is that a destination on
+    # the line after its label resolved at all.
+    assert [entry["href"] for entry in references["references"].values()] == [
+        "https://example.test/"
+    ]
+    # A fence holds no inline token, so its content lines are not continuations.
+    assert cp._document_context("```\nREVOKE merge to claude\n```")[1] == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# The per-field reading boundary continues through the NOISY scanners.
+#
+# Round 2 resolved readings per field for the exact scans only, and the noisy
+# fallback kept preparing each bound field with one spelling. Two escapes
+# followed: a code-spanned work object beside a bare ``_main_`` branch (whose
+# rendering leaves a marker after ``=``, so no exact capture can match) and a
+# decision carrying non-ASCII noise beside a code-spanned branch, which round 1
+# still refused. Every noisy consumer of the shared boundary — hidden BLOCK,
+# GATE candidates and the REVOKE subject/scope — is covered below, together
+# with the controls that keep the widening from becoming unbounded: ASCII
+# insertions are never noise, foreign fields stay inert, and the alternatives
+# per field are fixed by ``_FIELD_READINGS`` rather than by the body.
+# ---------------------------------------------------------------------------
+
+
+def _noisy_block_comment(body_object, branch_field, decision="[BLOCK](https://example.test/)"):
+    """A later BLOCK on ``MARKUP_WO``'s issue whose decision is markup.
+
+    A linked or noise-carrying decision is what pushes the tuple past the exact
+    scans into the noisy matcher, which is the boundary under test.
+    """
+    body = (
+        f._later_block_comment()["body"]
+        .replace(f.WO, body_object)
+        .replace("VERDICT BLOCK", "VERDICT " + decision)
+        .replace("baseRefName=main", "baseRefName=" + branch_field)
+    )
+    repo, number = MARKUP_WO.split("#")
+    return f._later_block_comment(
+        body=body,
+        html_url=f"https://github.com/{repo}/pull/{number}#issuecomment-101",
+        issue_url=f"https://api.github.com/repos/{repo}/issues/{number}",
+    )
+
+
+@pytest.mark.parametrize("object_in_code", [False, True], ids=["bare-object", "code-object"])
+@pytest.mark.parametrize("branch_in_code", [False, True], ids=["bare-branch", "code-branch"])
+def test_noisy_matching_carries_every_bound_field_reading(object_in_code, branch_in_code):
+    """All four bare/code-spanned combinations of two bound fields refuse.
+
+    ``code-object``/``bare-branch`` is the case that returned 0: the rendered
+    branch keeps an erased-emphasis marker next to ``=`` so no exact capture
+    matches, while the noisy fallback forced the work object's rendered
+    spelling and could not see the code span that shows it verbatim.
+    """
+    obj = f"`{MARKUP_WO}`" if object_in_code else MARKUP_WO
+    branch = "`_main_`" if branch_in_code else "_main_"
+    verdict = f._verdict(work_object=MARKUP_WO, base_ref_name="_main_")
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(verdict, [_noisy_block_comment(obj, branch)], 1)
+
+
+@pytest.mark.parametrize(
+    ("decision", "refuses"),
+    [
+        pytest.param("[BLOΩCK](https://example.test/)", True, id="non-ascii-in-decision"),
+        pytest.param("[BLOxCK](https://example.test/)", False, id="ascii-inserted-near-miss"),
+    ],
+)
+def test_noisy_decision_keeps_the_literal_bound_branch(decision, refuses):
+    """The round-1 refusal of a noisy linked decision must survive.
+
+    No exact scan can remove the Ω, so only the noisy matcher can read this
+    veto — and it needs the branch's LITERAL reading, because the code span
+    carries ``_main_`` through rendering unchanged. The ASCII control is the
+    other half: an inserted printable character is not deletable noise, so the
+    same shape with ``BLOxCK`` must stay inert.
+    """
+    body = (
+        f._later_block_comment()["body"]
+        .replace("VERDICT BLOCK", "VERDICT " + decision)
+        .replace("baseRefName=main", "baseRefName=`_main_`")
+    )
+    comment = f._later_block_comment(body=body)
+    verdict = f._verdict(base_ref_name="_main_")
+    if refuses:
+        with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+            cp._later_block_count(verdict, [comment], 1)
+    else:
+        assert cp._later_block_count(verdict, [comment], 1) == 0
+
+
+@pytest.mark.parametrize(
+    ("body_object", "branch_field"),
+    [
+        pytest.param("Other/_repo_#1", "`_main_`", id="foreign-object"),
+        pytest.param(MARKUP_WO, "`_other_`", id="foreign-branch"),
+        pytest.param(MARKUP_WO, "`_maxin_`", id="ascii-inserted-branch"),
+        pytest.param(MARKUP_WO, "`_ma in_`", id="ascii-space-inserted-branch"),
+    ],
+)
+def test_noisy_readings_never_widen_the_matched_tuple(body_object, branch_field):
+    """Readings widen a field's spellings only, and never past printable ASCII.
+
+    An inserted ASCII letter or a mandatory ASCII space inside a bound value is
+    not noise the scanner may delete, so these near misses stay inert while the
+    genuinely noisy vetoes above refuse.
+    """
+    verdict = f._verdict(work_object=MARKUP_WO, base_ref_name="_main_")
+    comment = _noisy_block_comment(body_object, branch_field)
+    assert cp._later_block_count(verdict, [comment], 1) == 0
+
+
+def test_noisy_field_alternatives_are_bounded_by_the_reading_table():
+    """The cap comes from the fixed grammar and reading table, not the input."""
+    assert max(len(readings) for readings in cp._FIELD_READINGS.values()) == 2
+    readings = cp._field_readings(cp._rendered_refusal_text, "_main_")
+    assert readings == ("main", "_main_")
+    # One alternation per field, longest spelling first so a shorter reading
+    # cannot end early and let one source occurrence match twice.
+    alternatives = cp._noisy_field(readings, "baseRefName=")
+    assert alternatives.count("|") == len(readings) - 1
+    assert alternatives.startswith("(?:b\\") and alternatives.index("_") < alternatives.index("|")
+    # A single-reading field stays a single alternative: raw sources are
+    # unaffected, so the whole BLOCK pattern holds at most 2 x 4 bound-field
+    # alternatives inside its 6 fixed positions.
+    assert cp._noisy_field(cp._field_readings(str, "main")).count("|") == 0
+
+
+def test_noisy_scans_stay_bounded_with_every_field_reading():
+    """A body of repeated near matches must not become superlinear work."""
+    expected = ("BLOCK", MARKUP_WO, "a" * 40, "_main_", "b" * 40)
+    payload = (
+        "\xa0".join(
+            (
+                "VERDICT",
+                "BLOCK",
+                f"`{MARKUP_WO}`",
+                "head=" + expected[2],
+                "baseRefName=`_main_`",
+                "base=" + expected[4],
+                "reviewer=x",
+            )
+        )
+        + "\xa0"
+    )
+    start = time.monotonic()
+    assert cp._noisy_block_present(payload * 200 + "wrong", expected)
+    # The same repeated prefix without a complete tuple stays negative.
+    assert not cp._noisy_block_present(payload.replace("base=", "basis=") * 200, expected)
+    assert cp._noisy_gate_candidates("GATE\xa0declared\xa0" * 2000, MARKUP_WO) == []
+    assert time.monotonic() - start < 15
+
+
+def test_noisy_gate_candidates_read_every_object_reading(monkeypatch):
+    """The GATE consumer shares the boundary, so it shared the loss.
+
+    Only the document renderer resolves the numeric character references, so
+    the lexical views never see a separator here and the rendered view is the
+    only one that can. In that view the code span shows the object verbatim,
+    which the single prepared spelling could not match.
+    """
+    body = "GATE&#160;declared&#160;g1&#160;`" + MARKUP_WO + "`&#160;by&#160;codex"
+    rendered = cp._rendered_body_text(body)
+    assert MARKUP_WO in rendered
+    found = cp._noisy_gate_candidates(rendered, MARKUP_WO, cp._rendered_refusal_text)
+    assert [(event, gate_id) for event, gate_id, _, _ in found] == [("declared", "g1")]
+    # The single prepared spelling this replaced cannot see the code span.
+    assert cp._noisy_gate_candidates(rendered, cp._rendered_refusal_text(MARKUP_WO)) == []
+    # A foreign object stays inert under every reading.
+    assert cp._noisy_gate_candidates(rendered, "Other/_repo_#1", cp._rendered_refusal_text) == []
+    comment = f._gate_comment_json(41, "declared", "g1", "codex", obj=MARKUP_WO)
+    comment["body"] = "Notes\n\n" + body
+    f._with_comments(monkeypatch, [comment])
+    with pytest.raises(cp.ProtocolError, match="hidden GATE declaration"):
+        cp.authenticated_gates(MARKUP_WO)
+
+
+@pytest.mark.parametrize(
+    ("tail", "refuses"),
+    [
+        pytest.param("", True, id="noisy-unscoped-revocation"),
+        pytest.param(f" object=`{MARKUP_WO}`", True, id="noisy-code-spanned-scope"),
+        pytest.param(" object=`Other/project#1`", False, id="foreign-code-spanned-scope"),
+    ],
+)
+def test_noisy_revocation_reads_a_code_spanned_subject_and_scope(tail, refuses):
+    """The REVOKE consumer shares the boundary too: subject and scope.
+
+    ``REVOΩKE`` cannot be repaired by any exact scan, so the noisy view decides
+    — and it needs the subject's literal reading to see the code span, and the
+    work object's literal reading to tell its own scope from a foreign one.
+    """
+    body = "[REVOΩKE](https://example.test/) `_merge_` to claude" + tail
+    record = f._authority("principal-direct", subject="_merge_", work_object=MARKUP_WO)
+    if refuses:
+        with pytest.raises(cp.ProtocolError, match="revoked"):
+            cp._refuse_revocation(body, record)
+    else:
+        cp._refuse_revocation(body, record)
+
+
+def test_dropping_the_literal_reading_reopens_both_noisy_paths(monkeypatch):
+    """What closes these escapes is the carried reading set, nothing else.
+
+    The noisy sources stay exactly as they are and only the second reading of
+    each field is removed, so neither refusal above can be attributed to a view
+    that happens to spell the value the way the scanner expected.
+    """
+    verdict = f._verdict(work_object=MARKUP_WO, base_ref_name="_main_")
+    comment = _noisy_block_comment(f"`{MARKUP_WO}`", "_main_")
+    record = f._authority("principal-direct", subject="_merge_", work_object=MARKUP_WO)
+    revocation = "[REVOΩKE](https://example.test/) `_merge_` to claude"
+    with pytest.raises(cp.ProtocolError, match="hidden BLOCK"):
+        cp._later_block_count(verdict, [comment], 1)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._refuse_revocation(revocation, record)
+    monkeypatch.setattr(cp, "_FIELD_READINGS", {})
+    assert cp._later_block_count(verdict, [comment], 1) == 0
+    cp._refuse_revocation(revocation, record)
