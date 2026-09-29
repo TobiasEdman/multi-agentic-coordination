@@ -16,9 +16,13 @@ OWNER, REPO, PULL = "owner", "repo", 41
 
 def _verdict(**extra):
     verdict = {
-        "work_object": f"{OWNER}/{REPO}#{PULL}", "head_sha": HEAD,
-        "base_ref_name": "main", "base_sha": BASE, "decision": "PASS",
-        "reviewer_runtime": "claude", "author_runtime": "codex",
+        "work_object": f"{OWNER}/{REPO}#{PULL}",
+        "head_sha": HEAD,
+        "base_ref_name": "main",
+        "base_sha": BASE,
+        "decision": "PASS",
+        "reviewer_runtime": "claude",
+        "author_runtime": "codex",
     }
     verdict.update(extra)
     return verdict
@@ -46,8 +50,14 @@ class FakeTransport:
         if self.raise_on_integrate is not None:
             raise self.raise_on_integrate
         self.commit_message = commit_message
-        return {"sha": RESULT, "parents": [BASE, HEAD], "pr_number": PULL,
-                "head_sha": HEAD, "base_sha": BASE, "base_ref": "main"}
+        return {
+            "sha": RESULT,
+            "parents": [BASE, HEAD],
+            "pr_number": PULL,
+            "head_sha": HEAD,
+            "base_sha": BASE,
+            "base_ref": "main",
+        }
 
     def close_publisher(self):
         self.events.append("close")
@@ -61,16 +71,24 @@ def wired(monkeypatch, tmp_path):
     state = {
         "verdict": _verdict(),
         "gate": (True, []),
-        "pr": {"id": "PR_041", "number": PULL, "headRefName": "agent/te/codex/x",
-               "headRefOid": HEAD, "baseRefName": "main", "baseRefOid": BASE,
-               "state": "OPEN", "isDraft": False},
+        "pr": {
+            "id": "PR_041",
+            "number": PULL,
+            "headRefName": "agent/te/codex/x",
+            "headRefOid": HEAD,
+            "baseRefName": "main",
+            "baseRefOid": BASE,
+            "state": "OPEN",
+            "isDraft": False,
+        },
     }
-    monkeypatch.setattr(command.cp, "latest_pass_verdict",
-                        lambda work_object, runtime: state["verdict"])
-    monkeypatch.setattr(command.cp, "run_merge_gate",
-                        lambda verdict, credential: state["gate"])
-    monkeypatch.setattr(command.cp, "reviewer_credential",
-                        lambda runtime, home=None: {"runtime": runtime})
+    monkeypatch.setattr(
+        command.cp, "latest_pass_verdict", lambda work_object, runtime: state["verdict"]
+    )
+    monkeypatch.setattr(command.cp, "run_merge_gate", lambda verdict, credential: state["gate"])
+    monkeypatch.setattr(
+        command.cp, "reviewer_credential", lambda runtime, home=None: {"runtime": runtime}
+    )
     monkeypatch.setattr(command, "_app_identity", lambda home: (17, 23, b"key-not-for-output"))
     monkeypatch.setattr(command, "PullIntegrationTransport", FakeTransport)
 
@@ -91,8 +109,13 @@ def wired(monkeypatch, tmp_path):
 
 def _run(state, **extra):
     return command.integrate(
-        owner=OWNER, repository=REPO, pull=PULL, reviewer_runtime="claude",
-        receipt_path=state["receipt"], home=Path("/nonexistent-home"), **extra,
+        owner=OWNER,
+        repository=REPO,
+        pull=PULL,
+        reviewer_runtime="claude",
+        receipt_path=state["receipt"],
+        home=Path("/nonexistent-home"),
+        **extra,
     )
 
 
@@ -190,3 +213,31 @@ def test_intent_is_persisted_before_the_mutation(wired, monkeypatch):
     monkeypatch.setattr(command, "PullIntegrationTransport", Recording)
     _run(wired)
     assert seen == ["attempted"]
+
+
+def test_a_protocol_failure_in_the_preconditions_is_a_refusal_not_uncertainty(wired, monkeypatch):
+    """Nothing is minted before the gate, so nothing can be in an unknown state.
+
+    Reporting a missing PASS as an integration that did not confirm would send
+    an operator looking for state that was never created. Found by running the
+    command against a live pull request with no canonical PASS; every fake-based
+    test passed while it was wrong.
+    """
+
+    def no_pass(work_object, runtime):
+        raise command.cp.ProtocolError(f"no canonical PASS by {runtime} for {work_object}")
+
+    monkeypatch.setattr(command.cp, "latest_pass_verdict", no_pass)
+    with pytest.raises(command.IntegrationRefused, match="precondition not met"):
+        _run(wired)
+    assert FakeTransport.instances == []
+
+
+def test_a_refusing_gate_reported_as_a_protocol_error_is_also_a_refusal(wired, monkeypatch):
+    def refusing(verdict, credential):
+        raise command.cp.ProtocolError("durable verdict is an edited trusted carrier")
+
+    monkeypatch.setattr(command.cp, "run_merge_gate", refusing)
+    with pytest.raises(command.IntegrationRefused, match="precondition not met"):
+        _run(wired)
+    assert FakeTransport.instances == []

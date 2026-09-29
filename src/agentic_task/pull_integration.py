@@ -143,23 +143,33 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
     _require(not receipt_path.exists(),
              f"receipt already exists at {receipt_path}: inspect it rather than retrying")
 
-    verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
-    receipt["verdict"] = {
-        key: verdict[key] for key in
-        ("work_object", "head_sha", "base_ref_name", "base_sha",
-         "reviewer_runtime", "author_runtime")
-    }
-    _require(verdict["author_runtime"] != reviewer_runtime,
-             "reviewer and author runtimes are the same; independence is runtime-level")
+    # Everything up to the first mint is a precondition. A protocol failure
+    # here -- no canonical PASS, an unreadable carrier, a refusing gate -- is a
+    # refusal that changed nothing, not an integration whose outcome is
+    # unknown. Reporting it as the latter would send an operator looking for
+    # state that was never created.
+    try:
+        verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
+        receipt["verdict"] = {
+            key: verdict[key] for key in
+            ("work_object", "head_sha", "base_ref_name", "base_sha",
+             "reviewer_runtime", "author_runtime")
+        }
+        _require(verdict["author_runtime"] != reviewer_runtime,
+                 "reviewer and author runtimes are the same; independence is runtime-level")
 
-    allowed, failures = cp.run_merge_gate(verdict, cp.reviewer_credential(reviewer_runtime, home))
-    receipt["gate_allowed"] = bool(allowed)
-    receipt["gate_failures"] = list(failures)
-    receipt["gate_at"] = datetime.now(timezone.utc).isoformat()
-    _require(allowed and not failures, f"authenticated merge gate refused: {failures}")
+        allowed, failures = cp.run_merge_gate(
+            verdict, cp.reviewer_credential(reviewer_runtime, home)
+        )
+        receipt["gate_allowed"] = bool(allowed)
+        receipt["gate_failures"] = list(failures)
+        receipt["gate_at"] = datetime.now(timezone.utc).isoformat()
+        _require(allowed and not failures, f"authenticated merge gate refused: {failures}")
 
-    app_id, installation_id, key = _app_identity(home)
-    target = _target(owner, repository, pull, verdict, app_id, installation_id)
+        app_id, installation_id, key = _app_identity(home)
+        target = _target(owner, repository, pull, verdict, app_id, installation_id)
+    except cp.ProtocolError as error:
+        raise IntegrationRefused(f"precondition not met: {error}") from None
     transport = PullIntegrationTransport(target, private_key_pem=key)
     try:
         transport.open_publisher()
