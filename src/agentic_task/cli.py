@@ -343,6 +343,49 @@ def claim(
         typer.echo(task["id"])
 
 
+@app.command("integrate")
+def integrate_pull(
+    repo: Path = typer.Argument(
+        ..., exists=True, file_okay=False, dir_okay=True, resolve_path=True,
+        help="Path to the git repo the pull request belongs to.",
+    ),
+    owner: str = typer.Option(..., "--owner", help="Repository owner."),
+    repository: str = typer.Option(..., "--repo-name", help="Repository name."),
+    pull: int = typer.Option(..., "--pull", min=1, help="Pull request number."),
+    reviewer: str = typer.Option(
+        ..., "--reviewer",
+        help="Runtime whose canonical PASS authorizes this, and which must be executing.",
+    ),
+    receipt: Path = typer.Option(
+        ..., "--receipt", dir_okay=False, resolve_path=True,
+        help="Where to write the outcome receipt. An existing file stops the run.",
+    ),
+) -> None:
+    """Integrate a reviewed pull request under the Coordinator App identity.
+
+    Authority is the canonical PASS for the work object, not this command's
+    arguments: the reviewed head and base come from the verdict, and the
+    authenticated gate must allow before anything is minted. The pull request
+    is mutated at most once, with its reviewed head pinned.
+    """
+    from agentic_task.pull_integration import IntegrationRefused, integrate
+
+    try:
+        result = integrate(
+            owner=owner, repository=repository, pull=pull,
+            reviewer_runtime=reviewer, receipt_path=receipt,
+        )
+    except IntegrationRefused as refusal:
+        typer.echo(f"refused: {refusal}", err=True)
+        raise typer.Exit(code=2) from None
+    except Exception as error:  # noqa: BLE001 - the receipt carries the detail
+        typer.echo(f"integration did not confirm: {type(error).__name__}", err=True)
+        raise typer.Exit(code=1) from None
+    typer.echo(json.dumps(
+        {"integrated": result["result"]["sha"], "receipt": str(receipt)}, sort_keys=True
+    ))
+
+
 @app.command()
 def doctor(
     repo: Path = typer.Argument(

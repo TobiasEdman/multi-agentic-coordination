@@ -1,0 +1,184 @@
+"""Integrate a reviewed pull request under the Coordinator App identity.
+
+This is the step that was missing. The App could open pull requests and post
+comments, and the assignment subsystem had its own merge authorization, but no
+callable path integrated a pull request that had already earned a canonical
+PASS. Every integration before this ran from a one-shot script.
+
+Authority comes from the durable verdict, never from the caller. The command is
+given a pull request number; the reviewed head, base and base branch are read
+from the canonical PASS for that work object, and the authenticated merge gate
+must allow before anything is minted. Node identifiers are resolved from
+read-only GitHub reads because they are plumbing, not authority: the transport
+re-verifies the live target against the reviewed tuple immediately before the
+single mutation, and checks the resulting commit's parents afterwards.
+
+The executing runtime is authenticated by ``run_merge_gate`` as the
+carrier-bound reviewer, so a runtime cannot integrate work it reviewed for
+itself, and cannot integrate on another reviewer's verdict.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+from agentic_task import comms_protocol as cp
+from agentic_task.github_app import (
+    OperatorCommentTarget, PullIntegrationTransport,
+)
+from agentic_task.github_integration import GitHubError
+
+_COORDINATOR_SLUG = "multi-agentic-coordinator"
+_BOT_LOGIN = f"{_COORDINATOR_SLUG}[bot]"
+
+
+class IntegrationRefused(Exception):
+    """A precondition failed. Nothing was minted or mutated."""
+
+
+def _require(condition: object, message: str) -> None:
+    if not condition:
+        raise IntegrationRefused(message)
+
+
+def _gh_read(args: list[str], *, timeout: int = 30) -> Any:
+    """Read-only `gh` for identity plumbing. Never used to decide authority."""
+    result = subprocess.run(
+        ["gh", *args], capture_output=True, text=True, timeout=timeout, check=False
+    )
+    _require(result.returncode == 0, f"read-only GitHub query failed: {' '.join(args)}")
+    try:
+        return json.loads(result.stdout)
+    except ValueError:
+        raise IntegrationRefused("read-only GitHub query returned unreadable JSON") from None
+
+
+def _app_identity(home: Path) -> tuple[int, int, bytes]:
+    values = dict(os.environ)
+    env_file = home / ".agents" / "secrets" / "github-apps" / "app-ids.env"
+    if env_file.exists():
+        for raw in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            values.setdefault(key.strip().removeprefix("export "), value.strip().strip("\"'"))
+    for name in ("AGENTIC_GITHUB_APP_ID", "AGENTIC_GITHUB_INSTALLATION_ID",
+                 "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"):
+        _require(values.get(name), f"missing App configuration {name}")
+    key_path = Path(values["AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"]).expanduser()
+    _require(key_path.is_file(), "App private key file is not a regular file")
+    return (int(values["AGENTIC_GITHUB_APP_ID"]),
+            int(values["AGENTIC_GITHUB_INSTALLATION_ID"]),
+            key_path.read_bytes())
+
+
+def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],
+            app_id: int, installation_id: int) -> OperatorCommentTarget:
+    """Bind the reviewed tuple to live identities.
+
+    Head, base and base branch come from the verdict. Everything else is an
+    identifier the transport re-checks against GitHub before mutating.
+    """
+    slug = f"{owner}/{repository}"
+    repo = _gh_read(["api", f"repos/{slug}", "--jq", "{id:.id,node_id:.node_id}"])
+    pr = _gh_read([
+        "pr", "view", str(pull), "--repo", slug, "--json",
+        "id,number,headRefName,headRefOid,baseRefName,baseRefOid,state,isDraft",
+    ])
+    bot = _gh_read(["api", f"users/{_BOT_LOGIN}", "--jq", "{id:.id,node_id:.node_id}"])
+    app = _gh_read(["api", f"apps/{_COORDINATOR_SLUG}", "--jq", "{id:.id,node_id:.node_id}"])
+
+    _require(pr.get("state") == "OPEN", "pull request is not open")
+    _require(pr.get("isDraft") is False, "pull request is a draft")
+    _require(app.get("id") == app_id, "configured App id does not match the Coordinator slug")
+    # The reviewed tuple is authority; a live head that has moved is refused
+    # here rather than discovered after minting.
+    _require(pr.get("headRefOid") == verdict["head_sha"],
+             "live head differs from the reviewed head")
+    _require(pr.get("baseRefName") == verdict["base_ref_name"],
+             "live base branch differs from the reviewed base branch")
+    return OperatorCommentTarget(
+        owner=owner, repository=repository,
+        repository_id=int(repo["id"]), repository_node_id=str(repo["node_id"]),
+        pr_number=pull, pr_node_id=str(pr["id"]),
+        head_ref=str(pr["headRefName"]), head_sha=str(verdict["head_sha"]),
+        base_ref=str(verdict["base_ref_name"]), base_sha=str(verdict["base_sha"]),
+        app_id=app_id, app_node_id=str(app["node_id"]), app_slug=_COORDINATOR_SLUG,
+        installation_id=installation_id,
+        bot_id=int(bot["id"]), bot_node_id=str(bot["node_id"]),
+    )
+
+
+def _commit_message(verdict: Mapping[str, Any]) -> str:
+    return (
+        f"Reviewed by {verdict['reviewer_runtime']} on the exact head and base.\n\n"
+        f"Verified-by: authenticated {verdict['reviewer_runtime']} merge gate on "
+        f"{verdict['head_sha']} against {verdict['base_sha']}\n"
+    )
+
+
+def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
+              receipt_path: Path, home: Path | None = None) -> dict[str, Any]:
+    """Integrate one reviewed pull request, or refuse without mutating."""
+    home = home or Path.home()
+    work_object = f"{owner}/{repository}#{pull}"
+    receipt: dict[str, Any] = {
+        "schema_version": "1", "work_object": work_object,
+        "reviewer_runtime": reviewer_runtime, "integration": "not_attempted",
+        "cleanup": "not_needed", "started_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+    def save() -> None:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+
+    # A receipt that already exists describes an outcome nobody has read.
+    # Retrying past it is how one integration becomes two.
+    _require(not receipt_path.exists(),
+             f"receipt already exists at {receipt_path}: inspect it rather than retrying")
+
+    verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
+    receipt["verdict"] = {
+        key: verdict[key] for key in
+        ("work_object", "head_sha", "base_ref_name", "base_sha",
+         "reviewer_runtime", "author_runtime")
+    }
+    _require(verdict["author_runtime"] != reviewer_runtime,
+             "reviewer and author runtimes are the same; independence is runtime-level")
+
+    allowed, failures = cp.run_merge_gate(verdict, cp.reviewer_credential(reviewer_runtime, home))
+    receipt["gate_allowed"] = bool(allowed)
+    receipt["gate_failures"] = list(failures)
+    receipt["gate_at"] = datetime.now(timezone.utc).isoformat()
+    _require(allowed and not failures, f"authenticated merge gate refused: {failures}")
+
+    app_id, installation_id, key = _app_identity(home)
+    target = _target(owner, repository, pull, verdict, app_id, installation_id)
+    transport = PullIntegrationTransport(target, private_key_pem=key)
+    try:
+        transport.open_publisher()
+        receipt["integration"] = "attempted"
+        save()  # Persist intent before the one non-retried mutation.
+        outcome = transport.integrate(commit_message=_commit_message(verdict))
+        receipt["integration"] = "confirmed"
+        receipt["result"] = outcome
+    except GitHubError as error:
+        receipt["integration"] = (
+            "uncertain" if transport.integration_attempted else "refused"
+        )
+        receipt["error"] = error.code
+        raise
+    finally:
+        try:
+            transport.close_publisher()
+        finally:
+            receipt["cleanup"] = transport.cleanup_state
+            receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
+            save()
+    return receipt
