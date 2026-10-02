@@ -81,6 +81,7 @@ def wired(monkeypatch, tmp_path):
             "state": "OPEN",
             "isDraft": False,
         },
+        "app_comments": [{"id": 17, "node_id": "APP_017", "slug": "multi-agentic-coordinator"}],
     }
     monkeypatch.setattr(
         command.cp, "latest_pass_verdict", lambda work_object, runtime: state["verdict"]
@@ -98,8 +99,8 @@ def wired(monkeypatch, tmp_path):
             return state["pr"]
         if "users/" in joined:
             return {"id": 29, "node_id": "BOT_029"}
-        if "apps/" in joined:
-            return {"id": 17, "node_id": "APP_017"}
+        if "/comments" in joined:
+            return state["app_comments"]
         return {"id": 123, "node_id": "REPO_123"}
 
     monkeypatch.setattr(command, "_gh_read", gh_read)
@@ -239,5 +240,36 @@ def test_a_refusing_gate_reported_as_a_protocol_error_is_also_a_refusal(wired, m
 
     monkeypatch.setattr(command.cp, "run_merge_gate", refusing)
     with pytest.raises(command.IntegrationRefused, match="precondition not met"):
+        _run(wired)
+    assert FakeTransport.instances == []
+
+
+@pytest.mark.parametrize(
+    "comments,message",
+    [
+        pytest.param([], "no App-authored comment", id="none"),
+        pytest.param(
+            [{"id": 99, "node_id": "OTHER", "slug": "multi-agentic-coordinator"}],
+            "no comment authored by the configured Coordinator App",
+            id="other-app",
+        ),
+        pytest.param(
+            [
+                {"id": 17, "node_id": "APP_017", "slug": "multi-agentic-coordinator"},
+                {"id": 17, "node_id": "DIFFERENT", "slug": "multi-agentic-coordinator"},
+            ],
+            "disagree about the App node id",
+            id="disagreeing",
+        ),
+    ],
+)
+def test_the_app_identity_must_come_from_a_comment_the_app_authored(wired, comments, message):
+    """GET /apps/{slug} needs App-JWT auth, so the identity is read elsewhere.
+
+    Found on the first live run: the command refused outright because a
+    read-only user token cannot reach that endpoint at all.
+    """
+    wired["app_comments"] = comments
+    with pytest.raises(command.IntegrationRefused, match=message):
         _run(wired)
     assert FakeTransport.instances == []

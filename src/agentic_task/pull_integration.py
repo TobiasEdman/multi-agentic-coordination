@@ -78,6 +78,27 @@ def _app_identity(home: Path) -> tuple[int, int, bytes]:
             key_path.read_bytes())
 
 
+def _app_from_comments(slug: str, pull: int, app_id: int) -> dict[str, Any]:
+    """Read the Coordinator App identity from a comment it authored."""
+    comments = _gh_read([
+        "api", f"repos/{slug}/issues/{pull}/comments?per_page=100", "--jq",
+        "[.[] | select(.performed_via_github_app != null) "
+        "| .performed_via_github_app | {id, node_id, slug}]",
+    ])
+    _require(isinstance(comments, list) and comments,
+             f"no App-authored comment on {slug}#{pull} to read the App identity from")
+    matching = [
+        entry for entry in comments
+        if isinstance(entry, dict) and entry.get("id") == app_id
+        and entry.get("slug") == _COORDINATOR_SLUG
+        and isinstance(entry.get("node_id"), str) and entry["node_id"]
+    ]
+    _require(matching, "no comment authored by the configured Coordinator App")
+    node_ids = {entry["node_id"] for entry in matching}
+    _require(len(node_ids) == 1, "App comments disagree about the App node id")
+    return matching[0]
+
+
 def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],
             app_id: int, installation_id: int) -> OperatorCommentTarget:
     """Bind the reviewed tuple to live identities.
@@ -92,11 +113,14 @@ def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],
         "id,number,headRefName,headRefOid,baseRefName,baseRefOid,state,isDraft",
     ])
     bot = _gh_read(["api", f"users/{_BOT_LOGIN}", "--jq", "{id:.id,node_id:.node_id}"])
-    app = _gh_read(["api", f"apps/{_COORDINATOR_SLUG}", "--jq", "{id:.id,node_id:.node_id}"])
+    # GET /apps/{slug} needs App-JWT authentication, so a read-only user token
+    # cannot reach it. A comment the App authored on this pull request carries
+    # the same identity in performed_via_github_app, and the transport still
+    # re-verifies it against GET /app with the App key before mutating.
+    app = _app_from_comments(slug, pull, app_id)
 
     _require(pr.get("state") == "OPEN", "pull request is not open")
     _require(pr.get("isDraft") is False, "pull request is a draft")
-    _require(app.get("id") == app_id, "configured App id does not match the Coordinator slug")
     # The reviewed tuple is authority; a live head that has moved is refused
     # here rather than discovered after minting.
     _require(pr.get("headRefOid") == verdict["head_sha"],
