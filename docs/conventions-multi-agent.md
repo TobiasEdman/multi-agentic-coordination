@@ -168,3 +168,44 @@ Extends base §10. Base lists "no DOCX/PDF in `.agents/`" and "no secrets in com
   owned clean worktree. Ambiguous transport outcomes are resolved by rereading
   the authority ref and otherwise fail closed. Never reset or rebase a caller's
   working tree automatically, and do not merge conflicting `claimed_by` fields.
+
+## <a id="claim-before-editing"></a>9. Claim the work object before editing it
+
+A branch push is not a claim. Two sessions produced independent corrections for
+the same two findings on one pull request, neither aware of the other: 55 lines
+and 391 lines, siblings of the same parent, conflicting in both shared files.
+Resolving it cost a full comparison round, and the comparison showed the smaller
+one carried three fail-opens and two false refusals the larger did not.
+
+Before editing a work object, record the claim where the other session will
+look -- the durable record, not a local branch. The cost of the claim is one
+append; the cost of skipping it was a discarded correction and a review round
+spent choosing between two.
+
+See [`docs/lessons-2026-10.md`](lessons-2026-10.md) section 5.
+
+## <a id="transported-decisions"></a>10. A transported decision carries its evidence
+
+A canonical verdict may be produced by one runtime and published by another --
+for instance a read-only reviewer launched by the counterpart runtime, whose
+report is transported through the Coordinator App. That is legitimate, and
+twice in this repository it was the only way a review happened at all.
+
+It is also unverifiable without evidence, and a verdict attributed to a runtime
+that cannot be checked is indistinguishable from a forged one. A transported
+decision therefore carries three artifacts, as a requirement rather than a
+courtesy:
+
+- the **report digest**, stated in the reasoning comment and matching the
+  retained original byte for byte;
+- a **process receipt** binding the reviewed `source_head`, the mode, the exit
+  status and the elapsed time;
+- a **tool audit** showing the call set, which must contain no write, edit or
+  shell tool for a read-only review.
+
+The resident session of the attributed runtime should check all three before
+treating the decision as its own runtime's, and say on the thread that it did.
+Transport is not authorship: the comment states which runtime decided and which
+transported, and the carrier authenticates neither.
+
+See [`docs/lessons-2026-10.md`](lessons-2026-10.md) section 4.
