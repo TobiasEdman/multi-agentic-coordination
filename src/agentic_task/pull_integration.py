@@ -16,6 +16,13 @@ single mutation, and checks the resulting commit's parents afterwards.
 The executing runtime is authenticated by ``run_merge_gate`` as the
 carrier-bound reviewer, so a runtime cannot integrate work it reviewed for
 itself, and cannot integrate on another reviewer's verdict.
+
+The target is the protected branch, and that is checked rather than assumed.
+The reviewed base branch must be the repository's declared default branch and
+that branch must report live protection. A canonical PASS on a stacked pull
+request is a real review of a real base, but integrating it would advance
+another runtime's feature branch outside branch protection while reporting the
+same ``confirmed`` receipt as a landing on the protected branch.
 """
 
 from __future__ import annotations
@@ -26,6 +33,7 @@ import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import quote
 
 from agentic_task import comms_protocol as cp
 from agentic_task.github_app import (
@@ -56,6 +64,30 @@ def _gh_read(args: list[str], *, timeout: int = 30) -> Any:
         return json.loads(result.stdout)
     except ValueError:
         raise IntegrationRefused("read-only GitHub query returned unreadable JSON") from None
+
+
+def _default_branch(owner: str, repository: str) -> str:
+    """The repository's own declaration of its integration target."""
+    repo = _gh_read([
+        "api", f"repos/{owner}/{repository}", "--jq", "{default_branch:.default_branch}",
+    ])
+    branch = repo.get("default_branch") if isinstance(repo, Mapping) else None
+    _require(isinstance(branch, str) and bool(branch),
+             "repository did not report a default branch")
+    return str(branch)
+
+
+def _branch_is_protected(owner: str, repository: str, branch: str) -> bool:
+    """Whether GitHub reports live branch protection on ``branch``.
+
+    ``protected`` is a plain boolean on the branch object, so absence is read
+    as unreadable rather than as false: anything but a literal ``True`` refuses.
+    """
+    obj = _gh_read([
+        "api", f"repos/{owner}/{repository}/branches/{quote(branch, safe='')}",
+        "--jq", "{protected:.protected}",
+    ])
+    return isinstance(obj, Mapping) and obj.get("protected") is True
 
 
 def _app_identity(home: Path) -> tuple[int, int, bytes]:
@@ -181,6 +213,34 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         }
         _require(verdict["author_runtime"] != reviewer_runtime,
                  "reviewer and author runtimes are the same; independence is runtime-level")
+
+        # The reviewed base branch has to BE the protected branch, not merely
+        # agree with itself. The transport names its target `protected_branch`
+        # and takes the reviewed base ref for it; without this check that name
+        # would be whatever the verdict said, so a PASS on a stacked pull
+        # request would land under App identity in an unprotected feature
+        # branch -- advancing another runtime's branch and invalidating its
+        # review state -- and report `confirmed` indistinguishably from a
+        # landing on the protected branch.
+        protected_branch = _default_branch(owner, repository)
+        receipt["protected_branch"] = protected_branch
+        _require(
+            verdict["base_ref_name"] == protected_branch,
+            f"reviewed base branch {verdict['base_ref_name']} is not the protected "
+            f"branch {protected_branch}: land the parent pull request first, or "
+            f"retarget this one at {protected_branch} and have it reviewed again",
+        )
+        # Protection off is refused rather than noted. Integration derives part
+        # of its meaning from the required checks on the target; landing while
+        # the control is off would record a governed integration that was not.
+        receipt["protected_branch_verified"] = _branch_is_protected(
+            owner, repository, protected_branch
+        )
+        _require(
+            receipt["protected_branch_verified"],
+            f"{protected_branch} does not report live branch protection; "
+            "integration is refused while the control is off",
+        )
 
         allowed, failures = cp.run_merge_gate(
             verdict, cp.reviewer_credential(reviewer_runtime, home)

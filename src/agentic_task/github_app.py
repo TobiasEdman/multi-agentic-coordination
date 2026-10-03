@@ -1364,6 +1364,12 @@ class PullIntegrationTransport(GitHubAppTransport):
                  clock: Clock = time.time) -> None:
         if not isinstance(target, OperatorCommentTarget):
             raise ValueError("invalid pull integration target")
+        # `protected_branch` is the reviewed base ref, which is only the
+        # protected branch because the caller established that before building
+        # the target: `pull_integration.integrate` refuses a reviewed base that
+        # is not the repository's declared default branch, and refuses again if
+        # that branch does not report live protection. Construct this transport
+        # from anywhere else and the name is an assumption, not a fact.
         super().__init__(
             owner=target.owner, repository=target.repository,
             repository_id=target.repository_id, protected_branch=target.base_ref,

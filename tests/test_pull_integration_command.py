@@ -71,6 +71,9 @@ def wired(monkeypatch, tmp_path):
     state = {
         "verdict": _verdict(),
         "gate": (True, []),
+        "gate_calls": [],
+        "repo": {"default_branch": "main"},
+        "branch": {"protected": True},
         "pr": {
             "id": "PR_041",
             "number": PULL,
@@ -86,7 +89,12 @@ def wired(monkeypatch, tmp_path):
     monkeypatch.setattr(
         command.cp, "latest_pass_verdict", lambda work_object, runtime: state["verdict"]
     )
-    monkeypatch.setattr(command.cp, "run_merge_gate", lambda verdict, credential: state["gate"])
+
+    def run_gate(verdict, credential):
+        state["gate_calls"].append(verdict)
+        return state["gate"]
+
+    monkeypatch.setattr(command.cp, "run_merge_gate", run_gate)
     monkeypatch.setattr(
         command.cp, "reviewer_credential", lambda runtime, home=None: {"runtime": runtime}
     )
@@ -101,6 +109,11 @@ def wired(monkeypatch, tmp_path):
             return {"id": 29, "node_id": "BOT_029"}
         if "/comments" in joined:
             return state["app_comments"]
+        # Two reads share the `repos/{slug}` path and differ only by projection.
+        if "default_branch" in joined:
+            return state["repo"]
+        if "/branches/" in joined:
+            return state["branch"]
         return {"id": 123, "node_id": "REPO_123"}
 
     monkeypatch.setattr(command, "_gh_read", gh_read)
@@ -159,6 +172,112 @@ def test_a_reviewer_integrating_its_own_authorship_is_refused(wired):
     with pytest.raises(command.IntegrationRefused, match="independence is runtime-level"):
         _run(wired)
     assert FakeTransport.instances == []
+
+
+def test_a_pass_on_a_stacked_pull_request_is_not_landed_in_its_parent(wired):
+    """The live case this guard exists for.
+
+    A canonical PASS whose base is another agent's feature branch is a real
+    review of a real base. Integrating it would advance that branch outside
+    branch protection, invalidate its own pending review state, and report a
+    `confirmed` receipt indistinguishable from a landing on the protected
+    branch. The refusal has to name the remedy, because the operator's next
+    question is what to do instead.
+    """
+    wired["verdict"] = _verdict(base_ref_name="agent/te/codex/workflow-readiness")
+    wired["pr"]["baseRefName"] = "agent/te/codex/workflow-readiness"
+
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+
+    message = str(refusal.value)
+    assert "is not the protected branch main" in message
+    assert "land the parent pull request first" in message
+    assert FakeTransport.instances == []
+
+
+def test_the_target_is_checked_before_the_gate_is_consulted(wired):
+    """Scope before authorization.
+
+    A verdict about a branch that is not the integration target is not a
+    verdict this command can act on at all, whatever the gate would say. The
+    ordering also keeps the refusal reachable: a stacked pull request whose
+    base has moved would otherwise refuse on a stale tuple and never report
+    the reason that actually disqualifies it.
+    """
+    wired["verdict"] = _verdict(base_ref_name="agent/te/codex/workflow-readiness")
+    wired["pr"]["baseRefName"] = "agent/te/codex/workflow-readiness"
+    wired["gate"] = (True, [])
+
+    with pytest.raises(command.IntegrationRefused, match="is not the protected branch"):
+        _run(wired)
+
+    assert wired["gate_calls"] == []
+
+
+def test_an_unprotected_target_is_refused_while_the_control_is_off(wired):
+    wired["branch"] = {"protected": False}
+    with pytest.raises(command.IntegrationRefused,
+                       match="does not report live branch protection"):
+        _run(wired)
+    assert FakeTransport.instances == [] and wired["gate_calls"] == []
+
+
+@pytest.mark.parametrize(
+    "branch_object",
+    [
+        {},  # key absent
+        {"protected": None},
+        {"protected": "true"},  # a truthy string is not a read boolean
+        {"protected": 1},
+        [],  # not an object at all
+    ],
+)
+def test_protection_that_cannot_be_read_as_a_boolean_is_refused(wired, branch_object):
+    """Absence and non-booleans are unreadable, not false and not true.
+
+    Accepting any truthy value would let a malformed or proxied response
+    authorize an integration, which is the fail-open direction.
+    """
+    wired["branch"] = branch_object
+    with pytest.raises(command.IntegrationRefused,
+                       match="does not report live branch protection"):
+        _run(wired)
+    assert FakeTransport.instances == []
+
+
+@pytest.mark.parametrize(
+    "repo_object",
+    [{}, {"default_branch": None}, {"default_branch": ""}, {"default_branch": 7}, []],
+)
+def test_a_repository_that_does_not_name_its_default_branch_is_refused(wired, repo_object):
+    wired["repo"] = repo_object
+    with pytest.raises(command.IntegrationRefused,
+                       match="did not report a default branch"):
+        _run(wired)
+    assert FakeTransport.instances == [] and wired["gate_calls"] == []
+
+
+def test_the_receipt_records_the_verified_protected_target(wired):
+    """A later reader has to be able to tell which branch was landed on."""
+    receipt = _run(wired)
+    assert receipt["protected_branch"] == "main"
+    assert receipt["protected_branch_verified"] is True
+    written = json.loads(wired["receipt"].read_text())
+    assert written["protected_branch"] == "main"
+    assert written["protected_branch_verified"] is True
+
+
+def test_a_renamed_default_branch_moves_the_target_rather_than_the_check(wired):
+    """The target is the repository's declaration, not the literal `main`."""
+    wired["repo"] = {"default_branch": "trunk"}
+    wired["verdict"] = _verdict(base_ref_name="trunk")
+    wired["pr"]["baseRefName"] = "trunk"
+
+    receipt = _run(wired)
+
+    assert receipt["protected_branch"] == "trunk"
+    assert receipt["integration"] == "confirmed"
 
 
 @pytest.mark.parametrize(
