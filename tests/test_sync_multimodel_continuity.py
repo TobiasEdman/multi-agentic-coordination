@@ -261,10 +261,45 @@ def _hook_locations(value: dict) -> dict[tuple[str, str | None], list[str]]:
     locations = {}
     for event, groups in value["hooks"].items():
         for group in groups:
-            locations[(event, group.get("matcher"))] = [
+            locations.setdefault((event, group.get("matcher")), []).extend([
                 hook["command"] for hook in group.get("hooks", [])
-            ]
+            ])
     return locations
+
+
+def test_wake_migrates_to_stop_preserving_unrelated_hooks(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    settings = home / ".claude" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    custom_stop = {"type": "command", "command": "bash /custom/stop.sh"}
+    custom_notification = {"type": "command", "command": "bash /custom/notify.sh"}
+    settings.write_text(json.dumps({"hooks": {
+        "Stop": [{"hooks": [custom_stop]}],
+        "Notification": [{"matcher": "idle_prompt", "hooks": [
+            custom_notification,
+            {"type": "command", "command": sync._hook_command(
+                home, "claude", "session-inbox-wake.sh"), "asyncRewake": True},
+        ]}],
+    }}))
+
+    rendered = sync._claude_settings(home)
+    value = json.loads(rendered)
+    wake_locations = [
+        (event, group.get("matcher"), hook)
+        for event, groups in value["hooks"].items()
+        for group in groups
+        for hook in group.get("hooks", [])
+        if "inbox-wake" in hook.get("command", "")
+    ]
+    assert len(wake_locations) == 1
+    event, matcher, wake = wake_locations[0]
+    assert (event, matcher) == ("Stop", None)
+    assert wake["asyncRewake"] is True
+    assert wake["timeout"] == sync.CLAUDE_WAKE_TIMEOUT_SECONDS
+    assert custom_stop in value["hooks"]["Stop"][0]["hooks"]
+    assert custom_notification in value["hooks"]["Notification"][0]["hooks"]
+    settings.write_bytes(rendered)
+    assert sync._claude_settings(home) == rendered
 
 
 def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) -> None:
@@ -286,9 +321,11 @@ def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) ->
 
     claude = json.loads((home / ".claude" / "settings.json").read_text())
     wake_group = next(
-        group for group in claude["hooks"]["Notification"] if group.get("matcher") == "idle_prompt"
+        group for group in claude["hooks"]["Stop"]
+        if any("inbox-wake" in hook.get("command", "") for hook in group["hooks"])
     )
-    wake = next(hook for hook in wake_group["hooks"] if "inbox-wake" in hook.get("command", ""))
+    assert len(wake_group["hooks"]) == 1
+    wake = wake_group["hooks"][0]
     assert wake == {
         "type": "command",
         "command": sync._hook_command(home, "claude", "session-inbox-wake.sh"),
@@ -1272,3 +1309,37 @@ def test_direct_migrate_rejects_symlinked_canonical_parent(tmp_path: Path) -> No
 
     assert list(outside.iterdir()) == []
     assert not (root / "migration" / "manifests").exists()
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("command", [
+    "bash /me/audit.sh --also session-snapshot.sh",
+    "python3 /me/notify.py  # logs to session-inbox-ack.sh style",
+    "bash /custom/session-snapshot.sh",
+    r"bash \$HOME/.claude/hooks/session-snapshot.sh",
+    "bash '$HOME/.claude/hooks/session-snapshot.sh'",
+    'bash "~/.claude/hooks/session-snapshot.sh"',
+    "echo ~/.claude/hooks/session-snapshot.sh",
+    "bash ~/.claude/hooks/session-snapshot.sh && /custom/after.sh",
+    "bash ~/.claude/hooks/session-snapshot.sh --custom-option",
+])
+def test_incidental_legacy_names_preserve_unrelated_hooks(tmp_path, runtime, command):
+    home = tmp_path / "home"
+    entry = {"type": "command", "command": command, "timeout": 7}
+    value = {"hooks": {"Stop": [{"hooks": [dict(entry)]}]}}
+    sync._normalize_hooks(value, home, runtime)
+    assert value["hooks"]["Stop"][0]["hooks"][0] == entry
+    once = json.dumps(value)
+    sync._normalize_hooks(value, home, runtime)
+    assert json.dumps(value) == once
+
+
+@pytest.mark.parametrize("prefix", ["~", "$HOME", "${HOME}", "absolute"])
+@pytest.mark.parametrize("launcher", ["", "bash ", "/bin/sh ", "python3 "])
+def test_exact_legacy_launcher_is_migrated(tmp_path, prefix, launcher):
+    home = tmp_path / "home with spaces"
+    prefix = str(home) if prefix == "absolute" else prefix
+    path = prefix + "/.claude/hooks/session-snapshot.sh"
+    command = launcher + (shlex.quote(path) if prefix == str(home) else path)
+    assert sync._is_managed_hook_command(command, home, "claude")
+    assert not sync._is_managed_hook_command(command, home, "codex")

@@ -70,6 +70,8 @@ session, and repository provenance in an `agent-continuity-v1` header.
 DEFAULT_INBOX_TTL_SECONDS = 3600
 INBOX_WAKE_TIMEOUT_SECONDS = 24 * 60 * 60
 INBOX_WAKE_POLL_SECONDS = 0.25
+INBOX_WAKE_WINDOW_SECONDS = 600
+INBOX_WAKE_MAX_PER_WINDOW = 8
 WAKE_TARGET_MAX_AGE_SECONDS = 24 * 60 * 60
 CODEX_QUEUE_TIMEOUT_SECONDS = 5
 WAKE_TARGET_SCAN_LIMIT = 256
@@ -858,63 +860,108 @@ def _inbox_fingerprint(inbox: Path) -> tuple[int, int, int, int] | None:
     return marker.st_dev, marker.st_ino, marker.st_size, marker.st_mtime_ns
 
 
+def _private_wake_file(directory_fd: int, name: str, flags: int) -> int:
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    descriptor = os.open(name, flags, 0o600, dir_fd=directory_fd)
+    marker = os.fstat(descriptor)
+    if (not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.geteuid()
+            or stat.S_IMODE(marker.st_mode) != 0o600 or marker.st_nlink != 1):
+        os.close(descriptor)
+        raise ContinuityError("unsafe private wake file")
+    return descriptor
+
+
+def _read_wake_json(directory_fd: int, name: str, default: Any) -> Any:
+    try:
+        descriptor = _private_wake_file(directory_fd, name, os.O_RDONLY)
+    except FileNotFoundError:
+        return default
+    try:
+        # Bound owner-controlled state as well as the untrusted inbox tail.
+        with os.fdopen(descriptor, "rb") as stream:
+            raw = stream.read(1024 * 1024 + 1)
+        if len(raw) > 1024 * 1024:
+            raise ContinuityError("wake state exceeds size limit")
+        return json.loads(raw)
+    except (ValueError, UnicodeError) as exc:
+        raise ContinuityError("invalid wake state; refusing duplicate notification") from exc
+
+
 def _consume_inbox_records(
     data: bytes,
     receiver: str,
-    cursor_root: Path,
+    directory_fd: int,
     *,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    cursor_path = cursor_root / f"{receiver}.json"
-    fresh: list[dict[str, Any]] = []
+    """Consume wake IDs under the caller's per-session watch lock.
+
+    Keep every admitted ID until its expiry. At capacity, defer new IDs instead
+    of evicting live ones by their attacker-chosen lexical ordering. Body
+    delivery continues to use its separate transcript-backed cursor.
+    """
     current = now or datetime.now(timezone.utc)
-    # Each consumer class has its own locked cursor. The normal inbox surface
-    # and the wake notifier therefore deduplicate independently: waking a
-    # runtime never consumes the message before the policy-wrapped hook sees it.
-    with _locked(cursor_root / f"{receiver}.lock"):
-        cursor_valid = False
+    value = _read_wake_json(directory_fd, f"{receiver}.json", {})
+    if isinstance(value, list) and all(isinstance(item, str) for item in value):
+        # Legacy IDs lack expiry. Retain conservatively for the maximum TTL.
+        seen = {hashlib.sha256(item.encode("utf-8", errors="surrogatepass")).hexdigest():
+                current.timestamp() + 24 * 60 * 60 for item in value}
+    elif isinstance(value, dict) and (not value or value.get("schema_version") == 3):
+        seen = value.get("seen", {})
+    else:
+        raise ContinuityError("invalid wake cursor")
+    if not isinstance(seen, dict) or len(seen) > _SEEN_MAX_IDS or not all(
+        isinstance(key, str) and re.fullmatch(r"[0-9a-f]{64}", key) is not None
+        and type(expiry) in (int, float) and 0 < expiry < float("inf") for key, expiry in seen.items()
+    ):
+        raise ContinuityError("invalid wake cursor")
+    seen = {key: expiry for key, expiry in seen.items() if expiry > current.timestamp()}
+    fresh = []
+    for line in data.decode("utf-8", errors="replace").splitlines():
         try:
-            seen_value = json.loads(cursor_path.read_text()) if cursor_path.exists() else []
-            cursor_valid = isinstance(seen_value, list) and all(
-                isinstance(item, str) for item in seen_value
-            )
-            seen = set(seen_value if cursor_valid else [])
-        except (OSError, json.JSONDecodeError):
-            seen = set()
-        previous = sorted(seen)[-_SEEN_MAX_IDS:]
-        for line in data.decode("utf-8", errors="replace").splitlines():
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(record, dict) or not isinstance(record.get("id"), str):
-                continue
-            message_id = record["id"]
-            expires_at = record.get("expires_at")
-            if not isinstance(expires_at, str):
-                # Pre-migration records were permanent. Retain them as evidence
-                # but never broadcast them into future sessions.
-                seen.add(message_id)
-                continue
-            try:
-                expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
-                if expiry.tzinfo is None:
-                    expiry = expiry.replace(tzinfo=timezone.utc)
-            except ValueError:
-                seen.add(message_id)
-                continue
-            if expiry <= current:
-                seen.add(message_id)
-                continue
-            if message_id in seen:
-                continue
-            seen.add(message_id)
-            if record.get("from") != receiver:
-                fresh.append(record)
-        bounded = sorted(seen)[-_SEEN_MAX_IDS:]
-        if not cursor_valid or bounded != previous:
-            _atomic_write(cursor_path, (json.dumps(bounded) + "\n").encode())
+            record = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(record, dict) or not isinstance(record.get("id"), str):
+            continue
+        message_id = record["id"]
+        if len(message_id) > 1024 or record.get("from") == receiver:
+            continue
+        # Fixed-size digest keys keep all 4,096 admitted IDs below the
+        # reader's 1 MiB bound, even with Unicode/escaped input identifiers.
+        message_key = hashlib.sha256(message_id.encode("utf-8", errors="surrogatepass")).hexdigest()
+        if message_key in seen:
+            continue
+        expires_at = record.get("expires_at")
+        if not isinstance(expires_at, str):
+            continue
+        try:
+            expiry = datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+            if expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if expiry <= current or (expiry - current).total_seconds() > 24 * 60 * 60:
+            continue
+        if len(seen) >= _SEEN_MAX_IDS:
+            continue
+        seen[message_key] = expiry.timestamp()
+        fresh.append(record)
+    updated = {"schema_version": 3, "seen": seen}
+    if updated != value:
+        _atomic_write_at(directory_fd, f"{receiver}.json", _json_bytes(updated))
     return fresh
+
+
+def _wake_budget(directory_fd: int, receiver: str, now: float) -> list[float]:
+    value = _read_wake_json(directory_fd, f"{receiver}.budget.json", [])
+    if not isinstance(value, list) or len(value) > INBOX_WAKE_MAX_PER_WINDOW or not all(
+        type(stamp) in (int, float) and 0 < stamp < float("inf") for stamp in value
+    ):
+        raise ContinuityError("invalid wake budget")
+    # Future stamps remain charged if the system clock moves backwards.
+    return [stamp for stamp in value if stamp > now - INBOX_WAKE_WINDOW_SECONDS]
 
 
 def _read_delivery_cursor(
@@ -1328,40 +1375,83 @@ def wait_for_inbox_wake(
         raise ContinuityError("inbox wake timeout is outside the safe range")
     if not 0 < poll_seconds <= 5:
         raise ContinuityError("inbox wake poll interval is outside the safe range")
+    parent_pid = os.getppid()
+    if parent_pid == 1:
+        return None
     session_id, repo = _hook_session(payload, runtime)
     identity = repository_identity(repo)
     base = root or continuity_root()
     receiver = _session_component(runtime, session_id)
-    wake_root = base / "session-inbox" / ".wake"
-    lock_path = wake_root / f"{receiver}.watch.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    wake_root = Path(os.path.abspath(base / "session-inbox" / ".wake"))
+    directory_fd = _open_nofollow_directory_fd(wake_root, create=True)
+    descriptor = None
+    acquired = False
+    reason = "error"
+    def status(state: str) -> None:
+        _atomic_write_at(directory_fd, f"{receiver}.status.json", _json_bytes({
+            "schema_version": 1, "state": state, "updated_at": utc_now(),
+            "pid": os.getpid(), "parent_pid": parent_pid,
+        }))
     try:
+        marker = os.fstat(directory_fd)
+        if marker.st_uid != os.geteuid() or stat.S_IMODE(marker.st_mode) & 0o077:
+            raise ContinuityError("unsafe wake directory")
+        descriptor = _private_wake_file(
+            directory_fd, f"{receiver}.watch.lock", os.O_CREAT | os.O_RDWR,
+        )
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
+        acquired = True
+        status("watching")
         deadline = monotonic() + timeout_seconds
         inbox = base / "session-inbox" / f"{identity['key']}.jsonl"
         previous_fingerprint: tuple[int, int, int, int] | None = None
+        rescan_at = monotonic()
+        last_state = "watching"
         while True:
+            if os.getppid() != parent_pid:
+                reason = "parent_exited"
+                return None
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                reason = "timeout"
+                return None
+            budget = _wake_budget(directory_fd, receiver, time.time())
+            state = "rate_limited" if len(budget) >= INBOX_WAKE_MAX_PER_WINDOW else "watching"
+            if state != last_state:
+                status(state)
+                last_state = state
+            if state == "rate_limited":
+                # Do not consume IDs until there is capacity to notify. The
+                # watcher can recover automatically when the rolling window ends.
+                sleep(min(poll_seconds, remaining))
+                continue
             fingerprint = _inbox_fingerprint(inbox)
-            if fingerprint is not None and fingerprint != previous_fingerprint:
+            if fingerprint is not None and (
+                fingerprint != previous_fingerprint or monotonic() >= rescan_at
+            ):
                 data = _read_inbox_tail(inbox)
                 if data is not None:
                     previous_fingerprint = fingerprint
-            else:
-                data = None
-            if data is not None:
-                fresh = _consume_inbox_records(data, receiver, wake_root)
-                if fresh:
-                    return _wake_pointer(identity["key"], count=len(fresh))
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                return None
+                    # A full cursor may gain capacity as admitted IDs expire.
+                    rescan_at = monotonic() + 60
+                    fresh = _consume_inbox_records(data, receiver, directory_fd)
+                    if fresh:
+                        _atomic_write_at(directory_fd, f"{receiver}.budget.json",
+                                         (json.dumps(budget + [time.time()]) + "\n").encode())
+                        reason = "notified"
+                        return _wake_pointer(identity["key"], count=len(fresh))
             sleep(min(poll_seconds, remaining))
     finally:
-        os.close(descriptor)
+        try:
+            if acquired:
+                status(reason)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+            os.close(directory_fd)
 
 
 def _git_snapshot(repo: Path) -> tuple[str, int, str]:

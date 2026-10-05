@@ -28,11 +28,41 @@ PYTHONPATH=src uv run python scripts/sync_multimodel_continuity.py --apply
 PYTHONPATH=src uv run python scripts/sync_multimodel_continuity.py --verify
 ```
 
-The sync adds a Claude `Notification:idle_prompt` command hook with
-`asyncRewake: true`. Codex registers its exact local task address through the
-existing SessionStart inbox hook, and `tell` queues a body-free pointer with
-the supported `codex queue` command. Restart both runtimes after applying:
-hook configuration is loaded at session start.
+The sync adds a Claude `Stop` command hook with `asyncRewake: true` and no
+matcher. Each completed turn starts a deduplicated inbox watcher; after a
+message wakes a turn, its next `Stop` rearms the watcher. This replaces the
+managed `Notification:idle_prompt` registration, whose producer depends on
+the Claude interface. It runs in its own Stop group, separate from synchronous
+snapshot/ack hooks. Migration recognizes complete managed commands only;
+incidental filenames in custom arguments or comments are preserved.
+
+The watcher waits at most 24 hours within a live Claude session and exits when
+its launching parent exits or changes, releasing its per-session lock. Wake
+state is opened through private, symlink-refusing descriptors. A session may
+receive at most eight wake notifications in a rolling ten-minute window;
+additional messages remain pending until the window has capacity. This bounds
+unattended ping-pong between agents while allowing the watcher to recover.
+
+Wake IDs remain deduplicated until their message expiry. A full cursor defers
+new IDs instead of evicting still-live IDs; the watcher rescans at least once a
+minute so expiry can free capacity. Existing transcript-backed body delivery
+continues independently. Status files at
+`~/.agents/continuity/session-inbox/.wake/<receiver>.status.json` report
+`watching`, `rate_limited`, `notified`, `parent_exited`, `timeout`, or `error`,
+with PID, parent PID and timestamp. These local observations prove no delivery
+or authority. A duplicate watcher leaves the active watcher's status intact.
+
+Session teardown ends its wake capability; in particular, `claude -p` terminates remaining
+async hooks when the query finishes. Interrupted or failed turns may not emit
+`Stop`. A fresh completed turn is needed to arm the watcher again. Installer and
+isolated subprocess tests do not prove native delivery: verify in the target
+Claude interface that a completed turn starts the watcher, an idle message
+resumes a turn, and a second message resumes another turn after rearming.
+
+Codex registers its exact local task address through the existing SessionStart
+inbox hook, and `tell` queues a body-free pointer with the supported
+`codex queue` command. Restart both runtimes after applying: hook configuration
+is loaded at session start.
 
 Codex treats user hooks as untrusted until their exact definitions have been
 reviewed. After `--apply`, open `/hooks`, review the listed commands, and trust
