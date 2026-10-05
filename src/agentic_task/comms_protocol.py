@@ -1346,8 +1346,18 @@ def _unaccounted_occurrences(
 _LITERAL_BLOCK_TOKENS = frozenset({"code_block", "fence", "html_block"})
 
 
-def _document_context(body: str) -> tuple[dict, frozenset[int], frozenset[int]]:
-    """References, inline-content lines, and lines the document reads literally.
+def _document_context(
+    body: str,
+) -> tuple[dict, frozenset[int], frozenset[int], tuple[str, ...]]:
+    """References, inline-content lines, literal lines, and per-block renderings.
+
+    The fourth member is the document's own resolution of each inline block,
+    rendered separately. Rendering the whole document and splitting the result
+    on newlines does NOT separate blocks: the projection marks a paragraph
+    boundary with sentinels, not a newline, so two paragraphs arrive as one
+    line and an unrelated following ``object=`` attaches as a foreign scope to
+    an earlier unscoped revocation. Per-block rendering makes the boundary
+    structural, which adjacent-scope parsing cannot cross.
 
     The third member is what a per-line scan cannot infer on its own: a line
     inside a fence or an indented code block is displayed verbatim, so the
@@ -1359,11 +1369,12 @@ def _document_context(body: str) -> tuple[dict, frozenset[int], frozenset[int]]:
     try:
         tokens = _RENDERER.parse(body.replace("\r\n", "\n").replace("\r", "\n"), env)
     except (ValueError, RecursionError):
-        return {}, frozenset(), frozenset()
+        return {}, frozenset(), frozenset(), ()
     references = env.get("references")
     context = {"references": dict(references)} if isinstance(references, dict) else {}
     inline_lines: set[int] = set()
     literal_lines: set[int] = set()
+    blocks: list[str] = []
     # Open blocks carry the source span an inline token inherits when it has
     # none of its own. Code, fences and HTML blocks hold no inline token, so
     # their lines are never treated as inline content.
@@ -1378,11 +1389,15 @@ def _document_context(body: str) -> tuple[dict, frozenset[int], frozenset[int]]:
             span = token.map or (open_spans[-1] if open_spans else None)
             if span:
                 inline_lines.update(range(span[0], span[1]))
+            try:
+                blocks.append(_render_tokens([token]))
+            except (ValueError, RecursionError):
+                pass
         elif token.type in _LITERAL_BLOCK_TOKENS:
             span = token.map or (open_spans[-1] if open_spans else None)
             if span:
                 literal_lines.update(range(span[0], span[1]))
-    return context, frozenset(inline_lines), frozenset(literal_lines)
+    return context, frozenset(inline_lines), frozenset(literal_lines), tuple(blocks)
 
 
 def _refusal_sources(
@@ -1820,7 +1835,7 @@ def _refuse_revocation(body: str, record: dict) -> None:
     # to an existing unscoped REVOKE and silently narrow its scope. Document
     # context therefore travels WITH each line instead of merging lines.
     target_scope = record.get("work_object")
-    references, inline_lines, literal_lines = _document_context(body)
+    references, inline_lines, literal_lines, rendered_blocks = _document_context(body)
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
     # Physical lines carry the raw and layout readings. The document's own
     # rendering is scanned as well, because an inline construct may span
@@ -1837,17 +1852,22 @@ def _refuse_revocation(body: str, record: dict) -> None:
     # presentation-bounding test measures. Only the lines the document resolves
     # DIFFERENTLY are new, and those are exactly the multiline constructs this
     # scan exists for. Rendering is cheap; scanning is not.
-    already_scanned = {_rendered_body_text(line, references) for line in physical_lines}
-    already_scanned.update(
-        _rendered_inline_text(line, references)
-        for number, line in enumerate(physical_lines)
-        if number in inline_lines
-    )
+    #
+    # The set records only renderings a scan ACTUALLY performs. A line the
+    # document reads literally never reaches the rendered projections, so its
+    # hypothetical standalone rendering is not processed evidence and must not
+    # suppress anything: a fenced `[REVOKE](...)` example otherwise silenced an
+    # identical real multiline revocation elsewhere in the same document.
+    already_scanned: set[str] = set()
+    for number, line in enumerate(physical_lines):
+        if number in literal_lines:
+            continue
+        already_scanned.add(_rendered_body_text(line, references))
+        if number in inline_lines:
+            already_scanned.add(_rendered_inline_text(line, references))
     scans = [(number, line, False) for number, line in enumerate(physical_lines)]
     scans += [
-        (None, line, True)
-        for line in _rendered_body_text(normalized, references).split("\n")
-        if line not in already_scanned
+        (None, block, True) for block in rendered_blocks if block not in already_scanned
     ]
     for number, physical, pre_rendered in scans:
         inline_context = number is not None and number in inline_lines

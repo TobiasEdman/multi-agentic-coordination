@@ -126,11 +126,18 @@ def test_removing_inline_document_context_reopens_the_gate(monkeypatch):
     rather than decorative.
     """
     real = cp._document_context
-    real_rendered = cp._rendered_body_text
 
-    def without_inline_lines(body):
-        references, _, literal_lines = real(body)
-        return references, frozenset(), literal_lines
+    def drop(*, inline: bool = False, blocks: bool = False):
+        def context(body):
+            references, inline_lines, literal_lines, rendered = real(body)
+            return (
+                references,
+                frozenset() if inline else inline_lines,
+                literal_lines,
+                () if blocks else rendered,
+            )
+
+        return context
 
     grant, _ = f._principal_grant_with_history(
         monkeypatch, f"Note:\n    {LINK} merge to claude", scope=f.WO
@@ -139,18 +146,14 @@ def test_removing_inline_document_context_reopens_the_gate(monkeypatch):
         cp._verify_principal_grant(grant)
 
     # Either mechanism alone still sees it.
-    monkeypatch.setattr(cp, "_document_context", without_inline_lines)
-    with pytest.raises(cp.ProtocolError, match="revoked"):
-        cp._verify_principal_grant(grant)
-    monkeypatch.setattr(cp, "_document_context", real)
-    monkeypatch.setattr(cp, "_rendered_body_text", lambda body, references=None: body)
-    with pytest.raises(cp.ProtocolError, match="revoked"):
-        cp._verify_principal_grant(grant)
+    for dropped in (drop(inline=True), drop(blocks=True)):
+        monkeypatch.setattr(cp, "_document_context", dropped)
+        with pytest.raises(cp.ProtocolError, match="revoked"):
+            cp._verify_principal_grant(grant)
 
     # Neither: the continuation escape is open again.
-    monkeypatch.setattr(cp, "_document_context", without_inline_lines)
+    monkeypatch.setattr(cp, "_document_context", drop(inline=True, blocks=True))
     cp._verify_principal_grant(grant)
-    monkeypatch.setattr(cp, "_rendered_body_text", real_rendered)
 
 
 @pytest.mark.parametrize(
@@ -320,7 +323,7 @@ def test_gate_declaration_for_a_foreign_object_is_not_this_object_s_gate(monkeyp
 
 def test_document_context_reports_inline_lines_and_references():
     """The context comes from the parser, not from a line-shaped regex."""
-    references, inline_lines, literal_lines = cp._document_context(
+    references, inline_lines, literal_lines, _blocks = cp._document_context(
         "Note:\n    [REVOKE][r] merge to claude\n\n[r]:\n  https://example.test/"
     )
     assert inline_lines == frozenset({0, 1})
@@ -610,3 +613,56 @@ def test_a_fenced_syntax_example_does_not_revoke_the_grant(monkeypatch):
     ):
         grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
         cp._verify_principal_grant(grant)
+
+
+def test_a_literal_example_cannot_suppress_a_real_revocation(monkeypatch):
+    """P1, and a regression introduced by the duplicate-scan optimisation.
+
+    The optimisation skips a document rendering a physical line already
+    produced. It must record only renderings a scan ACTUALLY performs: a
+    fenced line never reaches the rendered projections, so its hypothetical
+    standalone rendering is not processed evidence. Recording it anyway let a
+    documented example silence an identical real revocation elsewhere in the
+    same document.
+    """
+    body = (
+        "Example of the syntax:\n\n```\n"
+        "[REVOKE](https://example.test/) merge to claude\n"
+        "```\n\nAnd the real one:\n\n"
+        "[REVOKE](\nhttps://example.test/) merge to claude\n"
+    )
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+def test_a_fenced_example_alone_is_still_inert(monkeypatch):
+    """The control: without the real revocation the example must change nothing."""
+    body = (
+        "Example of the syntax:\n\n```\n"
+        "[REVOKE](https://example.test/) merge to claude\n```\n"
+    )
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    cp._verify_principal_grant(grant)
+
+
+def test_a_separate_paragraph_cannot_narrow_an_unscoped_revocation(monkeypatch):
+    """P1. Block boundaries must be structural, not textual.
+
+    Rendering the whole document and splitting on newlines does not separate
+    blocks: a paragraph boundary becomes sentinels in the projection, so two
+    paragraphs arrive as one line and an unrelated following `object=` attached
+    as an explicit foreign scope, narrowing a revocation that was unscoped.
+    Per-block rendering makes the boundary impossible to cross.
+    """
+    body = "[REVOKE](\nhttps://example.test/) merge to claude\n\nobject=Other/project#1"
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+def test_a_foreign_scope_on_the_same_content_line_stays_harmless(monkeypatch):
+    """The control: a scope the reader sees in the same sentence still binds."""
+    body = "[REVOKE](\nhttps://example.test/) merge to claude object=Other/project#1"
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    cp._verify_principal_grant(grant)
