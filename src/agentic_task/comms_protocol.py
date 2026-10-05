@@ -5421,6 +5421,82 @@ def reviewer_credential(runtime: str, home: Path | None = None) -> dict:
     return {"runtime": runtime, "app_id": app_id, "private_key_file": Path(private_key)}
 
 
+_GATE_REMEDIES = {
+    "tuple-unchanged": (
+        "Reviewer: re-read the live head and base; obtain a new review for changed "
+        "code, or verify an eligible base carry-forward before retrying."
+    ),
+    "mergeable": (
+        "Author: check that the PR is still open and applicable, then resolve "
+        "conflicts or wait for GitHub to compute mergeability; the reviewer must "
+        "then re-read the gate."
+    ),
+    "review-decision": (
+        "Reviewer: resolve outstanding change requests or a later BLOCK with "
+        "their issuer, then publish an applicable canonical PASS."
+    ),
+    "declared-gates": (
+        "Declaring runtime: publish authenticated clearance for its open gates "
+        "after their conditions are met; the reviewer must then re-read the gate."
+    ),
+    "ci-terminal-green": (
+        "CI maintainer: check the required-check policy and producer evidence; "
+        "restore unreadable evidence or fix or rerun failing or missing required jobs. "
+        "The reviewer must wait for terminal green checks from the configured producers."
+    ),
+    "independence": (
+        "Reviewer: route integration to the authenticated reviewer runtime "
+        "different from the author."
+    ),
+    "verdict-provenance": (
+        "Reviewer: verify the durable verdict timestamp and read GitHub again "
+        "after the durable verdict was published."
+    ),
+    "jit-freshness": (
+        "Reviewer: obtain fresh GitHub readings immediately before integration; "
+        "check the clock if new readings are still outside the allowed window."
+    ),
+    "verdict-is-not-pass": (
+        "Reviewer: resolve the findings and publish an applicable canonical PASS "
+        "before requesting integration."
+    ),
+    "verdict-invalid": (
+        "Reviewer: publish a valid canonical verdict bound to the reviewed "
+        "repository, PR, head and base."
+    ),
+    "runtime-identity": (
+        "Reviewer: run from the carrier-bound runtime using its own configured "
+        "credential; ask the operator to correct missing configuration."
+    ),
+    "durable-verdict": (
+        "Reviewer: verify or republish the applicable verdict through an "
+        "unedited authenticated carrier bound to the reviewed head and base."
+    ),
+    "command-target": (
+        "Caller: use one supported command with an explicit repository, PR and "
+        "reviewed head, without shell composition or automatic merge options."
+    ),
+}
+_DETAILED_GATE_FAILURES = frozenset({
+    "verdict-invalid", "runtime-identity", "durable-verdict", "command-target", "gate-error",
+})
+_UNKNOWN_GATE_REMEDY = (
+    "Reviewer: inspect the refusal and current authenticated evidence, correct "
+    "the cause, and rerun the gate."
+)
+
+
+def format_gate_refusal(failures: list[str]) -> str:
+    """Add next actions for people; keep gate decisions and failure codes intact."""
+    messages = []
+    for failure in failures or ["unspecified gate refusal"]:
+        code, separator, _ = failure.partition(": ")
+        key = code if separator and code in _DETAILED_GATE_FAILURES else failure
+        remedy = _GATE_REMEDIES.get(key, _UNKNOWN_GATE_REMEDY)
+        messages.append(f"{failure}. Next: {remedy}")
+    return "; ".join(messages)
+
+
 def hook_merge_gate(payload: dict, runtime: str, home: Path | None = None) -> dict | None:
     """Fail-closed PreToolUse consumer for explicit ``gh pr merge`` calls."""
     try:
@@ -5446,8 +5522,8 @@ def hook_merge_gate(payload: dict, runtime: str, home: Path | None = None) -> di
     }
     if not allowed:
         output["permissionDecision"] = "deny"
-        output["permissionDecisionReason"] = "comms merge gate failed closed: " + "; ".join(
-            failures
+        output["permissionDecisionReason"] = (
+            "comms merge gate failed closed: " + format_gate_refusal(failures)
         )
     else:
         output["additionalContext"] = (
@@ -5472,7 +5548,8 @@ def _merge_hook_main(argv: list[str] | None = None) -> int:
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
                 "permissionDecisionReason": (
-                    f"comms merge gate failed closed: {type(error).__name__}: {error}"
+                    "comms merge gate failed closed: "
+                    + format_gate_refusal([f"gate-error: {type(error).__name__}: {error}"])
                 ),
             }
         }

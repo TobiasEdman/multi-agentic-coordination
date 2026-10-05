@@ -318,7 +318,10 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         receipt["gate_allowed"] = bool(allowed)
         receipt["gate_failures"] = list(failures)
         receipt["gate_at"] = datetime.now(timezone.utc).isoformat()
-        _require(allowed and not failures, f"authenticated merge gate refused: {failures}")
+        _require(
+            allowed and not failures,
+            f"authenticated merge gate refused: {cp.format_gate_refusal(failures)}",
+        )
         # The merge's first parent is the base the GATE saw, not the base the
         # verdict named. They differ only under a carry-forward (Phase 2c),
         # where the gate has already established that the live base is
@@ -354,7 +357,9 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         transport = PullIntegrationTransport(target, private_key_pem=key)
     except cp.ProtocolError as error:
         release()
-        raise IntegrationRefused(f"precondition not met: {error}") from None
+        raise IntegrationRefused(
+            f"precondition not met: {cp.format_gate_refusal([f'gate-error: {error}'])}"
+        ) from None
     except BaseException:
         # Nothing was minted or mutated before the publisher is opened, so a
         # failure here leaves no receipt and no reservation behind either.

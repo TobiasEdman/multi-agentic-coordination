@@ -176,6 +176,19 @@ def test_a_refusing_gate_stops_before_anything_is_minted(wired):
     assert written == {}
 
 
+@pytest.mark.parametrize("failures", [["ci-terminal-green"], []])
+def test_gate_remedy_reaches_integrate_before_any_transport(wired, failures):
+    wired["gate"] = (False, failures)
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    assert "authenticated merge gate refused" in str(refusal.value)
+    assert "Next:" in str(refusal.value)
+    assert ("required jobs" if failures else "unspecified gate refusal") in str(refusal.value)
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+    assert wired["gate"] == (False, failures)
+
+
 def test_a_reviewer_integrating_its_own_authorship_is_refused(wired):
     wired["verdict"] = _verdict(author_runtime="claude")
     with pytest.raises(command.IntegrationRefused, match="independence is runtime-level"):
@@ -367,9 +380,12 @@ def test_a_refusing_gate_reported_as_a_protocol_error_is_also_a_refusal(wired, m
         raise command.cp.ProtocolError("durable verdict is an edited trusted carrier")
 
     monkeypatch.setattr(command.cp, "merge_gate_reading", refusing)
-    with pytest.raises(command.IntegrationRefused, match="precondition not met"):
+    with pytest.raises(command.IntegrationRefused, match="precondition not met") as refusal:
         _run(wired)
+    assert "edited trusted carrier" in str(refusal.value)
+    assert "Next: Reviewer:" in str(refusal.value)
     assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
 
 
 @pytest.mark.parametrize(

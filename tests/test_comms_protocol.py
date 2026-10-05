@@ -3328,6 +3328,99 @@ def test_merge_hook_propagates_gate_block(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "failure, actor, action",
+    [
+        ("tuple-unchanged", "Reviewer", "live head and base"),
+        ("mergeable", "Author", "conflicts"),
+        ("review-decision", "Reviewer", "BLOCK"),
+        ("declared-gates", "Declaring runtime", "authenticated clearance"),
+        ("ci-terminal-green", "CI maintainer", "required jobs"),
+        ("independence", "Reviewer", "different from the author"),
+        ("verdict-provenance", "Reviewer", "after the durable verdict"),
+        ("jit-freshness", "Reviewer", "fresh GitHub readings"),
+        ("verdict-is-not-pass", "Reviewer", "canonical PASS"),
+        ("verdict-invalid: missing field", "Reviewer", "valid canonical verdict"),
+        ("runtime-identity: wrong runtime", "Reviewer", "own configured credential"),
+        ("durable-verdict: edited carrier", "Reviewer", "unedited authenticated carrier"),
+        ("command-target: missing head", "Caller", "explicit repository, PR and reviewed head"),
+        ("gate-error: unreadable evidence", "Reviewer", "authenticated evidence"),
+    ],
+)
+def test_gate_refusal_names_actor_and_remedy(failure, actor, action):
+    message = cp.format_gate_refusal([failure])
+    assert failure in message
+    assert f"Next: {actor}:" in message
+    assert action in message
+
+
+@pytest.mark.parametrize(
+    "failures",
+    [[], ["new-check"], ["tuple-unchanged-extra"], ["runtime-identity-extra: wrong"]],
+)
+def test_gate_refusal_unknown_causes_keep_a_conservative_remedy(failures):
+    message = cp.format_gate_refusal(failures)
+    assert "Next: Reviewer: inspect the refusal and current authenticated evidence" in message
+    for failure in failures:
+        assert failure in message
+    assert failures or "unspecified gate refusal" in message
+
+
+def test_gate_refusal_keeps_every_cause_and_does_not_change_input():
+    failures = ["tuple-unchanged", "ci-terminal-green"]
+    message = cp.format_gate_refusal(failures)
+    assert message.count("Next:") == 2
+    assert "live head and base" in message and "required jobs" in message
+    assert failures == ["tuple-unchanged", "ci-terminal-green"]
+
+
+@pytest.mark.parametrize("missing", ["required_contexts", "check_producers"])
+def test_gate_refusal_explains_unreadable_evidence_even_with_green_jobs(missing):
+    jit = _jit(
+        checks=[{"name": "test", "bucket": "pass"}],
+        required_contexts=[{"context": "test", "app_id": 15368}],
+        check_producers={"test": [15368]},
+    )
+    jit[missing] = None
+    allowed, failures = cp.evaluate_gate_readings(_verdict(), jit, cp.parse_ts(jit["read_at"]))
+    assert not allowed and "ci-terminal-green" in failures
+    message = cp.format_gate_refusal(failures)
+    assert "required-check policy and producer evidence" in message
+    assert "fix or rerun failing or missing required jobs" in message
+
+
+def test_gate_refusal_for_a_closed_pr_checks_applicability_first():
+    jit = _jit(mergeable="CLOSED")
+    allowed, failures = cp.evaluate_gate_readings(_verdict(), jit, cp.parse_ts(jit["read_at"]))
+    assert not allowed and "mergeable" in failures
+    message = cp.format_gate_refusal(failures)
+    assert "PR is still open and applicable" in message
+
+
+def test_merge_hook_displays_remedy_without_changing_denial(monkeypatch):
+    monkeypatch.setattr(cp, "latest_pass_verdict", lambda *args: _verdict())
+    monkeypatch.setattr(cp, "reviewer_credential", lambda *args: CRED)
+    monkeypatch.setattr(cp, "run_merge_gate", lambda *args: (False, ["declared-gates"]))
+    result = cp.hook_merge_gate(
+        _merge_hook_payload(
+            f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"
+        ), "codex",
+    )["hookSpecificOutput"]
+    assert result["permissionDecision"] == "deny"
+    assert "Next: Declaring runtime:" in result["permissionDecisionReason"]
+    assert "additionalContext" not in result
+
+
+def test_merge_hook_payload_error_has_remedy_and_stays_denied(monkeypatch, capsys):
+    import io
+    monkeypatch.setattr(cp.sys, "stdin", io.StringIO("[]"))
+    assert cp._merge_hook_main(["--hook-runtime", "codex"]) == 0
+    result = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert result["permissionDecision"] == "deny"
+    assert "hook payload must be an object" in result["permissionDecisionReason"]
+    assert "Next: Reviewer:" in result["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
     "command, reason",
     [
         ("gh pr merge 47 --repo TobiasEdman/multi-agentic --auto", "--auto"),
