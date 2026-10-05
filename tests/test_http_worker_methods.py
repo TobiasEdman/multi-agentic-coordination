@@ -19,14 +19,15 @@ def _request(**extra):
 
 @pytest.mark.parametrize(
     "method,has_body",
-    [("GET", False), ("POST", True), ("POST", False), ("DELETE", False), ("PUT", True)],
+    [("GET", False), ("POST", True), ("POST", False), ("DELETE", False), ("PUT", True),
+     ("PATCH", True)],
 )
 def test_the_admitted_verbs_are_accepted(method, has_body):
     assert _validate_request(_request(method=method, has_body=has_body)) is not None
 
 
 @pytest.mark.parametrize(
-    "method", ["PATCH", "HEAD", "OPTIONS", "TRACE", "CONNECT", "get", "put", "", "GET "]
+    "method", ["HEAD", "OPTIONS", "TRACE", "CONNECT", "get", "put", "patch", "", "GET "]
 )
 def test_every_other_verb_is_refused(method):
     """The helper is an allowlist, so an unknown or oddly cased verb cannot pass."""
@@ -47,6 +48,11 @@ def test_a_bodyless_put_is_refused():
 def test_a_delete_with_a_body_is_still_refused():
     with pytest.raises(ValueError, match="DELETE must be bodyless"):
         _validate_request(_request(method="DELETE", has_body=True))
+
+
+def test_a_bodyless_patch_is_refused():
+    with pytest.raises(ValueError, match="PATCH must carry a body"):
+        _validate_request(_request(method="PATCH", has_body=False))
 
 
 @pytest.mark.parametrize(
