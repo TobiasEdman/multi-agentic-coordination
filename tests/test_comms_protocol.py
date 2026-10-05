@@ -1143,6 +1143,295 @@ def test_merge_gate_fails_on_tuple_drift():
     assert not ok and "tuple-unchanged" in failures
 
 
+# ------------------------------------------------- base carry-forward (Phase 2c)
+#
+# A base move alone must not invalidate a PASS when three things hold, each read
+# inside the snapshot: the verdict's base is an ancestor of the live tip, the
+# base gained no path the pull request touches, and the required checks are
+# green on the merge-ref commit whose parents are exactly [live base, head].
+# Path non-overlap alone is fail-open for semantic drift (docs/merge-queue.md),
+# so the third condition is not optional and every reading is fail-closed.
+
+LIVE = "e" * 40
+MERGE_REF = "f" * 40
+
+
+def _carry(**extra):
+    reading = {
+        "from": BASE,
+        "to": LIVE,
+        "status": "ahead",
+        "base_paths_changed": ["docs/other.md", "src/agentic_task/unrelated.py"],
+        "pr_paths": ["src/agentic_task/thing.py", "tests/test_thing.py"],
+        "merge_ref_sha": MERGE_REF,
+        "merge_ref_parents": [LIVE, HEAD],
+        "merge_ref_check_runs": [_run("test"), _run("lint")],
+    }
+    reading.update(extra)
+    return reading
+
+
+def _run(name, *, status="completed", conclusion="success", app_id=15368):
+    """One merge-ref check run as the snapshot records it."""
+    return {"name": name, "status": status, "conclusion": conclusion, "app_id": app_id}
+
+
+def _moved(**jit_extra):
+    """A snapshot whose base moved to LIVE, with the carry-forward reading attached."""
+    carry = jit_extra.pop("base_carry_forward", _carry())
+    return _jit(base_sha=LIVE, base_carry_forward=carry, **jit_extra)
+
+
+def test_a_base_move_with_the_full_carry_forward_reading_is_not_tuple_drift():
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _moved(), NOW)
+    assert ok and failures == []
+
+
+def test_a_base_move_without_a_carry_forward_reading_is_still_tuple_drift():
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _jit(base_sha=LIVE), NOW)
+    assert not ok and "tuple-unchanged" in failures
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _moved(base_carry_forward=None), NOW)
+    assert not ok and "tuple-unchanged" in failures
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        pytest.param({"from": "1" * 40}, id="reading-is-for-another-verdict-base"),
+        pytest.param({"to": "2" * 40}, id="reading-is-for-another-live-tip"),
+        pytest.param({"status": "diverged"}, id="base-diverged"),
+        pytest.param({"status": "behind"}, id="base-behind"),
+        pytest.param({"status": "identical"}, id="base-identical-is-not-a-move"),
+        pytest.param({"base_paths_changed": ["tests/test_thing.py"]}, id="overlapping-path"),
+        pytest.param({"base_paths_changed": None}, id="base-paths-unreadable"),
+        pytest.param({"pr_paths": None}, id="pr-paths-unreadable"),
+        pytest.param({"pr_paths": []}, id="pr-touches-nothing"),
+        pytest.param({"merge_ref_sha": None}, id="no-merge-ref"),
+        pytest.param({"merge_ref_parents": [BASE, HEAD]}, id="merge-ref-tested-the-old-base"),
+        pytest.param({"merge_ref_parents": [HEAD, LIVE]}, id="merge-ref-parents-swapped"),
+        pytest.param({"merge_ref_parents": [LIVE]}, id="merge-ref-not-a-merge"),
+        pytest.param({"merge_ref_parents": None}, id="merge-ref-parents-unreadable"),
+        pytest.param({"merge_ref_check_runs": []}, id="merge-ref-never-tested"),
+        pytest.param({"merge_ref_check_runs": None}, id="merge-ref-runs-unreadable"),
+        pytest.param(
+            {"merge_ref_check_runs": [_run("test"), _run("lint", status="in_progress", conclusion=None)]},
+            id="merge-ref-check-still-running",
+        ),
+        pytest.param(
+            {"merge_ref_check_runs": [_run("test"), _run("lint", conclusion="failure")]},
+            id="merge-ref-check-failed",
+        ),
+        pytest.param(
+            {"merge_ref_check_runs": [_run("test"), _run("lint", status="queued", conclusion="success")]},
+            id="merge-ref-success-conclusion-on-a-run-that-has-not-completed",
+        ),
+        pytest.param(
+            {"merge_ref_check_runs": [_run("test"), _run("lint", conclusion="skipped")]},
+            id="merge-ref-check-skipped",
+        ),
+        pytest.param(
+            {"merge_ref_check_runs": [_run("test"), {"status": "completed", "conclusion": "success"}]},
+            id="merge-ref-run-without-a-name",
+        ),
+    ],
+)
+def test_each_carry_forward_condition_is_load_bearing(broken):
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _moved(base_carry_forward=_carry(**broken)), NOW)
+    assert not ok and "tuple-unchanged" in failures
+
+
+def test_carry_forward_scores_the_required_contexts_and_producers_on_the_merge_ref():
+    """With a declared contract, every required context must be green ON THE
+    MERGE REF and attributable to the required producer; a green head badge
+    for the same name does not count, a required context the merge ref never
+    reported is not a pass, and an unknown or foreign producer refuses, as
+    ci-terminal-green refuses it."""
+    required = [_req("test (3.11)", 15368), _req("classify", 15368)]
+    # The HEAD side of the contract is green and attributed, so the only
+    # thing under test is the merge-ref side.
+    head_side = {
+        "checks": [{"name": "test (3.11)", "bucket": "pass"}, {"name": "classify", "bucket": "pass"},
+                   {"name": "advisory", "bucket": "fail"}],
+        "check_producers": {"test (3.11)": [15368], "classify": [15368], "advisory": [99]},
+    }
+    green = [_run("test (3.11)"), _run("classify"), _run("advisory", conclusion="failure", app_id=99)]
+    jit = _moved(required_contexts=required, base_carry_forward=_carry(merge_ref_check_runs=green), **head_side)
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert ok and failures == [], failures
+
+    def refuses(runs, contract=required):
+        ok, failures = cp.evaluate_gate_readings(
+            _verdict(),
+            _moved(required_contexts=contract, base_carry_forward=_carry(merge_ref_check_runs=runs), **head_side),
+            NOW,
+        )
+        return not ok and "tuple-unchanged" in failures
+
+    assert refuses(green[:1]), "a required context the merge ref never reported"
+    assert refuses(green + [_run("classify", conclusion="failure")]), "two observations, one red"
+    assert refuses([_run("test (3.11)"), _run("classify", app_id=99)]), "foreign producer"
+    assert refuses([_run("test (3.11)"), _run("classify", app_id=None)]), "unknown producer"
+    assert refuses([_run("test (3.11)"), _run("classify", app_id=True)]), "mistyped producer"
+    assert refuses([_run("test (3.11)"), _run("classify"), _run("classify", app_id=99)]), "extra producer"
+    assert refuses(green, contract=None), "unreadable contract"
+    # ...even when every merge-ref run is green: an unreadable contract must
+    # not degrade to "declares nothing, so all-green suffices".
+    assert refuses(green[:2], contract=None), "unreadable contract with all-green runs"
+    assert refuses(green, contract=[_req("test (3.11)", 15368), "classify"]), "pre-producer contract shape"
+    # A contract that names no producer accepts any app for that context.
+    unbound = [_req("test (3.11)"), _req("classify")]
+    ok, failures = cp.evaluate_gate_readings(
+        _verdict(),
+        _moved(required_contexts=unbound,
+               base_carry_forward=_carry(merge_ref_check_runs=[_run("test (3.11)", app_id=1), _run("classify", app_id=None)]),
+               **head_side),
+        NOW,
+    )
+    assert ok and failures == [], failures
+
+
+def test_carry_forward_never_excuses_head_or_branch_drift():
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _moved(head_sha="0" * 40), NOW)
+    assert not ok and "tuple-unchanged" in failures
+    ok, failures = cp.evaluate_gate_readings(_verdict(), _moved(base_ref_name="release"), NOW)
+    assert not ok and "tuple-unchanged" in failures
+
+
+def test_carry_forward_reading_must_be_an_object_of_the_expected_shape():
+    for junk in ("yes", True, 1, [], {"from": BASE, "to": LIVE}):
+        ok, failures = cp.evaluate_gate_readings(_verdict(), _moved(base_carry_forward=junk), NOW)
+        assert not ok and "tuple-unchanged" in failures, junk
+
+
+# The snapshot side: the readings come from GitHub inside gh_jit_snapshot, and
+# only when the base moved under an unchanged head.
+
+
+def _moved_sources(jit_sources):
+    jit_sources["ref"] = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": LIVE}}
+    return jit_sources
+
+
+def test_snapshot_reads_no_carry_forward_when_the_base_did_not_move(jit_sources):
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["base_carry_forward"] is None
+    assert not any("/compare/" in " ".join(call) for call in jit_sources["calls"])
+
+
+def test_snapshot_reads_the_full_carry_forward_when_the_base_moved(jit_sources):
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["base_carry_forward"] is None
+    _moved_sources(jit_sources)
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["base_sha"] == LIVE
+    assert jit["base_carry_forward"] == {
+        "from": BASE,
+        "to": LIVE,
+        "status": "ahead",
+        "base_paths_changed": ["docs/other.md"],
+        "pr_paths": ["src/agentic_task/thing.py"],
+        "merge_ref_sha": MERGE_REF,
+        "merge_ref_parents": [LIVE, HEAD],
+        "merge_ref_check_runs": [
+            {"name": "t", "status": "completed", "conclusion": "success", "app_id": 7},
+        ],
+    }
+    # ...and the whole gate then scores it as not-drift. The live snapshot is
+    # stamped with the real clock, so score it against the real clock too.
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, datetime.now(timezone.utc))
+    assert ok and failures == [], failures
+
+
+def test_snapshot_does_not_read_carry_forward_for_a_moved_head(jit_sources):
+    _moved_sources(jit_sources)
+    jit_sources["view"]["headRefOid"] = "0" * 40
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["base_carry_forward"] is None
+
+
+def test_snapshot_records_a_rename_as_both_paths(jit_sources):
+    _moved_sources(jit_sources)
+    jit_sources["compare"]["files"] = [{"filename": "b.py", "previous_filename": "a.py"}]
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["base_carry_forward"]["base_paths_changed"] == ["a.py", "b.py"]
+
+
+@pytest.mark.parametrize(
+    "source,value,field",
+    [
+        pytest.param("compare", {"status": "ahead", "total_commits": 250, "files": []},
+                     "base_paths_changed", id="compare-at-the-commit-cap"),
+        pytest.param("compare", {"status": "ahead", "total_commits": 1,
+                                 "files": [{"filename": f"f{i}"} for i in range(300)]},
+                     "base_paths_changed", id="compare-at-the-file-cap"),
+        pytest.param("compare", {"status": "ahead", "total_commits": 1,
+                                 "files": [{"filename": ""}]},
+                     "base_paths_changed", id="compare-empty-filename"),
+        pytest.param("compare", cp.ProtocolError("unreadable"), "base_paths_changed",
+                     id="compare-unreadable"),
+        pytest.param("pull_files", [[{"filename": f"f{i}"} for i in range(3000)]], "pr_paths",
+                     id="pull-files-at-the-cap"),
+        pytest.param("pull_files", cp.ProtocolError("unreadable"), "pr_paths",
+                     id="pull-files-unreadable"),
+        pytest.param("pull", {"merge_commit_sha": None, "head": {"sha": HEAD}}, "merge_ref_sha",
+                     id="no-merge-commit"),
+        pytest.param("pull", {"merge_commit_sha": "f" * 40, "head": {"sha": "0" * 40}},
+                     "merge_ref_sha", id="pull-head-differs"),
+        pytest.param("merge_commit", {"sha": "1" * 40, "parents": []}, "merge_ref_parents",
+                     id="merge-commit-sha-mismatch"),
+        pytest.param("merge_commit", cp.ProtocolError("unreadable"), "merge_ref_parents",
+                     id="merge-commit-unreadable"),
+        pytest.param("merge_check_runs", [{"check_runs": ["not-an-object"]}],
+                     "merge_ref_check_runs", id="check-run-entry-malformed"),
+        pytest.param("merge_check_runs", [{"wrong_field": []}],
+                     "merge_ref_check_runs", id="check-run-page-malformed"),
+        pytest.param("merge_check_runs", cp.ProtocolError("unreadable"), "merge_ref_check_runs",
+                     id="check-runs-unreadable"),
+    ],
+)
+def test_an_unreadable_or_capped_carry_forward_source_is_recorded_as_none(
+    jit_sources, source, value, field
+):
+    """Fail closed on the field, visibly: the snapshot shows what was missing
+    and the evaluator refuses on it."""
+    _moved_sources(jit_sources)
+    jit_sources[source] = value
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["base_carry_forward"][field] is None
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert not ok and "tuple-unchanged" in failures
+
+
+def test_snapshot_records_an_unattributable_merge_ref_producer_as_unknown(jit_sources):
+    """Mirror of _check_run_producers: present but unattributable is None,
+    which a bound requirement then refuses."""
+    _moved_sources(jit_sources)
+    jit_sources["merge_check_runs"] = [{"check_runs": [
+        {"name": "t", "status": "completed", "conclusion": "success", "app": {"id": "7"}},
+        {"name": "u", "status": "completed", "conclusion": "success"},
+    ]}]
+    jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert jit["base_carry_forward"]["merge_ref_check_runs"] == [
+        {"name": "t", "status": "completed", "conclusion": "success", "app_id": None},
+        {"name": "u", "status": "completed", "conclusion": "success", "app_id": None},
+    ]
+    jit["required_contexts"] = [_req("t", 7)]
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, datetime.now(timezone.utc))
+    assert not ok and "tuple-unchanged" in failures
+
+
+def test_merge_gate_reading_returns_the_snapshot_it_scored(monkeypatch, jit_sources):
+    monkeypatch.setattr(cp, "authenticate_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(cp, "verify_durable_verdict", lambda verdict: None)
+    monkeypatch.setattr(cp, "authenticated_gates", lambda work_object: [])
+    _moved_sources(jit_sources)
+    allowed, failures, jit = cp.merge_gate_reading(_verdict(), CRED, now=NOW)
+    assert (allowed, failures) == cp.run_merge_gate(_verdict(), CRED, now=NOW)
+    assert jit["base_sha"] == LIVE and jit["base_carry_forward"]["to"] == LIVE
+    refused = cp.merge_gate_reading(_verdict(reviewer_runtime="claude", author_runtime="codex"), CRED, now=NOW)
+    assert refused[0] is False and refused[2] is None
+
+
 def test_merge_gate_fails_on_non_mergeable():
     ok, failures = cp.evaluate_gate_readings(_verdict(), _jit(mergeable="CONFLICTING"), NOW)
     assert not ok and "mergeable" in failures
@@ -2312,6 +2601,17 @@ def jit_sources(monkeypatch):
         "rules": [[]],
         "check_runs": [{"check_runs": []}],
         "comments": [[]],
+        # Carry-forward sources (Phase 2c). Read only when the base moved.
+        "compare": {"status": "ahead", "total_commits": 1,
+                    "files": [{"filename": "docs/other.md"}]},
+        "pull_files": [[{"filename": "src/agentic_task/thing.py"}]],
+        "pull": {"merge_commit_sha": "f" * 40, "head": {"sha": HEAD}},
+        "merge_commit": {"sha": "f" * 40, "parents": [{"sha": "e" * 40}, {"sha": HEAD}]},
+        # Check runs ON THE MERGE REF, paginated like the head's. Routed by
+        # the merge sha in the path so the two listings cannot be confused.
+        "merge_check_runs": [{"check_runs": [
+            {"name": "t", "status": "completed", "conclusion": "success", "app": {"id": 7}},
+        ]}],
         "calls": [],
     }
 
@@ -2327,10 +2627,15 @@ def jit_sources(monkeypatch):
             key = "branch"
             for candidate, marker in (
                 ("rules", "/rules/branches/"),
+                ("merge_check_runs", f"/commits/{'f' * 40}/check-runs"),
                 ("check_runs", "/check-runs"),
                 ("comments", "/comments"),
                 ("ref", "/git/ref/heads/"),
                 ("protection", "/protection"),
+                ("compare", "/compare/"),
+                ("pull_files", "/files"),
+                ("merge_commit", "/git/commits/"),
+                ("pull", "/pulls/47"),
             ):
                 if marker in path:
                     key = candidate

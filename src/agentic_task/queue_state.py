@@ -269,6 +269,13 @@ def derive_row(
         and base_current is False
         and overlap == []
     )
+    if carry_forward_candidate and gate_failures == []:
+        # The gate was consulted on this exact verdict and allowed it, which
+        # under Phase 2c means it read the live base as strictly ahead, found
+        # no overlapping path, and found the required checks on the merge ref
+        # of exactly [live base, head]. The stale base SHA is then not an
+        # obstacle; `integrate` binds the merge to the live base it read.
+        blockers = [name for name in blockers if name != "verdict_base_stale"]
 
     driving = next((name for name in BLOCKER_ORDER if name in blockers), None)
     return {
@@ -345,8 +352,9 @@ def _next_action(
             "the verdict names a different base branch; review against this one", reviewer
         ),
         "verdict_base_stale": (
-            "carry the verdict forward once a path-scoped rule lands, or refresh "
-            "and review again"
+            "carry-forward candidate: the base moved without touching this pull "
+            "request's paths; re-run the required checks on the merge ref, then "
+            "integrate, or refresh and review again"
             if carry_forward_candidate
             else "refresh onto the base tip, then review again",
             reviewer if carry_forward_candidate else author,
