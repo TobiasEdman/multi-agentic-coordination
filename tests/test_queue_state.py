@@ -502,3 +502,31 @@ def test_an_unreadable_branch_object_is_not_a_protection_reading(monkeypatch):
 
     monkeypatch.setattr(qs, "_gh_json", refuse)
     assert qs._branch_protected("owner/repo", "main") is None
+
+
+@pytest.mark.parametrize("reviewer", ["mistral", "human"])
+def test_a_reviewer_the_command_cannot_execute_is_not_ready(reviewer):
+    """The reviewer's finding: valid in a verdict is not the same as executable.
+
+    `KNOWN_RUNTIMES` admits mistral and human, so such a line passes carrier
+    validation and the gate can return no failures. But `reviewer_credential`
+    rejects any runtime absent from `RUNTIME_APP_SLUGS` before it reads a
+    credential at all, so reporting `integrate` describes a command that would
+    refuse statically -- not for a missing secret.
+    """
+    row = _row(verdicts=_verdict(reviewer_runtime=reviewer, author_runtime="codex"))
+    assert row["blocker"] == "reviewer_unsupported"
+    assert row["next_action"] != "integrate"
+    # The role stays visible as diagnostic data, but owns nothing.
+    assert row["verdict"]["reviewer_runtime"] == reviewer
+    assert row["next_owner"] is None
+
+
+def test_the_supported_runtimes_come_from_the_canonical_registry():
+    """Not a local tuple. A second registry is a second answer.
+
+    The integration entrypoint gates on `RUNTIME_APP_SLUGS`; duplicating that
+    set here is how the queue came to report a readiness the command rejects.
+    """
+    assert tuple(sorted(qs.cp.RUNTIME_APP_SLUGS)) == qs.RUNTIMES
+    assert set(qs.RUNTIMES) < set(qs.cp.KNOWN_RUNTIMES)

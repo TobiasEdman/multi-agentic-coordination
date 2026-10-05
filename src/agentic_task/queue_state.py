@@ -37,9 +37,13 @@ from urllib.parse import quote
 
 from agentic_task import comms_protocol as cp
 
-#: The runtimes that can review each other. Independence is runtime-level, so
-#: the reviewer of a work object is the runtime that did not author it.
-RUNTIMES = ("claude", "codex")
+#: The runtimes the integration entrypoint can actually execute as, taken
+#: FROM the canonical registry rather than duplicated. `reviewer_credential`
+#: refuses any runtime absent from it before reading a credential, so a
+#: local copy of this set is a second answer that can silently drift -- and
+#: `KNOWN_RUNTIMES` is deliberately wider, admitting runtimes that may appear
+#: in a valid verdict line without being executable.
+RUNTIMES = tuple(sorted(cp.RUNTIME_APP_SLUGS))
 
 #: Blockers in the order that decides which one drives ``next_action``. A
 #: blocker earlier in this tuple is one whose remedy does not depend on the
@@ -52,6 +56,7 @@ BLOCKER_ORDER = (
     "no_verdict",
     "verdict_unverified",
     "verdict_not_independent",
+    "reviewer_unsupported",
     "verdict_blocks",
     "verdict_head_stale",
     "verdict_base_branch_mismatch",
@@ -218,6 +223,11 @@ def derive_row(
             blockers.append("verdict_unverified")
         if latest.reviewer_runtime == latest.author_runtime:
             blockers.append("verdict_not_independent")
+        if roles_trusted and latest.reviewer_runtime not in RUNTIMES:
+            # Valid in a verdict is not the same as executable. The line may
+            # authenticate and the gate may return no failures, while
+            # `reviewer_credential` refuses this runtime statically.
+            blockers.append("reviewer_unsupported")
         head_current = latest.head_sha == head_sha
         base_branch_matches = latest.base_ref_name == base_ref
         base_current = None if base_tip is None else latest.base_sha == base_tip
@@ -324,6 +334,10 @@ def _next_action(
         "verdict_not_independent": (
             "the verdict names one runtime as both reviewer and author; a new "
             "independent review is required", None
+        ),
+        "reviewer_unsupported": (
+            "the verdict names a reviewer the integration command cannot "
+            "execute as; a supported runtime must review it", None
         ),
         "verdict_blocks": ("address the block", author),
         "verdict_head_stale": ("review the current head", reviewer),
