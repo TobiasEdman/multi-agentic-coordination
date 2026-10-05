@@ -61,7 +61,10 @@ def _compare(reference: Path, installed: Path, label: str) -> list[Finding]:
     try:
         expected, actual = _digest(reference), _digest(installed)
     except (OSError, ValueError):
-        return [Finding("error", "runtime-file-unreadable", f"{label}: {installed}")]
+        return [Finding(
+            "error", "runtime-file-unreadable",
+            f"{label}: could not compare reference {reference} with installed {installed}",
+        )]
     if actual != expected:
         return [
             Finding(
@@ -193,6 +196,7 @@ def _inbox_configuration(home: Path, runtime: str) -> list[Finding]:
     ]
     if runtime == "claude":
         expected.append(("Stop", None, "inbox-wake"))
+    detail = ""
     try:
         config = _json(path)
         hooks = config.get("hooks")
@@ -213,12 +217,16 @@ def _inbox_configuration(home: Path, runtime: str) -> list[Finding]:
                         # command routes. Missing managed commands are still
                         # caught by the complete expected-route comparison.
                         continue
-                    words = shlex.split(hook["command"])
+                    try:
+                        words = shlex.split(hook["command"])
+                    except ValueError:
+                        # Do not echo command arguments, which can be private.
+                        detail = (f"; unparseable hook command in event {event!r}; "
+                                  "managed routes could not be fully checked")
+                        raise
                     operations = [word for word in words if word.startswith("inbox")]
                     if launcher not in words or not operations:
                         continue
-                    if len(operations) != 1:
-                        raise ValueError("ambiguous inbox command")
                     operation = operations[0]
                     valid = (
                         words == [launcher, "hook", "--runtime", runtime, operation]
@@ -250,7 +258,8 @@ def _inbox_configuration(home: Path, runtime: str) -> list[Finding]:
         "PreToolUse/Bash, plus inbox-ack at Stop and SessionEnd"
         + ("; Claude also needs one separate Stop inbox-wake with asyncRewake=true and "
            "timeout=86400" if runtime == "claude" else "")
-        + ". Inspect missing, duplicate, disabled or unfamiliar routes; no configuration was changed",
+        + ". Inspect missing, duplicate, disabled or unfamiliar managed-launcher routes"
+        + detail + "; no configuration was changed",
     )]
 
 

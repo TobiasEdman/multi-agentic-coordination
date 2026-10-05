@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from click import unstyle
@@ -138,6 +139,42 @@ def test_integration_dependencies_are_compared_without_loading_them(installation
     findings = rd.inspect_runtime(home, reference)
     code = "runtime-file-unreadable" if change == "missing" else "runtime-file-drift"
     assert any(f.code == code and str(package / name) in f.message for f in findings)
+    assert not marker.exists()
+
+
+
+def test_compared_modules_exist_in_the_executing_package():
+    package = Path(rd.__file__).parent
+    assert [name for name in rd._CLI_FILES if not (package / name).is_file()] == []
+
+
+@pytest.mark.parametrize("side", ["reference", "installed"])
+def test_unreadable_comparison_names_both_paths(installation, side):
+    home, reference, package, _, marker = installation
+    name = "http_worker.py"
+    (reference if side == "reference" else package).joinpath(name).unlink()
+    findings = rd.inspect_runtime(home, reference)
+    finding = next(f for f in findings
+                   if f.code == "runtime-file-unreadable" and name in f.message)
+    assert str(reference / name) in finding.message
+    assert str(package / name) in finding.message
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_unparseable_unrelated_command_names_its_event(installation, runtime):
+    home, reference, _, _, marker = installation
+    path = home / (".codex/hooks.json" if runtime == "codex" else ".claude/settings.json")
+    config = json.loads(path.read_text())
+    config["hooks"]["PostToolUse"] = [{"hooks": [
+        {"type": "command", "command": 'echo "private-argument'},
+    ]}]
+    path.write_text(json.dumps(config))
+    finding = next(f for f in rd.inspect_runtime(home, reference)
+                   if f.code == "runtime-inbox-config-unverified" and runtime in f.message)
+    assert "PostToolUse" in finding.message
+    assert "unparseable" in finding.message.lower()
+    assert "private-argument" not in finding.message
     assert not marker.exists()
 
 
