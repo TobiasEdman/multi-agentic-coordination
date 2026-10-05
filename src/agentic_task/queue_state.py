@@ -33,6 +33,7 @@ import subprocess
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional, Sequence
+from urllib.parse import quote
 
 from agentic_task import comms_protocol as cp
 
@@ -45,6 +46,7 @@ RUNTIMES = ("claude", "codex")
 #: later ones being resolved first.
 BLOCKER_ORDER = (
     "base_not_protected",
+    "protection_unverified",
     "draft",
     "base_tip_unreadable",
     "no_verdict",
@@ -151,6 +153,7 @@ def derive_row(
     pull: Mapping[str, Any],
     *,
     default_branch: str,
+    base_protected: Optional[bool],
     base_tip: Optional[str],
     verdicts: Sequence[tuple[int, Verdict]],
     verdict_verified: Optional[bool],
@@ -170,16 +173,35 @@ def derive_row(
     latest = verdicts[-1][1] if verdicts else None
 
     declared_author = author_from_branch(str(pull["headRefName"]))
-    author = latest.author_runtime if latest is not None else declared_author
-    # The reviewer is NAMED in the verdict. Deriving it from the author would
-    # attribute a same-runtime verdict to the runtime that never issued one.
-    reviewer = latest.reviewer_runtime if latest is not None else (
-        other_runtime(author) if author in RUNTIMES else None
-    )
+    # Roles come from the verdict only while its carrier authenticates. A line
+    # whose carrier failed verification is untrusted diagnostic data, and
+    # deriving the next owner from it asks the runtime that an invalid line
+    # NAMES to act -- for a rejected `reviewer=codex author=codex` line, that
+    # meant asking Codex to review its own authorship. The branch's declared
+    # runtime is the fallback, because it is evidence independent of the line.
+    roles_trusted = latest is not None and verdict_verified is True
+    if roles_trusted:
+        author = latest.author_runtime
+        # The reviewer is NAMED in the verdict. Deriving it from the author
+        # would attribute a same-runtime verdict to a runtime that never
+        # issued one.
+        reviewer = latest.reviewer_runtime
+    else:
+        author = declared_author
+        reviewer = other_runtime(declared_author) if declared_author in RUNTIMES else None
 
     blockers: list[str] = []
     if base_ref != default_branch:
         blockers.append("base_not_protected")
+    elif base_protected is not True:
+        # Equality with the default branch is not protection. The integration
+        # command requires a positive live `protected: true` reading and
+        # refuses without one, so a queue that reports `integrate` on
+        # `protected=false` -- or on a reading it could not take -- disagrees
+        # with the command it is describing. False and unreadable are kept
+        # distinct from targeting a different branch, and from each other by
+        # the `base_protected` field below.
+        blockers.append("protection_unverified")
     if pull.get("isDraft") is True:
         blockers.append("draft")
     if base_tip is None:
@@ -244,6 +266,7 @@ def derive_row(
         "head_sha": head_sha,
         "base_ref": base_ref,
         "base_tip": base_tip,
+        "base_protected": base_protected,
         "author_runtime": author,
         "reviewer_runtime": reviewer,
         "author_declared_by_branch": declared_author,
@@ -252,6 +275,7 @@ def derive_row(
             "reviewer_runtime": latest.reviewer_runtime,
             "author_runtime": latest.author_runtime,
             "verified": verdict_verified,
+            "roles_trusted": roles_trusted,
             "head_current": head_current,
             "base_branch_matches": base_branch_matches,
             "base_current": base_current,
@@ -286,6 +310,10 @@ def _next_action(
     table: dict[str, tuple[str, Optional[str]]] = {
         "base_not_protected": (
             f"retarget at {default_branch}, or land the parent first", author
+        ),
+        "protection_unverified": (
+            "the target branch does not report live protection; integration refuses "
+            "without it", None
         ),
         "draft": ("mark ready for review", author),
         "base_tip_unreadable": ("the live base ref could not be read; read again", None),
@@ -355,6 +383,24 @@ def _live_base_tip(slug: str, branch: str) -> Optional[str]:
     return str(sha) if isinstance(sha, str) and len(sha) == 40 else None
 
 
+def _branch_protected(slug: str, branch: str) -> Optional[bool]:
+    """Whether GitHub reports live protection on ``branch``; ``None`` if unread.
+
+    Equality with the default branch is not protection. `pull_integration`
+    requires a positive `protected: true` reading before it will integrate, so
+    a queue that reports `integrate` without taking the same reading describes
+    a command that would refuse. `protected` is a plain boolean on the branch
+    object, so anything but a literal ``True`` is not a positive reading.
+    """
+    try:
+        obj = _gh_json(["api", f"repos/{slug}/branches/{quote(branch, safe='')}"])
+    except QueueReadError:
+        return None
+    if not isinstance(obj, Mapping) or not isinstance(obj.get("protected"), bool):
+        return None
+    return bool(obj["protected"])
+
+
 def _verdict_verified(verdict: Verdict) -> Optional[bool]:
     """Whether the canonical line's own carrier authenticates it.
 
@@ -414,6 +460,7 @@ def read_queue(owner: str, repository: str, *, repo_root: str) -> list[dict[str,
         number = int(pull["number"])
         base_ref = str(pull["baseRefName"])
         base_tip = _live_base_tip(slug, base_ref)
+        base_protected = _branch_protected(slug, base_ref)
         work_object = f"{slug}#{number}"
 
         # Every page, through the collector the protocol itself uses. A current
@@ -442,6 +489,7 @@ def read_queue(owner: str, repository: str, *, repo_root: str) -> list[dict[str,
         rows.append(derive_row(
             pull,
             default_branch=default_branch,
+            base_protected=base_protected,
             base_tip=base_tip,
             verdicts=verdicts,
             verdict_verified=verified,

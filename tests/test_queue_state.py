@@ -41,6 +41,7 @@ def _verdict(**extra):
 def _row(**extra):
     kwargs = {
         "default_branch": "main",
+        "base_protected": True,
         "base_tip": BASE,
         "verdicts": _verdict(),
         "verdict_verified": True,
@@ -135,14 +136,54 @@ def test_a_verdict_whose_carrier_did_not_authenticate_is_not_readiness(verified)
 def test_a_same_runtime_verdict_is_refused_and_attributed_to_nobody_else():
     """`reviewer=codex author=codex` is not a review, and not Claude's.
 
-    The first revision derived the reviewer from the author, so this verdict
-    both established readiness and was reported as Claude's work.
+    Real `validate_verdict` REJECTS this line, so `verdict_verified` can only
+    be False here. An earlier version of this test passed True, which no live
+    validation can produce, and therefore never exercised the route that
+    actually runs.
     """
-    row = _row(verdicts=_verdict(reviewer_runtime="codex", author_runtime="codex"))
+    row = _row(
+        verdict_verified=False,
+        verdicts=_verdict(reviewer_runtime="codex", author_runtime="codex"),
+    )
+    assert row["blocker"] == "verdict_unverified"
     assert "verdict_not_independent" in row["blockers"]
-    assert row["blocker"] == "verdict_not_independent"
-    assert row["reviewer_runtime"] == "codex"
+    # Roles from a rejected line are diagnostic only: the owner comes from the
+    # branch, which is evidence independent of the line.
+    assert row["verdict"]["roles_trusted"] is False
+    assert row["author_runtime"] == "codex" and row["next_owner"] == "claude"
+
+
+def test_a_rejected_line_cannot_name_the_next_owner():
+    """The reviewer's finding: an invalid line must not assign ownership.
+
+    A rejected `reviewer=codex author=codex` line on a branch that declares no
+    runtime leaves the owner unassigned rather than taken from the line.
+    """
+    row = _row(
+        pull=_pull(headRefName="some/other/branch"),
+        verdict_verified=False,
+        verdicts=_verdict(reviewer_runtime="codex", author_runtime="codex"),
+    )
+    assert row["blocker"] == "verdict_unverified"
+    assert row["verdict"]["roles_trusted"] is False
+    assert row["author_runtime"] is None and row["next_owner"] is None
+
+
+@pytest.mark.parametrize("protected", [False, None])
+def test_the_default_branch_must_report_live_protection(protected):
+    """The reviewer's finding: equality with the default branch is not protection.
+
+    `pull_integration` requires a positive `protected: true` reading and
+    refuses without one, so reporting `integrate` here would describe a command
+    that would refuse. False and unreadable both block, and both stay distinct
+    from targeting a different branch.
+    """
+    row = _row(base_protected=protected)
+    assert row["blocker"] == "protection_unverified"
+    assert row["next_action"].startswith("the target branch does not report live protection")
     assert row["next_owner"] is None
+    assert row["base_protected"] is protected
+    assert "base_not_protected" not in row["blockers"]
 
 
 def test_a_same_runtime_verdict_is_never_a_carry_forward_candidate():
@@ -382,6 +423,8 @@ def _install(monkeypatch, comments, *, live_tip=NEW_BASE):
             return {"default_branch": "main"}
         if "/git/ref/heads/" in endpoint:
             return {"ref": "refs/heads/main", "object": {"sha": live_tip, "type": "commit"}}
+        if "/branches/" in endpoint:
+            return {"protected": True}
         raise AssertionError(f"unexpected read: {args}")
 
     def git(root, *args):
@@ -428,3 +471,34 @@ def test_block_after_first_hundred_comments_is_not_lost(monkeypatch):
     assert rows[0]["verdict"]["comment_id"] == 900
     assert rows[0]["blocker"] == "verdict_blocks"
     assert rows[0]["next_action"] != "integrate"
+
+
+@pytest.mark.parametrize(
+    "payload,expected",
+    [
+        ({"protected": True}, True),
+        ({"protected": False}, False),
+        ({}, None),
+        ({"protected": "true"}, None),
+        ({"protected": 1}, None),
+        ([], None),
+    ],
+)
+def test_the_protection_reading_requires_a_literal_boolean(monkeypatch, payload, expected):
+    """A truthy value is not a positive reading.
+
+    `protected` is a plain boolean on the branch object. Accepting any truthy
+    value would let a malformed or proxied response establish protection, which
+    is the fail-open direction; `None` keeps "could not read" distinct from
+    "is not protected".
+    """
+    monkeypatch.setattr(qs, "_gh_json", lambda args, **kw: payload)
+    assert qs._branch_protected("owner/repo", "main") is expected
+
+
+def test_an_unreadable_branch_object_is_not_a_protection_reading(monkeypatch):
+    def refuse(args, **kw):
+        raise qs.QueueReadError("read failed")
+
+    monkeypatch.setattr(qs, "_gh_json", refuse)
+    assert qs._branch_protected("owner/repo", "main") is None
