@@ -189,6 +189,59 @@ def test_gate_remedy_reaches_integrate_before_any_transport(wired, failures):
     assert wired["gate"] == (False, failures)
 
 
+def test_gate_refusal_has_exactly_one_remedy_per_cause(wired):
+    wired["gate"] = (False, ["tuple-unchanged", "ci-terminal-green"])
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    message = str(refusal.value)
+    assert message.count("Next:") == 2
+    assert "inspect the refusal" not in message
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
+@pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+def test_closed_pr_refusal_names_author_and_preserves_completed_work(wired, state):
+    wired["pr"]["state"] = state
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    message = str(refusal.value)
+    assert "pull request is not open" in message
+    assert "Next: Author:" in message
+    assert "stop if completed or no longer wanted" in message
+    assert message.count("Next:") == 1
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
+def test_missing_branch_protection_names_operator(wired):
+    wired["branch"]["protected"] = False
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    message = str(refusal.value)
+    assert "does not report live branch protection" in message
+    assert "Next: Operator:" in message
+    assert "authorized branch protection" in message
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
+def test_missing_review_names_reviewer_and_canonical_pass(wired, monkeypatch):
+    def no_pass(work_object, runtime):
+        raise command.cp.ProtocolError(f"no canonical PASS by {runtime} for {work_object}")
+    monkeypatch.setattr(command.cp, "latest_pass_verdict", no_pass)
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    message = str(refusal.value)
+    assert "no canonical PASS" in message
+    assert "Next: Reviewer:" in message
+    assert "publish an applicable canonical PASS" in message
+    assert "inspect the refusal" not in message
+    assert message.count("Next:") == 1
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
 def test_a_reviewer_integrating_its_own_authorship_is_refused(wired):
     wired["verdict"] = _verdict(author_runtime="claude")
     with pytest.raises(command.IntegrationRefused, match="independence is runtime-level"):

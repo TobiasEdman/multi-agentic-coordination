@@ -155,7 +155,12 @@ def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],
     # re-verifies it against GET /app with the App key before mutating.
     app = _app_from_comments(slug, pull, app_id)
 
-    _require(pr.get("state") == "OPEN", "pull request is not open")
+    _require(
+        pr.get("state") == "OPEN",
+        "pull request is not open. Next: Author: check whether it is already "
+        "merged or intentionally closed; stop if completed or no longer wanted, "
+        "otherwise restore an applicable open PR before retrying.",
+    )
     _require(pr.get("isDraft") is False, "pull request is a draft")
     # The reviewed tuple is authority; a live head that has moved is refused
     # here rather than discovered after minting.
@@ -275,7 +280,14 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         # precondition failure, rather than leaving a reserved path and a live
         # descriptor behind with no transport ever constructed.
         save()  # The reservation is a readable receipt from the moment it exists.
-        verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
+        try:
+            verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
+        except cp.ProtocolError as error:
+            raise IntegrationRefused(
+                f"precondition not met: {error}. Next: Reviewer: verify the "
+                "authenticated review history and publish an applicable canonical PASS "
+                "before retrying."
+            ) from None
         receipt["verdict"] = {
             key: verdict[key] for key in
             ("work_object", "head_sha", "base_ref_name", "base_sha",
@@ -309,7 +321,9 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         _require(
             receipt["protected_branch_verified"],
             f"{protected_branch} does not report live branch protection; "
-            "integration is refused while the control is off",
+            "integration is refused while the control is off. Next: Operator: "
+            "verify the intended policy and restore authorized branch protection "
+            "before retrying.",
         )
 
         allowed, failures, snapshot = cp.merge_gate_reading(
