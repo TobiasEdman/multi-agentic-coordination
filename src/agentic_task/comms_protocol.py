@@ -1801,6 +1801,23 @@ _REVOKE_SCOPE_RE = re.compile(
 )
 
 
+# Scope adjacency is SAME VISIBLE LINE. Construct resolution may cross a line
+# -- the renderer joins a block's physical lines, and it must, or a multiline
+# link never resolves -- but an `object=` on a different line of that block is
+# a different statement to every reader. A sentinel stays crossable because it
+# marks an INLINE boundary, not a line one.
+#
+# Three earlier passes moved the boundary instead of separating the concerns:
+# per-line scanning was blind to multiline constructs, splitting the whole
+# document on newlines did not separate blocks because paragraph boundaries are
+# sentinels, and per-block rendering reintroduced within-block narrowing. The
+# boundary was never the problem; conflating the two concerns was.
+_SCOPE_GAP = r"(?:[^\S\n\r]|\x00)"
+_SCOPE_START_RE = re.compile(
+    _SCOPE_GAP + r"+object" + _SCOPE_GAP + r"*=" + _SCOPE_GAP + r"*"
+)
+
+
 def _adjacent_revocation_scope(view: str, offset: int, *, project: bool) -> str:
     """Resolve only this occurrence's adjacent scope, never a later REVOKE.
 
@@ -1821,7 +1838,7 @@ def _adjacent_revocation_scope(view: str, offset: int, *, project: bool) -> str:
         else (probe,)
     )
     for candidate in candidates:
-        start = re.match(r"[\s\x00]+object[\s\x00]*=[\s\x00]*", candidate)
+        start = _SCOPE_START_RE.match(candidate)
         if start:
             if _REVOKE_SCOPE_RE.match(candidate[start.end() :]):
                 return candidate
@@ -1890,7 +1907,7 @@ def _refuse_revocation(body: str, record: dict) -> None:
                         continue
                     tail = _adjacent_revocation_scope(view, match.end(), project=not projected)
                     scope = None
-                    scope_start = re.match(r"[\s\x00]+object[\s\x00]*=[\s\x00]*", tail)
+                    scope_start = _SCOPE_START_RE.match(tail)
                     if scope_start:
                         scoped = _REVOKE_SCOPE_RE.match(tail[scope_start.end() :])
                         _require(scoped is not None, "unreadable explicit REVOKE scope; refusing")

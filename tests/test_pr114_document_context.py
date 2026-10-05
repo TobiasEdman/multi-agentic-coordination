@@ -666,3 +666,33 @@ def test_a_foreign_scope_on_the_same_content_line_stays_harmless(monkeypatch):
     body = "[REVOKE](\nhttps://example.test/) merge to claude object=Other/project#1"
     grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
     cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize(
+    "break_form",
+    ["\n", "  \n", "\\\n"],
+    ids=["newline", "two-space-hard-break", "backslash-hard-break"],
+)
+def test_a_scope_on_another_line_of_one_block_cannot_narrow_a_revocation(
+    monkeypatch, break_form
+):
+    """P1. Scope adjacency is same-visible-line; construct resolution is not.
+
+    The per-block rendering joins a block's physical lines, and it must, or a
+    multiline link never resolves. But an `object=` on a different line of that
+    block is a different statement to every reader, and consuming the break as
+    ordinary whitespace attached it as an explicit foreign scope -- narrowing a
+    revocation that was unscoped.
+
+    Three passes through this file moved the boundary (line, document, block)
+    and each time it stayed a boundary that `\\s` could cross. The two
+    concerns are separated here instead.
+    """
+    body = (
+        "[REVOKE](\nhttps://example.test/) merge to claude"
+        + break_form
+        + "object=Other/project#1"
+    )
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
