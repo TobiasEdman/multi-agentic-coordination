@@ -51,15 +51,19 @@ confirm theirs.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import html
 import json
 import os
 import re
 import shlex
+import stat
 import sys
+import time
 import unicodedata
 from bisect import bisect_left, bisect_right
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -185,12 +189,19 @@ def _validate_common(record: dict) -> None:
     )
 
 
+def _validate_identifier(record: dict, field: str) -> None:
+    _require(
+        isinstance(record.get(field), str) and bool(record[field]),
+        f"{field} must be a non-empty string",
+    )
+
+
 def _validate_expectation(record: dict) -> None:
     _require(
         record.get("event") in EXPECTATION_EVENTS,
         f"unknown expectation event {record.get('event')!r}",
     )
-    _require(bool(record.get("expectation_id")), "expectation_id is required")
+    _validate_identifier(record, "expectation_id")
     if record["event"] == "registered":
         # US-COMMS-07 criterion 1: registered means addressee + object +
         # since-when. A narrative wait has none of these and cannot be
@@ -198,18 +209,16 @@ def _validate_expectation(record: dict) -> None:
         validate_work_object(record.get("work_object"))
         _validate_runtime(record.get("addressee_runtime"), "addressee_runtime")
         _require(
-            bool(record.get("what")),
+            isinstance(record.get("what"), str) and bool(record["what"]),
             "registered expectation needs a description of the awaited act",
         )
     if record["event"] == "rearmed":
-        _require(
-            bool(record.get("flip_id")), "rearm must reference the actionability flip it answers"
-        )
+        _validate_identifier(record, "flip_id")
 
 
 def _validate_intent(record: dict) -> None:
     validate_work_object(record.get("work_object"))
-    _require(bool(record.get("intent_id")), "intent_id is required")
+    _validate_identifier(record, "intent_id")
     _require(bool(record.get("scope")), "intent needs an explicit scope")
     _require(bool(record.get("expected_effect")), "intent needs an expected effect")
     _validate_runtime(record.get("addressee_runtime"), "addressee_runtime")
@@ -250,7 +259,7 @@ def _validate_claim(record: dict) -> None:
 
 def _validate_flip(record: dict) -> None:
     validate_work_object(record.get("work_object"))
-    _require(bool(record.get("flip_id")), "flip_id is required")
+    _validate_identifier(record, "flip_id")
     _require(bool(record.get("description")), "flip needs a description (e.g. 'CI red→green')")
 
 
@@ -326,11 +335,11 @@ _VALIDATORS = {
     "intent": _validate_intent,
     "claim": _validate_claim,
     "objection": lambda record: (
-        _require(bool(record.get("intent_id")), "objection must reference an intent_id"),
+        _validate_identifier(record, "intent_id"),
         validate_work_object(record.get("work_object")),
     ),
     "ack": lambda record: (
-        _require(bool(record.get("intent_id")), "ack must reference an intent_id"),
+        _validate_identifier(record, "intent_id"),
         validate_work_object(record.get("work_object")),
     ),
     "actionability_flip": _validate_flip,
@@ -340,7 +349,7 @@ _VALIDATORS = {
         _require(
             record.get("event") in ("declared", "cleared"), "gate event must be declared|cleared"
         ),
-        _require(bool(record.get("gate_id")), "gate_id is required"),
+        _validate_identifier(record, "gate_id"),
         validate_work_object(record.get("work_object")),
         _require(
             record.get("event") != "declared" or bool(record.get("description")),
@@ -607,8 +616,12 @@ def open_gates(records: list[dict], work_object: str) -> list[str]:
 def validate_record(record: dict) -> dict:
     _validate_common(record)
     kind = record.get("kind")
-    _require(kind in _VALIDATORS, f"unknown record kind {kind!r}")
+    _require(isinstance(kind, str) and kind in _VALIDATORS, f"unknown record kind {kind!r}")
     _VALIDATORS[kind](record)
+    try:
+        json.dumps(record, ensure_ascii=False, sort_keys=True, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, UnicodeError, RecursionError) as error:
+        raise ProtocolError("record is not serializable as UTF-8 JSON") from error
     return record
 
 
@@ -725,27 +738,100 @@ def ledger_path(base: Path, repository_key: str) -> Path:
     return base / "comms-protocol" / f"{repository_key}.jsonl"
 
 
-def append_record(path: Path, record: dict) -> dict:
+@contextmanager
+def ledger_write_lock(path: Path, *, timeout_seconds: float = 5.0):
+    """Serialize cooperating writers over the complete read/validate/write.
+
+    A separate lock avoids creating the ledger before initialization is
+    approved. Cooperating writers must retain its inode; unlinking it breaks
+    exclusion. This advisory same-host lock does not authenticate authority.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = path.with_name(path.name + ".lock")
+    descriptor = os.open(
+        lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
+    )
+    try:
+        _require(stat.S_ISREG(os.fstat(descriptor).st_mode), "ledger lock is not a regular file")
+        deadline = time.monotonic() + timeout_seconds
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError as error:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise ProtocolError("ledger writer lock timed out; inspect the active writer") from error
+                time.sleep(min(0.05, remaining))
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def ledger_watermark(records: list[dict], *, path: Path) -> str:
+    """Bind ordered validated state to its local ledger, not its raw bytes.
+
+    Equivalent JSON formatting has the same token; different repository
+    ledger paths do not. This is concurrency control, not authentication.
+    """
+    envelope = {"version": 1, "ledger": str(path.resolve()), "records": records}
+    content = json.dumps(envelope, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def local_record_fingerprint(record: dict) -> str:
+    """Receipt fingerprint of compact singleton-list JSON; never an ACK digest."""
+    content = json.dumps([record], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def append_record(
+    path: Path,
+    record: dict,
+    *,
+    expected_watermark: str | None = None,
+    initialize: bool = False,
+) -> dict:
     """Validate record, then validate the resulting ledger (references and
     transition legality against existing content), then append. Invalid
     records never reach disk."""
     validate_record(record)
-    existing = load_ledger(path)
-    if existing:
-        # Finding 4: an append-only ledger is also forward-only. A record
-        # backdated behind the ledger head could re-shape derived history
-        # (e.g. a resolution slid under a flip window), so it is refused.
-        _require(
-            parse_ts(record["ts"]) >= parse_ts(existing[-1]["ts"]),
-            f"record ts {record['ts']} is behind the ledger head "
-            f"{existing[-1]['ts']} — backdated appends are refused",
-        )
-    candidate = existing + [record]
-    check_references(candidate)
-    replay_expectations(candidate)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+    with ledger_write_lock(path):
+        existing = load_ledger(path)
+        _require(initialize or bool(existing), "ledger missing or empty; recover history before appending")
+        if expected_watermark is not None:
+            _require(
+                ledger_watermark(existing, path=path) == expected_watermark,
+                "ledger changed since observation; reload before acting",
+            )
+        if existing:
+            # A record backdated behind the ledger head could re-shape
+            # derived history; check again while holding the writer lock.
+            _require(
+                parse_ts(record["ts"]) >= parse_ts(existing[-1]["ts"]),
+                f"record ts {record['ts']} is behind the ledger head "
+                f"{existing[-1]['ts']} — backdated appends are refused",
+            )
+        candidate = existing + [record]
+        check_references(candidate)
+        replay_expectations(candidate)
+        payload = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+        if path.exists() and path.stat().st_size:
+            with path.open("rb") as tail:
+                tail.seek(-1, os.SEEK_END)
+                _require(
+                    tail.read(1) == b"\n",
+                    "ledger lacks a final newline; recover and verify history before appending",
+                )
+        with open(path, "ab", opener=lambda name, flags: os.open(name, flags, 0o600)) as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
     return record
 
 
