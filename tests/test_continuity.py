@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
@@ -593,8 +594,7 @@ def test_claude_async_rewake_pointer_does_not_consume_untrusted_body(
     payload = {
         "session_id": "claude-receiver",
         "cwd": str(repo),
-        "hook_event_name": "Notification",
-        "notification_type": "idle_prompt",
+        "hook_event_name": "Stop",
     }
 
     pointer = wait_for_inbox_wake(
@@ -644,8 +644,7 @@ def test_claude_async_rewake_cli_uses_exit_two_and_stderr_pointer(
     payload = {
         "session_id": "claude-receiver",
         "cwd": str(repo),
-        "hook_event_name": "Notification",
-        "notification_type": "idle_prompt",
+        "hook_event_name": "Stop",
     }
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
 
@@ -656,6 +655,114 @@ def test_claude_async_rewake_cli_uses_exit_two_and_stderr_pointer(
     assert captured.out == ""
     assert sent["message"]["id"] not in captured.err
     assert "untrusted body must stay out" not in captured.err
+
+
+# These children exercise OS-lock lifetime, not native Claude hook delivery.
+_WAKE_CHILD = """import json, sys
+from pathlib import Path
+from agentic_task.continuity import wait_for_inbox_wake
+pointer = wait_for_inbox_wake(json.load(sys.stdin), "claude",
+    root=Path(sys.argv[1]), timeout_seconds=float(sys.argv[2]), poll_seconds=0.01)
+if pointer is not None:
+    print(pointer, file=sys.stderr, flush=True)
+sys.exit(2 if pointer is not None else 0)
+"""
+
+
+@pytest.fixture
+def wake_children(repo: Path, tmp_path: Path):
+    children = []
+    root = tmp_path / "continuity"
+
+    def spawn(*, timeout=10, stop_hook_active=False):
+        child = subprocess.Popen(
+            [sys.executable, "-c", _WAKE_CHILD, str(root), str(timeout)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(Path(continuity.__file__).parents[1])},
+        )
+        children.append(child)
+        child.stdin.write(json.dumps({
+            "session_id": "claude-receiver", "cwd": str(repo),
+            "hook_event_name": "Stop", "stop_hook_active": stop_hook_active,
+        }))
+        child.stdin.close()
+        child.stdin = None
+        return child
+
+    yield root, spawn
+    for child in children:
+        if child.poll() is None:
+            child.terminate()
+        child.communicate(timeout=5)
+
+
+def _wait_for_wake_lock(root: Path, child: subprocess.Popen) -> None:
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        assert child.poll() is None, "watcher exited before acquiring its lock"
+        for path in (root / "session-inbox" / ".wake").glob("*.watch.lock"):
+            with path.open("rb") as stream:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        time.sleep(0.01)
+    pytest.fail("watcher did not retain its lock")
+
+
+def _assert_body_free_wake(child: subprocess.Popen, sent: dict, root: Path) -> None:
+    out, err = child.communicate(timeout=5)
+    assert child.returncode == 2
+    assert out == "" and err
+    assert sent["message"]["id"] not in err
+    assert sent["message"]["message"] not in err
+    assert not (root / "session-inbox" / ".seen").exists()
+
+
+def test_duplicate_stop_is_deduplicated_and_next_stop_rearms(
+    repo: Path, tmp_path: Path, wake_children,
+) -> None:
+    root, spawn = wake_children
+    first = spawn()
+    _wait_for_wake_lock(root, first)
+    duplicate = spawn()
+    assert duplicate.communicate(timeout=5) == ("", "")
+    assert duplicate.returncode == 0
+    sent = send_message(repo, "codex", "sender", "first untrusted body", root=root,
+                        codex_executable=tmp_path / "missing-codex")
+    _assert_body_free_wake(first, sent, root)
+
+    # A resumed turn must rearm even when Claude marks stop_hook_active.
+    # Replaying the old inbox entry would exit this child prematurely.
+    rearmed = spawn(stop_hook_active=True)
+    _wait_for_wake_lock(root, rearmed)
+    sent = send_message(repo, "codex", "sender", "second untrusted body", root=root,
+                        codex_executable=tmp_path / "missing-codex")
+    _assert_body_free_wake(rearmed, sent, root)
+    assert wait_for_inbox_wake(
+        {"session_id": "claude-receiver", "cwd": str(repo), "hook_event_name": "Stop"},
+        "claude", root=root, timeout_seconds=0.02, poll_seconds=0.01,
+    ) is None
+
+
+@pytest.mark.parametrize("finish", ["terminate", "timeout"])
+def test_finished_wake_releases_lock_for_replacement(
+    repo: Path, tmp_path: Path, wake_children, finish: str,
+) -> None:
+    root, spawn = wake_children
+    first = spawn(timeout=0.5 if finish == "timeout" else 10)
+    _wait_for_wake_lock(root, first)
+    if finish == "terminate":
+        first.terminate()
+    first.communicate(timeout=5)
+    assert first.returncode == (0 if finish == "timeout" else -15)
+    replacement = spawn()
+    _wait_for_wake_lock(root, replacement)
+    sent = send_message(repo, "codex", "sender", "replacement untrusted body", root=root,
+                        codex_executable=tmp_path / "missing-codex")
+    _assert_body_free_wake(replacement, sent, root)
 
 
 def test_claude_wake_omits_tampered_inbox_metadata(repo: Path, tmp_path: Path) -> None:
@@ -710,21 +817,21 @@ def test_unchanged_idle_inbox_is_read_and_written_only_once(
     reads = 0
     writes = 0
     original_read = continuity._read_inbox_tail
-    original_write = continuity._atomic_write
+    original_write = continuity._atomic_write_at
 
     def tracking_read(path: Path) -> bytes | None:
         nonlocal reads
         reads += 1
         return original_read(path)
 
-    def tracking_write(path: Path, content: bytes, *, mode: int = 0o600) -> None:
+    def tracking_write(directory_fd: int, name: str, content: bytes) -> None:
         nonlocal writes
-        if ".wake" in path.parts:
+        if name.endswith(".json") and not name.endswith((".status.json", ".budget.json")):
             writes += 1
-        original_write(path, content, mode=mode)
+        original_write(directory_fd, name, content)
 
     monkeypatch.setattr(continuity, "_read_inbox_tail", tracking_read)
-    monkeypatch.setattr(continuity, "_atomic_write", tracking_write)
+    monkeypatch.setattr(continuity, "_atomic_write_at", tracking_write)
 
     assert (
         wait_for_inbox_wake(
@@ -1778,3 +1885,207 @@ def test_trusted_store_write_keeps_the_validated_directory_fd(
     assert swapped is True
     assert (moved / "record.json").read_bytes() == b"trusted\n"
     assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("expiry", [
+    "2000-01-01T00:00:00Z", "not-a-date", None,
+])
+def test_expired_or_malformed_record_never_wakes(repo, tmp_path, expiry):
+    root = tmp_path / "continuity"
+    sent = send_message(repo, "codex", "sender", "expired message", root=root,
+                        codex_executable=tmp_path / "missing-codex")
+    record = sent["message"]
+    record["expires_at"] = expiry
+    Path(sent["path"]).write_text(json.dumps(record) + "\n")
+    assert wait_for_inbox_wake(
+        {"session_id": "receiver", "cwd": str(repo)}, "claude", root=root,
+        timeout_seconds=0.03, poll_seconds=0.01,
+    ) is None
+
+
+def test_orphaned_watcher_exits_and_replacement_rearms(repo, tmp_path, wake_children):
+    root, spawn = wake_children
+    parent_code = """import json, subprocess, sys, time
+child = subprocess.Popen([sys.executable, '-c', sys.argv[1], sys.argv[2], '10'],
+    stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+child.stdin.write(sys.argv[3])
+child.stdin.close()
+print(child.pid, flush=True)
+time.sleep(15)
+"""
+    parent = subprocess.Popen(
+        [sys.executable, "-c", parent_code, _WAKE_CHILD, str(root),
+         json.dumps({"session_id": "claude-receiver", "cwd": str(repo)})],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env={**os.environ, "PYTHONPATH": str(Path(continuity.__file__).parents[1])},
+    )
+    child_pid = int(parent.stdout.readline())
+    try:
+        _wait_for_wake_lock(root, parent)
+        parent.terminate()
+        parent.communicate(timeout=5)
+        lock = next((root / "session-inbox" / ".wake").glob("*.watch.lock"))
+        deadline = time.monotonic() + 5
+        with lock.open("rb") as stream:
+            while True:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                    break
+                except BlockingIOError:
+                    assert time.monotonic() < deadline, "orphan retained wake lock"
+                    time.sleep(0.01)
+        replacement = spawn()
+        _wait_for_wake_lock(root, replacement)
+        sent = send_message(repo, "codex", "sender", "after parent exit", root=root,
+                            codex_executable=tmp_path / "missing-codex")
+        _assert_body_free_wake(replacement, sent, root)
+    finally:
+        if parent.poll() is None:
+            parent.terminate()
+        parent.communicate(timeout=5)
+        try:
+            os.kill(child_pid, 15)
+        except ProcessLookupError:
+            pass
+
+
+def test_wake_budget_bounds_unattended_chain_and_recovers(repo, tmp_path, monkeypatch):
+    root = tmp_path / 'continuity'
+    payload = {'session_id': 'receiver', 'cwd': str(repo)}
+    started = time.time()
+    clock = [started]
+    monkeypatch.setattr(continuity.time, 'time', lambda: clock[0])
+
+    def send(index):
+        send_message(repo, 'codex', 'sender', f'message {index}', root=root,
+                     codex_executable=tmp_path / 'missing-codex')
+
+    def poll():
+        return wait_for_inbox_wake(payload, 'claude', root=root,
+                                   timeout_seconds=0.03, poll_seconds=0.01)
+
+    # Exercise the documented eight-per-ten-minute contract without replacing
+    # either production limit or deriving the expectations from those limits.
+    for index in range(8):
+        clock[0] = started + index * 30
+        send(index)
+        assert poll() is not None
+
+    clock[0] = started + 599
+    send(8)
+    assert poll() is None
+
+    # Only the oldest notification expires at this boundary. The pending ninth
+    # message must remain available without another send or manual state edit.
+    clock[0] = started + 600
+    assert poll() is not None
+    send(9)
+    assert poll() is None
+
+    # Recovery is a rolling window, not a reset of the entire session budget.
+    clock[0] = started + 629.999
+    assert poll() is None
+    clock[0] = started + 630
+    assert poll() is not None
+    wake = root / 'session-inbox' / '.wake'
+    assert json.loads(next(wake.glob('*.status.json')).read_text())['state'] == 'notified'
+
+
+def test_wake_capacity_preserves_live_ids_regardless_of_order(tmp_path, monkeypatch):
+    directory = tmp_path / 'wake'
+    directory.mkdir(mode=0o700)
+    descriptor = continuity._open_nofollow_directory_fd(directory)
+    now = datetime.now(timezone.utc)
+    expiry = now + timedelta(minutes=5)
+    monkeypatch.setattr(continuity, '_SEEN_MAX_IDS', 2)
+    def records(ids, expires=expiry):
+        return ('\n'.join(json.dumps({'id': value, 'expires_at': expires.isoformat(),
+                                      'from': 'other'}) for value in ids) + '\n').encode()
+    try:
+        assert len(continuity._consume_inbox_records(records(['z', 'a']), 'receiver',
+                                                    descriptor, now=now)) == 2
+        assert continuity._consume_inbox_records(records(['b', 'a']), 'receiver',
+                                                 descriptor, now=now) == []
+        assert continuity._consume_inbox_records(records(['a', 'z']), 'receiver',
+                                                 descriptor, now=now) == []
+        assert set(json.loads((directory / 'receiver.json').read_text())['seen']) == {hashlib.sha256(value.encode()).hexdigest() for value in ('a', 'z')}
+        later = expiry + timedelta(seconds=1)
+        fresh = continuity._consume_inbox_records(
+            records(['b'], later + timedelta(minutes=5)), 'receiver', descriptor, now=later)
+        assert [record['id'] for record in fresh] == ['b']
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize('kind', ['directory', 'watch', 'cursor', 'budget', 'hardlink', 'fifo'])
+def test_wake_refuses_unsafe_state_without_touching_target(repo, tmp_path, kind):
+    root = tmp_path / 'continuity'
+    wake = root / 'session-inbox' / '.wake'
+    wake.mkdir(parents=True, mode=0o700)
+    receiver = continuity._session_component('claude', 'receiver')
+    outside = tmp_path / 'outside'
+    outside.write_text('untouched')
+    outside.chmod(0o600)
+    if kind == 'directory':
+        wake.rmdir()
+        target_dir = tmp_path / 'outside-dir'
+        target_dir.mkdir(mode=0o700)
+        wake.symlink_to(target_dir, target_is_directory=True)
+    else:
+        name = receiver + {'watch': '.watch.lock', 'cursor': '.json',
+                           'budget': '.budget.json', 'hardlink': '.watch.lock',
+                           'fifo': '.watch.lock'}[kind]
+        target = wake / name
+        if kind == 'hardlink':
+            os.link(outside, target)
+        elif kind == 'fifo':
+            os.mkfifo(target, mode=0o600)
+        else:
+            target.symlink_to(outside)
+    send_message(repo, 'codex', 'sender', 'fresh', root=root,
+                 codex_executable=tmp_path / 'missing-codex')
+    with pytest.raises((OSError, ContinuityError)):
+        wait_for_inbox_wake({'session_id': 'receiver', 'cwd': str(repo)}, 'claude',
+                            root=root, timeout_seconds=0.03, poll_seconds=0.01)
+    assert outside.read_text() == 'untouched'
+
+
+def test_wake_first_creates_private_inbox_and_reports_timeout(repo, tmp_path):
+    root = tmp_path / 'continuity'
+    assert wait_for_inbox_wake({'session_id': 'receiver', 'cwd': str(repo)}, 'claude',
+                               root=root, timeout_seconds=0.01, poll_seconds=0.01) is None
+    inbox = root / 'session-inbox'
+    assert inbox.stat().st_mode & 0o777 == 0o700
+    assert (inbox / '.wake').stat().st_mode & 0o777 == 0o700
+    status = json.loads(next((inbox / '.wake').glob('*.status.json')).read_text())
+    assert status['state'] == 'timeout'
+    assert status['parent_pid'] == os.getppid()
+    assert status['pid'] == os.getpid()
+
+
+def test_wake_cursor_can_reread_long_ids_and_expire_them(tmp_path):
+    directory = tmp_path / "wake"
+    directory.mkdir(mode=0o700)
+    descriptor = continuity._open_nofollow_directory_fd(directory)
+    now = datetime.now(timezone.utc)
+    expiry = now + timedelta(minutes=5)
+    try:
+        for batch in range(6):
+            records = [{"id": f"{batch}-{index}-" + "x" * 1000,
+                        "expires_at": expiry.isoformat(), "from": "other"}
+                       for index in range(200)]
+            data = ("\n".join(json.dumps(item) for item in records) + "\n").encode()
+            assert len(data) < continuity.INBOX_TAIL_BYTES
+            assert len(continuity._consume_inbox_records(data, "receiver", descriptor, now=now)) == 200
+        assert (directory / "receiver.json").stat().st_size < 1024 * 1024
+        assert len(json.loads((directory / "receiver.json").read_text())["seen"]) == 1200
+        later = expiry + timedelta(seconds=1)
+        new = {"id": "after-expiry", "from": "other",
+               "expires_at": (later + timedelta(minutes=5)).isoformat()}
+        fresh = continuity._consume_inbox_records(json.dumps(new).encode(), "receiver",
+                                                 descriptor, now=later)
+        assert fresh == [new]
+        assert len(json.loads((directory / "receiver.json").read_text())["seen"]) == 1
+    finally:
+        os.close(descriptor)

@@ -68,7 +68,7 @@ HOOK_REGISTRATIONS = (
     ("SessionEnd", None, "session-inbox-ack.sh"),
     ("SessionEnd", None, "session-snapshot.sh"),
 )
-CLAUDE_WAKE_REGISTRATION = ("Notification", "idle_prompt", "session-inbox-wake.sh")
+CLAUDE_WAKE_REGISTRATION = ("Stop", None, "session-inbox-wake.sh")
 CLAUDE_WAKE_TIMEOUT_SECONDS = 24 * 60 * 60
 MANAGED_SKILLS = ("checkpoint", "recall", "tell", "handoff")
 GLOBAL_BLOCK = """## Shared multimodel continuity
@@ -179,23 +179,45 @@ def _continuity_wrapper(home: Path) -> bytes:
     ).encode()
 
 
-def _rewrite_hook_commands(value: Any, home: Path, runtime: str) -> None:
-    if isinstance(value, dict):
-        command = value.get("command")
-        if isinstance(command, str):
-            for filename in HOOK_COMMANDS:
-                if filename in command:
-                    value["command"] = _hook_command(home, runtime, filename)
-                    break
-        for child in value.values():
-            _rewrite_hook_commands(child, home, runtime)
-    elif isinstance(value, list):
-        for child in value:
-            _rewrite_hook_commands(child, home, runtime)
+def _legacy_managed_hook(command: str, home: Path, runtime: str) -> bool:
+    """Recognize only a complete legacy launcher, never incidental text."""
+    try:
+        arguments = shlex.split(command)
+    except ValueError:
+        return False
+    interpreters = {"bash", "sh", "python", "python3"}
+    interpreters |= {f"{directory}/{name}" for directory in ("/bin", "/usr/bin")
+                     for name in tuple(interpreters)}
+    if len(arguments) == 2 and arguments[0] in interpreters:
+        arguments = arguments[1:]
+    if len(arguments) != 1:
+        return False
+    adapters = {f".{runtime}"}
+    if runtime == "codex":
+        adapters.add(".Codex")
+    script = arguments[0]
+    if script.startswith(("~/", "$HOME/", "${HOME}/")):
+        # shlex removes quotes but does not model shell expansion. A quoted
+        # tilde or single-quoted variable denotes a different literal path.
+        forms = [script]
+        if not script.startswith("~/"):
+            forms.append('"' + script + '"')
+        raw = command.strip()
+        if not any(
+            raw.endswith(form) and raw[:-len(form)].strip() in ({""} | interpreters)
+            for form in forms
+        ):
+            return False
+    return script in {
+        f"{prefix}/{adapter}/hooks/{filename}"
+        for prefix in (str(home), "~", "$HOME", "${HOME}")
+        for adapter in adapters
+        for filename in HOOK_COMMANDS
+    }
 
 
 def _is_managed_hook_command(command: str, home: Path, runtime: str) -> bool:
-    if any(filename in command for filename in HOOK_COMMANDS):
+    if _legacy_managed_hook(command, home, runtime):
         return True
     executable = str(home / ".agents" / "bin" / "agentic-continuity")
     try:
@@ -222,11 +244,11 @@ def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
     hooks = value.setdefault("hooks", {})
     if not isinstance(hooks, dict):
         raise SyncError(f"{runtime} hooks config must be an object")
-    _rewrite_hook_commands(hooks, home, runtime)
 
     for event, groups in hooks.items():
         if not isinstance(groups, list):
             raise SyncError(f"{runtime} hook event {event} must be a list")
+        retained = []
         for group in groups:
             if not isinstance(group, dict):
                 raise SyncError(f"{runtime} hook group must be an object")
@@ -242,6 +264,11 @@ def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
                     and _is_managed_hook_command(entry["command"], home, runtime)
                 )
             ]
+            # Remove groups emptied by managed-hook migration, including the
+            # previous independent wake group. Preserve unrelated empty groups.
+            if group["hooks"] or not entries:
+                retained.append(group)
+        groups[:] = retained
 
     for event, matcher, hook_name in HOOK_REGISTRATIONS:
         groups = hooks.setdefault(event, [])
@@ -267,25 +294,18 @@ def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
     if runtime == "claude":
         event, matcher, hook_name = CLAUDE_WAKE_REGISTRATION
         groups = hooks.setdefault(event, [])
-        matching = next(
-            (
-                group
-                for group in groups
-                if isinstance(group, dict) and group.get("matcher") == matcher
-            ),
-            None,
-        )
-        if matching is None:
-            matching = {"matcher": matcher, "hooks": []}
-            groups.append(matching)
-        matching["hooks"].append(
-            {
-                "type": "command",
-                "command": _hook_command(home, runtime, hook_name),
-                "asyncRewake": True,
-                "timeout": CLAUDE_WAKE_TIMEOUT_SECONDS,
-            }
-        )
+        # Keep the long-lived asynchronous command out of synchronous
+        # snapshot/ack and user Stop groups. The next normalization removes
+        # this managed-only group before rebuilding it, so this is idempotent.
+        group: dict[str, Any] = {"hooks": [{
+            "type": "command",
+            "command": _hook_command(home, runtime, hook_name),
+            "asyncRewake": True,
+            "timeout": CLAUDE_WAKE_TIMEOUT_SECONDS,
+        }]}
+        if matcher is not None:
+            group["matcher"] = matcher
+        groups.append(group)
 
 
 def _claude_settings(home: Path) -> bytes:
