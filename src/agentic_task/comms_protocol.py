@@ -1513,13 +1513,22 @@ def _noisy_literal(value: str, *, optional_delimiters: bool = False) -> str:
     that sees it. Widening the exact readings as well was tried and was
     unreachable for every bound field.
 
-    Possessive gaps cannot consume the next printable ASCII literal. An
-    optional atom is the same literal, not an extra alternative, so the
-    alternative count per field is unchanged and the cost stays linear in the
-    value. Refusal only: it can make a scan match and cannot stop one.
+    Possessive gaps cannot consume the next printable ASCII literal, and the
+    optional atoms are possessive too (``?+``). With ordinary ``?`` a NEAR
+    miss -- the whole field matches and the next token fails, as a later
+    BLOCK on a foreign head does -- made the engine retry every way of
+    distributing n text delimiters over n optional atoms before giving up:
+    20s at n=24, unbounded beyond. Possessive is safe because a delimiter
+    never appears in this pattern as a required atom, so a greedy take can
+    never starve a later atom that needed the same character; the accepted
+    language is unchanged (pinned exhaustively in the tests). An optional atom
+    is the same literal, not an extra alternative, so the alternative count
+    per field is unchanged and the cost is linear in the value on both the
+    match and the miss. Refusal only: it can make a scan match and cannot
+    stop one.
     """
     return r"\x00{0,2}+".join(
-        "(?:" + re.escape(char) + ")?" if optional_delimiters and char in "_*" else re.escape(char)
+        "(?:" + re.escape(char) + ")?+" if optional_delimiters and char in "_*" else re.escape(char)
         for char in _ascii_refusal_text(value)
     )
 

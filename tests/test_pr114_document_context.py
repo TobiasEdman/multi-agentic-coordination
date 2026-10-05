@@ -30,6 +30,7 @@ additional hidden declaration must still refuse, and a rendered tail must
 still never be lexed as markup a second time.
 """
 
+import itertools
 import re
 import time
 
@@ -949,6 +950,85 @@ def test_paired_noisy_literal_admits_only_the_fields_own_delimiters():
     # Without the flag the literal is exact, which is what every other
     # consumer -- the gate candidates included -- keeps getting.
     assert re.fullmatch(cp._noisy_literal("_repo_name"), "repo_name") is None
+
+
+def _subset_of_own_delimiters(candidate, reading):
+    """The language the paired literal must accept, stated without a regex."""
+    position = 0
+    for char in reading:
+        if position < len(candidate) and candidate[position] == char:
+            position += 1
+        elif char not in "_*":
+            return False
+    return position == len(candidate)
+
+
+def test_paired_noisy_literal_accepts_exactly_the_subset_language():
+    """Exhaustively, on a small alphabet: the regex form equals the predicate.
+
+    The optional atoms are possessive, which is what keeps a near miss linear
+    (below). Possessive is safe here because a delimiter never appears in the
+    pattern as a REQUIRED atom, so a greedy take can never starve a later
+    atom that needed the same character. This pins that argument against
+    every value and candidate of length <= 4 over ``ab_*``, with sentinels
+    interleaved as the noisy view would place them.
+    """
+    values = ["".join(x) for n in range(5) for x in itertools.product("ab_*", repeat=n)]
+    for value in values:
+        pattern = re.compile(cp._noisy_literal(value, optional_delimiters=True))
+        for candidate in values:
+            expected = _subset_of_own_delimiters(candidate, value)
+            for text in (candidate, "\x00".join(candidate), "\x00\x00".join(candidate)):
+                assert (pattern.fullmatch(text) is not None) is expected, (value, text)
+
+
+def test_paired_noisy_literal_is_linear_on_a_near_miss():
+    """A near miss must not backtrack through 2^n delimiter alignments.
+
+    The view carries the whole underscore-rich field and then fails on the
+    NEXT token (a foreign head). With ordinary ``?`` atoms the engine retries
+    every way of distributing n text delimiters over n optional atoms before
+    giving up: 20s at n=24, unbounded beyond. Possessive atoms give up once.
+    The probe runs in a child with a hard ceiling so a regression fails fast
+    instead of hanging the suite; a successful-match timing cannot see this.
+    """
+    import subprocess
+    import sys
+
+    script = r"""
+import re
+from agentic_task import comms_protocol as cp
+import test_comms_protocol as f
+for n in (24, 32, 80):
+    field = "_" * n + "repo_name"
+    pattern = cp._noisy_literal(field, optional_delimiters=True) + r"\#1 head=aaaa"
+    assert re.search(pattern, field + "#1 head=ffff") is None
+    # The production path: linked BLOCK, code-spanned underscore-rich object,
+    # foreign head, so the noisy scan matches the field and misses the tuple.
+    wo = "TobiasEdman/" + field + "#1"
+    body = (
+        f._later_block_comment()["body"]
+        .replace(f.WO, "`" + wo + "`")
+        .replace("VERDICT BLOCK", "VERDICT [BLOCK](https://example.test/)")
+    )
+    comment = f._later_block_comment(
+        body=body,
+        html_url="https://github.com/TobiasEdman/" + field + "/pull/1#issuecomment-101",
+        issue_url="https://api.github.com/repos/TobiasEdman/" + field + "/issues/1",
+    )
+    assert cp._later_block_count(f._verdict(work_object=wo, head_sha="d" * 40), [comment], 1) == 0
+"""
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env={"PYTHONPATH": ".:src:tests", "PATH": "/usr/bin:/bin"},
+        )
+    except subprocess.TimeoutExpired:
+        pytest.fail("near-miss scan exceeded 10s: optional delimiter atoms are backtracking")
+    assert result.returncode == 0, result.stderr
 
 
 _PAIRED_RECORD = {
