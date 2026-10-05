@@ -7,8 +7,6 @@ from agentic_task import queue_state as qs
 HEAD = "a" * 40
 BASE = "b" * 40
 OTHER = "c" * 40
-REQUIRED = frozenset({"test (3.11)", "classify"})
-GREEN = {"test (3.11)": "SUCCESS", "classify": "SUCCESS"}
 
 
 def _pull(**extra):
@@ -33,6 +31,8 @@ def _verdict(**extra):
         "base_sha": BASE,
         "reviewer_runtime": "claude",
         "author_runtime": "codex",
+        "durable_ref": "https://github.com/owner/repo/pull/41#issuecomment-100",
+        "durable_ts": "2026-10-05T00:00:00Z",
     }
     fields.update(extra)
     return [(100, qs.Verdict(**fields))]
@@ -43,8 +43,8 @@ def _row(**extra):
         "default_branch": "main",
         "base_tip": BASE,
         "verdicts": _verdict(),
-        "checks": GREEN,
-        "required_contexts": REQUIRED,
+        "verdict_verified": True,
+        "gate_failures": [],
         "head_contains_base": True,
         "base_paths_changed": None,
     }
@@ -56,107 +56,35 @@ def _row(**extra):
 # --- the ready case, which every other test is a departure from ----------
 
 
-def test_a_current_pass_with_green_checks_is_ready_to_integrate():
+def test_a_verified_current_pass_with_an_allowing_gate_is_ready():
     row = _row()
     assert row["blockers"] == [] and row["blocker"] is None
     assert row["next_action"] == "integrate"
-    # The reviewer integrates, never the author: independence is runtime-level.
+    # The reviewer is the one the VERDICT names, never one derived from the
+    # author: a same-runtime verdict must not be attributed to anybody else.
     assert row["next_owner"] == "claude" and row["author_runtime"] == "codex"
 
 
-# --- scope ---------------------------------------------------------------
+# --- finding 1: live target ref, and unknown ancestry --------------------
 
 
-def test_a_base_that_is_not_the_protected_branch_outranks_everything_else():
-    """A pull request pointed somewhere else cannot land where it is pointed.
+def test_unreadable_ancestry_does_not_report_ready():
+    """The reviewer's probe. A missing object answers nothing.
 
-    It is reported even on an otherwise perfect pull request, because every
-    later blocker is about landing on a target this one does not have.
+    The first revision only appended a blocker when ancestry was definitely
+    `False`, so `None` vanished and could reach `integrate`.
     """
-    row = _row(pull=_pull(baseRefName="agent/te/codex/parent"), base_tip=OTHER,
-               verdicts=_verdict(base_ref_name="agent/te/codex/parent", base_sha=OTHER))
-    assert row["blocker"] == "base_not_protected"
-    assert "land the parent first" in row["next_action"]
-    assert row["next_owner"] == "codex"
+    row = _row(head_contains_base=None)
+    assert row["next_action"] != "integrate"
+    assert row["blocker"] == "ancestry_unreadable"
+    assert row["next_owner"] is None
 
 
-def test_a_draft_is_reported_rather_than_scored_as_reviewable():
-    row = _row(pull=_pull(isDraft=True))
-    assert "draft" in row["blockers"] and row["blocker"] == "draft"
-    assert row["next_owner"] == "codex"
-
-
-# --- verdict readings ----------------------------------------------------
-
-
-def test_no_verdict_asks_the_other_runtime_to_review():
-    row = _row(verdicts=[])
-    assert row["blocker"] == "no_verdict"
-    assert row["next_action"] == "review" and row["next_owner"] == "claude"
-    # With no verdict the author is read from the branch, which declares it.
-    assert row["author_declared_by_branch"] == "codex"
-
-
-def test_a_standing_block_outranks_a_stale_base_and_stays_with_the_author():
-    """A content objection does not lapse because the base moved.
-
-    Reporting base staleness as the driving blocker would hand the next step
-    to the reviewer, when what is owed is the author's fix.
-    """
-    row = _row(base_tip=OTHER, verdicts=_verdict(decision="BLOCK"),
-               base_paths_changed=frozenset())
-    assert row["blocker"] == "verdict_blocks"
-    assert row["blockers"] == ["verdict_blocks", "verdict_base_stale"]
-    assert row["next_action"] == "address the block" and row["next_owner"] == "codex"
-
-
-def test_a_verdict_bound_to_another_head_is_not_a_verdict_on_this_one():
-    row = _row(verdicts=_verdict(head_sha=OTHER, decision="BLOCK"))
-    assert row["blocker"] == "verdict_head_stale"
-    # A BLOCK on a head that moved must not be reported as a standing block.
-    assert "verdict_blocks" not in row["blockers"]
-    assert row["next_owner"] == "claude"
-
-
-# --- unreadable is not false --------------------------------------------
-
-
-def test_an_unreadable_base_tip_is_not_reported_as_a_stale_base():
-    """Unreadable and stale are different claims and must not be conflated."""
+def test_an_unreadable_base_tip_is_its_own_blocker_not_a_stale_base():
     row = _row(base_tip=None)
     assert row["blocker"] == "base_tip_unreadable"
     assert "verdict_base_stale" not in row["blockers"]
     assert row["verdict"]["base_current"] is None
-    assert row["next_owner"] is None
-
-
-def test_an_unreadable_required_check_contract_is_not_treated_as_an_empty_one():
-    """Narrowing an unread contract is the fail-open direction."""
-    row = _row(required_contexts=None, checks={})
-    assert row["blocker"] == "checks_unreadable"
-    assert row["next_owner"] is None
-
-
-def test_an_unreadable_base_diff_does_not_produce_a_carry_forward_candidate():
-    row = _row(base_tip=OTHER, base_paths_changed=None)
-    assert row["carry_forward_candidate"] is False
-    assert row["base_path_overlap"] is None
-
-
-# --- checks and currency -------------------------------------------------
-
-
-def test_a_failing_required_check_is_named():
-    row = _row(checks={"test (3.11)": "FAILURE", "classify": "SUCCESS"})
-    assert row["blocker"] == "checks_failing"
-    assert row["required_checks_failing"] == ["test (3.11)"]
-    assert row["next_owner"] == "codex"
-
-
-def test_a_check_that_is_present_but_not_required_does_not_make_it_ready():
-    row = _row(checks={"test (3.11)": "SUCCESS"})
-    assert row["blocker"] == "checks_failing"
-    assert row["required_checks_failing"] == ["classify"]
 
 
 def test_a_branch_that_does_not_contain_the_base_tip_is_behind():
@@ -165,42 +93,189 @@ def test_a_branch_that_does_not_contain_the_base_tip_is_behind():
     assert "bring main into the branch" in row["next_action"]
 
 
-# --- carry-forward candidacy, which phase 2 acts on ----------------------
+# --- finding 3: the base BRANCH is part of currency ---------------------
+
+
+def test_a_verdict_for_another_base_branch_is_not_current():
+    """The reviewer's probe. Same SHA, different branch, not the same review.
+
+    A verdict issued against `release` must not read as current on a pull
+    request targeting `main` merely because both point at one commit.
+    """
+    row = _row(verdicts=_verdict(base_ref_name="release"))
+    assert row["next_action"] != "integrate"
+    assert row["blocker"] == "verdict_base_branch_mismatch"
+    assert row["verdict"]["base_branch_matches"] is False
+
+
+def test_carry_forward_candidacy_also_requires_the_base_branch_to_agree():
+    row = _row(
+        verdicts=_verdict(base_ref_name="release", base_sha=OTHER),
+        base_paths_changed=frozenset({".agents/tasks/0042.json"}),
+    )
+    assert row["carry_forward_candidate"] is False
+
+
+# --- finding 4: carrier and role validation -----------------------------
+
+
+@pytest.mark.parametrize("verified", [False, None])
+def test_a_verdict_whose_carrier_did_not_authenticate_is_not_readiness(verified):
+    """Syntax is not provenance.
+
+    A canonical line can be typed by anyone. Until the carrier it names is
+    fetched and bound, the line establishes nothing about who published it.
+    """
+    row = _row(verdict_verified=verified)
+    assert row["blocker"] == "verdict_unverified"
+    assert row["next_action"].startswith("the verdict's carrier did not authenticate")
+    assert row["verdict"]["verified"] is verified
+
+
+def test_a_same_runtime_verdict_is_refused_and_attributed_to_nobody_else():
+    """`reviewer=codex author=codex` is not a review, and not Claude's.
+
+    The first revision derived the reviewer from the author, so this verdict
+    both established readiness and was reported as Claude's work.
+    """
+    row = _row(verdicts=_verdict(reviewer_runtime="codex", author_runtime="codex"))
+    assert "verdict_not_independent" in row["blockers"]
+    assert row["blocker"] == "verdict_not_independent"
+    assert row["reviewer_runtime"] == "codex"
+    assert row["next_owner"] is None
+
+
+def test_a_same_runtime_verdict_is_never_a_carry_forward_candidate():
+    row = _row(
+        verdicts=_verdict(reviewer_runtime="codex", author_runtime="codex", base_sha=OTHER),
+        base_paths_changed=frozenset({".agents/tasks/0042.json"}),
+    )
+    assert row["carry_forward_candidate"] is False
+
+
+def test_an_unverified_pass_is_never_a_carry_forward_candidate():
+    row = _row(
+        verdict_verified=False,
+        verdicts=_verdict(base_sha=OTHER),
+        base_paths_changed=frozenset({".agents/tasks/0042.json"}),
+    )
+    assert row["carry_forward_candidate"] is False
+
+
+# --- finding 5: the gate's own scoring ----------------------------------
+
+
+def test_the_gate_s_own_failures_are_reported_rather_than_rescored():
+    row = _row(gate_failures=["ci-terminal-green", "review-decision"])
+    assert row["blocker"] == "gate_refuses"
+    assert row["gate_failures"] == ["ci-terminal-green", "review-decision"]
+    assert row["next_owner"] == "codex"
+
+
+def test_a_gate_that_could_not_be_evaluated_is_not_an_allowing_gate():
+    """`None` is not an empty failure list.
+
+    This is the hole the rewrite itself opened: `if gate_failures:` treats an
+    unreadable evaluation as falsy, which would have reported `ready`.
+    """
+    row = _row(gate_failures=None)
+    assert row["blocker"] == "gate_unreadable"
+    assert row["next_action"].startswith("the gate could not be evaluated")
+    assert row["next_owner"] is None
+
+
+def test_a_block_does_not_need_the_gate_consulted_to_be_reported():
+    """Only a verified PASS can reach `integrate`, so only it needs the gate."""
+    row = _row(verdicts=_verdict(decision="BLOCK"), gate_failures=None)
+    assert row["blocker"] == "verdict_blocks"
+    assert "gate_unreadable" not in row["blockers"]
+    assert row["next_owner"] == "codex"
+
+
+# --- scope, drafts and standing blocks ----------------------------------
+
+
+def test_a_base_that_is_not_the_protected_branch_outranks_everything_else():
+    row = _row(
+        pull=_pull(baseRefName="agent/te/codex/parent"),
+        base_tip=OTHER,
+        verdicts=_verdict(base_ref_name="agent/te/codex/parent", base_sha=OTHER),
+    )
+    assert row["blocker"] == "base_not_protected"
+    assert "land the parent first" in row["next_action"]
+    assert row["next_owner"] == "codex"
+
+
+def test_a_draft_is_reported_rather_than_scored_as_reviewable():
+    row = _row(pull=_pull(isDraft=True))
+    assert row["blocker"] == "draft" and row["next_owner"] == "codex"
+
+
+def test_no_verdict_asks_the_other_runtime_to_review():
+    row = _row(verdicts=[], verdict_verified=None, gate_failures=None)
+    assert row["blocker"] == "no_verdict"
+    assert row["next_action"] == "review" and row["next_owner"] == "claude"
+    assert row["author_declared_by_branch"] == "codex"
+
+
+def test_a_standing_block_outranks_a_stale_base_and_stays_with_the_author():
+    row = _row(base_tip=OTHER, verdicts=_verdict(decision="BLOCK"),
+               base_paths_changed=frozenset(), gate_failures=None)
+    assert row["blocker"] == "verdict_blocks"
+    assert "verdict_base_stale" in row["blockers"]
+    assert row["next_action"] == "address the block" and row["next_owner"] == "codex"
+
+
+def test_a_verdict_bound_to_another_head_is_not_a_verdict_on_this_one():
+    row = _row(verdicts=_verdict(head_sha=OTHER, decision="BLOCK"))
+    assert row["blocker"] == "verdict_head_stale"
+    assert "verdict_blocks" not in row["blockers"]
+    assert row["next_owner"] == "claude"
+
+
+# --- carry-forward candidacy, which a path-scoped rule would act on -----
 
 
 def test_a_pass_whose_base_moved_without_touching_its_paths_is_a_candidate():
-    row = _row(base_tip=OTHER, base_paths_changed=frozenset({".agents/tasks/0042.json"}))
+    row = _row(base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
+               base_paths_changed=frozenset({".agents/tasks/0042.json"}))
     assert row["blocker"] == "verdict_base_stale"
     assert row["carry_forward_candidate"] is True
     assert row["base_path_overlap"] == []
-    # The reviewer owns the decision to carry forward, not the author.
     assert row["next_owner"] == "claude"
 
 
 def test_a_pass_whose_base_touched_one_of_its_paths_is_not_a_candidate():
-    row = _row(base_tip=OTHER,
+    row = _row(base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
                base_paths_changed=frozenset({"src/agentic_task/thing.py"}))
     assert row["carry_forward_candidate"] is False
     assert row["base_path_overlap"] == ["src/agentic_task/thing.py"]
     assert row["next_owner"] == "codex"
 
 
+def test_an_unreadable_base_diff_does_not_produce_a_candidate():
+    row = _row(base_tip=OTHER, base_paths_changed=None)
+    assert row["carry_forward_candidate"] is False and row["base_path_overlap"] is None
+
+
 def test_a_block_is_never_a_carry_forward_candidate():
-    """Carrying a block forward unblocks nothing, and the flag drives landing."""
     row = _row(base_tip=OTHER, verdicts=_verdict(decision="BLOCK"),
-               base_paths_changed=frozenset({".agents/tasks/0042.json"}))
+               base_paths_changed=frozenset({".agents/tasks/0042.json"}),
+               gate_failures=None)
     assert row["carry_forward_candidate"] is False
 
 
 # --- the parser ----------------------------------------------------------
 
 
-def _comment(cid, decision="PASS", obj="owner/repo#41", reviewer="claude", extra=""):
+def _comment(cid, decision="PASS", obj="owner/repo#41", extra=""):
     return {
         "id": cid,
+        "html_url": f"https://github.com/owner/repo/pull/41#issuecomment-{cid}",
+        "created_at": "2026-10-05T00:00:00Z",
         "body": (
             f"reasoning\n\nVERDICT {decision} {obj} head={HEAD} baseRefName=main "
-            f"base={BASE} reviewer={reviewer} author=codex\n{extra}"
+            f"base={BASE} reviewer=claude author=codex\n{extra}"
         ),
     }
 
@@ -217,8 +292,17 @@ def test_the_parser_keeps_only_lines_for_this_work_object_in_comment_order():
     assert found[-1][1].decision == "BLOCK"
 
 
+def test_the_parser_retains_the_carrier_so_the_verdict_can_be_authenticated():
+    """A line without its carrier cannot be handed to verify_durable_verdict."""
+    (_cid, verdict), = qs.parse_verdicts([_comment(100)], "owner/repo#41")
+    assert verdict.durable_ref.endswith("#issuecomment-100")
+    assert verdict.durable_ts == "2026-10-05T00:00:00Z"
+    shaped = verdict.as_protocol_dict()
+    assert shaped["durable_ref"] == verdict.durable_ref
+    assert shaped["schema_version"] == qs.cp.SCHEMA_VERSION
+
+
 def test_a_comment_carrying_two_canonical_lines_is_skipped_not_resolved():
-    """Ambiguity is not resolved by picking one, matching latest_pass_verdict."""
     doubled = _comment(
         100,
         extra=(
@@ -235,10 +319,7 @@ def test_a_comment_without_an_integer_id_is_skipped():
 
 
 def test_the_parser_is_the_gate_s_own_parser():
-    """A second parser could accept a line the gate rejects, or the reverse."""
-    assert qs.cp.VERDICT_LINE_RE is not None
-    line = _comment(1)["body"]
-    assert len(qs.cp.VERDICT_LINE_RE.findall(line)) == 1
+    assert len(qs.cp.VERDICT_LINE_RE.findall(_comment(1)["body"])) == 1
 
 
 # --- runtime derivation --------------------------------------------------
@@ -272,5 +353,78 @@ def test_a_branch_declares_its_runtime_or_declares_nothing(branch, expected):
 
 
 def test_a_branch_declaring_nothing_leaves_the_owner_unassigned_rather_than_guessed():
-    row = _row(pull=_pull(headRefName="some/other/branch"), verdicts=[])
+    row = _row(pull=_pull(headRefName="some/other/branch"), verdicts=[],
+               verdict_verified=None, gate_failures=None)
     assert row["author_runtime"] is None and row["next_owner"] is None
+
+
+# --- findings 1 and 2 at the read_queue level ---------------------------
+#
+# The reviewer's probes for these two patch `_gh_json`, `_git` and
+# `subprocess.run`. The rewrite moved the seams -- comments now come through
+# the protocol's own paginated collector -- so these keep the reviewer's test
+# names and assertions against the seams that exist.
+
+NEW_BASE = "e" * 40
+
+
+def _install(monkeypatch, comments, *, live_tip=NEW_BASE):
+    """Local cache is stale; the authenticated live ref has advanced."""
+    pull = _pull()
+    seen: list[list[str]] = []
+
+    def gh(args, **kwargs):
+        seen.append(list(args))
+        endpoint = args[1] if len(args) > 1 else ""
+        if args[:2] == ["pr", "list"]:
+            return [pull]
+        if endpoint == "repos/owner/repo":
+            return {"default_branch": "main"}
+        if "/git/ref/heads/" in endpoint:
+            return {"ref": "refs/heads/main", "object": {"sha": live_tip, "type": "commit"}}
+        raise AssertionError(f"unexpected read: {args}")
+
+    def git(root, *args):
+        # The protected tip must not come from a local cache this command
+        # neither refreshes nor verifies.
+        assert args[0] != "rev-parse", "the base tip was read from the local cache"
+        return []
+
+    monkeypatch.setattr(qs, "_gh_json", gh)
+    monkeypatch.setattr(qs, "_git", git)
+    monkeypatch.setattr(qs, "_ancestry", lambda root, tip, head: True)
+    monkeypatch.setattr(qs.cp, "_gh_json_all", lambda path: comments)
+    monkeypatch.setattr(qs.cp, "verify_durable_verdict", lambda verdict: None)
+    monkeypatch.setattr(qs, "_gate_failures", lambda verdict: [])
+    return seen
+
+
+def test_live_queue_does_not_treat_cached_origin_as_current_main(monkeypatch):
+    """The reviewer's probe. `origin/main` is a cache, not an authority."""
+    seen = _install(monkeypatch, [_comment(100)])
+
+    rows = qs.read_queue("owner", "repo", repo_root="/nonexistent")
+
+    assert rows[0]["base_tip"] == NEW_BASE
+    assert rows[0]["next_action"] != "integrate"
+    assert rows[0]["blocker"] == "verdict_base_stale"
+    assert any("/git/ref/heads/main" in " ".join(call) for call in seen)
+
+
+def test_block_after_first_hundred_comments_is_not_lost(monkeypatch):
+    """The reviewer's probe. A PASS on page one and a BLOCK on page two.
+
+    Reading only the first page reports PASS and `integrate`; the protocol's
+    paginated collector is used so the later BLOCK wins.
+    """
+    comments = [_comment(1)] + [
+        {"id": 10 + n, "body": "ordinary comment"} for n in range(120)
+    ] + [_comment(900, decision="BLOCK")]
+    _install(monkeypatch, comments, live_tip=BASE)
+
+    rows = qs.read_queue("owner", "repo", repo_root="/nonexistent")
+
+    assert rows[0]["verdict"]["decision"] == "BLOCK"
+    assert rows[0]["verdict"]["comment_id"] == 900
+    assert rows[0]["blocker"] == "verdict_blocks"
+    assert rows[0]["next_action"] != "integrate"

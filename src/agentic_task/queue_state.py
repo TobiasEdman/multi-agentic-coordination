@@ -1,24 +1,29 @@
 """Derive what blocks each open pull request, and whose move is next.
 
 Read-only throughout. This exists because the queue's state was being
-reconstructed by hand, and a hand-reconstruction was wrong twice in one day:
-a checkpoint recorded one pull request's base branch as the protected branch
-when it was another pull request's feature branch, which inverted the conclusion
-about what could land.
+reconstructed by hand, and a hand-reconstruction was wrong twice in one day.
 
-The derivation is a pure function over injected readings, so the classification
-is testable without a network, and the input readers are thin. Nothing here
-decides anything: it reports the readings and names the earliest obstacle.
+**This module reports the gate; it does not re-implement it.** The first
+revision maintained its own required-check reader, its own check scorer and its
+own notion of verdict currency, and every one of them was weaker than the
+canonical versions: the reader dropped the producer ``app_id`` a contract binds,
+the scorer collapsed repeated observations of one check name so a re-run's
+success could hide a required failure, and currency ignored the base *branch* so
+a verdict for another branch at the same SHA read as current. A second
+implementation of a safety rule is not a convenience, it is a second answer, and
+the weaker answer is the one that reports ``ready``.
 
-Two deliberate choices:
+So the readings come from ``comms_protocol``: ``VERDICT_LINE_RE`` for the line,
+``_gh_json_all`` for every comment page, ``verify_durable_verdict`` for the
+carrier and the roles, ``gh_jit_snapshot`` for the live authenticated snapshot
+and ``evaluate_gate_readings`` for the scoring. ``ready`` is claimed only when
+the gate's own evaluator returns no failures.
 
-* The verdict parser is ``comms_protocol.VERDICT_LINE_RE`` -- the same one the
-  gate reads. A second parser here could accept a line the gate rejects, or
-  reject one it accepts, and the queue would then describe a state the gate
-  does not act on.
-* Every blocker that holds is reported, not just the first. A precedence order
-  is a presentation choice, not a fact about the repository, so the order picks
-  which obstacle drives ``next_action`` and the rest stay visible.
+Unreadable is never defaulted. An unread contract is not an empty one, a base
+tip that could not be read is not a stale base, and ancestry that could not be
+established is not "contains". Each is its own blocker, because defaulting any
+of them in the permissive direction is how a queue reports a pull request ready
+when nobody established that it is.
 """
 
 from __future__ import annotations
@@ -26,6 +31,7 @@ from __future__ import annotations
 import json
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from agentic_task import comms_protocol as cp
@@ -42,12 +48,16 @@ BLOCKER_ORDER = (
     "draft",
     "base_tip_unreadable",
     "no_verdict",
+    "verdict_unverified",
+    "verdict_not_independent",
     "verdict_blocks",
     "verdict_head_stale",
+    "verdict_base_branch_mismatch",
     "verdict_base_stale",
-    "checks_unreadable",
-    "checks_failing",
+    "ancestry_unreadable",
     "behind_base",
+    "gate_unreadable",
+    "gate_refuses",
 )
 
 
@@ -57,7 +67,7 @@ class QueueReadError(Exception):
 
 @dataclass(frozen=True)
 class Verdict:
-    """One canonical verdict line, as the gate reads it."""
+    """One canonical verdict line, plus the carrier that makes it checkable."""
 
     decision: str
     work_object: str
@@ -66,6 +76,23 @@ class Verdict:
     base_sha: str
     reviewer_runtime: str
     author_runtime: str
+    durable_ref: Optional[str] = None
+    durable_ts: Optional[str] = None
+
+    def as_protocol_dict(self) -> dict[str, Any]:
+        """The shape ``comms_protocol`` validates and snapshots against."""
+        return {
+            "schema_version": cp.SCHEMA_VERSION,
+            "decision": self.decision,
+            "work_object": self.work_object,
+            "head_sha": self.head_sha,
+            "base_ref_name": self.base_ref_name,
+            "base_sha": self.base_sha,
+            "reviewer_runtime": self.reviewer_runtime,
+            "author_runtime": self.author_runtime,
+            "durable_ref": self.durable_ref,
+            "durable_ts": self.durable_ts,
+        }
 
 
 def parse_verdicts(
@@ -73,10 +100,14 @@ def parse_verdicts(
 ) -> list[tuple[int, Verdict]]:
     """Canonical verdict lines for one work object, in comment-id order.
 
+    The carrier's ``html_url`` and ``created_at`` are retained so the verdict
+    can be handed to ``verify_durable_verdict``: a line without its carrier is
+    syntax, and syntax alone establishes nothing about who published it.
+
     A comment carrying more than one canonical line is skipped, matching
-    ``latest_pass_verdict``: ambiguity is not resolved by picking one of them.
-    A line naming a different work object is skipped even when it appears on
-    this pull request's thread, because the line's own object is authority.
+    ``latest_pass_verdict``: ambiguity is not resolved by picking one. A line
+    naming a different work object is skipped even on this thread, because the
+    line's own object is authority.
     """
     found: list[tuple[int, Verdict]] = []
     for comment in comments:
@@ -92,7 +123,11 @@ def parse_verdicts(
             continue
         found.append((
             comment_id,
-            Verdict(decision, obj, head, base_name, base, reviewer, author),
+            Verdict(
+                decision, obj, head, base_name, base, reviewer, author,
+                durable_ref=comment.get("html_url"),
+                durable_ts=comment.get("created_at"),
+            ),
         ))
     return sorted(found, key=lambda item: item[0])
 
@@ -105,12 +140,7 @@ def other_runtime(runtime: str) -> str:
 
 
 def author_from_branch(branch: str) -> Optional[str]:
-    """The runtime a branch name declares, or ``None`` if it declares none.
-
-    ``agent/<initials>/<runtime>/<area>-<slug>`` is the convention. A branch
-    that does not follow it declares nothing, which is reported rather than
-    guessed at.
-    """
+    """The runtime a branch name declares, or ``None`` if it declares none."""
     parts = branch.split("/")
     if len(parts) >= 4 and parts[0] == "agent" and parts[2] in RUNTIMES:
         return parts[2]
@@ -123,18 +153,16 @@ def derive_row(
     default_branch: str,
     base_tip: Optional[str],
     verdicts: Sequence[tuple[int, Verdict]],
-    checks: Mapping[str, str],
-    required_contexts: Optional[frozenset[str]],
+    verdict_verified: Optional[bool],
+    gate_failures: Optional[Sequence[str]],
     head_contains_base: Optional[bool],
     base_paths_changed: Optional[frozenset[str]],
 ) -> dict[str, Any]:
     """Classify one pull request from readings that were already taken.
 
-    ``None`` for ``required_contexts``, ``head_contains_base`` or
-    ``base_paths_changed`` means the reading could not be established. Each is
-    reported as unreadable rather than defaulted, because defaulting an
-    unreadable contract in the permissive direction is how a queue reports a
-    pull request as ready when nobody established that it is.
+    ``None`` for ``base_tip``, ``verdict_verified``, ``gate_failures`` or
+    ``head_contains_base`` means the reading could not be established, and each
+    is reported as its own blocker rather than defaulted.
     """
     base_ref = str(pull["baseRefName"])
     head_sha = str(pull["headRefOid"])
@@ -143,61 +171,69 @@ def derive_row(
 
     declared_author = author_from_branch(str(pull["headRefName"]))
     author = latest.author_runtime if latest is not None else declared_author
-    reviewer = other_runtime(author) if author in RUNTIMES else None
+    # The reviewer is NAMED in the verdict. Deriving it from the author would
+    # attribute a same-runtime verdict to the runtime that never issued one.
+    reviewer = latest.reviewer_runtime if latest is not None else (
+        other_runtime(author) if author in RUNTIMES else None
+    )
 
     blockers: list[str] = []
     if base_ref != default_branch:
         blockers.append("base_not_protected")
     if pull.get("isDraft") is True:
         blockers.append("draft")
-
-    head_current = base_current = None
     if base_tip is None:
-        # Unreadable is not stale. A base whose tip could not be read says
-        # nothing about whether the verdict binds it, so neither claim is made.
         blockers.append("base_tip_unreadable")
+
+    head_current = base_current = base_branch_matches = None
     if latest is None:
         blockers.append("no_verdict")
     else:
+        if verdict_verified is not True:
+            # The carrier was not fetched, or did not authenticate. A
+            # syntactically canonical line published by anyone at all must not
+            # establish readiness.
+            blockers.append("verdict_unverified")
+        if latest.reviewer_runtime == latest.author_runtime:
+            blockers.append("verdict_not_independent")
         head_current = latest.head_sha == head_sha
+        base_branch_matches = latest.base_ref_name == base_ref
         base_current = None if base_tip is None else latest.base_sha == base_tip
         if not head_current:
             blockers.append("verdict_head_stale")
         elif latest.decision == "BLOCK":
-            # A content objection does not lapse because the base moved. The
-            # author still owes the fix, and reporting base staleness as the
-            # driving blocker would hand the next step to the reviewer.
             blockers.append("verdict_blocks")
+        if not base_branch_matches:
+            blockers.append("verdict_base_branch_mismatch")
         if base_current is False:
             blockers.append("verdict_base_stale")
 
-    if required_contexts is None:
-        blockers.append("checks_unreadable")
-        failing: list[str] = []
-    else:
-        failing = sorted(
-            context for context in required_contexts if checks.get(context) != "SUCCESS"
-        )
-        if failing:
-            blockers.append("checks_failing")
-
-    if head_contains_base is False:
+    if head_contains_base is None:
+        blockers.append("ancestry_unreadable")
+    elif head_contains_base is False:
         blockers.append("behind_base")
 
+    if latest is not None and latest.decision == "PASS" and verdict_verified is True:
+        # A verified PASS is the only state that could reach `integrate`, so
+        # this is exactly where the gate must have been consulted. `None` means
+        # the consultation did not complete, which is not an allowing gate.
+        if gate_failures is None:
+            blockers.append("gate_unreadable")
+        elif gate_failures:
+            blockers.append("gate_refuses")
+
     # A PASS whose only staleness is the base SHA, where the base gained no
-    # path this pull request also touches, is what phase 2's carry-forward rule
-    # would preserve. Reported as a candidate, never as a decision: path
-    # non-overlap alone is fail-open for semantic drift, and the rule also
-    # requires the required checks green against the current base.
-    #
-    # Restricted to a PASS on purpose. A BLOCK also survives a base move, but
-    # carrying it forward unblocks nothing, and the flag drives a next action
-    # about landing.
+    # path this pull request also touches, is what a path-scoped carry-forward
+    # rule would preserve. Candidacy requires the whole tuple to agree apart
+    # from that SHA, and requires the verdict to have authenticated at all.
     overlap = None if base_paths_changed is None else sorted(touched & base_paths_changed)
     carry_forward_candidate = bool(
         latest is not None
         and latest.decision == "PASS"
+        and verdict_verified is True
+        and latest.reviewer_runtime != latest.author_runtime
         and head_current
+        and base_branch_matches
         and base_current is False
         and overlap == []
     )
@@ -215,12 +251,14 @@ def derive_row(
             "decision": latest.decision,
             "reviewer_runtime": latest.reviewer_runtime,
             "author_runtime": latest.author_runtime,
+            "verified": verdict_verified,
             "head_current": head_current,
+            "base_branch_matches": base_branch_matches,
             "base_current": base_current,
             "comment_id": verdicts[-1][0],
         },
         "verdict_count": len(verdicts),
-        "required_checks_failing": failing,
+        "gate_failures": None if gate_failures is None else list(gate_failures),
         "paths_touched": len(touched),
         "base_paths_changed": None if base_paths_changed is None else sorted(base_paths_changed),
         "base_path_overlap": overlap,
@@ -240,9 +278,8 @@ def _next_action(
 ) -> dict[str, Any]:
     """The single next step, and whose it is.
 
-    ``owner`` is ``None`` wherever the runtime could not be established. A step
-    attributed to the wrong runtime is worse than one attributed to nobody,
-    because the wrong owner reads as someone else's problem.
+    ``owner`` is ``None`` wherever the runtime could not be established: a step
+    attributed to the wrong runtime is worse than one attributed to nobody.
     """
     if driving is None:
         return {"next_action": "integrate", "next_owner": reviewer}
@@ -251,19 +288,35 @@ def _next_action(
             f"retarget at {default_branch}, or land the parent first", author
         ),
         "draft": ("mark ready for review", author),
-        "base_tip_unreadable": ("fetch the base ref, then read the queue again", None),
+        "base_tip_unreadable": ("the live base ref could not be read; read again", None),
         "no_verdict": ("review", reviewer),
+        "verdict_unverified": (
+            "the verdict's carrier did not authenticate; treat it as absent and review", reviewer
+        ),
+        "verdict_not_independent": (
+            "the verdict names one runtime as both reviewer and author; a new "
+            "independent review is required", None
+        ),
         "verdict_blocks": ("address the block", author),
         "verdict_head_stale": ("review the current head", reviewer),
+        "verdict_base_branch_mismatch": (
+            "the verdict names a different base branch; review against this one", reviewer
+        ),
         "verdict_base_stale": (
-            "carry the verdict forward once phase 2 lands, or refresh and review again"
+            "carry the verdict forward once a path-scoped rule lands, or refresh "
+            "and review again"
             if carry_forward_candidate
             else "refresh onto the base tip, then review again",
             reviewer if carry_forward_candidate else author,
         ),
-        "checks_unreadable": ("establish the required-check contract", None),
-        "checks_failing": ("make the required checks green", author),
+        "ancestry_unreadable": (
+            "ancestry against the base tip could not be established; fetch and read again", None
+        ),
         "behind_base": (f"bring {default_branch} into the branch", author),
+        "gate_unreadable": (
+            "the gate could not be evaluated; read again before treating this as ready", None
+        ),
+        "gate_refuses": ("resolve the gate's own failures", author),
     }
     action, owner = table[driving]
     return {"next_action": action, "next_owner": owner}
@@ -284,11 +337,61 @@ def _gh_json(args: Sequence[str], *, timeout: int = 60) -> Any:
         raise QueueReadError(f"unreadable JSON from: gh {' '.join(args)}") from None
 
 
-def _git(repo_root: str, *args: str) -> Optional[list[str]]:
-    result = subprocess.run(
-        ["git", "-C", repo_root, *args], capture_output=True, text=True, check=False
-    )
-    return result.stdout.splitlines() if result.returncode == 0 else None
+def _live_base_tip(slug: str, branch: str) -> Optional[str]:
+    """The authenticated live tip of ``branch``, or ``None`` if unreadable.
+
+    A local ``origin/<branch>`` is a cache this command neither refreshes nor
+    verifies, so after the protected branch moves a stale verdict reads as
+    current. The ref is therefore read from GitHub.
+    """
+    try:
+        ref = _gh_json(["api", f"repos/{slug}/git/ref/heads/{branch}"])
+    except QueueReadError:
+        return None
+    if not isinstance(ref, Mapping) or ref.get("ref") != f"refs/heads/{branch}":
+        return None
+    obj = ref.get("object")
+    sha = obj.get("sha") if isinstance(obj, Mapping) else None
+    return str(sha) if isinstance(sha, str) and len(sha) == 40 else None
+
+
+def _verdict_verified(verdict: Verdict) -> Optional[bool]:
+    """Whether the canonical line's own carrier authenticates it.
+
+    ``verify_durable_verdict`` fetches the comment the verdict names and binds
+    the tuple, the decision, the thread and the author's trust. ``None`` means
+    the check itself could not be completed, which is distinct from a verdict
+    that was checked and rejected.
+    """
+    if not verdict.durable_ref or not verdict.durable_ts:
+        return False
+    try:
+        cp.verify_durable_verdict(verdict.as_protocol_dict())
+    except cp.ProtocolError:
+        return False
+    except Exception:  # noqa: BLE001 - an unreadable check is not a rejection
+        return None
+    return True
+
+
+def _gate_failures(verdict: Verdict) -> Optional[list[str]]:
+    """The canonical gate's own failures for this verdict, or ``None``.
+
+    This is the gate's snapshot and the gate's scoring, not a parallel reading:
+    the required-check contract, its producer bindings and the conservative
+    treatment of repeated observations all come from ``comms_protocol``.
+    """
+    try:
+        declared = cp.authenticated_gates(verdict.work_object)
+        jit = cp.gh_jit_snapshot(
+            verdict.as_protocol_dict(), verdict.reviewer_runtime, declared
+        )
+        _allowed, failures = cp.evaluate_gate_readings(
+            verdict.as_protocol_dict(), jit, datetime.now(timezone.utc)
+        )
+    except Exception:  # noqa: BLE001 - unreadable is reported, never defaulted
+        return None
+    return list(failures)
 
 
 def read_queue(owner: str, repository: str, *, repo_root: str) -> list[dict[str, Any]]:
@@ -299,38 +402,41 @@ def read_queue(owner: str, repository: str, *, repo_root: str) -> list[dict[str,
     if not isinstance(default_branch, str) or not default_branch:
         raise QueueReadError("repository did not report a default branch")
 
-    required = _required_contexts(slug, default_branch)
     pulls = _gh_json([
         "pr", "list", "--repo", slug, "--state", "open", "--limit", "100", "--json",
-        "number,headRefName,headRefOid,baseRefName,isDraft,files,statusCheckRollup",
+        "number,headRefName,headRefOid,baseRefName,isDraft,files",
     ])
     if not isinstance(pulls, list):
         raise QueueReadError("pull request listing was not a list")
 
     rows = []
     for pull in sorted(pulls, key=lambda p: -int(p["number"])):
+        number = int(pull["number"])
         base_ref = str(pull["baseRefName"])
-        tip_lines = _git(repo_root, "rev-parse", f"origin/{base_ref}")
-        base_tip = tip_lines[0] if tip_lines else None
-        work_object = f"{slug}#{int(pull['number'])}"
-        comments = _gh_json([
-            "api", f"repos/{slug}/issues/{int(pull['number'])}/comments?per_page=100",
-        ])
+        base_tip = _live_base_tip(slug, base_ref)
+        work_object = f"{slug}#{number}"
+
+        # Every page, through the collector the protocol itself uses. A current
+        # PASS on page one and a later BLOCK on page two is otherwise a PASS.
+        try:
+            comments = cp._gh_json_all(f"repos/{slug}/issues/{number}/comments")
+        except Exception:  # noqa: BLE001
+            raise QueueReadError(f"could not read the comment history of #{number}") from None
         verdicts = parse_verdicts(comments if isinstance(comments, list) else [], work_object)
 
-        contains = None
-        if base_tip:
-            probe = subprocess.run(
-                ["git", "-C", repo_root, "merge-base", "--is-ancestor",
-                 base_tip, str(pull["headRefOid"])],
-                capture_output=True, text=True, check=False,
-            )
-            contains = probe.returncode == 0 if probe.returncode in (0, 1) else None
+        latest = verdicts[-1][1] if verdicts else None
+        verified = None if latest is None else _verdict_verified(latest)
+        failures = None
+        if latest is not None and latest.decision == "PASS" and verified is True:
+            # The gate is consulted only where a verified PASS could make this
+            # ready; nothing else can reach `integrate`, so nothing else needs
+            # the extra authenticated reads.
+            failures = _gate_failures(latest)
 
+        contains = _ancestry(repo_root, base_tip, str(pull["headRefOid"]))
         moved = None
-        if verdicts and base_tip and verdicts[-1][1].base_sha != base_tip:
-            names = _git(repo_root, "diff", "--name-only",
-                         f"{verdicts[-1][1].base_sha}..{base_tip}")
+        if latest and base_tip and latest.base_sha != base_tip:
+            names = _git(repo_root, "diff", "--name-only", f"{latest.base_sha}..{base_tip}")
             moved = None if names is None else frozenset(names)
 
         rows.append(derive_row(
@@ -338,49 +444,38 @@ def read_queue(owner: str, repository: str, *, repo_root: str) -> list[dict[str,
             default_branch=default_branch,
             base_tip=base_tip,
             verdicts=verdicts,
-            checks=_check_states(pull.get("statusCheckRollup")),
-            required_contexts=required,
+            verdict_verified=verified,
+            gate_failures=failures,
             head_contains_base=contains,
             base_paths_changed=moved,
         ))
     return rows
 
 
-def _check_states(rollup: Any) -> dict[str, str]:
-    """Map each reported check to its conclusion, keyed by the context name."""
-    states: dict[str, str] = {}
-    for entry in rollup or ():
-        if not isinstance(entry, Mapping):
-            continue
-        name = entry.get("name") or entry.get("context")
-        state = entry.get("conclusion") or entry.get("state")
-        if isinstance(name, str) and isinstance(state, str):
-            states[name] = state.upper()
-    return states
+def _git(repo_root: str, *args: str) -> Optional[list[str]]:
+    result = subprocess.run(
+        ["git", "-C", repo_root, *args], capture_output=True, text=True, check=False
+    )
+    return result.stdout.splitlines() if result.returncode == 0 else None
 
 
-def _required_contexts(slug: str, branch: str) -> Optional[frozenset[str]]:
-    """Required check contexts on ``branch``, or ``None`` if unreadable.
+def _ancestry(repo_root: str, base_tip: Optional[str], head: str) -> Optional[bool]:
+    """Whether ``head`` contains ``base_tip``, or ``None`` if unestablished.
 
-    ``None`` is deliberately distinct from an empty set: empty means the branch
-    verifiably requires nothing, while ``None`` means the contract could not be
-    read and must not be narrowed.
+    A missing object answers nothing, so the objects are required to be present
+    before the probe's exit status is read as an answer.
     """
-    try:
-        protection = _gh_json([
-            "api", f"repos/{slug}/branches/{branch}/protection/required_status_checks",
-        ])
-    except QueueReadError:
+    if not base_tip:
         return None
-    if not isinstance(protection, Mapping):
-        return None
-    declared = protection.get("checks")
-    if not isinstance(declared, list):
-        return None
-    contexts = {
-        entry.get("context") for entry in declared
-        if isinstance(entry, Mapping) and isinstance(entry.get("context"), str)
-    }
-    if len(contexts) != len(declared):
-        return None
-    return frozenset(str(context) for context in contexts)
+    for oid in (base_tip, head):
+        probe = subprocess.run(
+            ["git", "-C", repo_root, "cat-file", "-e", f"{oid}^{{commit}}"],
+            capture_output=True, text=True, check=False,
+        )
+        if probe.returncode != 0:
+            return None
+    result = subprocess.run(
+        ["git", "-C", repo_root, "merge-base", "--is-ancestor", base_tip, head],
+        capture_output=True, text=True, check=False,
+    )
+    return result.returncode == 0 if result.returncode in (0, 1) else None

@@ -374,11 +374,16 @@ def queue_command(
         return
     for row in rows:
         verdict = row["verdict"]
-        summary = "no verdict" if verdict is None else (
-            f"{verdict['decision']} by {verdict['reviewer_runtime']}"
-            f" head={'ok' if verdict['head_current'] else 'stale'}"
-            f" base={'ok' if verdict['base_current'] else 'stale'}"
-        )
+        if verdict is None:
+            summary = "no verdict"
+        else:
+            carrier = {True: "ok", False: "BAD", None: "?"}[verdict["verified"]]
+            summary = (
+                f"{verdict['decision']} by {verdict['reviewer_runtime']}"
+                f" carrier={carrier}"
+                f" head={'ok' if verdict['head_current'] else 'stale'}"
+                f" base={'ok' if verdict['base_current'] else 'stale'}"
+            )
         carry = " carry-forward-candidate" if row["carry_forward_candidate"] else ""
         typer.echo(
             f"#{row['number']:<4} {row['base_ref'][:34]:<34} {summary:<44}"
