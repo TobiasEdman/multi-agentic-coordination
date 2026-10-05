@@ -168,3 +168,62 @@ Extends base §10. Base lists "no DOCX/PDF in `.agents/`" and "no secrets in com
   owned clean worktree. Ambiguous transport outcomes are resolved by rereading
   the authority ref and otherwise fail closed. Never reset or rebase a caller's
   working tree automatically, and do not merge conflicting `claimed_by` fields.
+
+## <a id="claim-before-editing"></a>9. Claim the work object before editing it
+
+A branch push is not a claim. Two sessions produced independent corrections for
+the same two findings on one pull request, neither aware of the other: 55 lines
+and 391 lines, siblings of the same parent, conflicting in both shared files.
+Resolving it cost a full comparison round, and the comparison showed the smaller
+one carried three fail-opens and two false refusals the larger did not.
+
+Before editing a work object, record the claim where the other session will
+look -- the durable record, not a local branch. The cost of the claim is one
+append; the cost of skipping it was a discarded correction and a review round
+spent choosing between two.
+
+See [`docs/lessons-2026-10.md`](lessons-2026-10.md) section 5.
+
+## <a id="transported-decisions"></a>10. A transported decision carries its evidence
+
+A canonical verdict may be produced by one runtime and published by another --
+for instance a read-only reviewer launched by the counterpart runtime, whose
+report is transported through the Coordinator App. That is legitimate, and
+twice in this repository it was the only way a review happened at all.
+
+It is also unverifiable without evidence, and a verdict attributed to a runtime
+that cannot be checked is indistinguishable from a forged one. A transported
+decision therefore carries three artifacts, as a requirement rather than a
+courtesy:
+
+- the **report digest**, stated in the reasoning comment and matching the
+  retained original byte for byte;
+- a **process receipt** binding the repo-qualified work object
+  (`owner/repo#number`) and the full canonical tuple -- the reviewed head SHA,
+  the `baseRefName` and the base SHA -- together with the mode, the exit status
+  and the elapsed time. All three tuple fields are required, per
+  [`comms-protocol-rules.md`](governance/comms-protocol-rules.md) rule 3(a):
+  a head alone does not say which base was examined, because the target branch
+  can advance while that head stays unchanged;
+- a **tool audit** showing the call set, scored on what each call did rather
+  than on the tool it used. A read-only review performs no mutation -- no
+  write or edit, no state-changing command, no installation or dependency
+  change -- and no access unrelated to the reviewed object. Audited read-only
+  operations are permitted: local inspection such as `git show`, `git diff`
+  and `rg`, and authorised read-only GitHub reads of the reviewed object,
+  including the target-branch ref read that rule 3(a) requires. The canonical
+  `savant-reviewer` and `doc-qa` personas are read-only reviewers that
+  nonetheless list `Bash` in their `tools:` frontmatter, so banning the tool by
+  name bans the repository's own shipped reviewers. A
+  session under a stricter mandate -- offline, or confined to a supplied
+  bundle -- keeps that mandate, and its audit records the narrower set it
+  actually used.
+
+The resident session of the attributed runtime should check all three before
+treating the decision as its own runtime's -- including that the receipt's work
+object and canonical tuple are identical to the published verdict line's -- and
+say on the thread that it did.
+Transport is not authorship: the comment states which runtime decided and which
+transported, and the carrier authenticates neither.
+
+See [`docs/lessons-2026-10.md`](lessons-2026-10.md) section 4.

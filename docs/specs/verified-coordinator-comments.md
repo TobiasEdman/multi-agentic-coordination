@@ -79,7 +79,13 @@ body bytes are used for both POST and exact readback comparison.
 Preflight uses JWT-authenticated `GET /app` and
 `GET /app/installations/<expected-id>` to bind the App, installation and active
 status. Minting selects exactly one repository ID and exactly these permissions:
-`contents:read`, `issues:write`, `metadata:read`, `pull_requests:read`.
+`contents:read`, `issues:write`, `metadata:read`, `pull_requests:write`.
+The PR write permission was explicitly approved after the former read-only PR
+permission returned HTTP 403 on the observed live installation. GitHub's
+reference lists issue write permission as an alternative, but the same mismatch
+is reported in [rest-api-description#6994](https://github.com/github/rest-api-description/issues/6994).
+This token capability is broader than the transport's callable operations:
+the transport still denies PR creation, editing, reviews and merging.
 The token envelope is validated, then fixed GETs resolve the App slug's bot and
 immutable repository identity. No caller token, key environment variable, proxy
 or Python import override is admitted by the launcher environment.
