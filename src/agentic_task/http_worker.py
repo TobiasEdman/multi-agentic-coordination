@@ -127,7 +127,9 @@ def _validate_request(value: Any) -> dict[str, Any]:
     # endpoint: GitHub records merged_by on PUT /pulls/{n}/merge and nowhere
     # else, and POST /merges joins refs without touching the pull request. A
     # bodyless PUT is refused, so the verb cannot be used as a bare trigger.
-    if value["method"] not in {"GET", "POST", "PUT", "DELETE"} or not isinstance(
+    # PATCH supports base-only retargeting; the calling transport pins its
+    # endpoint and body, and the helper requires a body for this verb too.
+    if value["method"] not in {"GET", "POST", "PUT", "PATCH", "DELETE"} or not isinstance(
         value["url"], str
     ):
         raise ValueError("invalid HTTP helper method or URL")
@@ -148,8 +150,8 @@ def _validate_request(value: Any) -> dict[str, Any]:
         raise ValueError("invalid HTTP helper body flag")
     if value["method"] == "DELETE" and value["has_body"]:
         raise ValueError("HTTP helper DELETE must be bodyless")
-    if value["method"] == "PUT" and not value["has_body"]:
-        raise ValueError("HTTP helper PUT must carry a body")
+    if value["method"] in {"PUT", "PATCH"} and not value["has_body"]:
+        raise ValueError(f"HTTP helper {value['method']} must carry a body")
     deadline = value["deadline"]
     if (
         isinstance(deadline, bool)
