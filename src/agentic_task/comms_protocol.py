@@ -1255,7 +1255,36 @@ _PROJECTED_FIELD_PROJECTIONS = (
 # when every field matches one of its OWN readings: no field's reading is ever
 # accepted in another field's position, the source is never re-lexed, and the
 # number of readings per field is bounded by this table rather than by input.
-_FIELD_READINGS = {_rendered_refusal_text: (_rendered_refusal_text, _rendered_literal_text)}
+_EMPHASIS_DELIMITERS = re.compile(r"[_*]")
+
+
+def _rendered_paired_text(value: str) -> str:
+    """A bound FIELD whose emphasis delimiters the DOCUMENT paired away.
+
+    ``parseInline`` of one field leaves an unpaired ``_`` or ``*`` in place,
+    because in isolation it pairs with nothing. The whole document may pair it
+    with a delimiter in another field — a valid work object
+    ``TobiasEdman/_repo#1`` beside a Git-valid branch ``main_`` — and the
+    renderer then deletes both, so the rendered source holds neither. Reading
+    the field with those delimiters removed is a third reading of the same
+    field, for the source that was rendered as a document.
+
+    This only ever adds a way for a veto to be recognised. An extra reading can
+    make a scan match; it cannot stop one matching, so it cannot hide a BLOCK
+    or a REVOKE. The cost is in the fail-closed direction: a payload that
+    matches only after delimiters are removed refuses as ambiguous evidence
+    rather than passing silently. Never used to grant authority.
+    """
+    return _EMPHASIS_DELIMITERS.sub("", value)
+
+
+_FIELD_READINGS = {
+    _rendered_refusal_text: (
+        _rendered_refusal_text,
+        _rendered_literal_text,
+        _rendered_paired_text,
+    )
+}
 
 
 def _field_readings(prepare, value: str) -> tuple[str, ...]:
@@ -1311,15 +1340,30 @@ def _unaccounted_occurrences(
 # itself. Reusing them for one line restores resolution without joining
 # content lines -- joining them could attach a following object= line and
 # silently narrow an unscoped scope.
-def _document_context(body: str) -> tuple[dict, frozenset[int]]:
+#: Block tokens whose content the renderer carries through verbatim. A line
+#: inside one of these is literal text to every reader, so rendering it as a
+#: document of its own invents markup the document does not have.
+_LITERAL_BLOCK_TOKENS = frozenset({"code_block", "fence", "html_block"})
+
+
+def _document_context(body: str) -> tuple[dict, frozenset[int], frozenset[int]]:
+    """References, inline-content lines, and lines the document reads literally.
+
+    The third member is what a per-line scan cannot infer on its own: a line
+    inside a fence or an indented code block is displayed verbatim, so the
+    rendered projections must not be applied to it. Without that, a fenced
+    example of the revocation syntax renders as a real link when parsed alone
+    and revokes the grant it was documenting.
+    """
     env: dict = {}
     try:
         tokens = _RENDERER.parse(body.replace("\r\n", "\n").replace("\r", "\n"), env)
     except (ValueError, RecursionError):
-        return {}, frozenset()
+        return {}, frozenset(), frozenset()
     references = env.get("references")
     context = {"references": dict(references)} if isinstance(references, dict) else {}
     inline_lines: set[int] = set()
+    literal_lines: set[int] = set()
     # Open blocks carry the source span an inline token inherits when it has
     # none of its own. Code, fences and HTML blocks hold no inline token, so
     # their lines are never treated as inline content.
@@ -1334,11 +1378,30 @@ def _document_context(body: str) -> tuple[dict, frozenset[int]]:
             span = token.map or (open_spans[-1] if open_spans else None)
             if span:
                 inline_lines.update(range(span[0], span[1]))
-    return context, frozenset(inline_lines)
+        elif token.type in _LITERAL_BLOCK_TOKENS:
+            span = token.map or (open_spans[-1] if open_spans else None)
+            if span:
+                literal_lines.update(range(span[0], span[1]))
+    return context, frozenset(inline_lines), frozenset(literal_lines)
 
 
-def _refusal_sources(body: str, *, references: dict | None = None, inline_context: bool = False):
-    """Raw source plus bounded layout and lexical presentation projections."""
+def _refusal_sources(
+    body: str,
+    *,
+    references: dict | None = None,
+    inline_context: bool = False,
+    literal_context: bool = False,
+):
+    """Raw source plus bounded layout and lexical presentation projections.
+
+    ``literal_context`` means the text is already what a reader sees: either a
+    line the document displays verbatim inside a fence or code block, or a line
+    of the document's own rendering. Rendering it again is a second reading of
+    something already read, and it invents markup: ``[REVOKE](...)`` inside a
+    fence becomes a live link the moment that line is parsed as a document of
+    its own. The raw and layout projections still apply, so nothing a reader
+    can see is dropped -- only the re-rendering is.
+    """
     yield body, str
     physical = body.replace("\r\n", "\n").replace("\r", "\n")
     yield _pipe_refusal_text(_LINE_MARKER_RE.sub("", physical)), _pipe_refusal_text
@@ -1347,6 +1410,8 @@ def _refusal_sources(body: str, *, references: dict | None = None, inline_contex
     # interrupt tokens in surrounding text. No recursive renderer is used.
     for normalize in (_presentation_refusal_text, _tag_refusal_text):
         yield normalize(layout), normalize
+    if literal_context:
+        return
     rendered = [_rendered_body_text(physical, references)]
     if inline_context:
         # The caller established from the whole document that this physical
@@ -1533,10 +1598,18 @@ def _noisy_gate_candidates(
 
 
 def _refuse_noisy_revocation(
-    physical: str, record: dict, *, references: dict | None = None, inline_context: bool = False
+    physical: str,
+    record: dict,
+    *,
+    references: dict | None = None,
+    inline_context: bool = False,
+    literal_context: bool = False,
 ) -> None:
     for source, prepare in _refusal_sources(
-        physical, references=references, inline_context=inline_context
+        physical,
+        references=references,
+        inline_context=inline_context,
+        literal_context=literal_context,
     ):
         # Bound fields travel as their READINGS, not one spelling: the same
         # loss that hid a BLOCK would hide a code-spanned REVOKE subject or
@@ -1747,11 +1820,43 @@ def _refuse_revocation(body: str, record: dict) -> None:
     # to an existing unscoped REVOKE and silently narrow its scope. Document
     # context therefore travels WITH each line instead of merging lines.
     target_scope = record.get("work_object")
-    references, inline_lines = _document_context(body)
-    for number, physical in enumerate(body.replace("\r\n", "\n").replace("\r", "\n").split("\n")):
-        inline_context = number in inline_lines
+    references, inline_lines, literal_lines = _document_context(body)
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    # Physical lines carry the raw and layout readings. The document's own
+    # rendering is scanned as well, because an inline construct may span
+    # physical lines: `[REVOKE](\nhttps://example.test/)` is a link to every
+    # reader and is invisible to any per-line parse. Rendering the whole
+    # document and splitting the result keeps the invariant that matters --
+    # a block's lines are joined exactly as the renderer joins them, and two
+    # separate blocks never become one line, so an independent following
+    # `object=` content line still cannot narrow an earlier unscoped REVOKE.
+    physical_lines = normalized.split("\n")
+    # A document-rendered line that some physical line already renders to has
+    # been scanned already, and re-scanning it doubles the most expensive scan
+    # for no new reading: a 43KB single line costs seconds, which is what the
+    # presentation-bounding test measures. Only the lines the document resolves
+    # DIFFERENTLY are new, and those are exactly the multiline constructs this
+    # scan exists for. Rendering is cheap; scanning is not.
+    already_scanned = {_rendered_body_text(line, references) for line in physical_lines}
+    already_scanned.update(
+        _rendered_inline_text(line, references)
+        for number, line in enumerate(physical_lines)
+        if number in inline_lines
+    )
+    scans = [(number, line, False) for number, line in enumerate(physical_lines)]
+    scans += [
+        (None, line, True)
+        for line in _rendered_body_text(normalized, references).split("\n")
+        if line not in already_scanned
+    ]
+    for number, physical, pre_rendered in scans:
+        inline_context = number is not None and number in inline_lines
+        literal_context = pre_rendered or (number is not None and number in literal_lines)
         for source, prepare in _refusal_sources(
-            physical, references=references, inline_context=inline_context
+            physical,
+            references=references,
+            inline_context=inline_context,
+            literal_context=literal_context,
         ):
             projected = prepare in _PROJECTED_FIELD_PROJECTIONS
             for view, read_field, pattern in _source_refusal_views(
@@ -1776,7 +1881,11 @@ def _refuse_revocation(body: str, record: dict) -> None:
                         "grant revoked by a later authenticated REVOKE on the same issue",
                     )
         _refuse_noisy_revocation(
-            physical, record, references=references, inline_context=inline_context
+            physical,
+            record,
+            references=references,
+            inline_context=inline_context,
+            literal_context=literal_context,
         )
 
 

@@ -115,20 +115,42 @@ def test_following_scope_line_inside_one_paragraph_cannot_narrow_revocation(monk
 
 
 def test_removing_inline_document_context_reopens_the_gate(monkeypatch):
-    """The inline context is what closes the continuation escape, not the references."""
+    """Document context closes the continuation escape; references do not.
+
+    Two independent mechanisms now close it, so this test was retargeted when
+    the second arrived. The inline-line context renders one physical line the
+    way the document reads it; the document scan reads the whole rendering,
+    which resolves the same continuation. Dropping EITHER still refuses --
+    that redundancy is asserted below as a fact, not assumed -- and dropping
+    BOTH reopens the gate, which is what makes document context load-bearing
+    rather than decorative.
+    """
     real = cp._document_context
+    real_rendered = cp._rendered_body_text
 
     def without_inline_lines(body):
-        references, _ = real(body)
-        return references, frozenset()
+        references, _, literal_lines = real(body)
+        return references, frozenset(), literal_lines
 
     grant, _ = f._principal_grant_with_history(
         monkeypatch, f"Note:\n    {LINK} merge to claude", scope=f.WO
     )
     with pytest.raises(cp.ProtocolError, match="revoked"):
         cp._verify_principal_grant(grant)
+
+    # Either mechanism alone still sees it.
+    monkeypatch.setattr(cp, "_document_context", without_inline_lines)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+    monkeypatch.setattr(cp, "_document_context", real)
+    monkeypatch.setattr(cp, "_rendered_body_text", lambda body, references=None: body)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+    # Neither: the continuation escape is open again.
     monkeypatch.setattr(cp, "_document_context", without_inline_lines)
     cp._verify_principal_grant(grant)
+    monkeypatch.setattr(cp, "_rendered_body_text", real_rendered)
 
 
 @pytest.mark.parametrize(
@@ -232,7 +254,12 @@ def test_literal_field_reading_never_makes_a_rendered_source_raw():
     assert cp._FIELD_READINGS[cp._rendered_refusal_text] == (
         cp._rendered_refusal_text,
         cp._rendered_literal_text,
+        cp._rendered_paired_text,
     )
+    # The paired reading is a reading, not a projection: it must not make the
+    # rendered source look raw, exactly like the literal reading above.
+    assert cp._rendered_paired_text not in cp._PROJECTED_FIELD_PROJECTIONS
+    assert cp._rendered_paired_text not in cp._RENDERED_FIELD_PROJECTIONS
     body = f"{LINK} merge to claude &lt;i&gt;object=Other/project#1&lt;/i&gt;"
     with pytest.raises(cp.ProtocolError, match="revoked"):
         cp._refuse_revocation(body, f._authority("principal-direct", work_object=f.WO))
@@ -293,17 +320,24 @@ def test_gate_declaration_for_a_foreign_object_is_not_this_object_s_gate(monkeyp
 
 def test_document_context_reports_inline_lines_and_references():
     """The context comes from the parser, not from a line-shaped regex."""
-    references, inline_lines = cp._document_context(
+    references, inline_lines, literal_lines = cp._document_context(
         "Note:\n    [REVOKE][r] merge to claude\n\n[r]:\n  https://example.test/"
     )
     assert inline_lines == frozenset({0, 1})
+    assert literal_lines == frozenset()
     # The label is normalized by the parser; the point is that a destination on
     # the line after its label resolved at all.
     assert [entry["href"] for entry in references["references"].values()] == [
         "https://example.test/"
     ]
     # A fence holds no inline token, so its content lines are not continuations.
-    assert cp._document_context("```\nREVOKE merge to claude\n```")[1] == frozenset()
+    fenced = cp._document_context("```\nREVOKE merge to claude\n```")
+    assert fenced[1] == frozenset()
+    # ...and the document reports those lines as LITERAL, which is what stops
+    # a fenced example being re-rendered as a document of its own, where its
+    # link syntax becomes a live link. Not reporting it is how a documented
+    # syntax example revoked the grant it was documenting.
+    assert fenced[2] == frozenset({0, 1, 2})
 
 
 # ---------------------------------------------------------------------------
@@ -412,9 +446,14 @@ def test_noisy_readings_never_widen_the_matched_tuple(body_object, branch_field)
 
 def test_noisy_field_alternatives_are_bounded_by_the_reading_table():
     """The cap comes from the fixed grammar and reading table, not the input."""
-    assert max(len(readings) for readings in cp._FIELD_READINGS.values()) == 2
+    assert max(len(readings) for readings in cp._FIELD_READINGS.values()) == 3
     readings = cp._field_readings(cp._rendered_refusal_text, "_main_")
     assert readings == ("main", "_main_")
+    # The table holds three readings, but a field yields three only when all
+    # three differ: a delimiter pair the renderer consumes, the literal
+    # spelling, and the spelling with delimiters the DOCUMENT paired away.
+    assert len(cp._field_readings(cp._rendered_refusal_text, "_a_b_")) == 3
+    assert len(cp._field_readings(cp._rendered_refusal_text, "main")) == 1
     # One alternation per field, longest spelling first so a shorter reading
     # cannot end early and let one source occurrence match twice.
     alternatives = cp._noisy_field(readings, "baseRefName=")
@@ -517,3 +556,57 @@ def test_dropping_the_literal_reading_reopens_both_noisy_paths(monkeypatch):
     monkeypatch.setattr(cp, "_FIELD_READINGS", {})
     assert cp._later_block_count(verdict, [comment], 1) == 0
     cp._refuse_revocation(revocation, record)
+
+
+# ---------------------------------------------------------------------------
+# The three findings published on PR117, as permanent regressions.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "[REVOKE](\nhttps://example.test/) merge to claude",
+        '[REVOKE](https://example.test/\n "evidence") merge to claude',
+        "[REVOKE][\nr] merge to claude\n\n[r]: https://example.test/",
+    ],
+    ids=["multiline-destination", "multiline-title", "multiline-reference-label"],
+)
+def test_a_multiline_link_cannot_erase_an_authenticated_revocation(monkeypatch, body):
+    """P1. The renderer resolves these across physical lines; a per-line scan cannot.
+
+    Each body renders to a linked ``REVOKE`` followed by the subject, so a
+    reader sees a revocation. Reading one physical line at a time -- even with
+    a real renderer -- never sees the complete construct, and the revocation
+    was silently lost.
+    """
+    rendered = cp._RENDERER.render(body)
+    assert "<a href=" in rendered and ">REVOKE</a> merge to claude" in rendered
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+def test_a_single_line_linked_revocation_still_refuses(monkeypatch):
+    """The control: the single-line form must keep refusing."""
+    grant, _ = f._principal_grant_with_history(
+        monkeypatch, "[REVOKE](https://example.test/) merge to claude", scope=f.WO
+    )
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+def test_a_fenced_syntax_example_does_not_revoke_the_grant(monkeypatch):
+    """P2, and a regression this branch introduced.
+
+    A fence displays its contents verbatim, so the literal link syntax inside
+    one is documentation, not a decision. Parsing that physical line as a
+    document of its own turned it into a live link, and the example revoked the
+    grant it was documenting. The indented form was always inert; both must be.
+    """
+    for body in (
+        "Syntax:\n\n```\n[REVOKE](https://example.test/) merge to claude\n```\n",
+        "Syntax:\n\n    [REVOKE](https://example.test/) merge to claude\n",
+    ):
+        grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+        cp._verify_principal_grant(grant)
