@@ -1161,6 +1161,7 @@ def _carry(**extra):
         "from": BASE,
         "to": LIVE,
         "status": "ahead",
+        "bases": [LIVE],
         "base_paths_changed": ["docs/other.md", "src/agentic_task/unrelated.py"],
         "pr_paths": ["src/agentic_task/thing.py", "tests/test_thing.py"],
         "merge_ref_sha": MERGE_REF,
@@ -1202,6 +1203,10 @@ def test_a_base_move_without_a_carry_forward_reading_is_still_tuple_drift():
         pytest.param({"status": "diverged"}, id="base-diverged"),
         pytest.param({"status": "behind"}, id="base-behind"),
         pytest.param({"status": "identical"}, id="base-identical-is-not-a-move"),
+        pytest.param({"bases": None}, id="spanned-bases-unlisted"),
+        pytest.param({"bases": []}, id="spanned-bases-empty"),
+        pytest.param({"bases": ["d" * 40]}, id="spanned-bases-do-not-end-at-live-tip"),
+        pytest.param({"bases": ["not-a-sha", LIVE]}, id="spanned-bases-malformed"),
         pytest.param({"base_paths_changed": ["tests/test_thing.py"]}, id="overlapping-path"),
         pytest.param({"base_paths_changed": None}, id="base-paths-unreadable"),
         pytest.param({"pr_paths": None}, id="pr-paths-unreadable"),
@@ -1328,6 +1333,7 @@ def test_snapshot_reads_the_full_carry_forward_when_the_base_moved(jit_sources):
         "from": BASE,
         "to": LIVE,
         "status": "ahead",
+        "bases": [LIVE],
         "base_paths_changed": ["docs/other.md"],
         "pr_paths": ["src/agentic_task/thing.py"],
         "merge_ref_sha": MERGE_REF,
@@ -1361,6 +1367,14 @@ def test_snapshot_records_a_rename_as_both_paths(jit_sources):
     [
         pytest.param("compare", {"status": "ahead", "total_commits": 250, "files": []},
                      "base_paths_changed", id="compare-at-the-commit-cap"),
+        pytest.param("compare", {"status": "ahead", "total_commits": 2,
+                                 "files": [{"filename": "docs/other.md"}],
+                                 "commits": [{"sha": "e" * 40}]},
+                     "bases", id="compare-commit-list-shorter-than-total"),
+        pytest.param("compare", {"status": "ahead", "total_commits": 1,
+                                 "files": [{"filename": "docs/other.md"}],
+                                 "commits": [{"sha": "d" * 40}]},
+                     "bases", id="compare-commit-list-does-not-end-at-live-tip"),
         pytest.param("compare", {"status": "ahead", "total_commits": 1,
                                  "files": [{"filename": f"f{i}"} for i in range(300)]},
                      "base_paths_changed", id="compare-at-the-file-cap"),
@@ -1418,6 +1432,50 @@ def test_snapshot_records_an_unattributable_merge_ref_producer_as_unknown(jit_so
     jit["required_contexts"] = [_req("t", 7)]
     ok, failures = cp.evaluate_gate_readings(_verdict(), jit, datetime.now(timezone.utc))
     assert not ok and "tuple-unchanged" in failures
+
+
+MID = "d" * 40  # a main commit between the reviewed base and the live tip
+
+
+@pytest.mark.parametrize("blocked_base", [BASE, MID, LIVE], ids=["reviewed-base", "intermediate-base", "live-base"])
+def test_carry_forward_preserves_later_blocks(jit_sources, blocked_base):
+    """Codex's P1 on #123. A later BLOCK on this head against ANY base the
+    carry-forward spans — the reviewed one, an intermediate main commit, or
+    the live tip — is an objection the carried PASS must not outrank. Before
+    the fix only the reviewed base was scanned, so a BLOCK on the live base
+    counted as zero and the old PASS authorized the landing."""
+    _moved_sources(jit_sources)
+    jit_sources["compare"] = {"status": "ahead", "total_commits": 2,
+                              "files": [{"filename": "docs/other.md"}],
+                              "commits": [{"sha": MID}, {"sha": LIVE}]}
+    comment = _later_block_comment()
+    comment["body"] = comment["body"].replace("base=" + BASE, "base=" + blocked_base)
+    jit_sources["comments"] = [[comment]]
+    verdict = _verdict()
+    snapshot = cp.gh_jit_snapshot(verdict, "codex", [])
+    assert snapshot["later_blocks"] >= 1
+    allowed, failures = cp.evaluate_gate_readings(verdict, snapshot, datetime.now(timezone.utc))
+    assert not allowed and "review-decision" in failures
+
+
+def test_carry_forward_refuses_when_the_spanned_bases_cannot_be_listed(jit_sources):
+    """If the compare's commit list is incomplete or missing, the set of bases
+    a later BLOCK could have been posted against is unknown; the carry-forward
+    refuses rather than scan only the two ends."""
+    _moved_sources(jit_sources)
+    jit_sources["compare"] = {"status": "ahead", "total_commits": 1,
+                              "files": [{"filename": "docs/other.md"}]}  # no commits list
+    snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert snapshot["base_carry_forward"]["bases"] is None
+    allowed, failures = cp.evaluate_gate_readings(_verdict(), snapshot, datetime.now(timezone.utc))
+    assert not allowed and "tuple-unchanged" in failures
+
+
+def test_an_unmoved_base_scans_later_blocks_exactly_as_before(jit_sources):
+    comment = _later_block_comment()
+    jit_sources["comments"] = [[comment]]
+    snapshot = cp.gh_jit_snapshot(_verdict(), "codex", [])
+    assert snapshot["later_blocks"] == 1 and snapshot["base_carry_forward"] is None
 
 
 def test_merge_gate_reading_returns_the_snapshot_it_scored(monkeypatch, jit_sources):
@@ -2603,7 +2661,8 @@ def jit_sources(monkeypatch):
         "comments": [[]],
         # Carry-forward sources (Phase 2c). Read only when the base moved.
         "compare": {"status": "ahead", "total_commits": 1,
-                    "files": [{"filename": "docs/other.md"}]},
+                    "files": [{"filename": "docs/other.md"}],
+                    "commits": [{"sha": "e" * 40}]},
         "pull_files": [[{"filename": "src/agentic_task/thing.py"}]],
         "pull": {"merge_commit_sha": "f" * 40, "head": {"sha": HEAD}},
         "merge_commit": {"sha": "f" * 40, "parents": [{"sha": "e" * 40}, {"sha": HEAD}]},

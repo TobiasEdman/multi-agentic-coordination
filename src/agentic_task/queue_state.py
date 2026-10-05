@@ -273,9 +273,14 @@ def derive_row(
         # The gate was consulted on this exact verdict and allowed it, which
         # under Phase 2c means it read the live base as strictly ahead, found
         # no overlapping path, and found the required checks on the merge ref
-        # of exactly [live base, head]. The stale base SHA is then not an
-        # obstacle; `integrate` binds the merge to the live base it read.
-        blockers = [name for name in blockers if name != "verdict_base_stale"]
+        # of exactly [live base, head]. Neither the stale base SHA nor the
+        # head not containing the live base is then an obstacle: the second is
+        # the ordinary shape of a carry-forward, since the base is what moved.
+        # Unreadable ancestry is still its own blocker; only a definite
+        # "behind" is excused, and only here.
+        blockers = [
+            name for name in blockers if name not in ("verdict_base_stale", "behind_base")
+        ]
 
     driving = next((name for name in BLOCKER_ORDER if name in blockers), None)
     return {

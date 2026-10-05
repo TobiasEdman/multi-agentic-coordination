@@ -2506,6 +2506,16 @@ def _carry_forward_allows(verdict: dict, jit: dict) -> bool:
     # diverged or rewritten base is a different history, not a move.
     if reading.get("status") != "ahead":
         return False
+    # The span must be fully listed and end at the live tip, because every
+    # base in it was scanned for a later BLOCK; an unknown middle is a base an
+    # objection could have been posted against unseen.
+    bases = reading.get("bases")
+    if not (
+        isinstance(bases, list) and bases
+        and all(isinstance(b, str) and COMMIT_SHA_RE.fullmatch(b) for b in bases)
+        and bases[-1] == live
+    ):
+        return False
     moved, touched = reading.get("base_paths_changed"), reading.get("pr_paths")
     if not (_is_path_list(moved) and _is_path_list(touched) and touched):
         return False
@@ -3272,7 +3282,9 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # A timestamp API filter can discard same-second records before id ordering
     # ever sees them. Fetch all pages and filter solely by immutable comment id.
     later = _gh_json_all(f"repos/{repo}/issues/{number}/comments")
-    later_blocks = _later_block_count(verdict, later, carrier_id)
+    # Counted below, once the live base is known: under a carry-forward the
+    # PASS is used against bases it never named, and a later BLOCK posted
+    # against any of them is an objection it must not outrank.
     # A PR's baseRefOid can remain frozen after its target branch advances.
     # Bind approval to the live branch tip, read last to reduce staleness.
     # These separate reads still do not make evaluation and merge atomic.
@@ -3312,6 +3324,19 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         base_carry_forward = _base_carry_forward_reading(
             repo, number, verdict["head_sha"], verdict["base_sha"], base_object["sha"]
         )
+    # Every base the move spans is scanned for a later BLOCK on this head: the
+    # reviewed one, each main commit between, and the live tip. When the base
+    # did not move this is exactly the previous single scan. When the span
+    # could not be listed, the two ends are still scanned here and the
+    # carry-forward is refused by the evaluator for the unknown middle.
+    spanned = [verdict["base_sha"]]
+    if base_carry_forward is not None:
+        for sha in list(base_carry_forward.get("bases") or []) + [base_object["sha"]]:
+            if sha not in spanned:
+                spanned.append(sha)
+    later_blocks = sum(
+        _later_block_count(dict(verdict, base_sha=sha), later, carrier_id) for sha in spanned
+    )
     return {
         "head_sha": head_sha,
         "base_ref_name": base_ref_name,
@@ -3373,12 +3398,12 @@ def _base_carry_forward_reading(
     """
     reading: dict = {
         "from": verdict_base, "to": live_base, "status": None,
-        "base_paths_changed": None, "pr_paths": None,
+        "bases": None, "base_paths_changed": None, "pr_paths": None,
         "merge_ref_sha": None, "merge_ref_parents": None, "merge_ref_check_runs": None,
     }
     try:
         comparison = _gh_json(
-            ["api", f"repos/{repo}/compare/{verdict_base}...{live_base}?per_page=100&page=1"]
+            ["api", f"repos/{repo}/compare/{verdict_base}...{live_base}?per_page=250&page=1"]
         )
         if isinstance(comparison, dict):
             status = comparison.get("status")
@@ -3392,6 +3417,19 @@ def _base_carry_forward_reading(
                 reading["base_paths_changed"] = _paths_of(
                     comparison.get("files"), cap=_COMPARE_FILE_CAP
                 )
+                # The main commits the move spans, oldest first, ending at the
+                # live tip. A later BLOCK may have been posted against any of
+                # them. Complete or None: a partial span cannot be scanned.
+                commits = comparison.get("commits")
+                if (
+                    isinstance(commits, list) and len(commits) == total
+                    and all(
+                        isinstance(c, dict) and isinstance(c.get("sha"), str)
+                        and COMMIT_SHA_RE.fullmatch(c["sha"]) for c in commits
+                    )
+                    and commits and commits[-1]["sha"] == live_base
+                ):
+                    reading["bases"] = [c["sha"] for c in commits]
     except (ProtocolError, ValueError, OSError):
         pass
     try:

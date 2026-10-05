@@ -304,6 +304,43 @@ def test_a_candidate_the_gate_allows_is_ready_despite_the_stale_base_sha():
     assert row["next_owner"] == "claude"
 
 
+def test_gate_allowed_carry_forward_does_not_require_refresh():
+    """Codex's P1 on #123. In the normal carry-forward graph the reviewed head
+    does NOT contain the live base — that is what moved. `behind_base` is
+    therefore the ordinary state of an allowed carry-forward, not an obstacle;
+    telling the author to bring main in would defeat the carry-forward."""
+    row = _row(
+        base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
+        base_paths_changed=frozenset({"docs/unrelated.md"}),
+        head_contains_base=False, gate_failures=[],
+    )
+    assert row["carry_forward_candidate"] is True
+    assert row["blockers"] == []
+    assert row["next_action"] == "integrate"
+    assert row["next_owner"] == "claude"
+
+
+def test_unreadable_ancestry_still_blocks_an_allowed_carry_forward():
+    row = _row(
+        base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
+        base_paths_changed=frozenset({"docs/unrelated.md"}),
+        head_contains_base=None, gate_failures=[],
+    )
+    assert row["carry_forward_candidate"] is True
+    assert row["blocker"] == "ancestry_unreadable" and row["next_action"] != "integrate"
+
+
+def test_behind_base_stays_when_the_gate_refuses_a_candidate():
+    row = _row(
+        base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
+        base_paths_changed=frozenset({"docs/unrelated.md"}),
+        head_contains_base=False, gate_failures=["tuple-unchanged"],
+    )
+    assert row["carry_forward_candidate"] is True
+    assert "behind_base" in row["blockers"] and "verdict_base_stale" in row["blockers"]
+    assert row["next_action"] != "integrate"
+
+
 @pytest.mark.parametrize(
     "extra",
     [
