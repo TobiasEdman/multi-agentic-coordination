@@ -198,13 +198,31 @@ courtesy:
 
 - the **report digest**, stated in the reasoning comment and matching the
   retained original byte for byte;
-- a **process receipt** binding the reviewed `source_head`, the mode, the exit
-  status and the elapsed time;
-- a **tool audit** showing the call set, which must contain no write, edit or
-  shell tool for a read-only review.
+- a **process receipt** binding the repo-qualified work object
+  (`owner/repo#number`) and the full canonical tuple -- the reviewed head SHA,
+  the `baseRefName` and the base SHA -- together with the mode, the exit status
+  and the elapsed time. All three tuple fields are required, per
+  [`comms-protocol-rules.md`](governance/comms-protocol-rules.md) rule 3(a):
+  a head alone does not say which base was examined, because the target branch
+  can advance while that head stays unchanged;
+- a **tool audit** showing the call set, scored on what each call did rather
+  than on the tool it used. A read-only review performs no mutation -- no
+  write or edit, no state-changing command, no installation or dependency
+  change -- and no access unrelated to the reviewed object. Audited read-only
+  operations are permitted: local inspection such as `git show`, `git diff`
+  and `rg`, and authorised read-only GitHub reads of the reviewed object,
+  including the target-branch ref read that rule 3(a) requires. The canonical
+  `savant-reviewer` and `doc-qa` personas are read-only reviewers that
+  nonetheless list `Bash` in their `tools:` frontmatter, so banning the tool by
+  name bans the repository's own shipped reviewers. A
+  session under a stricter mandate -- offline, or confined to a supplied
+  bundle -- keeps that mandate, and its audit records the narrower set it
+  actually used.
 
 The resident session of the attributed runtime should check all three before
-treating the decision as its own runtime's, and say on the thread that it did.
+treating the decision as its own runtime's -- including that the receipt's work
+object and canonical tuple are identical to the published verdict line's -- and
+say on the thread that it did.
 Transport is not authorship: the comment states which runtime decided and which
 transported, and the carrier authenticates neither.
 
