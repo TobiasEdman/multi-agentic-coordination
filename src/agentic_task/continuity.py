@@ -452,6 +452,25 @@ def _snapshot_matches_repository(text: str, identity: Mapping[str, str]) -> bool
         return False
 
 
+def _inbox_record_targets(record: Mapping[str, Any], receiver: str) -> bool:
+    """Select a recipient without granting authority to the message.
+
+    Old records are repository broadcasts excluding their sender. An explicit
+    address may include the sender, but a partial or malformed address must
+    never silently become a broadcast.
+    """
+    if "to" not in record and "to_runtime" not in record:
+        return record.get("from") != receiver
+    runtime, target = record.get("to_runtime"), record.get("to")
+    return (
+        isinstance(runtime, str)
+        and runtime in RUNTIMES
+        and isinstance(target, str)
+        and re.fullmatch(re.escape(runtime) + r"-[0-9a-f]{16}", target) is not None
+        and target == receiver
+    )
+
+
 def send_message(
     repo: Path,
     runtime: str,
@@ -462,6 +481,8 @@ def send_message(
     ttl_seconds: int = DEFAULT_INBOX_TTL_SECONDS,
     wake_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     codex_executable: Path | None = None,
+    recipient_runtime: str | None = None,
+    recipient_session: str | None = None,
 ) -> dict[str, Any]:
     identity = repository_identity(repo)
     runtime = _runtime(runtime)
@@ -471,6 +492,14 @@ def send_message(
         raise ContinuityError("message exceeds 2000 characters")
     if ttl_seconds < 1 or ttl_seconds > 86400:
         raise ContinuityError("message TTL must be between 1 and 86400 seconds")
+    if (recipient_runtime is None) != (recipient_session is None):
+        raise ContinuityError("recipient runtime and session must be provided together")
+    recipient = None
+    if recipient_runtime is not None:
+        if not isinstance(recipient_runtime, str) or not isinstance(recipient_session, str):
+            raise ContinuityError("recipient runtime and session must be strings")
+        recipient_runtime = _runtime(recipient_runtime)
+        recipient = _session_component(recipient_runtime, recipient_session)
     now_value = datetime.now(timezone.utc)
     now = now_value.isoformat(timespec="seconds").replace("+00:00", "Z")
     sender = _session_component(runtime, session_id)
@@ -486,6 +515,8 @@ def send_message(
         .replace("+00:00", "Z"),
         "message": message.strip(),
     }
+    if recipient is not None:
+        record.update(to=recipient, to_runtime=recipient_runtime)
     base = root or continuity_root()
     path = base / "session-inbox" / f"{identity['key']}.jsonl"
     with _locked(path.parent / f"{path.name}.lock"):
@@ -695,7 +726,7 @@ def _read_codex_wake_targets(
                     or value.get("repository_key") != identity["key"]
                     or value.get("session") != component
                     or name != f"{component}.json"
-                    or component == record.get("from")
+                    or not _inbox_record_targets(record, component)
                     or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", thread_id) is None
                 ):
                     continue
@@ -926,7 +957,7 @@ def _consume_inbox_records(
         if not isinstance(record, dict) or not isinstance(record.get("id"), str):
             continue
         message_id = record["id"]
-        if len(message_id) > 1024 or record.get("from") == receiver:
+        if len(message_id) > 1024 or not _inbox_record_targets(record, receiver):
             continue
         # Fixed-size digest keys keep all 4,096 admitted IDs below the
         # reader's 1 MiB bound, even with Unicode/escaped input identifiers.
@@ -1254,7 +1285,7 @@ def _offer_inbox_records(
                 seen.add(message_id)
                 pending.pop(message_id, None)
                 continue
-            if expiry <= current or record.get("from") == receiver:
+            if expiry <= current or not _inbox_record_targets(record, receiver):
                 seen.add(message_id)
                 pending.pop(message_id, None)
                 continue
@@ -1295,6 +1326,7 @@ def _format_inbox_context(fresh: Sequence[Mapping[str, Any]]) -> str:
                     "id": item.get("id", "?"),
                     "message": item.get("message", ""),
                     "ts": item.get("ts", "?"),
+                    **{key: item[key] for key in ("to", "to_runtime") if key in item},
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -2786,6 +2818,8 @@ def build_parser() -> argparse.ArgumentParser:
     tell.add_argument("--session", required=True)
     tell.add_argument("--message", required=True)
     tell.add_argument("--ttl-seconds", type=int, default=DEFAULT_INBOX_TTL_SECONDS)
+    tell.add_argument("--to-runtime", help="Address one runtime/session instead of broadcasting")
+    tell.add_argument("--to-session", help="Opaque native session ID; requires --to-runtime")
 
     handoff = sub.add_parser("handoff")
     handoff.add_argument("--repo", type=Path, required=True)
@@ -2884,6 +2918,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.session,
                     args.message,
                     ttl_seconds=args.ttl_seconds,
+                    recipient_runtime=args.to_runtime,
+                    recipient_session=args.to_session,
                 )
             )
         elif args.command == "handoff":
