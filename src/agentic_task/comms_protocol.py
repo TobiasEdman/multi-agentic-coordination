@@ -1349,15 +1349,23 @@ _LITERAL_BLOCK_TOKENS = frozenset({"code_block", "fence", "html_block"})
 def _document_context(
     body: str,
 ) -> tuple[dict, frozenset[int], frozenset[int], tuple[str, ...]]:
-    """References, inline-content lines, literal lines, and per-block renderings.
+    """References, inline-content lines, literal lines, and rendered visible lines.
 
     The fourth member is the document's own resolution of each inline block,
-    rendered separately. Rendering the whole document and splitting the result
-    on newlines does NOT separate blocks: the projection marks a paragraph
-    boundary with sentinels, not a newline, so two paragraphs arrive as one
-    line and an unrelated following ``object=`` attaches as a foreign scope to
-    an earlier unscoped revocation. Per-block rendering makes the boundary
-    structural, which adjacent-scope parsing cannot cross.
+    rendered separately and then split into the lines a reader sees. Both
+    halves are load-bearing. Rendering the whole document and splitting the
+    result on newlines does NOT separate blocks: the projection marks a
+    paragraph boundary with sentinels, not a newline, so two paragraphs arrive
+    as one line and an unrelated following ``object=`` attaches as a foreign
+    scope to an earlier unscoped revocation. Per-block rendering makes that
+    boundary structural. Within a block the renderer joins physical lines, and
+    it must, or a multiline link never resolves -- but a soft or hard break it
+    carries through is still a line to the reader, and an ``object=`` on the
+    next one is a different statement. Splitting the rendering on those breaks
+    HERE, before any lossy view, is what makes that boundary structural too:
+    excluding the newline from the scope gap only protected it while a newline
+    still existed, and the normalized view folds breaks to spaces while the
+    noisy view folds them to sentinels, both of which the gap must permit.
 
     The third member is what a per-line scan cannot infer on its own: a line
     inside a fence or an indented code block is displayed verbatim, so the
@@ -1374,7 +1382,7 @@ def _document_context(
     context = {"references": dict(references)} if isinstance(references, dict) else {}
     inline_lines: set[int] = set()
     literal_lines: set[int] = set()
-    blocks: list[str] = []
+    rendered_lines: list[str] = []
     # Open blocks carry the source span an inline token inherits when it has
     # none of its own. Code, fences and HTML blocks hold no inline token, so
     # their lines are never treated as inline content.
@@ -1390,14 +1398,18 @@ def _document_context(
             if span:
                 inline_lines.update(range(span[0], span[1]))
             try:
-                blocks.append(_render_tokens([token]))
+                rendered = _render_tokens([token])
             except (ValueError, RecursionError):
-                pass
+                continue
+            # `_render_tokens` emits exactly one "\n" per soft or hard break,
+            # so this split is the renderer's own line structure, not a regex
+            # over source text. An empty line carries nothing to scan.
+            rendered_lines.extend(line for line in rendered.split("\n") if line)
         elif token.type in _LITERAL_BLOCK_TOKENS:
             span = token.map or (open_spans[-1] if open_spans else None)
             if span:
                 literal_lines.update(range(span[0], span[1]))
-    return context, frozenset(inline_lines), frozenset(literal_lines), tuple(blocks)
+    return context, frozenset(inline_lines), frozenset(literal_lines), tuple(rendered_lines)
 
 
 def _refusal_sources(
@@ -1812,6 +1824,15 @@ _REVOKE_SCOPE_RE = re.compile(
 # document on newlines did not separate blocks because paragraph boundaries are
 # sentinels, and per-block rendering reintroduced within-block narrowing. The
 # boundary was never the problem; conflating the two concerns was.
+#
+# This gap is the second line of defence, not the first. `_document_context`
+# already delivers the rendering one visible line at a time, so no scanned
+# string carries a line break into any view. Excluding the break here protects
+# only the raw and layout views, where the break still exists; the normalized
+# view folds it to a space and the noisy view to a sentinel, and neither can be
+# excluded without breaking inline matching. A scan input with a break in it
+# is therefore a bug upstream, and this pattern must never be the reason a
+# boundary held.
 _SCOPE_GAP = r"(?:[^\S\n\r]|\x00)"
 _SCOPE_START_RE = re.compile(
     _SCOPE_GAP + r"+object" + _SCOPE_GAP + r"*=" + _SCOPE_GAP + r"*"
@@ -1852,16 +1873,16 @@ def _refuse_revocation(body: str, record: dict) -> None:
     # to an existing unscoped REVOKE and silently narrow its scope. Document
     # context therefore travels WITH each line instead of merging lines.
     target_scope = record.get("work_object")
-    references, inline_lines, literal_lines, rendered_blocks = _document_context(body)
+    references, inline_lines, literal_lines, rendered_lines = _document_context(body)
     normalized = body.replace("\r\n", "\n").replace("\r", "\n")
     # Physical lines carry the raw and layout readings. The document's own
     # rendering is scanned as well, because an inline construct may span
     # physical lines: `[REVOKE](\nhttps://example.test/)` is a link to every
-    # reader and is invisible to any per-line parse. Rendering the whole
-    # document and splitting the result keeps the invariant that matters --
-    # a block's lines are joined exactly as the renderer joins them, and two
-    # separate blocks never become one line, so an independent following
-    # `object=` content line still cannot narrow an earlier unscoped REVOKE.
+    # reader and is invisible to any per-line parse. The rendering arrives one
+    # VISIBLE line at a time: multiline constructs are already resolved, and
+    # neither a block boundary nor a line break inside a block survives into a
+    # scanned string, so an independent following `object=` line cannot narrow
+    # an earlier unscoped REVOKE in any view, lossy or not.
     physical_lines = normalized.split("\n")
     # A document-rendered line that some physical line already renders to has
     # been scanned already, and re-scanning it doubles the most expensive scan
@@ -1883,9 +1904,7 @@ def _refuse_revocation(body: str, record: dict) -> None:
         if number in inline_lines:
             already_scanned.add(_rendered_inline_text(line, references))
     scans = [(number, line, False) for number, line in enumerate(physical_lines)]
-    scans += [
-        (None, block, True) for block in rendered_blocks if block not in already_scanned
-    ]
+    scans += [(None, line, True) for line in rendered_lines if line not in already_scanned]
     for number, physical, pre_rendered in scans:
         inline_context = number is not None and number in inline_lines
         literal_context = pre_rendered or (number is not None and number in literal_lines)

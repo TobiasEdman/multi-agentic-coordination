@@ -341,6 +341,13 @@ def test_document_context_reports_inline_lines_and_references():
     # link syntax becomes a live link. Not reporting it is how a documented
     # syntax example revoked the grant it was documenting.
     assert fenced[2] == frozenset({0, 1, 2})
+    # The fourth member is the rendering split into VISIBLE lines: the link is
+    # resolved across its physical lines, and the scope on the next line stays
+    # a line of its own. Two paragraphs stay two entries, never one joined line.
+    assert cp._document_context(
+        "[REVOKE](\nhttps://example.test/) merge to claude\nobject=Other/project#1"
+    )[3] == ("REVOKE merge to claude", "object=Other/project#1")
+    assert cp._document_context("one\n\ntwo")[3] == ("one", "two")
 
 
 # ---------------------------------------------------------------------------
@@ -696,3 +703,84 @@ def test_a_scope_on_another_line_of_one_block_cannot_narrow_a_revocation(
     grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
     with pytest.raises(cp.ProtocolError, match="revoked"):
         cp._verify_principal_grant(grant)
+
+
+# ---------------------------------------------------------------------------
+# The line boundary must exist BEFORE every lossy normalization.
+#
+# Excluding the newline from the scope gap only works while a newline still
+# exists. The normalized view folds line breaks to spaces and the noisy view
+# folds them to sentinels, which the gap permits, so a rendered revocation that
+# needs either transformation could still acquire ``object=`` from its next
+# content line. The boundary is therefore made structural: the document's
+# rendering is split into its visible lines after the renderer has resolved
+# multiline constructs, and each line is scanned on its own.
+# ---------------------------------------------------------------------------
+
+_NOISE = [
+    pytest.param("\u00a0", id="nbsp"),
+    pytest.param("\u202f", id="narrow-nbsp"),
+    pytest.param("\u2009", id="thin-space"),
+    pytest.param("\u200b", id="zero-width-cf"),
+]
+_BREAK_FORMS = [
+    pytest.param("\n", id="soft"),
+    pytest.param("  \n", id="hard-spaces"),
+    pytest.param("\\\n", id="hard-backslash"),
+]
+
+
+@pytest.mark.parametrize("noise", _NOISE)
+@pytest.mark.parametrize("break_form", _BREAK_FORMS)
+def test_a_noisy_multiline_revocation_cannot_acquire_next_line_scope(
+    monkeypatch, noise, break_form
+):
+    """P1. The same invariant must hold in the normalized and noisy views.
+
+    A Cf character inside the linked decision reaches the normalized exact
+    path; a non-ASCII space reaches the noisy path. Both views erase the line
+    break before the scope gap can refuse to cross it, so the gap alone cannot
+    protect the boundary.
+    """
+    label = "REVO" + noise + "KE"
+    body = (
+        "[" + label + "](\nhttps://example.test/) merge to claude"
+        + break_form
+        + "object=Other/project#1"
+    )
+    rendered = RENDERER.render(body)
+    assert '<a href="https://example.test/">' + label + "</a> merge to claude" in rendered
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    with pytest.raises(cp.ProtocolError, match="revoked"):
+        cp._verify_principal_grant(grant)
+
+
+@pytest.mark.parametrize("foreign", [False, True], ids=["unscoped", "same-line-foreign"])
+@pytest.mark.parametrize("noise", [_NOISE[0], _NOISE[3]])
+def test_a_noisy_multiline_revocation_keeps_its_same_line_scope(monkeypatch, foreign, noise):
+    """The controls: unscoped still refuses, a same-line foreign scope still binds."""
+    body = "[REVO" + noise + "KE](\nhttps://example.test/) merge to claude"
+    if foreign:
+        body += " object=Other/project#1"
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    if foreign:
+        cp._verify_principal_grant(grant)
+    else:
+        with pytest.raises(cp.ProtocolError, match="revoked"):
+            cp._verify_principal_grant(grant)
+
+
+def test_a_revocation_split_across_visible_lines_is_not_one_statement(monkeypatch):
+    """A stated consequence, not an accident: adjacency is the visible line.
+
+    ``REVOKE <subject>`` on one visible line and ``to <runtime>`` on the next
+    is two lines to every reader, exactly as a scope on the next line is a
+    different statement. Before the split, the normalized view of the joined
+    block folded the break to a space and refused here by accident. Scanning
+    the rendering line by line makes both directions consistent; this is the
+    one case where that narrows a refusal, and it is pinned so the choice is
+    visible rather than discovered.
+    """
+    body = "[REVOKE](\nhttps://example.test/) merge\nto claude"
+    grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
+    cp._verify_principal_grant(grant)
