@@ -1493,12 +1493,38 @@ def _noisy_refusal_text(body: str) -> str:
     )
 
 
-def _noisy_literal(value: str) -> str:
-    # Possessive gaps cannot consume the next printable ASCII literal.
-    return r"\x00{0,2}+".join(re.escape(char) for char in _ascii_refusal_text(value))
+def _noisy_literal(value: str, *, optional_delimiters: bool = False) -> str:
+    """The noisy spelling of one literal; optionally with its own delimiters absent.
+
+    The renderer pairs emphasis delimiters ACROSS fields, so which of a
+    field's ``_`` and ``*`` survive is decided by the whole line: a work
+    object ``_repo_name`` beside a branch ``main_`` renders as ``repo_name``,
+    the outer pair consumed and the inner delimiter kept. No fixed table of
+    spellings converges on that (``_rendered_paired_text`` offers only the
+    fully stripped one), so with ``optional_delimiters`` the reading is a
+    predicate instead: every non-delimiter character must match in order, and
+    the only characters that may be missing are delimiters the value itself
+    carries, matched in place. Nothing is added, moved or deleted otherwise.
+
+    This is the ONLY place partial pairing is read, and it is sufficient: a
+    delimiter the renderer consumed mid-token leaves a sentinel in the exact
+    view (``TobiasEdman/\\x00repo_name#1``), so the exact scans can never match
+    such a field and the noisy scan -- which bridges sentinels -- is the one
+    that sees it. Widening the exact readings as well was tried and was
+    unreachable for every bound field.
+
+    Possessive gaps cannot consume the next printable ASCII literal. An
+    optional atom is the same literal, not an extra alternative, so the
+    alternative count per field is unchanged and the cost stays linear in the
+    value. Refusal only: it can make a scan match and cannot stop one.
+    """
+    return r"\x00{0,2}+".join(
+        "(?:" + re.escape(char) + ")?" if optional_delimiters and char in "_*" else re.escape(char)
+        for char in _ascii_refusal_text(value)
+    )
 
 
-def _noisy_field(readings: tuple[str, ...], prefix: str = "") -> str:
+def _noisy_field(readings: tuple[str, ...], prefix: str = "", *, paired: bool = False) -> str:
     """One bound field of a noisy scan, as every reading it may be spelled as.
 
     A noisy view must match the same per-field reading table the exact scans
@@ -1523,26 +1549,43 @@ def _noisy_field(readings: tuple[str, ...], prefix: str = "") -> str:
             sorted((prefix + reading for reading in readings), key=len, reverse=True)
         )
     )
-    return "(?:" + "|".join(_noisy_literal(value) for value in spellings) + ")"
+    # ``paired`` admits paired-away delimiters (see ``_noisy_literal``). The
+    # prefix is a grammar literal and never carries a delimiter, so making the
+    # delimiters of the whole spelling optional widens the field alone. The
+    # hidden-BLOCK and REVOKE scans ask for it on RENDERED sources, where a
+    # wider reading can only add a refusal; the gate declaration accounting
+    # must not, because a wider CANONICAL reading there would let a scanned
+    # occurrence be accounted for that today refuses -- the fail-open way.
+    return (
+        "(?:"
+        + "|".join(_noisy_literal(value, optional_delimiters=paired) for value in spellings)
+        + ")"
+    )
 
 
 def _noisy_block_present(body: str, expected: tuple[str, ...]) -> bool:
     return any(
-        _noisy_block_in_view(source, tuple(_field_readings(prepare, value) for value in expected))
+        _noisy_block_in_view(
+            source,
+            tuple(_field_readings(prepare, value) for value in expected),
+            paired=prepare in _RENDERED_FIELD_PROJECTIONS,
+        )
         for source, prepare in _refusal_sources(body)
     )
 
 
-def _noisy_block_in_view(body: str, expected: tuple[tuple[str, ...], ...]) -> bool:
+def _noisy_block_in_view(
+    body: str, expected: tuple[tuple[str, ...], ...], *, paired: bool = False
+) -> bool:
     _, work_object, head, branch, base = expected
     parts = [
         _noisy_literal("VERDICT"),
         _noisy_literal("BLOCK"),
         # A case-only alias is still an ambiguous work object, as in the raw scan.
-        "(?i:" + _noisy_field(work_object) + ")",
-        _noisy_field(head, "head="),
-        _noisy_field(branch, "baseRefName="),
-        _noisy_field(base, "base="),
+        "(?i:" + _noisy_field(work_object, paired=paired) + ")",
+        _noisy_field(head, "head=", paired=paired),
+        _noisy_field(branch, "baseRefName=", paired=paired),
+        _noisy_field(base, "base=", paired=paired),
     ]
     prefix = _NOISY_SEPARATOR.join(parts)
     # The negative verb and exact current work tuple already make an
@@ -1645,17 +1688,23 @@ def _refuse_noisy_revocation(
         if prepare is _pipe_refusal_text:
             subject = tuple(dict.fromkeys(value.strip(" ") for value in subject))
         prepared = dict(record, subject=subject)
+        # A rendered source admits paired-away delimiters in every bound
+        # field. Unreachable for scopes today -- a delimiter inside a scope
+        # refuses as unreadable in the presentation view first -- but the two
+        # consumers must read a field the same way so they cannot drift.
+        paired = prepare in _RENDERED_FIELD_PROJECTIONS
         if record.get("work_object") is not None:
             prepared["work_object"] = _field_readings(prepare, record["work_object"])
         _refuse_noisy_revocation_in_view(
             source,
             prepared,
             projected=prepare in _PROJECTED_FIELD_PROJECTIONS,
+            paired=paired,
         )
 
 
 def _refuse_noisy_revocation_in_view(
-    physical: str, record: dict, *, projected: bool = False
+    physical: str, record: dict, *, projected: bool = False, paired: bool = False
 ) -> None:
     # An entirely erased subject leaves a single collapsed separator. The
     # raw view still retains it; this lossy view must not silently lose it.
@@ -1665,7 +1714,9 @@ def _refuse_noisy_revocation_in_view(
     middles: list[str] = []
     for reading in record["subject"]:
         middle = (
-            _noisy_literal(reading) + _NOISY_SEPARATOR if _ascii_refusal_text(reading) else ""
+            _noisy_literal(reading, optional_delimiters=paired) + _NOISY_SEPARATOR
+            if _ascii_refusal_text(reading)
+            else ""
         )
         if middle not in middles:
             middles.append(middle)
@@ -1698,7 +1749,9 @@ def _refuse_noisy_revocation_in_view(
                     value for value in target_scope if _ascii_refusal_text(value)
                 ) or tuple(target_scope)
                 target = (
-                    r"[ \x00`\"']*" + _noisy_field(targets) + r"(?=$|[ \x00`\"'>)}\]]|-->)"
+                    r"[ \x00`\"']*"
+                    + _noisy_field(targets, paired=paired)
+                    + r"(?=$|[ \x00`\"'>)}\]]|-->)"
                 )
                 _require(
                     re.match(target, scoped_tail) is None,

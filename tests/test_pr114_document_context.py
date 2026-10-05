@@ -30,6 +30,7 @@ additional hidden declaration must still refuse, and a rendered tail must
 still never be lexed as markup a second time.
 """
 
+import re
 import time
 
 import pytest
@@ -784,3 +785,224 @@ def test_a_revocation_split_across_visible_lines_is_not_one_statement(monkeypatc
     body = "[REVOKE](\nhttps://example.test/) merge\nto claude"
     grant, _ = f._principal_grant_with_history(monkeypatch, body, scope=f.WO)
     cp._verify_principal_grant(grant)
+
+
+# ---------------------------------------------------------------------------
+# Partially consumed emphasis: a reading is a predicate, not a spelling.
+#
+# The reading table offered three spellings of a rendered-source field: the
+# field parsed inline, the field verbatim, and the field with every ``_`` and
+# ``*`` removed. The renderer pairs delimiters ACROSS fields, so a work object
+# ``_repo_name`` beside a branch ``main_`` renders as ``repo_name`` -- the outer
+# pair is consumed and the inner delimiter survives -- which is none of the
+# three. Enumerating spellings cannot converge here (which subset survives is
+# decided by the whole line), so for rendered sources the NOISY literal of a
+# field makes each of the field's own delimiters optional: every non-delimiter
+# character must match exactly and only a subset of the delimiters may be
+# missing. The noisy scan is the only consumer that can see such a field at
+# all -- a delimiter consumed mid-token leaves a sentinel in the exact view --
+# which the first test below pins. The gate declaration accounting keeps the
+# exact table: widening the CANONICAL side there would let a scanned
+# occurrence be accounted for that today refuses.
+# ---------------------------------------------------------------------------
+
+_PAIRED_NAMES = [
+    "_repo",
+    "_repo_name",
+    "__repo_name",
+    "___repo_name",
+    "_r_e_p_o",
+    "_repo__name",
+    "_repo_name_",
+    "repo_name_",
+    "repo__name_",
+    "re_po_na_me",
+    "__r_e__p_o",
+]
+_PAIRED_BRANCHES = ["main_", "main__", "main___", "_main_", "_ma_in_", "_ma_in", "__ma_in", "ma_in_", "plain"]
+
+
+def _paired_block_comment(name, branch):
+    """A linked later BLOCK whose work object and branch may pair delimiters."""
+    work_object = f"TobiasEdman/{name}#1"
+    cp.validate_work_object(work_object)
+    body = (
+        f._later_block_comment()["body"]
+        .replace(f.WO, work_object)
+        .replace("VERDICT BLOCK", "VERDICT [BLOCK](https://example.test/)")
+        .replace("baseRefName=main", "baseRefName=" + branch)
+    )
+    assert '<a href="https://example.test/">BLOCK</a>' in RENDERER.render(body)
+    comment = f._later_block_comment(
+        body=body,
+        html_url=f"https://github.com/TobiasEdman/{name}/pull/1#issuecomment-101",
+        issue_url=f"https://api.github.com/repos/TobiasEdman/{name}/issues/1",
+    )
+    return work_object, comment
+
+
+def _refuses(verdict, comment):
+    try:
+        return cp._later_block_count(verdict, [comment], 1) > 0
+    except cp.ProtocolError:
+        return True
+
+
+@pytest.mark.parametrize("branch", _PAIRED_BRANCHES)
+@pytest.mark.parametrize("name", _PAIRED_NAMES)
+def test_partially_consumed_emphasis_still_vetoes_the_current_tuple(name, branch):
+    """P2. Whatever subset of delimiters the document pairs away, the veto holds."""
+    work_object, comment = _paired_block_comment(name, branch)
+    assert _refuses(f._verdict(work_object=work_object, base_ref_name=branch), comment)
+
+
+@pytest.mark.parametrize(
+    "foreign",
+    [
+        pytest.param({"base_ref_name": "other-branch"}, id="foreign-branch"),
+        pytest.param({"head_sha": "d" * 40}, id="foreign-head"),
+        pytest.param({"base_sha": "d" * 40}, id="foreign-base"),
+    ],
+)
+@pytest.mark.parametrize(("name", "branch"), [("_repo_name", "main_"), ("__r_e__p_o", "ma_in_")])
+def test_partially_consumed_emphasis_does_not_widen_to_foreign_tuples(name, branch, foreign):
+    """The controls: the predicate admits missing delimiters, nothing else."""
+    work_object, comment = _paired_block_comment(name, branch)
+    verdict = f._verdict(work_object=work_object, base_ref_name=branch)
+    verdict.update(foreign)
+    assert not _refuses(verdict, comment)
+
+
+@pytest.mark.parametrize(("name", "branch"), [("_repo_name", "main_"), ("__r_e__p_o", "ma_in_")])
+def test_partially_consumed_emphasis_is_carried_by_the_noisy_scan(monkeypatch, name, branch):
+    """The noisy scan is the load-bearing reader here, and the exact scan cannot be.
+
+    A delimiter the renderer consumed mid-token leaves a sentinel in the
+    rendered view (``TobiasEdman/\\x00repo_name#1``), which no exact reading
+    contains. Widening the exact readings was therefore unreachable; the
+    noisy scan, which bridges sentinels, is where the predicate lives. Pinned
+    both ways so a future reader does not re-add the exact widening as
+    redundancy, or drop the noisy one as redundant.
+    """
+    work_object, comment = _paired_block_comment(name, branch)
+    # The sentinel sits inside the rendered work-object token, where the
+    # consumed delimiter was, so the token can never equal an exact reading.
+    rendered = cp._rendered_body_text(comment["body"])
+    assert re.search(r"TobiasEdman/\S*\x00\S*#1", rendered)
+    monkeypatch.setattr(cp, "_noisy_block_present", lambda body, expected: False)
+    assert not _refuses(f._verdict(work_object=work_object, base_ref_name=branch), comment)
+
+
+@pytest.mark.parametrize(("name", "branch"), [("_repo_name", "main_"), ("__r_e__p_o", "ma_in_")])
+def test_partially_consumed_emphasis_survives_the_noisy_path(name, branch):
+    """The noisy scan shares the predicate: noise in the decision, pairing in the fields."""
+    work_object = f"TobiasEdman/{name}#1"
+    body = (
+        f._later_block_comment()["body"]
+        .replace(f.WO, work_object)
+        .replace("VERDICT BLOCK", "VERDICT [BL\xa0OCK](https://example.test/)")
+        .replace("baseRefName=main", "baseRefName=" + branch)
+    )
+    # The noise keeps the exact scans from matching the decision at all.
+    assert cp._VERDICT_PAYLOAD_RE.search(cp._rendered_body_text(body)) is None
+    comment = f._later_block_comment(
+        body=body,
+        html_url=f"https://github.com/TobiasEdman/{name}/pull/1#issuecomment-101",
+        issue_url=f"https://api.github.com/repos/TobiasEdman/{name}/issues/1",
+    )
+    assert _refuses(f._verdict(work_object=work_object, base_ref_name=branch), comment)
+
+
+@pytest.mark.parametrize("run", [1, 2, 4, 8, 16, 32, 64, 80])
+def test_repeated_delimiter_runs_stay_vetoes_and_bounded(run):
+    """Longer delimiter runs are not more readings; the check stays linear."""
+    name = "_" * run + "repo_name"
+    branch = "main" + "_" * (run + 1)
+    work_object, comment = _paired_block_comment(name, branch)
+    start = time.monotonic()
+    assert _refuses(f._verdict(work_object=work_object, base_ref_name=branch), comment)
+    assert time.monotonic() - start < 2
+
+
+def test_paired_noisy_literal_admits_only_the_fields_own_delimiters():
+    """Only the field's own delimiters may be missing; nothing may be added or moved."""
+
+    def reads(candidate, value):
+        pattern = cp._noisy_literal(value, optional_delimiters=True)
+        return re.fullmatch(pattern, cp._noisy_refusal_text(candidate)) is not None
+
+    assert reads("repo_name", "_repo_name")
+    assert reads("reponame", "_repo_name")
+    assert reads("_repo_name", "_repo_name")
+    assert reads("ma*in", "_ma*in_")
+    # Both emphasis delimiters count, as in ``_rendered_paired_text``. No bound
+    # field can carry ``*`` today (work objects and refnames forbid it), so
+    # this pins the predicate rather than a reachable escape.
+    assert reads("main", "*main*")
+    # A missing non-delimiter character is a different value.
+    assert not reads("repo_nam", "_repo_name")
+    # An added delimiter is a different value: the renderer only consumes.
+    assert not reads("__repo_name", "_repo_name")
+    assert not reads("repo_name_", "_repo_name")
+    # Delimiters are matched in place, never moved past a non-delimiter.
+    assert not reads("repo__name", "_repo_name")
+    # Without the flag the literal is exact, which is what every other
+    # consumer -- the gate candidates included -- keeps getting.
+    assert re.fullmatch(cp._noisy_literal("_repo_name"), "repo_name") is None
+
+
+_PAIRED_RECORD = {
+    "subject": "merge",
+    "granted_to": "claude",
+    "work_object": "TobiasEdman/_repo_name#1",
+}
+
+
+@pytest.mark.parametrize(
+    "scope",
+    [
+        pytest.param("TobiasEdman/_repo_name#1", id="own-scope-partially-rendered"),
+        pytest.param("TobiasEdman/_repo_nam#1", id="foreign-scope-with-delimiters"),
+    ],
+)
+def test_a_delimiter_bearing_revocation_scope_refuses_as_unreadable(scope):
+    """The REVOKE consumer cannot reach the paired reading, and need not.
+
+    The presentation view projects every ``_`` to a sentinel before the scope
+    is parsed, and a sentinel inside a work object is not a readable scope.
+    So any explicit scope that carries a delimiter refuses as unreadable in
+    that view -- own object and foreign object alike -- before the rendered
+    view's paired reading is consulted. That is the fail-closed direction and
+    is unchanged by this correction; the REVOKE scans take the same widened
+    readings as the hidden-BLOCK scan only so the two consumers cannot drift.
+    """
+    body = (
+        "[REVOKE](https://example.test/) merge to claude object=" + scope + " on main_"
+    )
+    assert "<em>" in RENDERER.render(body)
+    with pytest.raises(cp.ProtocolError, match="REVOKE"):
+        cp._refuse_revocation(body, _PAIRED_RECORD)
+
+
+def test_gate_accounting_keeps_the_exact_reading_table(monkeypatch):
+    """The canonical side of the accounting is NOT widened.
+
+    Widening the canonical side would let a scanned occurrence be accounted
+    for that today refuses -- the fail-open direction. So the gate candidates
+    must never ask ``_noisy_field`` for paired delimiters, and the exact
+    views keep returning the fixed readings as a plain tuple.
+    """
+    asked: list[bool] = []
+    real = cp._noisy_field
+
+    def spy(readings, prefix="", *, paired=False):
+        asked.append(paired)
+        return real(readings, prefix, paired=paired)
+
+    monkeypatch.setattr(cp, "_noisy_field", spy)
+    for source, prepare in cp._refusal_sources("GATE declared g TobiasEdman/_repo_name#1 by codex"):
+        cp._noisy_gate_candidates(source, "TobiasEdman/_repo_name#1", prepare)
+    assert asked and not any(asked)
+    for _text, read_field, _pattern in cp._refusal_views("x", cp._GATE_PAYLOAD_RE):
+        readings = read_field("_repo_name")
+        assert type(readings) is tuple and "repo_name" not in readings
