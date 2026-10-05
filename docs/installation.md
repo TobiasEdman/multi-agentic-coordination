@@ -77,6 +77,62 @@ prevents one pending record from starving the rest. The surfaced records are
 one JSON object per physical line, so untrusted newlines or delimiter-looking
 text remain escaped data inside the envelope.
 
+## Inspect the actual local runtime installation
+
+Repository posture and personal runtime installation are separate checks. To
+compare installed files with a separate reviewed source checkout, capture the
+target CLI before any environment wrapper rewrites PATH:
+
+```bash
+runtime_cli=$(command -v agentic-task)
+cd /absolute/path/to/reviewed/source
+PYTHONPATH=src /absolute/path/to/python -m agentic_task.cli doctor \
+  /absolute/path/to/repo --runtime-home "$HOME" --runtime-cli "$runtime_cli" --json
+```
+
+This opt-in diagnostic reads the continuity and merge-gate payloads, the bound
+continuity launcher, both runtimes' merge-hook configuration, and the ordinary
+venv package behind `--runtime-cli` (or `agentic-task` on the current PATH when
+omitted). `--runtime-cli` requires `--runtime-home`. It compares payload,
+CLI and Coordinator publisher bytes with the executing doctor package. Thus a
+new source checkout running doctor can expose an old PATH installation even
+when repository checks pass. The reference is **not automatically the latest
+or an authenticated release**; its path and the differing file hashes appear
+in the findings. Check the reference's reviewed provenance separately. A CLI
+package whose statically identified directory equals the reference is an error:
+self-comparison cannot establish freshness, so all reference-based byte comparisons
+are skipped. If CLI identification fails, payload comparisons continue against
+the executing package; they cannot establish independent freshness, and the CLI
+error keeps the audit unsuccessful. Launcher and hook configuration inspection
+still reports its findings.
+
+The inspection executes no installed code, follows no editable-package startup
+files, makes no network request, and changes no installation or trust state.
+Shell wrappers, editable packages and unfamiliar package layouts remain explicitly
+unverified and produce an error. A matching launcher only establishes its
+static shape and that the interpreter exists; dependencies and native
+execution still need a runtime test.
+
+The inspected hook sources are only user-level `.claude/settings.json` and
+`.codex/hooks.json`. Project, local, managed and plugin configuration layers
+and auxiliary hook scripts remain uninspected. Findings explicitly record
+this limit; the audit does not reconstruct the effective runtime configuration.
+
+Exit status is 1 for detected drift, missing files or unverified managed routes;
+2 for invalid command usage; 3 when static inspection has no errors but scope,
+release and native evidence remain incomplete. This diagnostic cannot certify
+operational readiness and currently never returns 0 with `--runtime-home`.
+It is not a new merge gate. Matching
+files, migration receipts and local session records cannot establish trust or
+merge-gate enforcement through either runtime's actual tool path. Complete the
+reviewed installation and fresh native tests before treating the workflow as
+ready. Do not synthesize trust or execution receipts to clear these findings.
+
+Without `--runtime-home`, doctor keeps its repository-only behavior and exit
+status. Both modes keep `--json` as the existing array of severity/code/message
+findings. To roll back this diagnostic, use the previous CLI; it has changed no
+runtime settings or installed payloads.
+
 ## Verified Coordinator comments (unreleased)
 
 The next reviewed release adds `agentic-coordinator-comment` to the operator
@@ -330,3 +386,20 @@ or selection is never performed.
 These local protections are the baseline layer. The fail-closed online write
 guard, signed policy, GitHub App, and worker identities are activated
 separately for governed autonomous sessions; see `deploy/README.md`.
+
+## Migrate control comments before upgrading
+
+VERDICT, GRANT, ACK and GATE comments now require one canonical nonblank physical
+line in a dedicated comment. Publish explanations separately. Existing comments
+that combine prose or Markdown with a control line no longer grant positive
+authority. An authorized publisher must publish a new dedicated control comment;
+editing the old comment cannot restore its original authenticated history.
+Control fields containing a literal `<` are unsupported, including otherwise
+valid Git branch names; use a supported target branch before requesting a verdict.
+
+A mixed-format GATE clear leaves the gate open; a new dedicated clear from its
+original owner can clear it. A hidden or edited authenticated GATE declaration
+instead makes historical state unprovable even after a clean clear or PASS. That
+case needs a separately authorized recovery mechanism, which this version does
+not provide. Do not delete comments or bypass the gate as a migration workaround.
+See [the control-comment contract](governance/comms-protocol-rules.md) for details.

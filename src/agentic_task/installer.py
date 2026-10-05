@@ -189,10 +189,20 @@ _LEGACY_RESOURCE_MIGRATIONS = {
     ),
     Path(".agents/schema.json"): ("schema-installer-v1.json", "schema-installer-v3.json"),
     Path(".agents/handoff-schema.json"): ("handoff-schema-installer-v3.json",),
-    Path(".agents/prompts/pragmatic-reviewer.md"): ("pragmatic-reviewer-installer-v3.md",),
-    Path(".agents/prompts/security-reviewer.md"): ("security-reviewer-installer-v3.md",),
-    Path(".agents/prompts/docs-reviewer.md"): ("docs-reviewer-installer-v3.md",),
-    Path(".github/workflows/agent-review.yml"): ("agent-review-installer-v3.yml",),
+    Path(".agents/prompts/pragmatic-reviewer.md"): (
+        "pragmatic-reviewer-installer-v3.md", "pragmatic-reviewer-installer-v4.md",
+    ),
+    Path(".agents/prompts/security-reviewer.md"): (
+        "security-reviewer-installer-v3.md", "security-reviewer-installer-v4.md",
+    ),
+    Path(".agents/prompts/docs-reviewer.md"): (
+        "docs-reviewer-installer-v3.md", "docs-reviewer-installer-v4.md",
+    ),
+    Path(".github/workflows/agent-review.yml"): (
+        "agent-review-installer-v3.yml", "agent-review-installer-v4.yml",
+    ),
+    Path(".agents/review-resource-check.py"): ("review-resource-check-installer-v4.py",),
+    Path(".agents/review-resources.json"): ("review-resources-installer-v4.json",),
     Path(".agents/toolchain-lock.json"): ("toolchain-lock-installer-v4.json",),
 }
 _COORDINATION_PATHS = {path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES}

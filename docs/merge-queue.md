@@ -1,4 +1,15 @@
-# Merge Queue — design only, no install
+# Merge Queue — trigger fired, remedy unavailable
+
+> **Status, 2026-10-03.** The trigger below **has fired**, the "zero observed
+> contention" premise is **false**, and the remedy is **out of reach**: the
+> repository stays on a private personal account (decision 2026-09-15, no org
+> transfer), and GitHub's native merge queue needs Team or Enterprise.
+>
+> Meanwhile `main`'s protection already has **`strict = true`** — "require
+> branches to be up to date" — which step 3 below lists as part of *enabling a
+> queue*. It was enabled without one. That is the queue's serialisation cost
+> without the queue's automation, and it is the single largest reason the
+> pull-request queue does not drain. See **Where this leaves us** at the end.
 
 ## What this is
 
@@ -26,11 +37,58 @@ That is the trigger. Until that's observed, the queue would be a solution to a p
 
 No workflow file changes — the queue is GitHub-native, not implemented in `.github/workflows/`.
 
-## Why not now
+## Why not now — superseded
 
-- **Zero observed contention.** `.agents/tasks/.gitkeep` was the directory's only content as of 2026-04-29. No two agent pairs have ever pushed concurrent PRs in this repo.
+The original reasoning, kept because the reversal is the point:
+
+- ~~**Zero observed contention.** `.agents/tasks/.gitkeep` was the directory's only content as of 2026-04-29. No two agent pairs have ever pushed concurrent PRs in this repo.~~
 - **Cost is real.** Merge queue serializes CI; PRs that would land in 30 seconds wait for the queue to drain. With current usage that cost is pure overhead.
-- **GitHub's default is fine for serial merges.** When one PR lands per day, the queue adds nothing.
+- ~~**GitHub's default is fine for serial merges.** When one PR lands per day, the queue adds nothing.~~
+
+What actually happened, with the thread and the cost:
+
+- **The trigger fired.** Two sessions produced independent corrections for the
+  same two findings on #110 — 55 lines and 391 lines, siblings of the same
+  parent, conflicting in both shared files. Resolving it cost a full comparison
+  round and #114 was closed in favour of #117. Recorded in
+  [`docs/lessons-2026-10.md`](lessons-2026-10.md) §5. `[merge-queue-trigger]`
+- **Contention is now the normal state**, not an event: seven open pull
+  requests, two of them stacked on a third that is itself blocked.
+- **The remedy is unavailable.** Native merge queue requires GitHub Team or
+  Enterprise for a private repository. The repository stays on a private
+  personal account, so this is a permanent constraint rather than a backlog
+  item.
+
+## Where this leaves us
+
+`strict = true` and the protocol's own `tuple-unchanged` check both invalidate
+on base movement, so **landing N pull requests costs N review cycles**: each
+landing advances `main`, which makes every other pending verdict stale and every
+other branch not-up-to-date. With no queue to automate the re-runs, each cycle
+is paid by hand.
+
+Measured on 2026-10-03: `main` gained exactly one path since the pending
+verdicts were issued (`.agents/tasks/0042.json`), and **no pending pull request
+touches it**. Overlap was zero for #113's 3 paths, #111's 6 and #110's 28. Every
+stale verdict would have survived a path-scoped staleness rule.
+
+Three options, none of them free:
+
+1. **Relax `strict`.** Removes GitHub's up-to-date requirement. The verdict's
+   own `tuple-unchanged` check still serialises, so this alone changes little.
+2. **Path-scoped verdict carry-forward.** A verdict survives a base move when
+   the base gained no path the pull request also touches **and** the required
+   checks are green on a merge-ref commit whose parents are exactly the current
+   base and the reviewed head — verified by parent tuple, not by a green badge.
+   Path non-overlap alone is **fail-open** for semantic drift (`main` changes a
+   module, the pull request changes one of its callers, no path overlap, broken
+   anyway), so the second condition is not optional.
+3. **Keep paying.** Honest, and correct while the queue is short. It is not
+   short.
+
+`agentic-task queue` reports `carry_forward_candidate` per pull request, so the
+evidence for option 2 is reproducible on demand rather than quoted from this
+document.
 
 ## Cross-references
 

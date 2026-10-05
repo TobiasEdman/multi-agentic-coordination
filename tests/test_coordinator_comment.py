@@ -106,7 +106,7 @@ def test_exact_publication_reads_live_base_and_readback_then_revokes(monkeypatch
     assert sender.posts == [("POST", "/repos/owner/repo/issues/41/comments", {"body": BODY})]
     mint = next(call for call in sender.calls if call[1].endswith("access_tokens"))
     assert mint[2] == {"repository_ids": [123], "permissions": {
-        "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "read",
+        "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write",
     }}
     assert sender.calls[-1][:2] == ("DELETE", "/installation/token")
     assert TOKEN not in json.dumps(receipt) and KEY.decode() not in json.dumps(receipt)
@@ -146,11 +146,13 @@ def test_current_tuple_checks_are_discriminating(change, monkeypatch):
     assert code == 1 and receipt["publication"] == "not_attempted" and not sender.posts
 
 
-@pytest.mark.parametrize("mutation", ["permissions", "repository", "node", "expiry"])
+@pytest.mark.parametrize("mutation", ["permissions", "pr_read_only", "repository", "node", "expiry"])
 def test_rejected_issued_token_is_revoked(mutation, monkeypatch):
     sender = Sender()
     if mutation == "permissions":
         sender.envelope["permissions"]["contents"] = "write"
+    elif mutation == "pr_read_only":
+        sender.envelope["permissions"]["pull_requests"] = "read"
     elif mutation == "repository":
         sender.envelope["repositories"].append(sender.repo.copy())
     elif mutation == "node":

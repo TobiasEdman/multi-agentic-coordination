@@ -100,14 +100,145 @@ annan PR:s bärare — API:t säger var kommentaren verkligen bor),
 bärarmängden (`TRUSTED_COMMENT_AUTHORS`), `created_at` == `durable_ts`,
 och radens samtliga fält exakt-lika verdiktets — inklusive rollerna
 (sjätte varvet): en roll-svappad presentation är en annan rad. Prosa,
-delsträngar och negerad text ("no PASS") binder ingenting. Samma mönster
+delsträngar och negerad text ("no PASS") binder ingenting.
+
+**Kontrollkommentaren är en egen post:** VERDICT, GRANT, ACK och GATE i
+kommentarer kräver exakt en kanonisk fysisk textrad. Tomma rader före/efter,
+LF/CRLF/CR och avslutande ASCII-mellanslag/tabbar tillåts. Andra rader,
+förklaringar, citat, kodblock, HTML och Markdown tillhör en separat kommentar.
+En beslutsrad får inte innehålla ett bokstavligt `<`. HTML-entiteter eller
+Unicode-normalisering får aldrig skapa ett positivt beslut. Inledande
+mellanslag, BOM, avslutande NBSP och extra rader med endast NBSP eller
+nollbreddstecken ingår inte i formatet. Skriv en ny ren kontrollpost om
+verifieraren rapporterar att den saknar en kanonisk rad.
+
+Detta ersätter det tidigare formatet där prosa och beslutsrad kunde samsas
+som bärare. En separat behörig publicerare skriver förklaringen först och
+kontrollposten separat. Befintliga blandade kommentarer ger inte längre
+positiv auktoritet. Det är en avsiktlig protokolländring i alpha, ingen
+modell av GitHubs rendering. Granskarprompten ger ingen ny rätt att publicera.
+
+En ny ren kontrollpost korrigerar ett ogiltigt positivt belägg, men raderar
+inte historiken. En dold eller redigerad autentiserad GATE-deklaration stoppar
+fortsatt historikläsningen även efter en senare ren clear eller PASS.
+Den situationen kvarstår utan tidsgräns och kräver en separat behörig
+återställningsväg, som inte införs här. På samma sätt kan oklar principal-historik kräva en ny grant efter den
+oklara kommentaren. Blanda inte ihop formatkorrigering med historikåterställning.
+En betrodd bärare med en komplett BLOCK-payload för aktuell objekt/head/base-tupel
+som inte blir en kanonisk rad avvisas som tvetydig evidens. Sökningen hittar
+även citat, inline-kod, textprefix och Unicode-prefix runt en sammanhängande
+payload. En extra avvisningsvy tar bort en inledande list-/citatmarkör per
+fysisk rad (`-`, `*`, `+`, `>`, `|` eller högst nio siffror följda av punkt eller högerparentes)
+och ersätter tabellstrecket `|` med mellanslag. Det upptäcker även många
+uppdelade list- och tabellpayloads; det är ingen fullständig Markdown-parser.
+Råtexten bevaras som egen sökvy. En avvisningsvy tar bort Unicode-kategori
+`Cf` och förenklar blanktecken. En separat begränsad mönsterkontroll
+behandlar tecken utanför utskrivbar ASCII (`U+0020`–`U+007E`) som möjlig
+infogad text eller fältavgränsare, med aktuell tupel bunden i mönstret.
+Fält som blir tomma behåller sina avgränsare och kan fortfarande stoppa
+flödet. De tidigare dubbla ASCII-borttagningsvyerna är borttagna; den
+begränsade kontrollen täcker samma beteende. I den
+kontrollen räcker BLOCK-inledningen och hela aktuell objekt/head/base-tupel
+för avvisning även om rollsvansen saknas eller är oklar. Långa
+avgränsarsekvenser begränsas; faktiska ASCII-mellanslag får inte försvinna.
+REVOKE granskas per fysisk rad, och en möjlig gräns efter det aktuella
+objektnamnet får inte göra återkallelsen till ett annat objekts återkallelse.
+GATE-förekomster jämförs med råtextens autentiserade rad separat för varje vy.
+
+En gemensam lexikal kontroll hanterar dessutom presentationssyntax. Den
+markerar avgränsarna `*`, `_`, `~`, backtick och `|`, nästlade
+radmarkörer och kompletta HTML-taggar som möjlig infogad text eller
+avgränsare. Två begränsade strömmar behåller respektive neutraliserar
+taggar; då kan en dekorerad invändning i ett attribut inte försvinna när
+en annan vy tar bort taggen. Citat inne i taggar respekteras. Teckenreferenser
+avkodas en gång. Ingen transformerad svans tolkas igen som HTML eller
+teckenreferenser: även ett avkodat taggnamn eller citattecken måste förbli
+data. Numeriska referenser konsumeras helt, även med
+många inledande nollor, utan att bygga obegränsat stora heltal. Originalets fysiska
+radgränser finns kvar även genom taggar. Detta är en lexikal kontroll,
+inte en HTML-/Markdown-renderare. Den försöker inte tolka länkmål, CSS,
+bilder eller godtycklig visuell ekvivalens.
+
+BLOCK måste fortfarande innehålla hela den ordnade objekt/head/bas-tupeln
+i en sammanhängande kandidat. Delar från olika beslut får inte pusslas
+samman. En REVOKE-förekomst bedömer sin direkt anslutande objektscope innan
+den klassas som utan scope: `**object=Other/repo#1**` får inte förvandlas
+till en allmän återkallelse. En senare REVOKE eller nästa fysiska rad får
+inte leverera den första förekomstens scope. Varje sådan svanskontroll har
+en gräns på 4096 tecken per sökvy; en avklippt scope nekas som oläsbar.
+En HTML-dekorerad scope kan fortfarande avvisas som oklar även om den
+avser ett annat objekt. Kontrollen får inte tolka transformerad text igen
+för att försöka bevisa motsatsen. En ny ren kontrollpost krävs då.
+
+Alla dessa kontroller kan enbart avvisa; de ursprungliga byten krävs för ett
+giltigt beslut. Detta är begränsade, förlustbringande kontroller, inte en
+modell av GitHubs rendering eller ett löfte om generell Unicode-ekvivalens.
+Även meningsbärande Unicode kan försvinna: exempelvis kan `feature/å` och
+`feature/ö` bli samma avvisningstupel. En sådan kollision avvisas konservativt
+som oklar evidens och kan därför kräva manuell utredning. Även bokstavliga
+presentationsavgränsare kan kollidera: `_main_` kan vara en annan branch
+eller formaterad `main`; `**merge**` kan vara ett annat ämne eller
+formaterad `merge`. Kontrollen avvisar konservativt även om den negativa
+raden syntaktiskt har en giltig fältform. Råtextens positiva beslut förblir
+exakt bundna och dessa vyer skapar aldrig PASS, GRANT, ACK eller en
+GATE-clear. Ett BLOCK med
+samma head/base men ett casefold-/NFKC-ekvivalent objektnamn avvisas som
+tvetydigt; detta är inte en generell detektor för visuellt lika tecken. Detta gäller
+både den valda PASS-kommentaren och senare kommentarer, även slutna exempel.
+Exempel ska därför använda platshållare, aldrig aktuell tupel. Kontrollen
+ger inte exempel beslutsauktoritet; den avvisar en möjlig dold invändning.
+Senare kommentarer från etablerade granskar-App-identiteter och principaler
+kontrolleras också för matchande BLOCK, även när de inte får bära ett positivt
+VERDICT. Deras kompletta invändning avvisar läsningen; deras PASS skapar ingen
+ny auktoritet. Redigerad eller oläsbar tidshistorik från dessa identiteter kan
+inte tyst dölja en borttagen invändning.
+Orelaterad prosa utan beslutsauktoritet eller matchande BLOCK stoppar inte arbetet. Återupptagning
+kräver ett nytt självständigt verifierat PASS med högre kommentar-ID än den
+tvetydiga kommentaren; ändrad head/base kräver PASS för den nya tupeln.
+En betrodd bärare som börjar en fristående rad med `VERDICT PASS` eller
+`VERDICT BLOCK` men inte följer formatet avvisas som oläsbar evidens.
+Samma kontroll av felaktiga annonseringar gäller alla betrodda invändare;
+principalers och granskar-Appars BLOCK blir fortfarande en avvisning,
+inte en positiv VERDICT-bärare. Vid upptäckt av senaste PASS filtreras
+obehöriga avsändare före rangordning; en nyare redigerad betrodd bärare
+väljs fortfarande och avvisas vid verifiering. Obetrodda kommentarer
+skapar inte beslut genom sådana rader.
+
+Betrodda verdikt samt autentiserade GRANT-, ACK- och GATE-bärare kräver
+läsbara `created_at` och `updated_at`; saknade tidsstämplar bevisar inte en oförändrad kommentar.
+Redigerade betrodda verdikt avvisas när tidsstämplarna skiljer sig åt.
+Samma kontroll görs på senare betrodda kommentarer före
+parsning, även om en tidigare BLOCK-rad kan ha ersatts av prosa. Detta
+avvisar även redigerad betrodd prosa konservativt. Den lästa historiken
+bevisar inte att ingen kommentar raderats, ändrats inom tidsstämpelns
+upplösning eller ändrats efter kontrollen. Kontrollen skapar ingen
+immutabel händelselogg. Senare BLOCK ordnas efter kommentar-ID och binds
+till exakt objekt, head, base, baseRefName och oberoende granskarroll. Hela
+kommentarhistoriken pagineras före ID-jämförelsen, utan tidsstämpelfilter som
+kan tappa kommentarer från samma sekund.
+
+**Öppen kritisk risk — raderad BLOCK:** en borttagen kommentar saknas i
+den levande listan; tidsstämpelkontrollen stänger inte den vägen. Codex äger
+ett separat åtgärdsförslag och Claude dess oberoende granskning. Förslaget
+måste ange en beständig auktoritet, saknade händelser och återställning;
+en lokal muterbar kvittens bevisar inte att historiken är fullständig.
+Behörighets- och principal-policyändringar kräver eget godkännande. Risken
+är inte åtgärdad av dessa parsar- och tidsstämpelrättelser; se även den
+redan dokumenterade förutsättningen om grind-raderingsresistens nedan.
+
+Samma käll-, identitets- och tidsstämpelbindning gäller
 för principal-grants (`GRANT <allow|deny> <klass> to <runtime>
 [object=<owner/repo#N>]`, författad av betrodd principal, servertid
 `created_at` == `granted_at`, oediterad, och objekt-scopade grants måste
 bo på sitt objekts egen issue) och för ack på irreversibla handlingar
 (`ACK <intent_id> <owner/repo#N> by <runtime> intent_sha256=<digest>` —
 motpart, objekt, immutabel intent-digest, servertid och bärande issue
-bundna; aktörsfri replay är död). Repo-policy-grants kräver dessutom
+bundna; aktörsfri replay är död). De positiva kommentarbesluten använder samma
+textfilter. Ett dolt GATE-cleared-exempel kan därför inte häva en deklaration.
+Flera kontrollrader i samma kommentar är inte en giltig övergång. En möjlig dold deklaration från rätt autentiserad avsändare
+avvisas i stället för att försvinna till noll öppna grindar. Obetrodda
+avsändares exempel påverkar inte grindarna. Repo-policy-grants läses fortsatt
+som bokstavliga, förankrade rader i versionshanterade policybytes och kräver dessutom
 (sjätte varvet) att GRANT-raden står SEMANTISKT i policybytes vid
 `commit_sha` OCH kvarstår ANKRAD (sjunde varvet: `REVOKED: GRANT …` är
 ingen grant-rad) vid skyddade branch-tippen — som härleds och färskas ur
@@ -115,7 +246,15 @@ remotens symref HEAD inuti gränsen, aldrig väljs av anroparen. Borttagen
 rad är återkallelse, läst ur git. Livscykeln är källbunden: expiry står
 I raden (`expires=<RFC3339>`; frånvaro = stående) och senare
 autentiserade `REVOKE <klass> to <runtime>`-rader på samma issue
-efterfrågas aktivt. Mergerns identitet AUTENTISERAS (sjunde varvet):
+efterfrågas aktivt. Senare återkallelser ordnas efter kommentar-ID. Alla senare
+betrodda principal-kommentarer måste ha läsbara, lika tidsstämplar före
+texttolkning; även redigerad prosa kan ha ersatt en återkallelse och avvisas.
+En matchande återkallelse upphör inte genom citat, HTML eller osynliga
+formattecken. En uttrycklig men oläsbar objektscope avvisas; den får
+aldrig tolkas som en frånvarande scope. Fysiska radgränser bevaras så att en
+efterföljande object-rad inte kan ändra en befintlig återkallelses scope.
+Denna konservativa avvisning ger aldrig positiv auktoritet.
+Mergerns identitet AUTENTISERAS (sjunde varvet):
 exekverande runtime bevisar sig med sin egen reviewer-App-nyckel
 (task 0007; RS256-JWT → GET /app → slugmatchning i
 `RUNTIME_APP_SLUGS`) och måste VARA bärarens granskare; en ack "by

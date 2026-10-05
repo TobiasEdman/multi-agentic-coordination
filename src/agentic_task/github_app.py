@@ -26,6 +26,16 @@ from agentic_task.github_integration import GitHubError, GitHubTargetMoved
 
 GITHUB_API_ORIGIN = "https://api.github.com"
 GITHUB_API_VERSION = "2026-03-10"
+# The post-merge effect read is pinned to the still-supported 2022-11-28
+# contract, because 2026-03-10 removed the pull request's result-SHA field
+# and the effect read binds the merge result by that identity. Verified
+# against primary responses for #113, #116 and #118: present and correct
+# under 2022-11-28, absent under 2026-03-10, with merged=true in both. The
+# narrow pin is deliberate -- changing the global version would re-contract
+# every other request without review -- and the alternative of dropping the
+# result binding is refused: an effect read that does not identify the
+# commit it produced is not an effect read.
+GITHUB_EFFECT_READ_API_VERSION = "2022-11-28"
 INSTALLATION_PERMISSIONS: Mapping[str, str] = {
     "contents": "write",
     "statuses": "write",
@@ -54,9 +64,18 @@ COORDINATION_AUTHOR_PERMISSIONS: Mapping[str, str] = {
 EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
     "issues": "write", "pull_requests": "read", "metadata": "read",
 }
-# The live base is read through GET git/ref; no contents mutation is admitted.
+# Integration needs contents:write to advance the protected branch and
+# pull_requests:write to act on the pull request itself. The transport admits
+# exactly one PUT to the bound PR: no ref, check, review or content mutation.
+PULL_INTEGRATION_PERMISSIONS: Mapping[str, str] = {
+    "contents": "write", "metadata": "read", "pull_requests": "write",
+}
+# Use PR write for timeline comments: live publication with PR read returned
+# HTTP 403, matching the discrepancy reported in rest-api-description#6994.
+# The transport still admits only one comment POST to the bound PR; it cannot
+# create/update/merge PRs. The live base GET needs contents:read, never write.
 OPERATOR_COMMENT_PERMISSIONS: Mapping[str, str] = {
-    "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "read",
+    "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write",
 }
 CLAIM_AUTHORITY_PERMISSIONS: Mapping[str, str] = {
     "contents": "write", "metadata": "read",
@@ -141,6 +160,7 @@ class _GitHubJSONTransport:
         authorization: str,
         body: Mapping[str, Any] | None,
         allow_array: bool = False,
+        api_version: str | None = None,
     ) -> Any:
         try:
             encoded_body = (
@@ -155,7 +175,7 @@ class _GitHubJSONTransport:
             "Accept": "application/vnd.github+json",
             "Authorization": authorization,
             "User-Agent": "multi-agentic-governance/0.6",
-            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            "X-GitHub-Api-Version": api_version or GITHUB_API_VERSION,
         }
         if encoded_body is not None:
             headers["Content-Type"] = "application/json"
@@ -286,6 +306,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             "merge-observer",
             "claim-authority",
             "operator-comment",
+            "pull-integration",
         }:
             raise ValueError("GitHub App access profile is unsupported")
 
@@ -320,7 +341,8 @@ class GitHubAppTransport(_GitHubJSONTransport):
         self._sender = sender or (
             BoundedGitHubSender(max_response_bytes=max_response_bytes)
             if access_profile in {
-                "effect-comment", "merge-observer", "claim-authority", "operator-comment"
+                "effect-comment", "merge-observer", "claim-authority", "operator-comment",
+                "pull-integration",
             }
             else _default_https_sender
         )
@@ -801,7 +823,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             raise GitHubError("github_request_not_allowed")
 
         repo_prefix = f"/repos/{self._owner}/{self._repository}"
-        if self._access_profile in {"claim-authority", "operator-comment"}:
+        if self._access_profile in {"claim-authority", "operator-comment", "pull-integration"}:
             # This App profile only mints/revokes. The child API is deliberately
             # on a separate class with no key or token-refresh path.
             raise GitHubError("github_request_not_allowed")
@@ -892,6 +914,8 @@ class GitHubAppTransport(_GitHubJSONTransport):
     def _installation_permissions(self) -> Mapping[str, str]:
         if self._access_profile == "operator-comment":
             return OPERATOR_COMMENT_PERMISSIONS
+        if self._access_profile == "pull-integration":
+            return PULL_INTEGRATION_PERMISSIONS
         if self._access_profile == "claim-authority":
             return CLAIM_AUTHORITY_PERMISSIONS
         if self._access_profile == "effect-comment":
@@ -1316,6 +1340,302 @@ class OperatorCommentTransport(GitHubAppTransport):
     def close_publisher(self) -> None:
         token, self._operator_token = self._operator_token, None
         self._operator_ready = False
+        try:
+            if token is not None:
+                revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)
+                self.cleanup_state = "completed"
+        except GitHubError as error:
+            self.cleanup_state = ("failed" if error.code in {
+                "github_authentication_failed", "github_permission_denied",
+                "not_found", "github_invalid_request",
+            } else "uncertain")
+            raise
+        except Exception:
+            self.cleanup_state = "uncertain"
+            raise
+        finally:
+            self.close()
+
+
+class PullIntegrationTransport(GitHubAppTransport):
+    """One mint and at most one integration of one prevalidated pull request.
+
+    A sibling of :class:`OperatorCommentTransport` rather than a subclass:
+    that class promises in its own contract that no merge mutation is
+    reachable through it, and widening it would retract a guarantee other
+    callers rely on. The duplication here is deliberate and bounded to the
+    publisher lifecycle; the mint, envelope validation and revocation come
+    from the shared base.
+
+    The single mutation is a ``PUT`` of the bound pull request with its head
+    SHA pinned. No ref, check, review, comment or content mutation is
+    reachable, and the reviewed base/head parents are verified after the
+    fact rather than assumed.
+    """
+
+    def __init__(self, target: OperatorCommentTarget, *, private_key_pem: bytes,
+                 sender: HTTPSender | None = None, jwt_encoder: JWTEncoder | None = None,
+                 clock: Clock = time.time) -> None:
+        if not isinstance(target, OperatorCommentTarget):
+            raise ValueError("invalid pull integration target")
+        # `protected_branch` is the reviewed base ref, which is only the
+        # protected branch because the caller established that before building
+        # the target: `pull_integration.integrate` refuses a reviewed base that
+        # is not the repository's declared default branch, and refuses again if
+        # that branch does not report live protection. Construct this transport
+        # from anywhere else and the name is an assumption, not a fact.
+        super().__init__(
+            owner=target.owner, repository=target.repository,
+            repository_id=target.repository_id, protected_branch=target.base_ref,
+            app_id=target.app_id, installation_id=target.installation_id,
+            private_key_pem=private_key_pem, sender=sender, jwt_encoder=jwt_encoder,
+            clock=clock, access_profile="pull-integration", timeout=10,
+        )
+        self.target = target
+        self.integration_attempted = False
+        self._token: str | None = None
+        self._credential: _CachedToken | None = None
+        self._started = False
+        self._ready = False
+        self.cleanup_state = "not_needed"
+
+    def open_publisher(self) -> None:
+        if self._started:
+            raise GitHubError("pull_integration_already_started")
+        self._started = True
+        target = self.target
+        now = self._clock()
+        jwt_value = self._jwt_encoder(
+            {"iat": int(now) - _JWT_CLOCK_SKEW_SECONDS,
+             "exp": int(now) + _JWT_FUTURE_LIFETIME_SECONDS, "iss": str(target.app_id)},
+            self._private_key_pem, "RS256",
+        )
+        if isinstance(jwt_value, bytes):
+            jwt_value = jwt_value.decode("ascii")
+        if not _valid_bearer(jwt_value):
+            raise GitHubError("invalid_app_jwt")
+        app = self._send_json("GET", "/app", authorization=f"Bearer {jwt_value}", body=None)
+        if (type(app.get("id")) is not int or app["id"] != target.app_id
+                or app.get("node_id") != target.app_node_id or app.get("slug") != target.app_slug):
+            raise GitHubError("pull_integration_app_mismatch")
+        installation = self._send_json(
+            "GET", f"/app/installations/{target.installation_id}",
+            authorization=f"Bearer {jwt_value}", body=None,
+        )
+        if (type(installation.get("id")) is not int
+                or installation["id"] != target.installation_id
+                or type(installation.get("app_id")) is not int
+                or installation.get("app_id") != target.app_id
+                or installation.get("app_slug") != target.app_slug
+                or "suspended_at" not in installation or installation["suspended_at"] is not None):
+            raise GitHubError("pull_integration_installation_mismatch")
+        self.cleanup_state = "uncertain"  # A lost mint response can leave a live token.
+        envelope = self._send_json(
+            "POST", f"/app/installations/{target.installation_id}/access_tokens",
+            authorization=f"Bearer {jwt_value}", body={
+                "repository_ids": [target.repository_id],
+                "permissions": dict(PULL_INTEGRATION_PERMISSIONS),
+            },
+        )
+        # Retain before validating so cleanup also revokes an overprivileged
+        # or wrongly scoped credential.
+        if _valid_bearer(envelope.get("token")):
+            self._token = str(envelope["token"])
+            self.cleanup_state = "pending"
+        self._credential = self._verify_installation_token_response(envelope, now)
+        if (self._token is None
+                or self._credential.repository_node_id != target.repository_node_id):
+            raise GitHubError("pull_integration_repository_mismatch")
+        bot = self._get("/users/" + quote(target.bot_login, safe=""))
+        self._require_bot(bot)
+        repository = self._get(target.prefix)
+        if (type(repository.get("id")) is not int or repository["id"] != target.repository_id
+                or repository.get("node_id") != target.repository_node_id
+                or repository.get("full_name") != f"{target.owner}/{target.repository}"):
+            raise GitHubError("pull_integration_repository_mismatch")
+        self._ready = True
+
+    def _require_bot(self, value: Mapping[str, Any]) -> None:
+        target = self.target
+        if (type(value.get("id")) is not int or value["id"] != target.bot_id
+                or value.get("node_id") != target.bot_node_id
+                or value.get("login") != target.bot_login or value.get("type") != "Bot"):
+            raise GitHubError("pull_integration_bot_mismatch")
+
+    def _installation_bearer(self) -> str:
+        # Never refresh: cleanup owns exactly the one credential minted above.
+        if (self._token is None or self._credential is None
+                or self._credential.expires_at <= self._clock()):
+            raise GitHubError("pull_integration_token_unavailable")
+        return self._token
+
+    def _get(self, path: str, *, api_version: str | None = None) -> Mapping[str, Any]:
+        target = self.target
+        allowed = {
+            target.prefix,
+            "/users/" + quote(target.bot_login, safe=""),
+            f"{target.prefix}/pulls/{target.pr_number}",
+            f"{target.prefix}/git/ref/heads/{quote(target.base_ref, safe='')}",
+        }
+        commit = re.fullmatch(
+            re.escape(target.prefix) + r"/git/commits/" + _SHA_PATTERN, path
+        )
+        if path not in allowed and commit is None:
+            raise GitHubError("github_request_not_allowed")
+        return self._send_json(
+            "GET",
+            path,
+            authorization=f"Bearer {self._installation_bearer()}",
+            body=None,
+            api_version=api_version,
+        )
+
+    def require_target(self, *, fresh: bool) -> bool:
+        if not self._ready:
+            raise GitHubError("pull_integration_publisher_unverified")
+        target = self.target
+        pull = self._get(f"{target.prefix}/pulls/{target.pr_number}")
+        base, head = pull.get("base"), pull.get("head")
+        if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+            raise GitHubError("pull_integration_target_malformed")
+        repository = base.get("repo")
+        if (type(pull.get("number")) is not int or pull["number"] != target.pr_number
+                or pull.get("node_id") != target.pr_node_id
+                or not isinstance(repository, Mapping)
+                or type(repository.get("id")) is not int
+                or repository.get("id") != target.repository_id
+                or repository.get("node_id") != target.repository_node_id):
+            raise GitHubError("pull_integration_target_mismatch")
+        ref = self._get(f"{target.prefix}/git/ref/heads/{quote(target.base_ref, safe='')}")
+        obj = ref.get("object")
+        if (ref.get("ref") != f"refs/heads/{target.base_ref}" or not isinstance(obj, Mapping)
+                or obj.get("type") != "commit" or not isinstance(obj.get("sha"), str)
+                or not re.fullmatch(_SHA_PATTERN, obj["sha"])):
+            raise GitHubError("pull_integration_base_malformed")
+        head_repo = head.get("repo")
+        current = (pull.get("state") == "open" and pull.get("merged") is False
+                   and pull.get("draft") is False
+                   and base.get("ref") == target.base_ref and head.get("ref") == target.head_ref
+                   and head.get("sha") == target.head_sha and obj["sha"] == target.base_sha
+                   and isinstance(head_repo, Mapping) and type(head_repo.get("id")) is int
+                   and head_repo.get("id") == target.repository_id
+                   and head_repo.get("node_id") == target.repository_node_id)
+        if fresh:
+            if not current:
+                raise GitHubError("pull_integration_target_moved")
+            # Integrating a PR GitHub reports as dirty would resolve conflicts
+            # that no reviewer saw. "unknown" is a pending computation, not a
+            # clean answer, and is refused rather than retried here.
+            if pull.get("mergeable") is not True or pull.get("mergeable_state") != "clean":
+                raise GitHubError("pull_integration_not_clean")
+        return current
+
+    def _require_merge_effect(self, result_sha: str) -> Mapping[str, Any]:
+        """Read the bound pull request back under App authentication.
+
+        The PUT response and the merge commit cannot say which branch the
+        pull request pointed at when it merged. A retarget to a different
+        branch sitting at the same base SHA, landing between the last
+        freshness check and the mutation, yields exactly the reviewed
+        parents somewhere else. This binds the PR and repository identity,
+        the merged/closed state, the branch actually merged into, the
+        reviewed head ref, head SHA and head repository, the merge-result
+        SHA and the Coordinator actor. The head identity is bound exactly as
+        the preflight binds it: a merged pull request whose head ref or head
+        repository is absent, unreadable or not the reviewed one is not
+        evidence that the reviewed branch landed. The post-merge `base.sha`
+        is deliberately left unbound -- the merge itself advances the
+        protected branch, so binding it would make every correct integration
+        unverifiable.
+        It is detection, not an atomic base-ref condition the endpoint
+        cannot offer: evidence that disagrees -- or that cannot be read,
+        which raises out of `_get` -- leaves the effect uncertain and never
+        reads as a confirmed landing on the reviewed target.
+        """
+        target = self.target
+        # Pinned: 2026-03-10 does not carry the result-SHA field this
+        # readback binds. Scoped to this one read on purpose.
+        pull = self._get(
+            f"{target.prefix}/pulls/{target.pr_number}",
+            api_version=GITHUB_EFFECT_READ_API_VERSION,
+        )
+        base, head = pull.get("base"), pull.get("head")
+        merged_by = pull.get("merged_by")
+        if (not isinstance(base, Mapping) or not isinstance(head, Mapping)
+                or not isinstance(merged_by, Mapping)):
+            raise GitHubError("pull_integration_effect_unverified")
+        repository = base.get("repo")
+        head_repository = head.get("repo")
+        if (type(pull.get("number")) is not int or pull["number"] != target.pr_number
+                or pull.get("node_id") != target.pr_node_id
+                or not isinstance(repository, Mapping)
+                or type(repository.get("id")) is not int
+                or repository.get("id") != target.repository_id
+                or repository.get("node_id") != target.repository_node_id
+                or pull.get("merged") is not True
+                or pull.get("state") != "closed"
+                or base.get("ref") != target.base_ref
+                or head.get("ref") != target.head_ref
+                or head.get("sha") != target.head_sha
+                or not isinstance(head_repository, Mapping)
+                or type(head_repository.get("id")) is not int
+                or head_repository.get("id") != target.repository_id
+                or head_repository.get("node_id") != target.repository_node_id
+                or pull.get("merge_commit_sha") != result_sha
+                or type(merged_by.get("id")) is not int
+                or merged_by.get("id") != target.bot_id
+                or merged_by.get("node_id") != target.bot_node_id
+                or merged_by.get("login") != target.bot_login
+                or merged_by.get("type") != "Bot"):
+            raise GitHubError("pull_integration_effect_unverified")
+        return pull
+
+    def integrate(self, *, commit_message: str) -> dict[str, Any]:
+        """Integrate the bound pull request once, pinned to its reviewed head."""
+        if self.integration_attempted:
+            raise GitHubError("pull_integration_already_attempted")
+        if not isinstance(commit_message, str) or not commit_message.strip():
+            raise GitHubError("pull_integration_invalid_message")
+        target = self.target
+        self.require_target(fresh=True)
+        # A lost or malformed response leaves the outcome uncertain, so the
+        # attempt is recorded before the request and never retried.
+        self.integration_attempted = True
+        result = self._send_json(
+            "PUT", f"{target.prefix}/pulls/{target.pr_number}/merge",
+            authorization=f"Bearer {self._installation_bearer()}",
+            body={"sha": target.head_sha, "merge_method": "merge",
+                  "commit_message": commit_message},
+        )
+        if (not isinstance(result, Mapping) or result.get("merged") is not True
+                or not isinstance(result.get("sha"), str)
+                or not re.fullmatch(_SHA_PATTERN, result["sha"])):
+            raise GitHubError("pull_integration_unconfirmed")
+        commit = self._get(f"{target.prefix}/git/commits/{result['sha']}")
+        if commit.get("sha") != result["sha"]:
+            raise GitHubError("pull_integration_unconfirmed")
+        parents = commit.get("parents")
+        observed = (
+            [parent.get("sha") for parent in parents if isinstance(parent, Mapping)]
+            if isinstance(parents, list) else []
+        )
+        if observed != [target.base_sha, target.head_sha]:
+            # The integration happened; its parents are not the reviewed pair.
+            # Reconciliation is a human decision, not a retry.
+            raise GitHubError("pull_integration_parents_unreviewed")
+        # The parents are the reviewed pair; which target they landed on is a
+        # separate question, and only the pull request itself can answer it.
+        effect = self._require_merge_effect(result["sha"])
+        base_ref = str(effect["base"]["ref"])
+        merged_by = str(effect["merged_by"]["login"])
+        return {"sha": result["sha"], "parents": observed,
+                "pr_number": target.pr_number, "head_sha": target.head_sha,
+                "base_sha": target.base_sha, "base_ref": base_ref,
+                "merged_by": merged_by}
+
+    def close_publisher(self) -> None:
+        token, self._token = self._token, None
+        self._ready = False
         try:
             if token is not None:
                 revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)
