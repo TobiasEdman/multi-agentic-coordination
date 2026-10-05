@@ -386,6 +386,55 @@ def integrate_pull(
     ))
 
 
+@app.command("queue")
+def queue_command(
+    repo: Path = typer.Argument(
+        ..., exists=True, file_okay=False, dir_okay=True, resolve_path=True,
+        help="Path to a checkout of the repository, used for ref and path reads.",
+    ),
+    owner: str = typer.Option(..., "--owner", help="Repository owner."),
+    repository: str = typer.Option(..., "--repo-name", help="Repository name."),
+    as_json: bool = typer.Option(
+        False, "--json", help="Emit the rows as JSON instead of a table."
+    ),
+) -> None:
+    """Report what blocks each open pull request, and whose move is next.
+
+    Read-only. Nothing is written, no ref is updated, and no verdict is
+    issued: this reports readings and names the earliest obstacle for each
+    pull request so the next step does not have to be re-derived by hand.
+    """
+    from agentic_task.queue_state import QueueReadError, read_queue
+
+    try:
+        rows = read_queue(owner, repository, repo_root=str(repo))
+    except QueueReadError as error:
+        typer.echo(f"queue unreadable: {error}", err=True)
+        raise typer.Exit(code=2) from None
+
+    if as_json:
+        typer.echo(json.dumps(rows, indent=2, sort_keys=True))
+        return
+    for row in rows:
+        verdict = row["verdict"]
+        if verdict is None:
+            summary = "no verdict"
+        else:
+            carrier = {True: "ok", False: "BAD", None: "?"}[verdict["verified"]]
+            summary = (
+                f"{verdict['decision']} by {verdict['reviewer_runtime']}"
+                f" carrier={carrier}"
+                f" head={'ok' if verdict['head_current'] else 'stale'}"
+                f" base={'ok' if verdict['base_current'] else 'stale'}"
+            )
+        carry = " carry-forward-candidate" if row["carry_forward_candidate"] else ""
+        typer.echo(
+            f"#{row['number']:<4} {row['base_ref'][:34]:<34} {summary:<44}"
+            f" {row['blocker'] or 'ready'}{carry}"
+        )
+        typer.echo(f"      next: {row['next_action']} [{row['next_owner'] or 'unassigned'}]")
+
+
 @app.command()
 def doctor(
     repo: Path = typer.Argument(
