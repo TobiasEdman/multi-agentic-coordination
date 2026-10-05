@@ -12,6 +12,7 @@ from agentic_task.github_app import (
     OperatorCommentTarget,
     PullIntegrationTransport,
 )
+from agentic_task import github_app as gh
 from agentic_task.github_integration import GitHubError
 
 NOW = 1_790_000_000.0
@@ -532,3 +533,83 @@ def test_an_unavailable_post_merge_readback_leaves_the_outcome_uncertain():
             path = url.removeprefix(GITHUB_API_ORIGIN)
             if (method, path) == ("GET", "/repos/owner/repo/pulls/41") and self.pr["merged"]:
                 raise OSError("connection reset")
+
+
+# ---------------------------------------------------------------------------
+# The effect read is version-contracted, not version-agnostic.
+# ---------------------------------------------------------------------------
+
+
+class VersionedSender(Sender):
+    """Models the pull request response according to the version requested.
+
+    The existing Sender always includes the result-SHA field, which is why a
+    successful integration stayed green while every real one reported an
+    uncertain outcome: 2026-03-10 removed that field, and the effect read binds
+    the merge result by it.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.effect_read_versions = []
+
+    def __call__(self, method, url, headers, body, timeout, max_response_bytes):
+        response = super().__call__(method, url, headers, body, timeout, max_response_bytes)
+        if method == "GET" and url.endswith("/pulls/41"):
+            version = headers["X-GitHub-Api-Version"]
+            self.effect_read_versions.append(version)
+            if version == "2026-03-10":
+                payload = json.loads(response.body)
+                payload.pop("merge_commit_sha", None)
+                return HTTPResponse(
+                    response.status,
+                    response.headers,
+                    json.dumps(payload).encode("utf-8"),
+                    response.url,
+                )
+        return response
+
+
+def test_the_effect_read_is_pinned_to_the_version_that_carries_its_binding():
+    """A successful integration must be confirmable against the live contract."""
+    sender = VersionedSender()
+    publisher = transport(sender)
+    publisher.open_publisher()
+    try:
+        outcome = publisher.integrate(commit_message=MESSAGE)
+    finally:
+        publisher.close_publisher()
+
+    assert outcome["sha"] == RESULT
+    assert outcome["parents"] == [BASE, HEAD]
+    # The readback asked for the supported contract; the target checks before
+    # the mutation keep the configured version.
+    assert gh.GITHUB_EFFECT_READ_API_VERSION == "2022-11-28"
+    assert gh.GITHUB_API_VERSION == "2026-03-10"
+    assert sender.effect_read_versions[-1] == "2022-11-28"
+    assert "2026-03-10" in sender.effect_read_versions
+
+
+def test_dropping_the_pin_makes_a_successful_integration_unconfirmable(monkeypatch):
+    """The pin is load-bearing: without it the live response fails the readback.
+
+    This is the defect as it reached production. The merge itself succeeded --
+    one PUT, the reviewed parents -- and only the confirmation failed, which is
+    why two real integrations landed with an uncertain receipt.
+    """
+    monkeypatch.setattr(gh, "GITHUB_EFFECT_READ_API_VERSION", gh.GITHUB_API_VERSION)
+    sender = VersionedSender()
+    publisher = transport(sender)
+    publisher.open_publisher()
+    try:
+        with pytest.raises(GitHubError) as error:
+            publisher.integrate(commit_message=MESSAGE)
+    finally:
+        publisher.close_publisher()
+    assert error.value.code == "pull_integration_effect_unverified"
+    # The merge itself still happened exactly once and only its confirmation
+    # failed, which is why two real integrations landed while their receipts
+    # recorded an uncertain outcome. The minted token is still revoked.
+    methods = [call[0] for call in sender.mutations]
+    assert methods.count("PUT") == 1
+    assert methods[-1] == "DELETE"

@@ -26,6 +26,16 @@ from agentic_task.github_integration import GitHubError, GitHubTargetMoved
 
 GITHUB_API_ORIGIN = "https://api.github.com"
 GITHUB_API_VERSION = "2026-03-10"
+# The post-merge effect read is pinned to the still-supported 2022-11-28
+# contract, because 2026-03-10 removed the pull request's result-SHA field
+# and the effect read binds the merge result by that identity. Verified
+# against primary responses for #113, #116 and #118: present and correct
+# under 2022-11-28, absent under 2026-03-10, with merged=true in both. The
+# narrow pin is deliberate -- changing the global version would re-contract
+# every other request without review -- and the alternative of dropping the
+# result binding is refused: an effect read that does not identify the
+# commit it produced is not an effect read.
+GITHUB_EFFECT_READ_API_VERSION = "2022-11-28"
 INSTALLATION_PERMISSIONS: Mapping[str, str] = {
     "contents": "write",
     "statuses": "write",
@@ -150,6 +160,7 @@ class _GitHubJSONTransport:
         authorization: str,
         body: Mapping[str, Any] | None,
         allow_array: bool = False,
+        api_version: str | None = None,
     ) -> Any:
         try:
             encoded_body = (
@@ -164,7 +175,7 @@ class _GitHubJSONTransport:
             "Accept": "application/vnd.github+json",
             "Authorization": authorization,
             "User-Agent": "multi-agentic-governance/0.6",
-            "X-GitHub-Api-Version": GITHUB_API_VERSION,
+            "X-GitHub-Api-Version": api_version or GITHUB_API_VERSION,
         }
         if encoded_body is not None:
             headers["Content-Type"] = "application/json"
@@ -1458,7 +1469,7 @@ class PullIntegrationTransport(GitHubAppTransport):
             raise GitHubError("pull_integration_token_unavailable")
         return self._token
 
-    def _get(self, path: str) -> Mapping[str, Any]:
+    def _get(self, path: str, *, api_version: str | None = None) -> Mapping[str, Any]:
         target = self.target
         allowed = {
             target.prefix,
@@ -1472,7 +1483,11 @@ class PullIntegrationTransport(GitHubAppTransport):
         if path not in allowed and commit is None:
             raise GitHubError("github_request_not_allowed")
         return self._send_json(
-            "GET", path, authorization=f"Bearer {self._installation_bearer()}", body=None
+            "GET",
+            path,
+            authorization=f"Bearer {self._installation_bearer()}",
+            body=None,
+            api_version=api_version,
         )
 
     def require_target(self, *, fresh: bool) -> bool:
@@ -1538,7 +1553,12 @@ class PullIntegrationTransport(GitHubAppTransport):
         reads as a confirmed landing on the reviewed target.
         """
         target = self.target
-        pull = self._get(f"{target.prefix}/pulls/{target.pr_number}")
+        # Pinned: 2026-03-10 does not carry the result-SHA field this
+        # readback binds. Scoped to this one read on purpose.
+        pull = self._get(
+            f"{target.prefix}/pulls/{target.pr_number}",
+            api_version=GITHUB_EFFECT_READ_API_VERSION,
+        )
         base, head = pull.get("base"), pull.get("head")
         merged_by = pull.get("merged_by")
         if (not isinstance(base, Mapping) or not isinstance(head, Mapping)
