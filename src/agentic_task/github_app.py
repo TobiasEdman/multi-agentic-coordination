@@ -7,7 +7,7 @@ only the endpoints used by :class:`agentic_task.github_integration.GitHubIntegra
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import base64
 import binascii
@@ -69,6 +69,9 @@ EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
 # exactly one PUT to the bound PR: no ref, check, review or content mutation.
 PULL_INTEGRATION_PERMISSIONS: Mapping[str, str] = {
     "contents": "write", "metadata": "read", "pull_requests": "write",
+}
+PULL_RETARGET_PERMISSIONS: Mapping[str, str] = {
+    "contents": "read", "metadata": "read", "pull_requests": "write",
 }
 # Use PR write for timeline comments: live publication with PR read returned
 # HTTP 403, matching the discrepancy reported in rest-api-description#6994.
@@ -306,7 +309,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             "merge-observer",
             "claim-authority",
             "operator-comment",
-            "pull-integration",
+            "pull-integration", "pull-retarget",
         }:
             raise ValueError("GitHub App access profile is unsupported")
 
@@ -342,7 +345,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             BoundedGitHubSender(max_response_bytes=max_response_bytes)
             if access_profile in {
                 "effect-comment", "merge-observer", "claim-authority", "operator-comment",
-                "pull-integration",
+                "pull-integration", "pull-retarget",
             }
             else _default_https_sender
         )
@@ -823,7 +826,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             raise GitHubError("github_request_not_allowed")
 
         repo_prefix = f"/repos/{self._owner}/{self._repository}"
-        if self._access_profile in {"claim-authority", "operator-comment", "pull-integration"}:
+        if self._access_profile in {"claim-authority", "operator-comment", "pull-integration", "pull-retarget"}:
             # This App profile only mints/revokes. The child API is deliberately
             # on a separate class with no key or token-refresh path.
             raise GitHubError("github_request_not_allowed")
@@ -914,6 +917,8 @@ class GitHubAppTransport(_GitHubJSONTransport):
     def _installation_permissions(self) -> Mapping[str, str]:
         if self._access_profile == "operator-comment":
             return OPERATOR_COMMENT_PERMISSIONS
+        if self._access_profile == "pull-retarget":
+            return PULL_RETARGET_PERMISSIONS
         if self._access_profile == "pull-integration":
             return PULL_INTEGRATION_PERMISSIONS
         if self._access_profile == "claim-authority":
@@ -1355,6 +1360,242 @@ class OperatorCommentTransport(GitHubAppTransport):
             raise
         finally:
             self.close()
+
+
+@dataclass(frozen=True)
+class PullRetargetTarget(OperatorCommentTarget):
+    """Exact old PR tuple and the intended protected destination branch."""
+
+    new_base_ref: str
+    new_base_sha: str
+
+    def __post_init__(self) -> None:
+        OperatorCommentTarget.__post_init__(self)
+        values = {field.name: getattr(self, field.name) for field in fields(OperatorCommentTarget)}
+        values.update(base_ref=self.new_base_ref, base_sha=self.new_base_sha)
+        OperatorCommentTarget(**values)
+        if self.base_ref == self.new_base_ref or self.head_ref == self.new_base_ref:
+            raise ValueError("retarget requires a distinct destination branch")
+
+
+class PullRetargetTransport(GitHubAppTransport):
+    """One authenticated base-only PATCH with independent effect readback.
+
+    This is a sibling of the comment and merge transports: their mutation
+    contracts remain unchanged. The token cannot write git contents, checks
+    or reviews through this interface. Generic requests are denied.
+
+    GitHub's PATCH endpoint has no head/base compare-and-swap. The before and
+    after readings detect movement; they cannot prevent the intervening race
+    or attribute a concurrent matching change to this invocation. Once PATCH
+    is attempted, any unverified result is uncertain and must not be replayed.
+    """
+
+    def __init__(self, target: PullRetargetTarget, *, private_key_pem: bytes,
+                 sender: HTTPSender | None = None, jwt_encoder: JWTEncoder | None = None,
+                 clock: Clock = time.time) -> None:
+        if not isinstance(target, PullRetargetTarget):
+            raise ValueError("invalid pull retarget target")
+        super().__init__(
+            owner=target.owner, repository=target.repository,
+            repository_id=target.repository_id, protected_branch=target.new_base_ref,
+            app_id=target.app_id, installation_id=target.installation_id,
+            private_key_pem=private_key_pem, sender=sender, jwt_encoder=jwt_encoder,
+            clock=clock, access_profile="pull-retarget", timeout=10,
+        )
+        self.target = target
+        self.patch_attempted = False
+        self.observed_base_ref: str | None = None
+        self._retarget_token: str | None = None
+        self._retarget_credential: _CachedToken | None = None
+        self._retarget_started = False
+        self._retarget_ready = False
+        self.cleanup_state = "not_needed"
+
+    def open_publisher(self) -> None:
+        if self._retarget_started:
+            raise GitHubError("pull_retarget_already_started")
+        self._retarget_started = True
+        target = self.target
+        now = self._clock()
+        jwt_value = self._jwt_encoder(
+            {"iat": int(now) - _JWT_CLOCK_SKEW_SECONDS,
+             "exp": int(now) + _JWT_FUTURE_LIFETIME_SECONDS, "iss": str(target.app_id)},
+            self._private_key_pem, "RS256",
+        )
+        if isinstance(jwt_value, bytes):
+            jwt_value = jwt_value.decode("ascii")
+        if not _valid_bearer(jwt_value):
+            raise GitHubError("invalid_app_jwt")
+        app = self._send_json("GET", "/app", authorization=f"Bearer {jwt_value}", body=None)
+        if (type(app.get("id")) is not int or app["id"] != target.app_id
+                or app.get("node_id") != target.app_node_id or app.get("slug") != target.app_slug):
+            raise GitHubError("pull_retarget_app_mismatch")
+        installation = self._send_json(
+            "GET", f"/app/installations/{target.installation_id}",
+            authorization=f"Bearer {jwt_value}", body=None,
+        )
+        if (type(installation.get("id")) is not int
+                or installation["id"] != target.installation_id
+                or type(installation.get("app_id")) is not int
+                or installation.get("app_id") != target.app_id
+                or installation.get("app_slug") != target.app_slug
+                or "suspended_at" not in installation or installation["suspended_at"] is not None):
+            raise GitHubError("pull_retarget_installation_mismatch")
+        self.cleanup_state = "uncertain"  # A lost mint response can leave a live token.
+        envelope = self._send_json(
+            "POST", f"/app/installations/{target.installation_id}/access_tokens",
+            authorization=f"Bearer {jwt_value}", body={
+                "repository_ids": [target.repository_id],
+                "permissions": dict(PULL_RETARGET_PERMISSIONS),
+            },
+        )
+        # Retain the token before validating the envelope so close_publisher()
+        # also revokes an overprivileged or wrongly scoped issued credential.
+        if _valid_bearer(envelope.get("token")):
+            self._retarget_token = str(envelope["token"])
+            self.cleanup_state = "pending"
+        self._retarget_credential = self._verify_installation_token_response(envelope, now)
+        if (self._retarget_token is None
+                or self._retarget_credential.repository_node_id != target.repository_node_id):
+            raise GitHubError("pull_retarget_repository_mismatch")
+        bot = self._retarget_get("/users/" + quote(target.bot_login, safe=""))
+        self._require_bot(bot)
+        repository = self._retarget_get(target.prefix)
+        if (type(repository.get("id")) is not int or repository["id"] != target.repository_id
+                or repository.get("node_id") != target.repository_node_id
+                or repository.get("full_name") != f"{target.owner}/{target.repository}"):
+            raise GitHubError("pull_retarget_repository_mismatch")
+        self._retarget_ready = True
+
+
+    def _installation_token(self) -> str:
+        # Never refresh: cleanup owns exactly the one credential minted above.
+        if (self._retarget_token is None or self._retarget_credential is None
+                or self._retarget_credential.expires_at <= self._clock()):
+            raise GitHubError("pull_retarget_token_unavailable")
+        return self._retarget_token
+
+
+    def _installation_credentials(self) -> _CachedToken:
+        # Inherited operations must not mint a second, untracked credential.
+        raise GitHubError("pull_retarget_token_unavailable")
+
+
+    def _require_bot(self, value: Mapping[str, Any]) -> None:
+        target = self.target
+        if (type(value.get("id")) is not int or value["id"] != target.bot_id
+                or value.get("node_id") != target.bot_node_id
+                or value.get("login") != target.bot_login or value.get("type") != "Bot"):
+            raise GitHubError("pull_retarget_bot_mismatch")
+
+
+    def _retarget_get(self, path: str) -> Mapping[str, Any]:
+        target = self.target
+        allowed = {
+            target.prefix,
+            "/users/" + quote(target.bot_login, safe=""),
+            f"{target.prefix}/pulls/{target.pr_number}",
+            f"{target.prefix}/git/ref/heads/{quote(target.base_ref, safe='')}",
+            f"{target.prefix}/git/ref/heads/{quote(target.new_base_ref, safe='')}",
+            f"{target.prefix}/branches/{quote(target.new_base_ref, safe='')}",
+        }
+        if path not in allowed:
+            raise GitHubError("github_request_not_allowed")
+        return self._send_json("GET", path, authorization=f"Bearer {self._installation_token()}",
+                               body=None)
+
+    def _require_ref(self, name: str, sha: str) -> None:
+        value = self._retarget_get(
+            f"{self.target.prefix}/git/ref/heads/{quote(name, safe='')}"
+        )
+        obj = value.get("object")
+        if (value.get("ref") != f"refs/heads/{name}" or not isinstance(obj, Mapping)
+                or obj.get("type") != "commit" or obj.get("sha") != sha):
+            raise GitHubError("pull_retarget_base_moved")
+
+    def _require_destination(self) -> None:
+        target = self.target
+        self._require_ref(target.new_base_ref, target.new_base_sha)
+        branch = self._retarget_get(
+            f"{target.prefix}/branches/{quote(target.new_base_ref, safe='')}"
+        )
+        commit = branch.get("commit")
+        if (branch.get("name") != target.new_base_ref or branch.get("protected") is not True
+                or not isinstance(commit, Mapping) or commit.get("sha") != target.new_base_sha):
+            raise GitHubError("pull_retarget_destination_unverified")
+
+    def _require_pull(self, pull: Mapping[str, Any], *, after: bool) -> None:
+        target = self.target
+        base, head = pull.get("base"), pull.get("head")
+        if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+            raise GitHubError("pull_retarget_target_malformed")
+        expected_base = target.new_base_ref if after else target.base_ref
+        if (type(pull.get("number")) is not int or pull["number"] != target.pr_number
+                or pull.get("node_id") != target.pr_node_id
+                or pull.get("state") != "open" or pull.get("merged") is not False
+                or base.get("ref") != expected_base or head.get("ref") != target.head_ref
+                or head.get("sha") != target.head_sha):
+            raise GitHubError("pull_retarget_target_moved")
+        for side in (head, base):
+            repo = side.get("repo")
+            if (not isinstance(repo, Mapping) or type(repo.get("id")) is not int
+                    or repo["id"] != target.repository_id
+                    or repo.get("node_id") != target.repository_node_id):
+                raise GitHubError("pull_retarget_repository_mismatch")
+
+    def require_target(self, *, after: bool) -> None:
+        if not self._retarget_ready:
+            raise GitHubError("pull_retarget_publisher_unverified")
+        target = self.target
+        pull = self._retarget_get(f"{target.prefix}/pulls/{target.pr_number}")
+        self._require_pull(pull, after=after)
+        if not after:
+            self._require_ref(target.base_ref, target.base_sha)
+        self._require_destination()
+
+    def retarget(self) -> dict[str, Any]:
+        if self.patch_attempted:
+            raise GitHubError("pull_retarget_patch_already_attempted")
+        self.require_target(after=False)
+        self.patch_attempted = True
+        target = self.target
+        value = self._send_json(
+            "PATCH", f"{target.prefix}/pulls/{target.pr_number}",
+            authorization=f"Bearer {self._installation_token()}",
+            body={"base": target.new_base_ref},
+        )
+        base = value.get("base")
+        if isinstance(base, Mapping) and base.get("ref") == target.new_base_ref:
+            self.observed_base_ref = target.new_base_ref
+        self._require_pull(value, after=True)
+        self.require_target(after=True)
+        return {
+            "pr_number": target.pr_number, "head_sha": target.head_sha,
+            "old_base_ref": target.base_ref, "old_base_sha": target.base_sha,
+            "new_base_ref": target.new_base_ref, "new_base_sha": target.new_base_sha,
+            "effect_observed": True,
+        }
+
+    def close_publisher(self) -> None:
+        token, self._retarget_token = self._retarget_token, None
+        self._retarget_ready = False
+        try:
+            if token is not None:
+                revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)
+                self.cleanup_state = "completed"
+        except GitHubError as error:
+            self.cleanup_state = ("failed" if error.code in {
+                "github_authentication_failed", "github_permission_denied",
+                "not_found", "github_invalid_request",
+            } else "uncertain")
+            raise
+        except Exception:
+            self.cleanup_state = "uncertain"
+            raise
+        finally:
+            self.close()
+
 
 
 class PullIntegrationTransport(GitHubAppTransport):
