@@ -2479,6 +2479,93 @@ def verdict_durability_ok(durable_ts: object, inbox_ts: object) -> bool:
         return False
 
 
+def _is_path_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(p, str) and bool(p) for p in value)
+
+
+def _carry_forward_allows(verdict: dict, jit: dict) -> bool:
+    """Whether a base move is covered by the snapshot's carry-forward reading.
+
+    Every field is read fail-closed: a missing, unreadable or mistyped
+    reading is a refusal, never a default. The reading is only consulted
+    once head and base branch have matched exactly, so this never excuses
+    anything but the base SHA.
+    """
+    reading = jit.get("base_carry_forward")
+    if not isinstance(reading, dict):
+        return False
+    live = jit.get("base_sha")
+    if not (
+        isinstance(live, str)
+        and live != verdict["base_sha"]
+        and reading.get("from") == verdict["base_sha"]
+        and reading.get("to") == live
+    ):
+        return False
+    # Ancestry: the live tip must be strictly ahead of the reviewed base. A
+    # diverged or rewritten base is a different history, not a move.
+    if reading.get("status") != "ahead":
+        return False
+    # The span must be fully listed and end at the live tip, because every
+    # base in it was scanned for a later BLOCK; an unknown middle is a base an
+    # objection could have been posted against unseen.
+    bases = reading.get("bases")
+    if not (
+        isinstance(bases, list) and bases
+        and all(isinstance(b, str) and COMMIT_SHA_RE.fullmatch(b) for b in bases)
+        and bases[-1] == live
+    ):
+        return False
+    moved, touched = reading.get("base_paths_changed"), reading.get("pr_paths")
+    if not (_is_path_list(moved) and _is_path_list(touched) and touched):
+        return False
+    if set(moved) & set(touched):
+        return False
+    # The merge ref CI tested must be the merge of exactly this live base and
+    # this reviewed head, verified by its parents in that order.
+    merge_sha = reading.get("merge_ref_sha")
+    if not (isinstance(merge_sha, str) and COMMIT_SHA_RE.fullmatch(merge_sha)):
+        return False
+    if reading.get("merge_ref_parents") != [live, verdict["head_sha"]]:
+        return False
+    runs = reading.get("merge_ref_check_runs")
+    if not isinstance(runs, list) or not runs:
+        return False
+    # Every observation on the merge ref, by name: (completed+success?, producer).
+    observed: dict[str, list[tuple[bool, object]]] = {}
+    for run in runs:
+        if not isinstance(run, dict):
+            return False
+        name = run.get("name")
+        if not (isinstance(name, str) and name):
+            return False
+        green = run.get("status") == "completed" and run.get("conclusion") == "success"
+        observed.setdefault(name, []).append((green, run.get("app_id")))
+    # Scored against the same declared contract as ci-terminal-green, with the
+    # same producer rules: every observation of a required context must be
+    # green; a bound requirement needs every observation attributable to the
+    # required app, and an unknown, extra or mistyped producer refuses; an
+    # unreadable contract refuses; a contract that declares nothing requires
+    # every observed run to be green.
+    required = jit.get("required_contexts")
+    if not isinstance(required, list):
+        return False
+    if not required:
+        return all(green for runs_seen in observed.values() for green, _ in runs_seen)
+    for requirement in required:
+        if not isinstance(requirement, dict):
+            return False
+        seen = observed.get(requirement.get("context"))
+        if not seen or any(not green for green, _ in seen):
+            return False
+        app_id = requirement.get("app_id")
+        if app_id is None:
+            continue
+        if any(not _is_app_id(produced) or produced != app_id for _, produced in seen):
+            return False
+    return True
+
+
 def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[bool, list[str]]:
     """PURE EVALUATOR — NOT an enforcement entry point (round-5
     compatibility note). This function scores whatever readings it is
@@ -2510,10 +2597,20 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
     except (ProtocolError, KeyError):
         failures.append("jit-freshness")
 
+    # Head and base branch are exact. The base SHA is exact too, unless the
+    # snapshot carries a complete carry-forward reading (Phase 2c): the
+    # verdict's base is an ancestor of the live tip, the base gained no path
+    # this pull request touches, and the required checks are green on the
+    # merge-ref commit whose parents are exactly [live base, reviewed head].
+    # Path non-overlap alone would be fail-open for semantic drift
+    # (docs/merge-queue.md), so the merge-ref condition is not optional.
     if not (
         jit.get("head_sha") == verdict["head_sha"]
         and jit.get("base_ref_name") == verdict["base_ref_name"]
-        and jit.get("base_sha") == verdict["base_sha"]
+        and (
+            jit.get("base_sha") == verdict["base_sha"]
+            or _carry_forward_allows(verdict, jit)
+        )
     ):
         failures.append("tuple-unchanged")
     if jit.get("mergeable") != "MERGEABLE":
@@ -3185,7 +3282,9 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # A timestamp API filter can discard same-second records before id ordering
     # ever sees them. Fetch all pages and filter solely by immutable comment id.
     later = _gh_json_all(f"repos/{repo}/issues/{number}/comments")
-    later_blocks = _later_block_count(verdict, later, carrier_id)
+    # Counted below, once the live base is known: under a carry-forward the
+    # PASS is used against bases it never named, and a later BLOCK posted
+    # against any of them is an objection it must not outrank.
     # A PR's baseRefOid can remain frozen after its target branch advances.
     # Bind approval to the live branch tip, read last to reduce staleness.
     # These separate reads still do not make evaluation and merge atomic.
@@ -3217,10 +3316,32 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     check_producers = (
         _check_run_producers(repo, head_sha) if isinstance(head_sha, str) and head_sha else None
     )
+    # Read only when the base actually moved and the head is still the
+    # reviewed one; otherwise there is nothing to carry forward and the
+    # extra authenticated reads would record nothing the gate can use.
+    base_carry_forward = None
+    if base_object["sha"] != verdict["base_sha"] and head_sha == verdict["head_sha"]:
+        base_carry_forward = _base_carry_forward_reading(
+            repo, number, verdict["head_sha"], verdict["base_sha"], base_object["sha"]
+        )
+    # Every base the move spans is scanned for a later BLOCK on this head: the
+    # reviewed one, each main commit between, and the live tip. When the base
+    # did not move this is exactly the previous single scan. When the span
+    # could not be listed, the two ends are still scanned here and the
+    # carry-forward is refused by the evaluator for the unknown middle.
+    spanned = [verdict["base_sha"]]
+    if base_carry_forward is not None:
+        for sha in list(base_carry_forward.get("bases") or []) + [base_object["sha"]]:
+            if sha not in spanned:
+                spanned.append(sha)
+    later_blocks = sum(
+        _later_block_count(dict(verdict, base_sha=sha), later, carrier_id) for sha in spanned
+    )
     return {
         "head_sha": head_sha,
         "base_ref_name": base_ref_name,
         "base_sha": base_object["sha"],
+        "base_carry_forward": base_carry_forward,
         "required_contexts": required_contexts,
         "check_producers": check_producers,
         "mergeable": view.get("mergeable") if view.get("state") == "OPEN" else "CLOSED",
@@ -3231,6 +3352,140 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         "merger_runtime": merger_runtime,
         "read_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
+
+
+# GitHub silently truncates a comparison at 250 commits / 300 files and a pull
+# request file listing at 3000 files. A listing at or past its cap may be
+# incomplete, and an incomplete path set cannot prove non-overlap.
+_COMPARE_COMMIT_CAP = 250
+_COMPARE_FILE_CAP = 300
+_PULL_FILES_CAP = 3000
+
+
+def _paths_of(entries: object, *, cap: int) -> list[str] | None:
+    """Changed paths from a GitHub file listing, or None when it may be incomplete.
+
+    A rename is two paths; both count, because the pull request's touch of
+    either side collides with a base that moved the other.
+    """
+    if not isinstance(entries, list) or len(entries) >= cap:
+        return None
+    paths: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return None
+        filename = entry.get("filename")
+        if not (isinstance(filename, str) and filename):
+            return None
+        paths.add(filename)
+        previous = entry.get("previous_filename")
+        if previous is not None:
+            if not (isinstance(previous, str) and previous):
+                return None
+            paths.add(previous)
+    return sorted(paths)
+
+
+def _base_carry_forward_reading(
+    repo: str, number: int, head_sha: str, verdict_base: str, live_base: str
+) -> dict:
+    """The authenticated readings behind a Phase 2c carry-forward.
+
+    Each field is read independently and recorded as ``None`` when its
+    primary source could not be read whole, so the evaluator refuses on the
+    field rather than on a crash, and the snapshot shows which reading was
+    missing. Nothing here grants; ``_carry_forward_allows`` decides.
+    """
+    reading: dict = {
+        "from": verdict_base, "to": live_base, "status": None,
+        "bases": None, "base_paths_changed": None, "pr_paths": None,
+        "merge_ref_sha": None, "merge_ref_parents": None, "merge_ref_check_runs": None,
+    }
+    try:
+        comparison = _gh_json(
+            ["api", f"repos/{repo}/compare/{verdict_base}...{live_base}?per_page=250&page=1"]
+        )
+        if isinstance(comparison, dict):
+            status = comparison.get("status")
+            total = comparison.get("total_commits")
+            if isinstance(status, str):
+                reading["status"] = status
+            if (
+                isinstance(total, int) and not isinstance(total, bool)
+                and total < _COMPARE_COMMIT_CAP
+            ):
+                reading["base_paths_changed"] = _paths_of(
+                    comparison.get("files"), cap=_COMPARE_FILE_CAP
+                )
+                # The main commits the move spans, oldest first, ending at the
+                # live tip. A later BLOCK may have been posted against any of
+                # them. Complete or None: a partial span cannot be scanned.
+                commits = comparison.get("commits")
+                if (
+                    isinstance(commits, list) and len(commits) == total
+                    and all(
+                        isinstance(c, dict) and isinstance(c.get("sha"), str)
+                        and COMMIT_SHA_RE.fullmatch(c["sha"]) for c in commits
+                    )
+                    and commits and commits[-1]["sha"] == live_base
+                ):
+                    reading["bases"] = [c["sha"] for c in commits]
+    except (ProtocolError, ValueError, OSError):
+        pass
+    try:
+        reading["pr_paths"] = _paths_of(
+            _gh_json_all(f"repos/{repo}/pulls/{number}/files"), cap=_PULL_FILES_CAP
+        )
+    except (ProtocolError, ValueError, OSError):
+        pass
+    try:
+        pull = _gh_json(["api", f"repos/{repo}/pulls/{number}"])
+        merge_sha = pull.get("merge_commit_sha") if isinstance(pull, dict) else None
+        pull_head = pull.get("head", {}).get("sha") if isinstance(pull, dict) else None
+        if (
+            isinstance(merge_sha, str) and COMMIT_SHA_RE.fullmatch(merge_sha)
+            and pull_head == head_sha
+        ):
+            reading["merge_ref_sha"] = merge_sha
+    except (ProtocolError, ValueError, OSError, AttributeError):
+        pass
+    merge_sha = reading["merge_ref_sha"]
+    if merge_sha is not None:
+        try:
+            commit = _gh_json(["api", f"repos/{repo}/git/commits/{merge_sha}"])
+            parents = commit.get("parents") if isinstance(commit, dict) else None
+            if (
+                isinstance(commit, dict) and commit.get("sha") == merge_sha
+                and isinstance(parents, list)
+                and all(isinstance(p, dict) and isinstance(p.get("sha"), str) for p in parents)
+            ):
+                reading["merge_ref_parents"] = [p["sha"] for p in parents]
+        except (ProtocolError, ValueError, OSError):
+            pass
+        # Check runs, not commit statuses: a check run carries its producing
+        # app, which is what lets the evaluator apply the same producer
+        # binding as ci-terminal-green. Every page is read; a page that is not
+        # what it should be is an unreadable listing, recorded as None.
+        try:
+            runs = _gh_json_all_pages_field(
+                f"repos/{repo}/commits/{merge_sha}/check-runs", "check_runs"
+            )
+            recorded: list[dict] = []
+            for run in runs:
+                if not isinstance(run, dict):
+                    raise ProtocolError("check-run entry is not an object")
+                app = run.get("app")
+                app_id = app.get("id") if isinstance(app, dict) else None
+                recorded.append({
+                    "name": run.get("name"),
+                    "status": run.get("status"),
+                    "conclusion": run.get("conclusion"),
+                    "app_id": app_id if _is_app_id(app_id) else None,
+                })
+            reading["merge_ref_check_runs"] = recorded
+        except (ProtocolError, ValueError, OSError):
+            pass
+    return reading
 
 
 def authenticate_runtime(runtime: str, app_id: str, private_key_file: Path) -> None:
@@ -3351,6 +3606,20 @@ def run_merge_gate(
     alone authorizes nothing (see the trust model in the module
     docstring). Merge only on (True, []). Unreadable gate or snapshot evidence
     may raise ProtocolError; the tool hook catches it and denies the merge."""
+    allowed, failures, _snapshot = merge_gate_reading(verdict, runtime_credential, now)
+    return allowed, failures
+
+
+def merge_gate_reading(
+    verdict: dict,
+    runtime_credential: dict,
+    now: datetime | None = None,
+) -> tuple[bool, list[str], dict | None]:
+    """``run_merge_gate`` plus the snapshot it scored, for callers that must
+    act on what the gate SAW rather than only on whether it allowed: the
+    integrator binds the merge's first parent to the live base the snapshot
+    read, which differs from the verdict's base under a carry-forward. The
+    snapshot is ``None`` when the gate refused before reading GitHub."""
     try:
         authenticate_runtime(
             runtime_credential["runtime"],
@@ -3358,17 +3627,22 @@ def run_merge_gate(
             runtime_credential["private_key_file"],
         )
     except (ProtocolError, KeyError) as error:
-        return False, [f"runtime-identity: {error}"]
+        return False, [f"runtime-identity: {error}"], None
     try:
         verify_durable_verdict(verdict)
     except ProtocolError as error:
-        return False, [f"durable-verdict: {error}"]
+        return False, [f"durable-verdict: {error}"], None
     if runtime_credential["runtime"] != verdict["reviewer_runtime"]:
-        return False, ["runtime-identity: the executing runtime is not the carrier-bound reviewer"]
+        return (
+            False,
+            ["runtime-identity: the executing runtime is not the carrier-bound reviewer"],
+            None,
+        )
     merger_runtime = verdict["reviewer_runtime"]
     declared = authenticated_gates(verdict["work_object"])
     jit = gh_jit_snapshot(verdict, merger_runtime, declared)
-    return evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))
+    allowed, failures = evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))
+    return allowed, failures, jit
 
 
 # A merge-bearing command must be ONE plain simple command. shlex is a

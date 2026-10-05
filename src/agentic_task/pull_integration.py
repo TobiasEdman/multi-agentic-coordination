@@ -134,11 +134,13 @@ def _app_from_comments(slug: str, pull: int, app_id: int) -> dict[str, Any]:
 
 
 def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],
-            app_id: int, installation_id: int) -> OperatorCommentTarget:
+            app_id: int, installation_id: int, *, base_sha: str) -> OperatorCommentTarget:
     """Bind the reviewed tuple to live identities.
 
-    Head, base and base branch come from the verdict. Everything else is an
-    identifier the transport re-checks against GitHub before mutating.
+    Head and base branch come from the verdict; the base SHA is the one the
+    authenticated gate read, which equals the verdict's unless the gate
+    allowed a carry-forward. Everything else is an identifier the transport
+    re-checks against GitHub before mutating.
     """
     slug = f"{owner}/{repository}"
     repo = _gh_read(["api", f"repos/{slug}", "--jq", "{id:.id,node_id:.node_id}"])
@@ -166,18 +168,29 @@ def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],
         repository_id=int(repo["id"]), repository_node_id=str(repo["node_id"]),
         pr_number=pull, pr_node_id=str(pr["id"]),
         head_ref=str(pr["headRefName"]), head_sha=str(verdict["head_sha"]),
-        base_ref=str(verdict["base_ref_name"]), base_sha=str(verdict["base_sha"]),
+        base_ref=str(verdict["base_ref_name"]), base_sha=str(base_sha),
         app_id=app_id, app_node_id=str(app["node_id"]), app_slug=_COORDINATOR_SLUG,
         installation_id=installation_id,
         bot_id=int(bot["id"]), bot_node_id=str(bot["node_id"]),
     )
 
 
-def _commit_message(verdict: Mapping[str, Any]) -> str:
+def _commit_message(verdict: Mapping[str, Any], base_sha: str) -> str:
+    reviewer = verdict["reviewer_runtime"]
+    if base_sha == verdict["base_sha"]:
+        return (
+            f"Reviewed by {reviewer} on the exact head and base.\n\n"
+            f"Verified-by: authenticated {reviewer} merge gate on "
+            f"{verdict['head_sha']} against {verdict['base_sha']}\n"
+        )
     return (
-        f"Reviewed by {verdict['reviewer_runtime']} on the exact head and base.\n\n"
-        f"Verified-by: authenticated {verdict['reviewer_runtime']} merge gate on "
-        f"{verdict['head_sha']} against {verdict['base_sha']}\n"
+        f"Reviewed by {reviewer} on the exact head; base carried forward.\n\n"
+        f"The PASS was bound to base {verdict['base_sha']}. The gate established that\n"
+        f"{base_sha} is strictly ahead of it, gained no path this pull request\n"
+        f"touches, and carries the required checks on the merge ref of exactly\n"
+        f"these two parents, so the review was not repeated.\n\n"
+        f"Verified-by: authenticated {reviewer} merge gate on {verdict['head_sha']} "
+        f"against {base_sha} (carried forward from {verdict['base_sha']})\n"
     )
 
 
@@ -299,16 +312,45 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
             "integration is refused while the control is off",
         )
 
-        allowed, failures = cp.run_merge_gate(
+        allowed, failures, snapshot = cp.merge_gate_reading(
             verdict, cp.reviewer_credential(reviewer_runtime, home)
         )
         receipt["gate_allowed"] = bool(allowed)
         receipt["gate_failures"] = list(failures)
         receipt["gate_at"] = datetime.now(timezone.utc).isoformat()
         _require(allowed and not failures, f"authenticated merge gate refused: {failures}")
+        # The merge's first parent is the base the GATE saw, not the base the
+        # verdict named. They differ only under a carry-forward (Phase 2c),
+        # where the gate has already established that the live base is
+        # strictly ahead of the reviewed one, gained no path this pull request
+        # touches, and carries the required checks on the merge ref. Binding
+        # the transport to the reviewed base would then make it refuse a
+        # landing the gate allowed; binding it to a base the gate did not read
+        # would let the two disagree. An allowing gate without a snapshot is
+        # a contract violation, refused rather than defaulted.
+        _require(
+            isinstance(snapshot, dict) and isinstance(snapshot.get("base_sha"), str),
+            "merge gate allowed without a readable snapshot; refusing",
+        )
+        live_base = snapshot["base_sha"]
+        carried_forward = live_base != verdict["base_sha"]
+        receipt["base_sha"] = live_base
+        receipt["carried_forward_from"] = verdict["base_sha"] if carried_forward else None
+        if carried_forward:
+            reading = snapshot.get("base_carry_forward")
+            receipt["carry_forward"] = (
+                {
+                    key: reading.get(key)
+                    for key in ("status", "base_paths_changed", "pr_paths",
+                                "merge_ref_sha", "merge_ref_parents")
+                }
+                if isinstance(reading, dict) else None
+            )
 
         app_id, installation_id, key = _app_identity(home)
-        target = _target(owner, repository, pull, verdict, app_id, installation_id)
+        target = _target(
+            owner, repository, pull, verdict, app_id, installation_id, base_sha=live_base
+        )
         transport = PullIntegrationTransport(target, private_key_pem=key)
     except cp.ProtocolError as error:
         release()
@@ -322,7 +364,7 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         transport.open_publisher()
         receipt["integration"] = "attempted"
         save()  # Persist intent before the one non-retried mutation.
-        outcome = transport.integrate(commit_message=_commit_message(verdict))
+        outcome = transport.integrate(commit_message=_commit_message(verdict, live_base))
         receipt["integration"] = "confirmed"
         receipt["result"] = outcome
     except GitHubError as error:

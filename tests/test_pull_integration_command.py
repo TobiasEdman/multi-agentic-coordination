@@ -50,12 +50,14 @@ class FakeTransport:
         if self.raise_on_integrate is not None:
             raise self.raise_on_integrate
         self.commit_message = commit_message
+        # The real transport pins the merge's first parent to the target's
+        # base SHA, so the fake reports whatever base it was bound to.
         return {
             "sha": RESULT,
-            "parents": [BASE, HEAD],
+            "parents": [self.target.base_sha, HEAD],
             "pr_number": PULL,
             "head_sha": HEAD,
-            "base_sha": BASE,
+            "base_sha": self.target.base_sha,
             "base_ref": "main",
             "merged_by": "multi-agentic-coordinator[bot]",
         }
@@ -91,11 +93,16 @@ def wired(monkeypatch, tmp_path):
         command.cp, "latest_pass_verdict", lambda work_object, runtime: state["verdict"]
     )
 
-    def run_gate(verdict, credential):
-        state["gate_calls"].append(verdict)
-        return state["gate"]
+    # The gate's snapshot, as `merge_gate_reading` returns it beside the
+    # decision. The default is a base that did not move.
+    state["snapshot"] = {"base_sha": BASE, "base_carry_forward": None}
 
-    monkeypatch.setattr(command.cp, "run_merge_gate", run_gate)
+    def gate_reading(verdict, credential):
+        state["gate_calls"].append(verdict)
+        allowed, failures = state["gate"]
+        return allowed, failures, state["snapshot"]
+
+    monkeypatch.setattr(command.cp, "merge_gate_reading", gate_reading)
     monkeypatch.setattr(
         command.cp, "reviewer_credential", lambda runtime, home=None: {"runtime": runtime}
     )
@@ -359,7 +366,7 @@ def test_a_refusing_gate_reported_as_a_protocol_error_is_also_a_refusal(wired, m
     def refusing(verdict, credential):
         raise command.cp.ProtocolError("durable verdict is an edited trusted carrier")
 
-    monkeypatch.setattr(command.cp, "run_merge_gate", refusing)
+    monkeypatch.setattr(command.cp, "merge_gate_reading", refusing)
     with pytest.raises(command.IntegrationRefused, match="precondition not met"):
         _run(wired)
     assert FakeTransport.instances == []
@@ -392,5 +399,68 @@ def test_the_app_identity_must_come_from_a_comment_the_app_authored(wired, comme
     """
     wired["app_comments"] = comments
     with pytest.raises(command.IntegrationRefused, match=message):
+        _run(wired)
+    assert FakeTransport.instances == []
+
+
+# --- Phase 2c: the merge binds to the base the GATE read -------------------
+
+LIVE = "e" * 40
+
+
+def _carried(**extra):
+    reading = {
+        "from": BASE, "to": LIVE, "status": "ahead",
+        "base_paths_changed": ["docs/other.md"], "pr_paths": ["src/agentic_task/x.py"],
+        "merge_ref_sha": "f" * 40, "merge_ref_parents": [LIVE, HEAD],
+        "merge_ref_check_runs": [{"name": "test", "status": "completed",
+                                  "conclusion": "success", "app_id": 15368}],
+    }
+    reading.update(extra)
+    return {"base_sha": LIVE, "base_carry_forward": reading}
+
+
+def test_a_carried_forward_pass_lands_on_the_live_base_the_gate_read(wired):
+    """The verdict names BASE; the gate allowed on LIVE. The transport must be
+    bound to LIVE, or it refuses a landing the gate allowed (its first parent
+    is pinned to the target's base). The receipt and the merge commit say so."""
+    wired["snapshot"] = _carried()
+    receipt = _run(wired)
+    transport = FakeTransport.instances[-1]
+    assert transport.target.head_sha == HEAD and transport.target.base_sha == LIVE
+    assert receipt["integration"] == "confirmed"
+    assert receipt["result"]["parents"] == [LIVE, HEAD]
+    assert receipt["base_sha"] == LIVE
+    assert receipt["carried_forward_from"] == BASE
+    assert receipt["carry_forward"]["merge_ref_parents"] == [LIVE, HEAD]
+    assert receipt["carry_forward"]["base_paths_changed"] == ["docs/other.md"]
+    assert "carried forward" in transport.commit_message
+    assert BASE in transport.commit_message and LIVE in transport.commit_message
+    # The verdict itself is recorded unchanged: it still names the reviewed base.
+    assert receipt["verdict"]["base_sha"] == BASE
+
+
+def test_a_pass_on_an_unmoved_base_records_no_carry_forward(wired):
+    receipt = _run(wired)
+    assert receipt["base_sha"] == BASE
+    assert receipt["carried_forward_from"] is None
+    assert "carry_forward" not in receipt
+    assert "carried forward" not in FakeTransport.instances[-1].commit_message
+
+
+def test_an_allowing_gate_without_a_snapshot_is_refused_before_minting(wired):
+    """Allowed and no snapshot is a contract violation between the gate and
+    the integrator; refuse rather than default the base to the verdict's."""
+    wired["snapshot"] = None
+    with pytest.raises(command.IntegrationRefused, match="without a readable snapshot"):
+        _run(wired)
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
+def test_a_refusing_gate_still_refuses_whatever_the_snapshot_says(wired):
+    wired["gate"] = (False, ["tuple-unchanged"])
+    wired["snapshot"] = _carried()
+    with pytest.raises(command.IntegrationRefused, match="tuple-unchanged"):
         _run(wired)
     assert FakeTransport.instances == []
