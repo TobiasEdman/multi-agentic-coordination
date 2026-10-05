@@ -52,14 +52,19 @@ confirm theirs.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
 import re
 import shlex
 import sys
+import unicodedata
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
+
+from markdown_it import MarkdownIt
 
 SCHEMA_VERSION = "1"
 
@@ -421,12 +426,22 @@ def authenticated_gates(work_object: str) -> list[str]:
     transitions: list[tuple[int, str, str, str]] = []
     for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
         body = str(comment.get("body", ""))
-        lines = GATE_LINE_RE.findall(body)
-        if not lines:
-            continue
+        # Broad candidates only identify which authenticated history may be
+        # ambiguous. They never create a transition or clear a gate.
+        views = list(_refusal_views(body, _GATE_PAYLOAD_RE))
+        matching = [
+            line
+            for view, read_field, pattern in views
+            for line in pattern.findall(view)
+            if line[2] in read_field(work_object)
+        ]
+        noisy_views = [
+            (_noisy_gate_candidates(source, work_object, prepare), prepare)
+            for source, prepare in _refusal_sources(body)
+        ]
+        matching.extend(line for lines, _ in noisy_views for line in lines)
         # Only lines naming THIS work object can move its gate state; an
         # unrelated comment is skipped whether or not it was edited.
-        matching = [line for line in lines if line[2] == work_object]
         if not matching:
             continue
         author = comment.get("user", {}).get("login")
@@ -460,20 +475,84 @@ def authenticated_gates(work_object: str) -> list[str]:
             # Every matching line claims an identity this author does not hold.
             # Ignore the spoof exactly as its unedited counterpart is ignored.
             continue
-        if comment.get("updated_at") is not None and comment.get("created_at") is not None:
-            if parse_ts(comment["updated_at"]) != parse_ts(comment["created_at"]):
-                # An authenticated carrier for this work object cannot be
-                # trusted to still say what it said when it was authenticated.
-                # Round 8: skipping it silently produced a primary-source ZERO —
-                # "no gates declared" — byte-identical to the answer for a clean
-                # object, so editing a carrier opened the gate. A TRUSTED
-                # matching carrier now fails closed; untrusted spoofs (edited or
-                # not) were already dropped above.
-                raise ProtocolError(
-                    "an authenticated GATE carrier for this work object has been "
-                    "edited; gate state is unprovable — refusing"
+        if parse_ts(comment.get("updated_at")) != parse_ts(comment.get("created_at")):
+            # An authenticated carrier for this work object cannot be
+            # trusted to still say what it said when it was authenticated.
+            # Round 8: skipping it silently produced a primary-source ZERO —
+            # "no gates declared" — byte-identical to the answer for a clean
+            # object, so editing a carrier opened the gate. A TRUSTED
+            # matching carrier now fails closed; untrusted spoofs (edited or
+            # not) were already dropped above. Missing timestamps also refuse.
+            raise ProtocolError(
+                "an authenticated GATE carrier for this work object has been "
+                "edited; gate state is unprovable — refusing"
+            )
+        visible = _decision_lines(body, GATE_LINE_RE, "GATE")
+        visible_authenticated = [
+            (event, gate_id, runtime)
+            for event, gate_id, line_object, runtime in visible
+            if line_object == work_object
+            and author
+            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
+        ]
+        for view, read_field, pattern in views:
+            # A canonical declaration is accounted for under ANY reading of its
+            # own fields. Comparing the scan against a single spelling made an
+            # authenticated ``GATE declared _g_`` — or a backticked id — read as
+            # an extra hidden declaration, which no later canonical clear can
+            # repair because replay never reaches it.
+            canonical = [
+                ((event,), read_field(gate_id), read_field(runtime))
+                for event, gate_id, runtime in visible_authenticated
+                if event == "declared"
+            ]
+            scanned = [
+                (event, gate_id, runtime)
+                for event, gate_id, line_object, runtime in pattern.findall(view)
+                if event == "declared"
+                and line_object in read_field(work_object)
+                and author
+                in (
+                    TRUSTED_PRINCIPALS
+                    if runtime == "human"
+                    else (RUNTIME_ACK_AUTHORS.get(runtime),)
                 )
-        for event, gate_id, runtime in authenticated:
+            ]
+            _require(
+                not _unaccounted_occurrences(scanned, canonical),
+                "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
+            )
+        for noisy_lines, prepare in noisy_views:
+            noisy_scanned = [
+                (event, gate_id, runtime)
+                for event, gate_id, _, runtime in noisy_lines
+                if event == "declared"
+                and author
+                in (
+                    TRUSTED_PRINCIPALS
+                    if runtime == "human"
+                    else (RUNTIME_ACK_AUTHORS.get(runtime),)
+                )
+            ]
+            noisy_canonical = [
+                (
+                    (event,),
+                    tuple(
+                        dict.fromkeys(
+                            _ascii_refusal_text(reading).strip(" ")
+                            for reading in _field_readings(prepare, gate_id)
+                        )
+                    ),
+                    (runtime,),
+                )
+                for event, gate_id, runtime in visible_authenticated
+                if event == "declared"
+            ]
+            _require(
+                not _unaccounted_occurrences(noisy_scanned, noisy_canonical),
+                "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
+            )
+        for event, gate_id, runtime in visible_authenticated:
             transitions.append((comment_id, event, gate_id, runtime))
     return _replay_gate_transitions(transitions, work_object)
 
@@ -896,11 +975,887 @@ RUNTIME_ACK_AUTHORS = {
 }
 # Round 6: the carrier binds the roles too — a role-swapped verdict is a
 # different line and fails exact-match.
+_VERDICT_KEY_FIELDS = ("decision", "work_object", "head_sha", "base_ref_name", "base_sha")
+_VERDICT_FIELDS = (*_VERDICT_KEY_FIELDS, "reviewer_runtime", "author_runtime")
 VERDICT_LINE_RE = re.compile(
-    r"^VERDICT (PASS|BLOCK) (\S+) head=([0-9a-f]{40}) baseRefName=(\S+) base=([0-9a-f]{40})"
-    r" reviewer=(\S+) author=(\S+)$",
+    r"^VERDICT (?P<decision>PASS|BLOCK) (?P<work_object>\S+) head=(?P<head_sha>[0-9a-f]{40})"
+    r" baseRefName=(?P<base_ref_name>\S+) base=(?P<base_sha>[0-9a-f]{40})"
+    r" reviewer=(?P<reviewer_runtime>\S+) author=(?P<author_runtime>\S+)$",
     re.MULTILINE,
 )
+
+
+def _check_verdict_schema() -> None:
+    _require(
+        VERDICT_LINE_RE.groups == len(_VERDICT_FIELDS)
+        and VERDICT_LINE_RE.groupindex
+        == {name: index + 1 for index, name in enumerate(_VERDICT_FIELDS)},
+        "VERDICT grammar differs from its declared field schema; refusing",
+    )
+
+
+def _verdict_fields(line: tuple[str, ...]) -> dict[str, str]:
+    _check_verdict_schema()
+    _require(len(line) == len(_VERDICT_FIELDS), "VERDICT payload has an unexpected field count")
+    return {name: line[VERDICT_LINE_RE.groupindex[name] - 1] for name in _VERDICT_FIELDS}
+
+
+def _verdict_key(line: tuple[str, ...]) -> tuple[str, ...]:
+    fields = _verdict_fields(line)
+    return tuple(fields[name] for name in _VERDICT_KEY_FIELDS)
+
+
+def _expected_verdict_key(verdict: dict, decision: str = "BLOCK") -> tuple[str, ...]:
+    return tuple(decision if name == "decision" else verdict[name] for name in _VERDICT_KEY_FIELDS)
+
+
+# This unanchored scan can only refuse ambiguous evidence; it never grants
+# authority. Overlapping starts cannot be consumed by a preceding payload's
+# final field. It sees payloads hidden by any wrapper or prefix.
+_VERDICT_PAYLOAD_RE = re.compile(
+    "(?=" + VERDICT_LINE_RE.pattern.removeprefix("^").removesuffix("$") + ")"
+)
+_VERDICT_ANNOUNCEMENT_RE = re.compile(r"^\s*VERDICT\s+(?:PASS|BLOCK)\b")
+
+
+def _refusal_text(body: str) -> str:
+    """A lossy view for refusing ambiguous evidence, NEVER for authority."""
+    return " ".join("".join(char for char in body if unicodedata.category(char) != "Cf").split())
+
+
+def _ascii_refusal_text(body: str) -> str:
+    """Delete characters outside printable ASCII without erasing field separators.
+
+    In particular, a Unicode-only field becomes empty, not a missing field:
+    ``REVOKE å to claude`` must retain the two spaces around its subject.
+    This is a bounded, lossy refusal check, not a rendering model.
+    """
+    return re.sub(r"[^\x20-\x7e]", "", body)
+
+
+_LINE_MARKER_RE = re.compile(r"^[ \t]*(?:[-*+>|]|\d{1,9}[.)])[ \t]*", re.MULTILINE)
+
+
+def _pipe_refusal_text(value: str) -> str:
+    return value.replace("|", " ")
+
+
+# Lexical presentation bytes are ambiguous only in refusal scans. A marker
+# can disappear inside a token or separate two tokens. Keep original text as
+# an independent view so removing a tag cannot hide a veto in its attributes.
+_PRESENTATION_MARKERS = str.maketrans({char: "\x00" for char in "*_~`|"})
+_CHARACTER_REFERENCE_RE = re.compile(r"&[A-Za-z][A-Za-z0-9]{0,31};?")
+_NESTED_LINE_MARKERS_RE = re.compile(r"^(?:[ \t]*(?:[-*+>|]|[0-9]{1,9}[.)])[ \t]*)+", re.MULTILINE)
+
+
+def _presentation_refusal_text(body: str, *, tags: bool = False, entities: bool = True) -> str:
+    """One bounded lexical pass, not a Markdown/HTML rendering model.
+
+    Consume each source character at most once. Quotes protect '>' inside
+    lexical tags; '<' restarts a malformed tag, so unmatched openers cannot
+    trigger repeated suffix scans. Entity decoding is one-pass: decoded '<'
+    is data, never a newly opened tag or entity. Original newlines survive tag removal.
+    Fields and bodies use identical transforms, but only bodies strip layout
+    prefixes. Meaningful delimiter collisions conservatively refuse.
+    """
+    result = []
+    index = 0
+    while index < len(body):
+        char = body[index]
+        if (
+            tags
+            and char == "<"
+            and index + 1 < len(body)
+            and (
+                body[index + 1].isascii()
+                and (body[index + 1].isalpha() or body[index + 1] in "/!?")
+            )
+        ):
+            end = index + 1
+            quote = None
+            while end < len(body):
+                current = body[end]
+                if current == "<" and quote is None:
+                    break
+                if quote:
+                    if current == quote:
+                        quote = None
+                elif current in "\"'":
+                    quote = current
+                elif current == ">":
+                    break
+                end += 1
+            if end < len(body) and body[end] == ">" and quote is None:
+                result.append("\x00" + "".join(c for c in body[index : end + 1] if c in "\r\n"))
+                index = end + 1
+                continue
+            # Copy the already-scanned malformed span once. Its contents
+            # remain available to the independent non-tag projection too.
+            result.append(body[index:end].translate(_PRESENTATION_MARKERS))
+            index = end
+            continue
+        if char == "&":
+            if body.startswith("&#", index):
+                end = index + 2
+                radix = 10
+                digits = "0123456789"
+                if end < len(body) and body[end] in "xX":
+                    end += 1
+                    radix = 16
+                    digits += "abcdefABCDEF"
+                start = end
+                value = 0
+                while end < len(body) and body[end] in digits:
+                    # Consume all digits, including any number of leading
+                    # zeroes, without constructing an unbounded integer.
+                    value = min(0x110000, value * radix + int(body[end], radix))
+                    end += 1
+                if end > start:
+                    if end < len(body) and body[end] == ";":
+                        end += 1
+                    decoded = html.unescape(f"&#{value};")
+                    result.append(decoded.translate(_PRESENTATION_MARKERS))
+                    index = end
+                    continue
+            reference = _CHARACTER_REFERENCE_RE.match(body, index)
+            if reference:
+                decoded = html.unescape(reference[0])
+                # Append decoded data without rescanning it as source.
+                # Callers must preserve that one-pass boundary.
+                result.append(decoded.translate(_PRESENTATION_MARKERS))
+                index = reference.end()
+                continue
+        result.append(char.translate(_PRESENTATION_MARKERS))
+        index += 1
+    return "".join(result)
+
+
+def _tag_refusal_text(body: str) -> str:
+    return _presentation_refusal_text(body, tags=True)
+
+
+# Presentation syntax is open-ended: six review rounds each closed one
+# enumerated set (whitespace, fences, wrappers, invisibles, line markers,
+# inline emphasis) and the next round found another. Rendering answers the
+# question the enumerations approximate — what a reader actually sees — so
+# anything that renders back to the payload is caught without naming it.
+# Refusal only; authority still requires a raw-byte fullmatch.
+_RENDERER = MarkdownIt("commonmark")
+_RENDER_TEXT_TOKENS = frozenset({"text", "code_inline", "fence", "code_block", "html_block"})
+
+
+def _collapse_render_sentinels(text: str) -> str:
+    # A sentinel touching real whitespace is redundant: the separator already
+    # marks that boundary, and leaving it there breaks patterns that require a
+    # literal space. Outer sentinels come from the enclosing block rather than
+    # from hidden markup. Sentinels inside a token are kept, so a construct
+    # that vanished mid-token is still bridgeable by the noisy scan.
+    return re.sub(r"\x00*([ \n])\x00*", r"\1", text).strip("\x00")
+
+
+def _render_tokens(tokens) -> str:
+    pieces: list[str] = []
+
+    def walk(items) -> None:
+        for token in items:
+            if token.type == "inline":
+                walk(token.children or [])
+            elif token.type == "image":
+                # A broken image shows its alt text, so the alt is visible
+                # text for this purpose, not a removed construct.
+                pieces.append("\x00")
+                walk(token.children or [])
+                pieces.append("\x00")
+            elif token.type in _RENDER_TEXT_TOKENS:
+                pieces.append(token.content)
+            elif token.type in {"softbreak", "hardbreak"}:
+                pieces.append("\n")
+            else:
+                pieces.append("\x00")
+
+    walk(tokens)
+    return _collapse_render_sentinels("".join(pieces))
+
+
+def _rendered_refusal_text(value: str) -> str:
+    """Visible text of a bound FIELD, parsed inline.
+
+    A field is a token inside a line, never a document: parsing it as one
+    would delete a value that is only block-significant in isolation, such
+    as a branch named ``#`` or ``>``. Never used to grant authority.
+    """
+    try:
+        return _render_tokens(_RENDERER.parseInline(value, {}))
+    except (ValueError, RecursionError):
+        return value
+
+
+def _rendered_literal_text(value: str) -> str:
+    """A bound FIELD read verbatim out of an ALREADY rendered source.
+
+    A code span carries its contents through rendering unchanged, so the
+    visible text can hold the exact bound value — ``_main_``, or a branch
+    whose name contains literal backticks — while ``parseInline`` of the same
+    field deletes those characters as emphasis or as span delimiters. The
+    literal spelling is therefore a second *reading* of the same field, not a
+    second source and not a replacement for the rendered reading.
+
+    It is never a source projection of its own: yielding the rendered stream
+    paired with a literal field reading would force every bound field of a
+    tuple to be read literally at once, which both misses mixed tuples and
+    makes a canonical declaration look hidden. See ``_field_readings``.
+    Never used to grant authority.
+    """
+    return value
+
+
+def _rendered_body_text(body: str, references: dict | None = None) -> str:
+    """Visible text of a BODY as CommonMark, with erased markup marked.
+
+    ``references`` carries the whole document's resolved link references so a
+    single physical line can still resolve one. Never grants authority.
+    """
+    try:
+        return _render_tokens(_RENDERER.parse(body, dict(references or {})))
+    except (ValueError, RecursionError):
+        return body
+
+
+def _rendered_inline_text(line: str, references: dict | None = None) -> str:
+    """Visible text of one physical line the DOCUMENT renders as inline content.
+
+    A paragraph continuation or list-content line is not a block of its own:
+    parsing it alone turns an indented line into a code block, which keeps its
+    link syntax as literal brackets. Rendering exactly that line inline, in the
+    document's own reference environment, restores what a reader sees without
+    joining any physical lines. Never grants authority.
+    """
+    try:
+        return _render_tokens(_RENDERER.parseInline(line, dict(references or {})))
+    except (ValueError, RecursionError):
+        return line
+
+
+# The projections paired with a rendered source, and the full set of
+# projections whose source stream was already transformed. Membership decides
+# whether a tail may be lexed again, so every rendered projection belongs here.
+_RENDERED_FIELD_PROJECTIONS = (_rendered_refusal_text,)
+_PROJECTED_FIELD_PROJECTIONS = (
+    _presentation_refusal_text,
+    _tag_refusal_text,
+    *_RENDERED_FIELD_PROJECTIONS,
+)
+
+# A source projection fixes how the SOURCE was transformed; it does not fix a
+# single spelling for every bound field read out of it. Against rendered text
+# a field may appear rendered (emphasis erased) or verbatim (carried through a
+# code span), and two fields of one tuple can need different ones — a bare
+# ``_repo_`` work object beside a code-spanned ``_main_`` branch. Readings are
+# therefore resolved PER FIELD from a fixed table, and a tuple matches only
+# when every field matches one of its OWN readings: no field's reading is ever
+# accepted in another field's position, the source is never re-lexed, and the
+# number of readings per field is bounded by this table rather than by input.
+_EMPHASIS_DELIMITERS = re.compile(r"[_*]")
+
+
+def _rendered_paired_text(value: str) -> str:
+    """A bound FIELD whose emphasis delimiters the DOCUMENT paired away.
+
+    ``parseInline`` of one field leaves an unpaired ``_`` or ``*`` in place,
+    because in isolation it pairs with nothing. The whole document may pair it
+    with a delimiter in another field — a valid work object
+    ``TobiasEdman/_repo#1`` beside a Git-valid branch ``main_`` — and the
+    renderer then deletes both, so the rendered source holds neither. Reading
+    the field with those delimiters removed is a third reading of the same
+    field, for the source that was rendered as a document.
+
+    This only ever adds a way for a veto to be recognised. An extra reading can
+    make a scan match; it cannot stop one matching, so it cannot hide a BLOCK
+    or a REVOKE. The cost is in the fail-closed direction: a payload that
+    matches only after delimiters are removed refuses as ambiguous evidence
+    rather than passing silently. Never used to grant authority.
+    """
+    return _EMPHASIS_DELIMITERS.sub("", value)
+
+
+_FIELD_READINGS = {
+    _rendered_refusal_text: (
+        _rendered_refusal_text,
+        _rendered_literal_text,
+        _rendered_paired_text,
+    )
+}
+
+
+def _field_readings(prepare, value: str) -> tuple[str, ...]:
+    """Every valid spelling of ONE bound field under this source projection."""
+    readings: list[str] = []
+    for read in _FIELD_READINGS.get(prepare, (prepare,)):
+        text = read(value)
+        if text not in readings:
+            readings.append(text)
+    return tuple(readings)
+
+
+def _reads_as(candidate: tuple[str, ...], readings: tuple[tuple[str, ...], ...]) -> bool:
+    """Whether a scanned tuple matches a canonical one field by own-field reading."""
+    return len(candidate) == len(readings) and all(
+        value in allowed for value, allowed in zip(candidate, readings)
+    )
+
+
+def _unaccounted_occurrences(
+    scanned: list[tuple[str, ...]], canonical: list[tuple[tuple[str, ...], ...]]
+) -> bool:
+    """Whether a scan found more declarations than the canonical lines explain.
+
+    Each canonical line accounts for at most one scanned occurrence, so a
+    second hidden copy of an already declared gate still refuses — the same
+    multiplicity the previous ``Counter`` difference enforced. Pairing is
+    resolved by augmenting paths rather than by scan order, so two canonical
+    lines with overlapping field readings cannot be consumed in the wrong
+    order and turn a fully accounted history into a refusal. Both sides are
+    lines of a single control-line carrier, so this stays small and bounded.
+    """
+    taken: dict[int, int] = {}
+
+    def pair(index: int, tried: set[int]) -> bool:
+        for other, readings in enumerate(canonical):
+            if other in tried or not _reads_as(scanned[index], readings):
+                continue
+            tried.add(other)
+            if other not in taken or pair(taken[other], tried):
+                taken[other] = index
+                return True
+        return False
+
+    return any(not pair(index, set()) for index in range(len(scanned)))
+
+
+# A physical-line scan cannot see a reference definition that sits on a later
+# line, nor that the line is a paragraph continuation rather than a block of
+# its own; either loss renders a decision as literal brackets and escapes.
+# Reconstructing definitions with a regex loses multiline destinations, and
+# re-parsing one line loses its block context, so both come from the parser
+# itself. Reusing them for one line restores resolution without joining
+# content lines -- joining them could attach a following object= line and
+# silently narrow an unscoped scope.
+#: Block tokens whose content the renderer carries through verbatim. A line
+#: inside one of these is literal text to every reader, so rendering it as a
+#: document of its own invents markup the document does not have.
+_LITERAL_BLOCK_TOKENS = frozenset({"code_block", "fence", "html_block"})
+
+
+def _document_context(
+    body: str,
+) -> tuple[dict, frozenset[int], frozenset[int], tuple[str, ...]]:
+    """References, inline-content lines, literal lines, and rendered visible lines.
+
+    The fourth member is the document's own resolution of each inline block,
+    rendered separately and then split into the lines a reader sees. Both
+    halves are load-bearing. Rendering the whole document and splitting the
+    result on newlines does NOT separate blocks: the projection marks a
+    paragraph boundary with sentinels, not a newline, so two paragraphs arrive
+    as one line and an unrelated following ``object=`` attaches as a foreign
+    scope to an earlier unscoped revocation. Per-block rendering makes that
+    boundary structural. Within a block the renderer joins physical lines, and
+    it must, or a multiline link never resolves -- but a soft or hard break it
+    carries through is still a line to the reader, and an ``object=`` on the
+    next one is a different statement. Splitting the rendering on those breaks
+    HERE, before any lossy view, is what makes that boundary structural too:
+    excluding the newline from the scope gap only protected it while a newline
+    still existed, and the normalized view folds breaks to spaces while the
+    noisy view folds them to sentinels, both of which the gap must permit.
+
+    The third member is what a per-line scan cannot infer on its own: a line
+    inside a fence or an indented code block is displayed verbatim, so the
+    rendered projections must not be applied to it. Without that, a fenced
+    example of the revocation syntax renders as a real link when parsed alone
+    and revokes the grant it was documenting.
+    """
+    env: dict = {}
+    try:
+        tokens = _RENDERER.parse(body.replace("\r\n", "\n").replace("\r", "\n"), env)
+    except (ValueError, RecursionError):
+        return {}, frozenset(), frozenset(), ()
+    references = env.get("references")
+    context = {"references": dict(references)} if isinstance(references, dict) else {}
+    inline_lines: set[int] = set()
+    literal_lines: set[int] = set()
+    rendered_lines: list[str] = []
+    # Open blocks carry the source span an inline token inherits when it has
+    # none of its own. Code, fences and HTML blocks hold no inline token, so
+    # their lines are never treated as inline content.
+    open_spans: list[list[int] | None] = []
+    for token in tokens:
+        if token.nesting == 1:
+            open_spans.append(token.map or (open_spans[-1] if open_spans else None))
+        elif token.nesting == -1:
+            if open_spans:
+                open_spans.pop()
+        elif token.type == "inline":
+            span = token.map or (open_spans[-1] if open_spans else None)
+            if span:
+                inline_lines.update(range(span[0], span[1]))
+            try:
+                rendered = _render_tokens([token])
+            except (ValueError, RecursionError):
+                continue
+            # `_render_tokens` emits exactly one "\n" per soft or hard break,
+            # so this split is the renderer's own line structure, not a regex
+            # over source text. An empty line carries nothing to scan.
+            rendered_lines.extend(line for line in rendered.split("\n") if line)
+        elif token.type in _LITERAL_BLOCK_TOKENS:
+            span = token.map or (open_spans[-1] if open_spans else None)
+            if span:
+                literal_lines.update(range(span[0], span[1]))
+    return context, frozenset(inline_lines), frozenset(literal_lines), tuple(rendered_lines)
+
+
+def _refusal_sources(
+    body: str,
+    *,
+    references: dict | None = None,
+    inline_context: bool = False,
+    literal_context: bool = False,
+):
+    """Raw source plus bounded layout and lexical presentation projections.
+
+    ``literal_context`` means the text is already what a reader sees: either a
+    line the document displays verbatim inside a fence or code block, or a line
+    of the document's own rendering. Rendering it again is a second reading of
+    something already read, and it invents markup: ``[REVOKE](...)`` inside a
+    fence becomes a live link the moment that line is parsed as a document of
+    its own. The raw and layout projections still apply, so nothing a reader
+    can see is dropped -- only the re-rendering is.
+    """
+    yield body, str
+    physical = body.replace("\r\n", "\n").replace("\r", "\n")
+    yield _pipe_refusal_text(_LINE_MARKER_RE.sub("", physical)), _pipe_refusal_text
+    layout = _NESTED_LINE_MARKERS_RE.sub("\x00", physical)
+    # Both are necessary: a tag can enclose a payload in its attributes, or
+    # interrupt tokens in surrounding text. No recursive renderer is used.
+    for normalize in (_presentation_refusal_text, _tag_refusal_text):
+        yield normalize(layout), normalize
+    if literal_context:
+        return
+    rendered = [_rendered_body_text(physical, references)]
+    if inline_context:
+        # The caller established from the whole document that this physical
+        # line is inline content, so reading it as a block of its own is the
+        # wrong reading rather than an additional one.
+        rendered.append(_rendered_inline_text(physical, references))
+    for text in rendered:
+        yield text, _rendered_refusal_text
+
+
+def _refusal_views(body: str, pattern: re.Pattern):
+    """Yield negative-only scans and the matching field readings.
+
+    Raw and Cf scans remain independent so lossy views cannot erase vetoes.
+    The bounded noisy scanners cover ASCII deletion, including empty fields;
+    duplicating that work as more whole-text views provides no extra guard.
+    """
+    for source, prepare_field in _refusal_sources(body):
+        yield from _source_refusal_views(source, prepare_field, pattern)
+
+
+def _source_refusal_views(source: str, prepare_field, pattern: re.Pattern):
+    """Each view yields the readings of one bound field, not one spelling."""
+    for normalize, probe in (
+        (str, pattern),
+        (_refusal_text, pattern),
+    ):
+
+        def read_field(value, norm=normalize, prepare=prepare_field):
+            readings = (norm(reading) for reading in _field_readings(prepare, value))
+            return tuple(dict.fromkeys(readings))
+
+        yield normalize(source), read_field, probe
+
+
+# A marker can represent either inserted noise or a token separator. Keeping
+# both interpretations closes mixed NBSP-in-word/NBSP-as-separator cases that
+# no fixed combination of deletion and whitespace folding can represent.
+_NOISY_SEPARATOR = r"[ \x00]+"
+
+
+def _noisy_refusal_text(body: str) -> str:
+    # Two markers retain two boundaries around an erased positional field.
+    # Capping runs also bounds ambiguity; real ASCII spaces are never noise.
+    marked = re.sub(r"[^\x20-\x7e]+", "\x00", body)
+    # Bound ambiguous separator partitions, including alternating space/noise
+    # runs. An actual ASCII space always remains mandatory, never deletable.
+    return re.sub(
+        r"[ \x00]+",
+        lambda match: (" " if " " in match[0] else "") + ("\x00\x00" if "\x00" in match[0] else ""),
+        marked,
+    )
+
+
+def _noisy_literal(value: str, *, optional_delimiters: bool = False) -> str:
+    """The noisy spelling of one literal; optionally with its own delimiters absent.
+
+    The renderer pairs emphasis delimiters ACROSS fields, so which of a
+    field's ``_`` and ``*`` survive is decided by the whole line: a work
+    object ``_repo_name`` beside a branch ``main_`` renders as ``repo_name``,
+    the outer pair consumed and the inner delimiter kept. No fixed table of
+    spellings converges on that (``_rendered_paired_text`` offers only the
+    fully stripped one), so with ``optional_delimiters`` the reading is a
+    predicate instead: every non-delimiter character must match in order, and
+    the only characters that may be missing are delimiters the value itself
+    carries, matched in place. Nothing is added, moved or deleted otherwise.
+
+    This is the ONLY place partial pairing is read, and it is sufficient: a
+    delimiter the renderer consumed mid-token leaves a sentinel in the exact
+    view (``TobiasEdman/\\x00repo_name#1``), so the exact scans can never match
+    such a field and the noisy scan -- which bridges sentinels -- is the one
+    that sees it. Widening the exact readings as well was tried and was
+    unreachable for every bound field.
+
+    Possessive gaps cannot consume the next printable ASCII literal, and the
+    optional atoms are possessive too (``?+``). With ordinary ``?`` a NEAR
+    miss -- the whole field matches and the next token fails, as a later
+    BLOCK on a foreign head does -- made the engine retry every way of
+    distributing n text delimiters over n optional atoms before giving up:
+    20s at n=24, unbounded beyond. Possessive is safe because a delimiter
+    never appears in this pattern as a required atom, so a greedy take can
+    never starve a later atom that needed the same character; the accepted
+    language is unchanged (pinned exhaustively in the tests). An optional atom
+    is the same literal, not an extra alternative, so the alternative count
+    per field is unchanged and the cost is linear in the value on both the
+    match and the miss. Refusal only: it can make a scan match and cannot
+    stop one.
+    """
+    return r"\x00{0,2}+".join(
+        "(?:" + re.escape(char) + ")?+" if optional_delimiters and char in "_*" else re.escape(char)
+        for char in _ascii_refusal_text(value)
+    )
+
+
+def _noisy_field(readings: tuple[str, ...], prefix: str = "", *, paired: bool = False) -> str:
+    """One bound field of a noisy scan, as every reading it may be spelled as.
+
+    A noisy view must match the same per-field reading table the exact scans
+    use (``_FIELD_READINGS``); forcing one spelling on the whole tuple lost a
+    mixed veto — a code-spanned work object beside a bare branch, or a
+    code-spanned branch beside a noisy decision — because no single projection
+    reads both. Alternatives here are NOT input-driven combinatorics: the
+    table fixes at most two readings per field (rendered and literal), so one
+    field contributes at most 2 alternatives, a BLOCK tuple's 4 bound fields
+    at most 8, inside 6 fixed grammar positions of a single pattern, scanned
+    over the bounded sources of ``_refusal_sources``. The cap is therefore
+    2 x (bound fields of the fixed grammar), independent of body length.
+
+    Emitting ONE regex per view (rather than one scan per field combination)
+    also keeps each scanned occurrence counted once where two readings of a
+    field overlap: ``finditer`` matches are non-overlapping, and the longest
+    alternative is tried first so a shorter reading cannot end early and let
+    the same source occurrence match a second time.
+    """
+    spellings = tuple(
+        dict.fromkeys(
+            sorted((prefix + reading for reading in readings), key=len, reverse=True)
+        )
+    )
+    # ``paired`` admits paired-away delimiters (see ``_noisy_literal``). The
+    # prefix is a grammar literal and never carries a delimiter, so making the
+    # delimiters of the whole spelling optional widens the field alone. The
+    # hidden-BLOCK and REVOKE scans ask for it on RENDERED sources, where a
+    # wider reading can only add a refusal; the gate declaration accounting
+    # must not, because a wider CANONICAL reading there would let a scanned
+    # occurrence be accounted for that today refuses -- the fail-open way.
+    return (
+        "(?:"
+        + "|".join(_noisy_literal(value, optional_delimiters=paired) for value in spellings)
+        + ")"
+    )
+
+
+def _noisy_block_present(body: str, expected: tuple[str, ...]) -> bool:
+    return any(
+        _noisy_block_in_view(
+            source,
+            tuple(_field_readings(prepare, value) for value in expected),
+            paired=prepare in _RENDERED_FIELD_PROJECTIONS,
+        )
+        for source, prepare in _refusal_sources(body)
+    )
+
+
+def _noisy_block_in_view(
+    body: str, expected: tuple[tuple[str, ...], ...], *, paired: bool = False
+) -> bool:
+    _, work_object, head, branch, base = expected
+    parts = [
+        _noisy_literal("VERDICT"),
+        _noisy_literal("BLOCK"),
+        # A case-only alias is still an ambiguous work object, as in the raw scan.
+        "(?i:" + _noisy_field(work_object, paired=paired) + ")",
+        _noisy_field(head, "head=", paired=paired),
+        _noisy_field(branch, "baseRefName=", paired=paired),
+        _noisy_field(base, "base=", paired=paired),
+    ]
+    prefix = _NOISY_SEPARATOR.join(parts)
+    # The negative verb and exact current work tuple already make an
+    # ambiguous veto. Do not scan unconstrained role tails repeatedly.
+    pattern = prefix + r"(?![0-9a-f])"
+    # Preserve compatibility-object detection without turning NBSP inside a
+    # keyword into an undeletable ASCII space before the noise scan.
+    compatible_chars = []
+    for char in body:
+        normalized = char if char.isspace() else unicodedata.normalize("NFKC", char)
+        if not normalized.isascii() and normalized.casefold().isascii():
+            normalized = normalized.casefold()
+        compatible_chars.append(normalized)
+    compatible = "".join(compatible_chars)
+    return any(
+        re.search(pattern, _noisy_refusal_text(view)) is not None for view in (body, compatible)
+    )
+
+
+def _noisy_gate_candidates(
+    body: str, work_object: str, prepare=str
+) -> list[tuple[str, str, str, str]]:
+    """Candidates whose bound work object may be spelled as ANY of its readings.
+
+    The same field-reading boundary as ``_noisy_block_in_view``: a canonical
+    ``GATE`` line whose object survives a code span reads literally in the
+    rendered view, so a single prepared spelling silently lost the candidate.
+    """
+    view = _noisy_refusal_text(body)
+    readings = _field_readings(prepare, work_object)
+    spaces = [index for index, char in enumerate(view) if char == " "]
+    candidates = []
+    for event in ("declared", "cleared"):
+        prefix = _noisy_literal("GATE") + _NOISY_SEPARATOR + _noisy_literal(event)
+        # Prefilter starts once, not once for every possible object suffix.
+        ends = [
+            match.end()
+            for match in re.finditer(prefix, view)
+            if match.end() < len(view) and view[match.end()] in " \x00"
+        ]
+        for runtime in KNOWN_RUNTIMES:
+            suffix = (
+                _NOISY_SEPARATOR.join(
+                    (
+                        _noisy_field(readings),
+                        _noisy_literal("by"),
+                        _noisy_literal(runtime),
+                    )
+                )
+                + r"(?![\w-])"
+            )
+            count = 0
+            for match in re.finditer(suffix, view):
+                stop = match.start()
+                if stop == 0 or view[stop - 1] not in " \x00":
+                    continue
+                right = stop
+                while right and view[right - 1] in " \x00":
+                    right -= 1
+                index = bisect_right(ends, stop - 1) - 1
+                while index >= 0:
+                    start = ends[index]
+                    left = start
+                    while left < stop and view[left] in " \x00":
+                        left += 1
+                    # An ASCII space inside the free ID blocks this start
+                    # and every earlier start; marker-only gaps stay ambiguous.
+                    if left < right and bisect_left(spaces, left) != bisect_left(spaces, right):
+                        break
+                    gate_id = _ascii_refusal_text(view[left:right]) if left < right else ""
+                    candidates.append((event, gate_id, readings[0], runtime))
+                    count += 1
+                    # One raw control line can cover at most one occurrence.
+                    if count == 2:
+                        break
+                    index -= 1
+                if count == 2:
+                    break
+    return candidates
+
+
+def _refuse_noisy_revocation(
+    physical: str,
+    record: dict,
+    *,
+    references: dict | None = None,
+    inline_context: bool = False,
+    literal_context: bool = False,
+) -> None:
+    for source, prepare in _refusal_sources(
+        physical,
+        references=references,
+        inline_context=inline_context,
+        literal_context=literal_context,
+    ):
+        # Bound fields travel as their READINGS, not one spelling: the same
+        # loss that hid a BLOCK would hide a code-spanned REVOKE subject or
+        # scope from this view. The set stays fixed by ``_FIELD_READINGS``.
+        subject = _field_readings(prepare, record["subject"])
+        if prepare is _pipe_refusal_text:
+            subject = tuple(dict.fromkeys(value.strip(" ") for value in subject))
+        prepared = dict(record, subject=subject)
+        # A rendered source admits paired-away delimiters in every bound
+        # field. Unreachable for scopes today -- a delimiter inside a scope
+        # refuses as unreadable in the presentation view first -- but the two
+        # consumers must read a field the same way so they cannot drift.
+        paired = prepare in _RENDERED_FIELD_PROJECTIONS
+        if record.get("work_object") is not None:
+            prepared["work_object"] = _field_readings(prepare, record["work_object"])
+        _refuse_noisy_revocation_in_view(
+            source,
+            prepared,
+            projected=prepare in _PROJECTED_FIELD_PROJECTIONS,
+            paired=paired,
+        )
+
+
+def _refuse_noisy_revocation_in_view(
+    physical: str, record: dict, *, projected: bool = False, paired: bool = False
+) -> None:
+    # An entirely erased subject leaves a single collapsed separator. The
+    # raw view still retains it; this lossy view must not silently lose it.
+    # Each reading of the subject contributes one bounded alternative, and an
+    # ASCII-empty reading contributes the no-subject form of the same line, so
+    # empty-field semantics survive per reading rather than per field.
+    middles: list[str] = []
+    for reading in record["subject"]:
+        middle = (
+            _noisy_literal(reading, optional_delimiters=paired) + _NOISY_SEPARATOR
+            if _ascii_refusal_text(reading)
+            else ""
+        )
+        if middle not in middles:
+            middles.append(middle)
+    middles.sort(key=len, reverse=True)
+    pattern = (
+        _noisy_literal("REVOKE")
+        + _NOISY_SEPARATOR
+        + "(?:"
+        + "|".join(middles)
+        + ")"
+        + _NOISY_SEPARATOR.join((_noisy_literal("to"), _noisy_literal(record["granted_to"])))
+    )
+    view = _noisy_refusal_text(physical)
+    for match in re.finditer(pattern + r"(?![\w-])", view):
+        tail = _adjacent_revocation_scope(view, match.end(), project=not projected)
+        scope = None
+        scope_start = re.match(
+            _NOISY_SEPARATOR + _noisy_literal("object") + r"[ \x00]*=" + r"[ \x00]*", tail
+        )
+        if scope_start:
+            scoped_tail = tail[scope_start.end() :]
+            target_scope = record.get("work_object") or ()
+            if target_scope:
+                # A marker can terminate the scope as well as disappear.
+                # Check the live scope before deleting noise ("#47 NBSP 0"
+                # must not turn into an unrelated "#470" and revive a grant).
+                # An empty reading would match nothing at all, so it never
+                # becomes a scope target.
+                targets = tuple(
+                    value for value in target_scope if _ascii_refusal_text(value)
+                ) or tuple(target_scope)
+                target = (
+                    r"[ \x00`\"']*"
+                    + _noisy_field(targets, paired=paired)
+                    + r"(?=$|[ \x00`\"'>)}\]]|-->)"
+                )
+                _require(
+                    re.match(target, scoped_tail) is None,
+                    "grant revoked by a later authenticated REVOKE on the same issue",
+                )
+            scoped = _REVOKE_SCOPE_RE.match(_ascii_refusal_text(scoped_tail).lstrip())
+            _require(scoped is not None, "unreadable explicit REVOKE scope; refusing")
+            scope = scoped[1]
+        _require(
+            scope is not None and scope not in (record.get("work_object") or ()),
+            "grant revoked by a later authenticated REVOKE on the same issue",
+        )
+
+
+def _decision_lines(
+    body: str, pattern: re.Pattern, label: str, *, refuse_malformed: bool = True
+) -> list[tuple[str, ...]]:
+    """A positive carrier is one canonical physical line, plus blank lines.
+
+    Explanations belong in a separate comment. Parsing source text as a
+    Markdown document cannot establish whether a line is hidden in a title,
+    code span or HTML. No lossy Unicode view ever creates positive authority.
+    """
+    _require(isinstance(body, str), f"unreadable {label.lower()} carrier body")
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [line.rstrip(" \t") for line in normalized.split("\n") if line.strip(" \t")]
+    announcement = (
+        _VERDICT_ANNOUNCEMENT_RE if label == "VERDICT" else re.compile(r"^\s*" + label + r"\s+")
+    )
+    if refuse_malformed:
+        for line in lines:
+            if not line.startswith(("    ", "\t")) and announcement.match(_refusal_text(line)):
+                _require(
+                    pattern.fullmatch(line) is not None
+                    or pattern.fullmatch(_refusal_text(line)) is not None,
+                    f"trusted carrier announces a malformed {label}",
+                )
+    if len(lines) != 1:
+        return []
+    line = lines[0]
+    matched = pattern.fullmatch(line)
+    # Field-level source/role validation follows at each authenticated consumer.
+    # Even a grammatically matching line may not contain HTML delimiter bytes.
+    if matched and "<" in line:
+        if refuse_malformed:
+            raise ProtocolError(f"{label} requires a plain-text control line without '<'")
+        return []
+    return [matched.groups()] if matched else []
+
+
+def _verdict_lines(body: str, *, refuse_malformed: bool = True) -> list[tuple[str, ...]]:
+    _check_verdict_schema()
+    return _decision_lines(body, VERDICT_LINE_RE, "VERDICT", refuse_malformed=refuse_malformed)
+
+
+def _refuse_hidden_block(
+    body: str, lines: list[tuple[str, ...]], expected: tuple[str, ...]
+) -> None:
+    """Refuse a possible veto lost by formatting, without granting authority.
+
+    Unlike positive authority parsing, this scan searches for a complete
+    payload anywhere, including quotes, code and Unicode prefixes. An exact
+    current-tuple BLOCK in an example is ambiguous; use placeholder tuples.
+    Prose without that payload is inert.
+    """
+    _check_verdict_schema()
+    hidden = False
+    for text, read_field, pattern in _refusal_views(body, _VERDICT_PAYLOAD_RE):
+        # Each bound field is matched against ITS own readings. Forcing one
+        # spelling on the whole tuple missed a mixed veto — an emphasised work
+        # object beside a code-spanned branch — because no single projection
+        # reads both. Readings stay per field, so an unrelated tuple is not
+        # matched: every field must still be this field's own value.
+        target = tuple(read_field(value) for value in expected)
+        for line in pattern.findall(text):
+            key = _verdict_key(line)
+            if key[0] != "BLOCK" or not _reads_as(key[2:], target[2:]):
+                continue
+            _require(
+                line[1] in target[1]
+                or all(
+                    unicodedata.normalize("NFKC", line[1]).casefold()
+                    != unicodedata.normalize("NFKC", reading).casefold()
+                    for reading in target[1]
+                ),
+                "BLOCK names a non-canonical equivalent work object; refusing ambiguous evidence",
+            )
+            hidden |= _reads_as(key, target)
+    hidden |= _noisy_block_present(body, expected)
+    _require(
+        any(_verdict_key(line) == expected for line in lines) or not hidden,
+        "trusted carrier contains a hidden BLOCK for this tuple — refusing ambiguous evidence",
+    )
+
+
 # Round 6: the ACK line binds counterparty, work object, and an immutable
 # digest of the exact intent it consents to — actor-free replay is dead.
 ACK_LINE_RE = re.compile(r"^ACK (\S+) (\S+) by (\S+) intent_sha256=([0-9a-f]{64})$", re.MULTILINE)
@@ -910,9 +1865,154 @@ GRANT_LINE_RE = re.compile(
     r"^GRANT (allow|deny) (\S+) to (\S+?)(?: object=(\S+?))?(?: expires=(\S+))?$", re.MULTILINE
 )
 REVOKE_LINE_RE = re.compile(r"^REVOKE (\S+) to (\S+?)(?: object=(\S+))?$", re.MULTILINE)
+# Prefix and scope are separate so an unreadable explicit scope cannot turn
+# into an unscoped revocation. These probes only refuse; they grant nothing.
+_REVOKE_PREFIX_RE = re.compile(r"REVOKE (\S+) to (" + "|".join(KNOWN_RUNTIMES) + r")(?![\w-])")
+_REVOKE_SCOPE_RE = re.compile(
+    r"^[`\"'\x00]*("
+    + WORK_OBJECT_RE.pattern.removeprefix("^").removesuffix("$")
+    + r")(?=$|[\s\x00`\"'>)}\]]|-->)"
+)
+
+
+# Scope adjacency is SAME VISIBLE LINE. Construct resolution may cross a line
+# -- the renderer joins a block's physical lines, and it must, or a multiline
+# link never resolves -- but an `object=` on a different line of that block is
+# a different statement to every reader. A sentinel stays crossable because it
+# marks an INLINE boundary, not a line one.
+#
+# Three earlier passes moved the boundary instead of separating the concerns:
+# per-line scanning was blind to multiline constructs, splitting the whole
+# document on newlines did not separate blocks because paragraph boundaries are
+# sentinels, and per-block rendering reintroduced within-block narrowing. The
+# boundary was never the problem; conflating the two concerns was.
+#
+# This gap is the second line of defence, not the first. `_document_context`
+# already delivers the rendering one visible line at a time, so no scanned
+# string carries a line break into any view. Excluding the break here protects
+# only the raw and layout views, where the break still exists; the normalized
+# view folds it to a space and the noisy view to a sentinel, and neither can be
+# excluded without breaking inline matching. A scan input with a break in it
+# is therefore a bug upstream, and this pattern must never be the reason a
+# boundary held.
+_SCOPE_GAP = r"(?:[^\S\n\r]|\x00)"
+_SCOPE_START_RE = re.compile(
+    _SCOPE_GAP + r"+object" + _SCOPE_GAP + r"*=" + _SCOPE_GAP + r"*"
+)
+
+
+def _adjacent_revocation_scope(view: str, offset: int, *, project: bool) -> str:
+    """Resolve only this occurrence's adjacent scope, never a later REVOKE.
+
+    Raw matching scopes win. Delimiters around an explicit unrelated scope
+    must not make a raw prefix look unscoped. Limit each tail probe to 4096
+    view characters; a cut token has a non-boundary sentinel and refuses
+    rather than accepting an incomplete scope. This also bounds repeated
+    REVOKE starts without repeatedly projecting the entire remaining body.
+    """
+    probe = view[offset : offset + 4096] + ("!" if len(view) - offset > 4096 else "")
+    explicit = None
+    # Never lex an already projected tail again: an entity can have formed
+    # a tag name, quote or delimiter. Original source may offer one-pass
+    # alternatives; transformed streams are parsed exactly as received.
+    candidates = (
+        (probe, _presentation_refusal_text(probe), _tag_refusal_text(probe))
+        if project
+        else (probe,)
+    )
+    for candidate in candidates:
+        start = _SCOPE_START_RE.match(candidate)
+        if start:
+            if _REVOKE_SCOPE_RE.match(candidate[start.end() :]):
+                return candidate
+            if explicit is None:
+                explicit = candidate
+    return explicit if explicit is not None else probe
+
+
+def _refuse_revocation(body: str, record: dict) -> None:
+    # Never join physical lines: doing so can attach a following object= line
+    # to an existing unscoped REVOKE and silently narrow its scope. Document
+    # context therefore travels WITH each line instead of merging lines.
+    target_scope = record.get("work_object")
+    references, inline_lines, literal_lines, rendered_lines = _document_context(body)
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    # Physical lines carry the raw and layout readings. The document's own
+    # rendering is scanned as well, because an inline construct may span
+    # physical lines: `[REVOKE](\nhttps://example.test/)` is a link to every
+    # reader and is invisible to any per-line parse. The rendering arrives one
+    # VISIBLE line at a time: multiline constructs are already resolved, and
+    # neither a block boundary nor a line break inside a block survives into a
+    # scanned string, so an independent following `object=` line cannot narrow
+    # an earlier unscoped REVOKE in any view, lossy or not.
+    physical_lines = normalized.split("\n")
+    # A document-rendered line that some physical line already renders to has
+    # been scanned already, and re-scanning it doubles the most expensive scan
+    # for no new reading: a 43KB single line costs seconds, which is what the
+    # presentation-bounding test measures. Only the lines the document resolves
+    # DIFFERENTLY are new, and those are exactly the multiline constructs this
+    # scan exists for. Rendering is cheap; scanning is not.
+    #
+    # The set records only renderings a scan ACTUALLY performs. A line the
+    # document reads literally never reaches the rendered projections, so its
+    # hypothetical standalone rendering is not processed evidence and must not
+    # suppress anything: a fenced `[REVOKE](...)` example otherwise silenced an
+    # identical real multiline revocation elsewhere in the same document.
+    already_scanned: set[str] = set()
+    for number, line in enumerate(physical_lines):
+        if number in literal_lines:
+            continue
+        already_scanned.add(_rendered_body_text(line, references))
+        if number in inline_lines:
+            already_scanned.add(_rendered_inline_text(line, references))
+    scans = [(number, line, False) for number, line in enumerate(physical_lines)]
+    scans += [(None, line, True) for line in rendered_lines if line not in already_scanned]
+    for number, physical, pre_rendered in scans:
+        inline_context = number is not None and number in inline_lines
+        literal_context = pre_rendered or (number is not None and number in literal_lines)
+        for source, prepare in _refusal_sources(
+            physical,
+            references=references,
+            inline_context=inline_context,
+            literal_context=literal_context,
+        ):
+            projected = prepare in _PROJECTED_FIELD_PROJECTIONS
+            for view, read_field, pattern in _source_refusal_views(
+                source, prepare, _REVOKE_PREFIX_RE
+            ):
+                for match in pattern.finditer(view):
+                    if not _reads_as(
+                        match.groups(),
+                        (read_field(record["subject"]), read_field(record["granted_to"])),
+                    ):
+                        continue
+                    tail = _adjacent_revocation_scope(view, match.end(), project=not projected)
+                    scope = None
+                    scope_start = _SCOPE_START_RE.match(tail)
+                    if scope_start:
+                        scoped = _REVOKE_SCOPE_RE.match(tail[scope_start.end() :])
+                        _require(scoped is not None, "unreadable explicit REVOKE scope; refusing")
+                        scope = scoped[1]
+                    _require(
+                        scope is not None
+                        and (target_scope is None or scope not in read_field(target_scope)),
+                        "grant revoked by a later authenticated REVOKE on the same issue",
+                    )
+        _refuse_noisy_revocation(
+            physical,
+            record,
+            references=references,
+            inline_context=inline_context,
+            literal_context=literal_context,
+        )
+
+
 # Round 9: gate transitions are authenticated like acks — a ledger row
 # claiming "from_runtime" proves nothing on its own.
 GATE_LINE_RE = re.compile(r"^GATE (declared|cleared) (\S+) (\S+) by (\S+)$", re.MULTILINE)
+_GATE_PAYLOAD_RE = re.compile(
+    r"(?=GATE (declared|cleared) (\S+) (\S+) by (" + "|".join(KNOWN_RUNTIMES) + r")(?![\w-]))"
+)
 
 
 def intent_digest(intent: dict) -> str:
@@ -1098,12 +2198,11 @@ def _verify_principal_grant(record: dict) -> None:
         parse_ts(comment.get("created_at")) == parse_ts(record["granted_at"]),
         "granted_at does not match the evidence comment's server-side created_at",
     )
-    if comment.get("updated_at") is not None:
-        _require(
-            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
-            "principal evidence has been edited — dead",
-        )
-    lines = GRANT_LINE_RE.findall(comment.get("body", ""))
+    _require(
+        parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+        "principal evidence has been edited — dead",
+    )
+    lines = _decision_lines(comment.get("body", ""), GRANT_LINE_RE, "GRANT")
     _require(
         len(lines) == 1, f"principal evidence must carry exactly one GRANT line, found {len(lines)}"
     )
@@ -1140,22 +2239,23 @@ def _verify_principal_grant(record: dict) -> None:
     )
     _require(issue_match is not None, "evidence comment carries no parsable issue_url")
     thread = _gh_json_all(f"{issue_match.group(1)}/comments")
+    carrier_id = int(match.group(2))
     for later in thread:
         if later.get("user", {}).get("login") not in TRUSTED_PRINCIPALS:
             continue
-        if parse_ts(later.get("created_at")) <= parse_ts(comment["created_at"]):
+        later_id = later.get("id")
+        _require(type(later_id) is int and later_id > 0, "unreadable principal history comment id")
+        if later_id <= carrier_id:
             continue
-        for rev_subject, rev_granted_to, rev_object in REVOKE_LINE_RE.findall(
-            later.get("body", "")
-        ):
-            _require(
-                not (
-                    rev_subject == record["subject"]
-                    and rev_granted_to == record["granted_to"]
-                    and (rev_object or None) in (None, record.get("work_object"))
-                ),
-                "grant revoked by a later authenticated REVOKE on the same issue",
-            )
+        # Any edited trusted later carrier could have contained a REVOKE.
+        # Checking only bodies which still contain one resurrects authority.
+        _require(
+            parse_ts(later.get("updated_at")) == parse_ts(later.get("created_at")),
+            "principal history contains an edited trusted carrier; grant state is unprovable",
+        )
+        body = later.get("body")
+        _require(isinstance(body, str), "unreadable principal history body")
+        _refuse_revocation(body, record)
 
 
 def _grant_verified(record: dict, repo_root: Path | None) -> bool:
@@ -1706,6 +2806,7 @@ def verify_durable_verdict(verdict: dict) -> None:
         f"durable_ref {verdict['durable_ref']!r} is not a comment URL on {verdict['work_object']}",
     )
     comment = _gh_json(["api", f"repos/{repo}/issues/comments/{match.group(1)}"])
+    _require(isinstance(comment, dict), "unreadable verdict carrier comment")
     # Round-5 finding 1: exact source binding. The API tells us where the
     # comment truly lives; a rewritten durable_ref cannot borrow another
     # PR's carrier, prose cannot stand in for the canonical line, and an
@@ -1718,12 +2819,27 @@ def verify_durable_verdict(verdict: dict) -> None:
         comment.get("issue_url") == f"https://api.github.com/repos/{repo}/issues/{number}",
         f"comment issue_url {comment.get('issue_url')!r} is not {verdict['work_object']}",
     )
-    author = comment.get("user", {}).get("login")
+    user = comment.get("user")
+    _require(
+        isinstance(user, dict) and isinstance(user.get("login"), str),
+        "unreadable verdict carrier author identity",
+    )
+    author = user["login"]
     _require(
         author in TRUSTED_COMMENT_AUTHORS,
         f"verdict comment authored by {author!r}, not a trusted verdict carrier",
     )
-    lines = VERDICT_LINE_RE.findall(comment.get("body", ""))
+    _require(
+        parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+        "durable verdict is an edited trusted carrier — refusing unknown history",
+    )
+    body = comment.get("body", "")
+    lines = _verdict_lines(body)
+    _refuse_hidden_block(
+        body,
+        lines,
+        _expected_verdict_key(verdict),
+    )
     _require(
         len(lines) == 1,
         f"durable comment must carry exactly one canonical VERDICT line, found {len(lines)}",
@@ -1781,11 +2897,10 @@ def _authenticated_comment(ref: str, actor: str, work_object: str, stamp: str) -
         parse_ts(comment.get("created_at")) == parse_ts(stamp),
         "record ts does not match the evidence comment's server-side created_at",
     )
-    if comment.get("updated_at") is not None:
-        _require(
-            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
-            "evidence has been edited — dead",
-        )
+    _require(
+        parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+        "evidence has been edited — dead",
+    )
     return comment
 
 
@@ -1800,7 +2915,7 @@ def _verify_durable_gate(record: dict) -> None:
         record["work_object"],
         record["ts"],
     )
-    lines = GATE_LINE_RE.findall(comment.get("body", ""))
+    lines = _decision_lines(comment.get("body", ""), GATE_LINE_RE, "GATE")
     _require(len(lines) == 1, f"gate evidence must carry exactly one GATE line, found {len(lines)}")
     event, gate_id, work_object, runtime = lines[0]
     _require(
@@ -1840,12 +2955,11 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
         parse_ts(comment.get("created_at")) == parse_ts(ack["ts"]),
         "ack ts does not match the evidence comment's server-side created_at",
     )
-    if comment.get("updated_at") is not None:
-        _require(
-            parse_ts(comment["updated_at"]) == parse_ts(comment["created_at"]),
-            "ack evidence has been edited — dead",
-        )
-    lines = ACK_LINE_RE.findall(comment.get("body", ""))
+    _require(
+        parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+        "ack evidence has been edited — dead",
+    )
+    lines = _decision_lines(comment.get("body", ""), ACK_LINE_RE, "ACK")
     _require(len(lines) == 1, f"ack evidence must carry exactly one ACK line, found {len(lines)}")
     line_intent, line_object, line_runtime, line_digest = lines[0]
     _require(
@@ -1880,6 +2994,77 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
     )
 
 
+def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
+    """Count source-bound canonical BLOCKs on the approved tuple.
+
+    Counting uses the same carrier contract as verify_durable_verdict.
+    Established reviewer/principal identities have a separate refusal-only
+    path: their objections cannot disappear, but their PASS cannot authorize.
+    Coordinator publication authenticates the carrier only; it does not
+    separately prove reviewer-runtime identity.
+    """
+    repo, number = _split_work_object(verdict["work_object"])
+    expected = _expected_verdict_key(verdict)
+    count = 0
+    objection_authors = set(RUNTIME_ACK_AUTHORS.values()) | set(TRUSTED_PRINCIPALS)
+    for comment in comments:
+        _require(isinstance(comment, dict), "unreadable comment in later-verdict history")
+        comment_id = comment.get("id")
+        _require(
+            type(comment_id) is int and comment_id > 0,
+            "unreadable comment id in later-verdict history",
+        )
+        if comment_id <= carrier_id:
+            continue
+        body = comment.get("body")
+        _require(isinstance(body, str), "unreadable comment body in later-verdict history")
+        user = comment.get("user")
+        _require(
+            isinstance(user, dict) and isinstance(user.get("login"), str) and bool(user["login"]),
+            "later BLOCK carrier has unreadable author identity",
+        )
+        if user["login"] not in set(TRUSTED_COMMENT_AUTHORS) | objection_authors:
+            continue
+        # A trusted later comment may have held a BLOCK before an edit
+        # removed the machine line. Check BEFORE parsing or tuple filtering.
+        # This conservatively rejects edited trusted prose too; a body read
+        # cannot reconstruct its prior contents or detect a deleted comment.
+        _require(
+            parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+            "later BLOCK history contains an edited trusted carrier — refusing unknown history",
+        )
+        # Malformed announcements must refuse for every trusted objector,
+        # before distinguishing authoritative carriers from objections.
+        lines = _verdict_lines(body)
+        if user["login"] not in TRUSTED_COMMENT_AUTHORS:
+            # No positive decision is recognized from this author. Passing no
+            # canonical lines makes both plain and hidden BLOCKs refuse; using
+            # parsed lines here would silently accept a plain objection.
+            _refuse_hidden_block(body, [], expected)
+            continue
+        _refuse_hidden_block(body, lines, expected)
+        if not any(_verdict_key(line) == expected for line in lines):
+            continue
+        fields = _verdict_fields(lines[0])
+        reviewer, author = fields["reviewer_runtime"], fields["author_runtime"]
+        _validate_runtime(reviewer, "later BLOCK reviewer")
+        _validate_runtime(author, "later BLOCK author")
+        _require(
+            author == verdict["author_runtime"] and reviewer != author,
+            "later BLOCK roles conflict with author identity or reviewer independence",
+        )
+        # Any valid independent reviewer can block this tuple, including a
+        # human or a third runtime. It need not be the original PASS reviewer.
+        _require(
+            comment.get("issue_url") == f"https://api.github.com/repos/{repo}/issues/{number}"
+            and comment.get("html_url")
+            == f"https://github.com/{repo}/pull/{number}#issuecomment-{comment_id}",
+            "later BLOCK carrier does not identify the exact comment and work object",
+        )
+        count += 1
+    return count
+
+
 def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str]) -> dict:
     """Round 4 criterion 1: the JIT snapshot is constructed here, from
     authenticated ``gh`` responses, and stamped with this function's own
@@ -1911,15 +3096,10 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # created_at comparison. Order by the immutable comment id instead, and
     # exclude the carrier itself rather than everything sharing its second.
     carrier_id = int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
-    since = str(verdict["durable_ts"]).replace("+00:00", "Z")
-    later = _gh_json_all(f"repos/{repo}/issues/{number}/comments?since={since}")
-    later_blocks = sum(
-        1
-        for comment in later
-        if "BLOCK" in comment.get("body", "")
-        and verdict["head_sha"] in comment.get("body", "")
-        and int(comment.get("id", 0)) > carrier_id
-    )
+    # A timestamp API filter can discard same-second records before id ordering
+    # ever sees them. Fetch all pages and filter solely by immutable comment id.
+    later = _gh_json_all(f"repos/{repo}/issues/{number}/comments")
+    later_blocks = _later_block_count(verdict, later, carrier_id)
     # A PR's baseRefOid can remain frozen after its target branch advances.
     # Bind approval to the live branch tip, read last to reduce staleness.
     # These separate reads still do not make evaluation and merge atomic.
@@ -2083,7 +3263,8 @@ def run_merge_gate(
     the JIT snapshot from authenticated responses, and evaluates the full
     gate. ``evaluate_gate_readings`` is the pure core — a PASS from it
     alone authorizes nothing (see the trust model in the module
-    docstring). Merge only on (True, [])."""
+    docstring). Merge only on (True, []). Unreadable gate or snapshot evidence
+    may raise ProtocolError; the tool hook catches it and denies the merge."""
     try:
         authenticate_runtime(
             runtime_credential["runtime"],
@@ -3818,7 +4999,15 @@ def latest_pass_verdict(work_object: str, reviewer_runtime: str) -> dict:
     repo, number = _split_work_object(work_object)
     candidates: list[tuple[int, dict]] = []
     for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
-        lines = VERDICT_LINE_RE.findall(str(comment.get("body", "")))
+        # Only eligible carriers participate in discovery/ranking. Otherwise
+        # an untrusted canonical PASS can outrank a genuine one and deny work
+        # when verification later rejects its author. Eligibility is not
+        # authentication: the selected trusted carrier is still verified,
+        # including edits, without falling back to an older trusted PASS.
+        user = comment.get("user")
+        if not isinstance(user, dict) or user.get("login") not in TRUSTED_COMMENT_AUTHORS:
+            continue
+        lines = _verdict_lines(str(comment.get("body", "")), refuse_malformed=False)
         if len(lines) != 1:
             continue
         decision, line_object, head, base_name, base, reviewer, author = lines[0]

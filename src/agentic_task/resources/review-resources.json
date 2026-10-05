@@ -2,9 +2,9 @@
   "schema_version": "1",
   "purpose": "non-gating-review-resource-validation",
   "files": {
-    ".agents/prompts/docs-reviewer.md": "a0bfbf91727d39d31ec1af42c4804390986fd0d02d43bb4ac178abee73e6ade9",
-    ".agents/prompts/pragmatic-reviewer.md": "e72aac13fc7669c4f07a9b211ee42686e70af22244460b616bbc4dc7aa89101d",
+    ".agents/prompts/docs-reviewer.md": "8740a21a7a421b88fb3d4341dc9ecd3d64d2a69b3a1552aca2fad3143ccf1ff4",
+    ".agents/prompts/pragmatic-reviewer.md": "01dca059426c1dc0b7ebad8f022af8eeffd50d1859beb07658e2b3bfabbbdb54",
     ".agents/prompts/reviewer-system-contract.md": "6bebbc4f67204fd6840c1a45f0f24584eb2dd68ab89ff3ba9c8cafe716e45c82",
-    ".agents/prompts/security-reviewer.md": "8c942781f06dac69f1b27fdaa5a2c1f7b72aaf097144f18b722e5cb0645b20c0"
+    ".agents/prompts/security-reviewer.md": "355d8e86529145c56ad7f5e5a3aaf78b9bf06ab971c0420f1bd856f0d4475ca7"
   }
 }

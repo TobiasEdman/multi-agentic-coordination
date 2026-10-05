@@ -336,6 +336,7 @@ source = { editable = "." }
 dependencies = [
     { name = "click" },
     { name = "jsonschema" },
+    { name = "markdown-it-py" },
     { name = "typer" },
 ]
 
@@ -364,6 +365,7 @@ service = [
 requires-dist = [
     { name = "click", specifier = ">=8.1,<9" },
     { name = "jsonschema", specifier = ">=4.0,<5" },
+    { name = "markdown-it-py", specifier = ">=3.0,<5" },
     { name = "opentelemetry-api", marker = "extra == 'observability'", specifier = ">=1.25,<2" },
     { name = "opentelemetry-exporter-otlp-proto-grpc", marker = "extra == 'observability'", specifier = ">=1.25,<2" },
     { name = "opentelemetry-sdk", marker = "extra == 'observability'", specifier = ">=1.25,<2" },

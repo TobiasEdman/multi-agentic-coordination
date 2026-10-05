@@ -15,6 +15,10 @@ dependencies = [
     "click>=8.1,<9",
     "typer>=0.12,<1",
     "jsonschema>=4.0,<5",
+    # The merge gate refuses a decision that renders back to the bound
+    # payload, so it needs a CommonMark reader. Already present transitively
+    # through typer->rich; declared because comms_protocol imports it directly.
+    "markdown-it-py>=3.0,<5",
 ]
 
 [project.optional-dependencies]

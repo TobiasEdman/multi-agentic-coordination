@@ -55,3 +55,12 @@ VERDICT: <PASS|NEEDS_CHANGES>
 - **Don't propose adding tests for unchanged code.** Test the change.
 - **Don't paste large diff suggestions.** Inline comments < 20 lines. For larger changes, describe the shape and let the author rewrite.
 - **Don't repeat the obvious.** "Consider extracting this constant" on a one-time literal is noise.
+
+When describing communication-protocol controls, use placeholder tokens such
+as OWNER/REPO#N, HEAD_SHA and BASE_SHA. Never quote a complete live BLOCK
+payload in an example, status note or replacement approval: even a fenced
+copy is ambiguous negative evidence. A separately authorized publisher must
+put an actual control decision in its own comment: one canonical plain-text
+record, with no explanation or Markdown. This reviewer prompt grants no
+publication authority and does not change the advisory `VERDICT:` summary
+format above. Explanations belong in a separate comment.

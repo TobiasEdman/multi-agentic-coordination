@@ -164,9 +164,9 @@ def test_init_and_upgrade_kill_unbounded_git_status_before_mutation(
     fake_git = repo.parent / f"bounded-git-{repo.name}"
     fake_git.write_text(
         "#!/bin/sh\n"
-        "case \" $* \" in\n"
+        'case " $* " in\n'
         "  *\" status \"*) while :; do printf '?? output-flood-xxxxxxxxxxxxxxxx\\000'; done ;;\n"
-        f"  *) exec {real_git} \"$@\" ;;\n"
+        f'  *) exec {real_git} "$@" ;;\n'
         "esac\n",
         encoding="utf-8",
     )
@@ -392,6 +392,36 @@ def test_v4_install_refreshes_changed_packaged_resources(
             "toolchain-lock.json",
             "toolchain-lock-installer-v4.json",
         ),
+        (
+            Path(".agents/prompts/pragmatic-reviewer.md"),
+            "pragmatic-reviewer.md",
+            "pragmatic-reviewer-installer-v4.md",
+        ),
+        (
+            Path(".agents/prompts/security-reviewer.md"),
+            "security-reviewer.md",
+            "security-reviewer-installer-v4.md",
+        ),
+        (
+            Path(".agents/prompts/docs-reviewer.md"),
+            "docs-reviewer.md",
+            "docs-reviewer-installer-v4.md",
+        ),
+        (
+            Path(".agents/review-resource-check.py"),
+            "review-resource-check.py",
+            "review-resource-check-installer-v4.py",
+        ),
+        (
+            Path(".agents/review-resources.json"),
+            "review-resources.json",
+            "review-resources-installer-v4.json",
+        ),
+        (
+            Path(".github/workflows/agent-review.yml"),
+            "agent-review.yml",
+            "agent-review-installer-v4.yml",
+        ),
     ],
 )
 def test_v4_refresh_preserves_adopted_resource_rollback_boundary(
@@ -403,6 +433,7 @@ def test_v4_refresh_preserves_adopted_resource_rollback_boundary(
 ) -> None:
     """An adopted v4 file must refresh without becoming installer-owned."""
 
+    profile = "review" if relative.as_posix() in installer._REVIEW_PATHS else "coordination"
     original_resource_bytes = installer._resource_bytes
     snapshot_bytes = original_resource_bytes(snapshot_resource)
     relative_path = repo / relative
@@ -417,7 +448,7 @@ def test_v4_refresh_preserves_adopted_resource_rollback_boundary(
         return original_resource_bytes(name)
 
     monkeypatch.setattr(installer, "_resource_bytes", stale_resource_bytes)
-    apply_plan(plan_init(repo))
+    apply_plan(plan_init(repo, profile=profile))
     installed = json.loads((repo / ".agents/install-manifest.json").read_text())
     installed_artifact = next(
         artifact for artifact in installed["artifacts"] if artifact["path"] == relative.as_posix()
@@ -426,7 +457,7 @@ def test_v4_refresh_preserves_adopted_resource_rollback_boundary(
     assert installed_artifact["kind"] == "file"
 
     monkeypatch.setattr(installer, "_resource_bytes", original_resource_bytes)
-    preview = plan_init(repo)
+    preview = plan_init(repo, profile=profile)
     assert preview.status == "planned"
     apply_plan(preview)
 
@@ -438,7 +469,7 @@ def test_v4_refresh_preserves_adopted_resource_rollback_boundary(
     assert refreshed_artifact["owned"] is False
     assert refreshed_artifact["kind"] == "replace"
     assert refreshed_artifact["before_resource"] == snapshot_resource
-    assert plan_init(repo).status == "unchanged"
+    assert plan_init(repo, profile=profile).status == "unchanged"
 
     apply_plan(installer.plan_uninit(repo))
     assert _snapshot(repo) == before
@@ -446,9 +477,7 @@ def test_v4_refresh_preserves_adopted_resource_rollback_boundary(
 
 @pytest.mark.parametrize("version", ["1", "2", "3"])
 @pytest.mark.parametrize("status", ["blocked", "abandoned"])
-def test_legacy_terminal_tasks_survive_v4_upgrade(
-    repo: Path, version: str, status: str
-) -> None:
+def test_legacy_terminal_tasks_survive_v4_upgrade(repo: Path, version: str, status: str) -> None:
     _install_version_fixture(repo, version)
     task = {
         "id": "0001",
@@ -1219,6 +1248,12 @@ def test_installer_v4_snapshots_match_integrated_rollout_bytes() -> None:
         "toolchain-lock-installer-v4.json": (
             "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3"
         ),
+        "pragmatic-reviewer-installer-v4.md": "e72aac13fc7669c4f07a9b211ee42686e70af22244460b616bbc4dc7aa89101d",
+        "security-reviewer-installer-v4.md": "8c942781f06dac69f1b27fdaa5a2c1f7b72aaf097144f18b722e5cb0645b20c0",
+        "docs-reviewer-installer-v4.md": "a0bfbf91727d39d31ec1af42c4804390986fd0d02d43bb4ac178abee73e6ade9",
+        "review-resource-check-installer-v4.py": "129b8d95ae3493b9b44a317394156cfb40ebf9aef13f49bd5cb69ecea9619ac5",
+        "review-resources-installer-v4.json": "cc4fc27252530407127d32fa71f8521cfaf6ffb6c6ef0bcaec0aa55dc2ce0482",
+        "agent-review-installer-v4.yml": "20c96927fc3f26f93b65b668ab2bcf1a260f897c6527dc4d56b3b6addbb3eff1",
     }
     for name, expected in published.items():
         assert hashlib.sha256(root.joinpath(name).read_bytes()).hexdigest() == expected
@@ -1230,12 +1265,8 @@ def test_published_v2_review_install_uses_historical_bytes() -> None:
     expected = {
         "AGENTS.md": "ef274e0ac0349ea70197916b06288e4685ee2965f3bc29b1e48f6337c9d1f7ef",
         "CLAUDE.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
-        ".agents/README.md": (
-            "6838c4f7586b753a9161fa880d8c87167502bdbcfa12d5db626a155c721a1d85"
-        ),
-        ".agents/schema.json": (
-            "3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f"
-        ),
+        ".agents/README.md": ("6838c4f7586b753a9161fa880d8c87167502bdbcfa12d5db626a155c721a1d85"),
+        ".agents/schema.json": ("3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f"),
         ".agents/tasks/.gitkeep": (
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         ),

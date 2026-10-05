@@ -19,7 +19,7 @@ REQUIRED = {
     ".agents/prompts/security-reviewer.md",
 }
 SHA256 = re.compile(r"[0-9a-f]{64}")
-MANIFEST_SHA256 = "cc4fc27252530407127d32fa71f8521cfaf6ffb6c6ef0bcaec0aa55dc2ce0482"
+MANIFEST_SHA256 = "cefbf066ecbc73c0a519e7c65d853efc59afca9aa0b1fdf42656ffe66fdbfcdb"
 
 
 def read_regular(root: Path, relative: str) -> bytes:
