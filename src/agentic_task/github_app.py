@@ -1512,6 +1512,61 @@ class PullIntegrationTransport(GitHubAppTransport):
                 raise GitHubError("pull_integration_not_clean")
         return current
 
+    def _require_merge_effect(self, result_sha: str) -> Mapping[str, Any]:
+        """Read the bound pull request back under App authentication.
+
+        The PUT response and the merge commit cannot say which branch the
+        pull request pointed at when it merged. A retarget to a different
+        branch sitting at the same base SHA, landing between the last
+        freshness check and the mutation, yields exactly the reviewed
+        parents somewhere else. This binds the PR and repository identity,
+        the merged/closed state, the branch actually merged into, the
+        reviewed head ref, head SHA and head repository, the merge-result
+        SHA and the Coordinator actor. The head identity is bound exactly as
+        the preflight binds it: a merged pull request whose head ref or head
+        repository is absent, unreadable or not the reviewed one is not
+        evidence that the reviewed branch landed. The post-merge `base.sha`
+        is deliberately left unbound -- the merge itself advances the
+        protected branch, so binding it would make every correct integration
+        unverifiable.
+        It is detection, not an atomic base-ref condition the endpoint
+        cannot offer: evidence that disagrees -- or that cannot be read,
+        which raises out of `_get` -- leaves the effect uncertain and never
+        reads as a confirmed landing on the reviewed target.
+        """
+        target = self.target
+        pull = self._get(f"{target.prefix}/pulls/{target.pr_number}")
+        base, head = pull.get("base"), pull.get("head")
+        merged_by = pull.get("merged_by")
+        if (not isinstance(base, Mapping) or not isinstance(head, Mapping)
+                or not isinstance(merged_by, Mapping)):
+            raise GitHubError("pull_integration_effect_unverified")
+        repository = base.get("repo")
+        head_repository = head.get("repo")
+        if (type(pull.get("number")) is not int or pull["number"] != target.pr_number
+                or pull.get("node_id") != target.pr_node_id
+                or not isinstance(repository, Mapping)
+                or type(repository.get("id")) is not int
+                or repository.get("id") != target.repository_id
+                or repository.get("node_id") != target.repository_node_id
+                or pull.get("merged") is not True
+                or pull.get("state") != "closed"
+                or base.get("ref") != target.base_ref
+                or head.get("ref") != target.head_ref
+                or head.get("sha") != target.head_sha
+                or not isinstance(head_repository, Mapping)
+                or type(head_repository.get("id")) is not int
+                or head_repository.get("id") != target.repository_id
+                or head_repository.get("node_id") != target.repository_node_id
+                or pull.get("merge_commit_sha") != result_sha
+                or type(merged_by.get("id")) is not int
+                or merged_by.get("id") != target.bot_id
+                or merged_by.get("node_id") != target.bot_node_id
+                or merged_by.get("login") != target.bot_login
+                or merged_by.get("type") != "Bot"):
+            raise GitHubError("pull_integration_effect_unverified")
+        return pull
+
     def integrate(self, *, commit_message: str) -> dict[str, Any]:
         """Integrate the bound pull request once, pinned to its reviewed head."""
         if self.integration_attempted:
@@ -1545,9 +1600,15 @@ class PullIntegrationTransport(GitHubAppTransport):
             # The integration happened; its parents are not the reviewed pair.
             # Reconciliation is a human decision, not a retry.
             raise GitHubError("pull_integration_parents_unreviewed")
+        # The parents are the reviewed pair; which target they landed on is a
+        # separate question, and only the pull request itself can answer it.
+        effect = self._require_merge_effect(result["sha"])
+        base_ref = str(effect["base"]["ref"])
+        merged_by = str(effect["merged_by"]["login"])
         return {"sha": result["sha"], "parents": observed,
                 "pr_number": target.pr_number, "head_sha": target.head_sha,
-                "base_sha": target.base_sha, "base_ref": target.base_ref}
+                "base_sha": target.base_sha, "base_ref": base_ref,
+                "merged_by": merged_by}
 
     def close_publisher(self) -> None:
         token, self._token = self._token, None

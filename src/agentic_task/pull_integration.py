@@ -11,7 +11,8 @@ from the canonical PASS for that work object, and the authenticated merge gate
 must allow before anything is minted. Node identifiers are resolved from
 read-only GitHub reads because they are plumbing, not authority: the transport
 re-verifies the live target against the reviewed tuple immediately before the
-single mutation, and checks the resulting commit's parents afterwards.
+single mutation, and checks the resulting commit's parents and an
+authenticated readback of the merged pull request afterwards.
 
 The executing runtime is authenticated by ``run_merge_gate`` as the
 carrier-bound reviewer, so a runtime cannot integrate work it reviewed for
@@ -27,6 +28,7 @@ same ``confirmed`` receipt as a landing on the protected branch.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import subprocess
@@ -179,6 +181,26 @@ def _commit_message(verdict: Mapping[str, Any]) -> str:
     )
 
 
+def _reserve_receipt(receipt_path: Path) -> int:
+    """Create the receipt exclusively, before any transport object exists.
+
+    The reservation is the mutual exclusion. A separate existence check lets
+    two invocations both pass it, both open a publisher, and the loser then
+    overwrite the winner's successful receipt with its own refusal. ``O_EXCL``
+    makes exactly one invocation the owner, and the returned descriptor stays
+    the only writer of that path for the rest of the run.
+    """
+    try:
+        receipt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        return os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        raise IntegrationRefused(
+            f"receipt already exists at {receipt_path}: inspect it rather than retrying"
+        ) from None
+    except OSError as error:
+        raise IntegrationRefused(f"receipt path is unusable: {error}") from None
+
+
 def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
               receipt_path: Path, home: Path | None = None) -> dict[str, Any]:
     """Integrate one reviewed pull request, or refuse without mutating."""
@@ -190,14 +212,43 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         "cleanup": "not_needed", "started_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    def save() -> None:
-        receipt_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        receipt_path.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    # The path is reserved before any transport object exists, so a second
+    # invocation refuses here instead of racing to the mutation and then
+    # overwriting this run's recorded result.
+    handle = _reserve_receipt(receipt_path)
 
-    # A receipt that already exists describes an outcome nobody has read.
-    # Retrying past it is how one integration becomes two.
-    _require(not receipt_path.exists(),
-             f"receipt already exists at {receipt_path}: inspect it rather than retrying")
+    def save() -> None:
+        # Written through the reserving descriptor only: the invocation that
+        # owns the reservation is the only writer of its own evidence.
+        #
+        # `os.write` may accept fewer bytes than it was offered. Ignoring the
+        # count returns as though the receipt had been recorded while leaving
+        # truncated JSON on disk, so the remainder is offered again until it
+        # is accepted. A pass that accepts nothing is a failure rather than a
+        # reason to keep looping: a descriptor making no progress will not
+        # start.
+        payload = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        os.lseek(handle, 0, os.SEEK_SET)
+        os.ftruncate(handle, 0)
+        pending = memoryview(payload)
+        while pending:
+            written = os.write(handle, pending)
+            if written <= 0:
+                raise OSError(
+                    errno.ENOSPC,
+                    f"receipt write made no progress with {len(pending)} bytes unwritten",
+                    str(receipt_path),
+                )
+            pending = pending[written:]
+
+    def release() -> None:
+        # Reached only before anything is minted or mutated: that refusal
+        # changed nothing, so the reservation is handed back rather than left
+        # standing as an outcome an operator has to clear by hand.
+        try:
+            os.close(handle)
+        finally:
+            receipt_path.unlink(missing_ok=True)
 
     # Everything up to the first mint is a precondition. A protocol failure
     # here -- no canonical PASS, an unreadable carrier, a refusing gate -- is a
@@ -205,6 +256,12 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
     # unknown. Reporting it as the latter would send an operator looking for
     # state that was never created.
     try:
+        # The first write is itself a pre-effect step. A filesystem that
+        # refuses it -- ENOSPC, or a descriptor that stores nothing -- has to
+        # hand back the reservation and the descriptor like any other
+        # precondition failure, rather than leaving a reserved path and a live
+        # descriptor behind with no transport ever constructed.
+        save()  # The reservation is a readable receipt from the moment it exists.
         verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
         receipt["verdict"] = {
             key: verdict[key] for key in
@@ -252,9 +309,15 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
 
         app_id, installation_id, key = _app_identity(home)
         target = _target(owner, repository, pull, verdict, app_id, installation_id)
+        transport = PullIntegrationTransport(target, private_key_pem=key)
     except cp.ProtocolError as error:
+        release()
         raise IntegrationRefused(f"precondition not met: {error}") from None
-    transport = PullIntegrationTransport(target, private_key_pem=key)
+    except BaseException:
+        # Nothing was minted or mutated before the publisher is opened, so a
+        # failure here leaves no receipt and no reservation behind either.
+        release()
+        raise
     try:
         transport.open_publisher()
         receipt["integration"] = "attempted"
@@ -274,5 +337,8 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         finally:
             receipt["cleanup"] = transport.cleanup_state
             receipt["finished_at"] = datetime.now(timezone.utc).isoformat()
-            save()
+            try:
+                save()
+            finally:
+                os.close(handle)
     return receipt

@@ -57,6 +57,7 @@ class FakeTransport:
             "head_sha": HEAD,
             "base_sha": BASE,
             "base_ref": "main",
+            "merged_by": "multi-agentic-coordinator[bot]",
         }
 
     def close_publisher(self):
@@ -140,6 +141,7 @@ def test_a_reviewed_pull_request_is_integrated_and_the_receipt_records_it(wired)
     assert transport.events == ["open", "integrate", "close"]
     assert receipt["integration"] == "confirmed"
     assert receipt["result"]["parents"] == [BASE, HEAD]
+    assert receipt["result"]["merged_by"] == "multi-agentic-coordinator[bot]"
     assert receipt["cleanup"] == "completed"
     assert receipt["gate_allowed"] is True
     # The reviewed tuple, not the caller's arguments, binds the mutation.

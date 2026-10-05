@@ -66,6 +66,8 @@ class Sender:
             "mergeable_state": "clean",
             "head": {"ref": t.head_ref, "sha": HEAD, "repo": self.repo.copy()},
             "base": {"ref": t.base_ref, "sha": "c" * 40, "repo": self.repo.copy()},
+            "merge_commit_sha": None,
+            "merged_by": None,
         }
         self.ref = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
         self.envelope = {
@@ -81,6 +83,8 @@ class Sender:
     def __call__(self, method, url, headers, body, timeout, max_response_bytes):
         path = url.removeprefix(GITHUB_API_ORIGIN)
         self.calls.append((method, path, json.loads(body) if body else None))
+        if (method, path) == ("PUT", "/repos/owner/repo/pulls/41/merge"):
+            self.apply_merge_effect()
         routes = {
             ("GET", "/app"): self.app,
             ("GET", "/app/installations/23"): {
@@ -102,6 +106,18 @@ class Sender:
         if isinstance(value, Exception):
             raise value
         return HTTPResponse(200, {}, json.dumps(value).encode(), url)
+
+    def apply_merge_effect(self):
+        """What GitHub itself reports once the pull request has merged.
+
+        The post-merge readback is part of the contract now, so the fake has
+        to answer it: a sender that still reported the pull request as open
+        would make a legitimate integration look unverifiable.
+        """
+        self.pr["state"] = "closed"
+        self.pr["merged"] = True
+        self.pr["merge_commit_sha"] = self.result.get("sha")
+        self.pr["merged_by"] = self.bot.copy()
 
     @property
     def mutations(self):
@@ -132,6 +148,7 @@ def test_integration_pins_the_head_and_verifies_reviewed_parents():
         "head_sha": HEAD,
         "base_sha": BASE,
         "base_ref": "main",
+        "merged_by": "coordinator[bot]",
     }
     # Exactly one mutation of the pull request, with the reviewed head pinned.
     put = [call for call in sender.calls if call[0] == "PUT"]
@@ -142,6 +159,11 @@ def test_integration_pins_the_head_and_verifies_reviewed_parents():
             {"sha": HEAD, "merge_method": "merge", "commit_message": MESSAGE},
         )
     ]
+    # The pull request itself is read back after the merge, never before it.
+    readbacks = [index for index, call in enumerate(sender.calls)
+                 if call[:2] == ("GET", "/repos/owner/repo/pulls/41")]
+    merge = next(index for index, call in enumerate(sender.calls) if call[0] == "PUT")
+    assert readbacks and readbacks[-1] > merge
     mint = next(call for call in sender.calls if call[1].endswith("access_tokens"))
     assert mint[2] == {
         "repository_ids": [123],
@@ -353,3 +375,160 @@ def test_a_readback_commit_for_another_object_is_not_confirmation():
     with pytest.raises(GitHubError) as error:
         publisher.integrate(commit_message=MESSAGE)
     assert error.value.code == "pull_integration_unconfirmed"
+
+
+class RetargetingSender(Sender):
+    """Retarget the pull request to another branch at the same base SHA.
+
+    The window is between the last freshness check and the PUT, which is
+    exactly where no further precondition can run: the merge then produces
+    the reviewed parents on a branch no reviewer ever looked at.
+    """
+
+    def __call__(self, method, url, headers, body, timeout, max_response_bytes):
+        if method == "PUT":
+            self.pr["base"] = {"ref": "other-branch-at-same-base", "sha": BASE,
+                               "repo": self.repo.copy()}
+        return super().__call__(method, url, headers, body, timeout, max_response_bytes)
+
+
+def test_a_same_base_retarget_after_the_final_check_is_not_confirmed():
+    sender = RetargetingSender()
+    publisher = transport(sender)
+    publisher.open_publisher()
+    with pytest.raises(GitHubError) as error:
+        publisher.integrate(commit_message=MESSAGE)
+    assert error.value.code == "pull_integration_effect_unverified"
+    # The merge happened once. The reviewed parents did not make it a landing
+    # on the reviewed target, the reviewed branch never moved, and the
+    # uncertain effect is not retried.
+    assert len([call for call in sender.calls if call[0] == "PUT"]) == 1
+    assert publisher.integration_attempted is True
+    assert sender.pr["base"]["ref"] == "other-branch-at-same-base"
+    assert sender.ref["object"]["sha"] == BASE
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    [
+        pytest.param({"state": "open"}, id="still-open"),
+        pytest.param({"merged": False}, id="not-merged"),
+        pytest.param({"merged": None}, id="merged-unreadable"),
+        pytest.param({"merge_commit_sha": "e" * 40}, id="other-merge-commit"),
+        pytest.param({"merge_commit_sha": None}, id="no-merge-commit"),
+        pytest.param({"number": 99}, id="other-number"),
+        pytest.param({"node_id": "PR_999"}, id="other-pull-request"),
+        pytest.param({"merged_by": None}, id="no-actor"),
+        pytest.param({"merged_by": {"id": 31, "node_id": "USER_031",
+                                    "login": "human", "type": "User"}}, id="human-actor"),
+        pytest.param({"merged_by": {"id": 29, "node_id": "BOT_029",
+                                    "login": "other[bot]", "type": "Bot"}}, id="other-bot"),
+        pytest.param({"head": {"ref": "agent/te/codex/work", "sha": "e" * 40}},
+                     id="head-not-reviewed"),
+    ],
+)
+def test_post_merge_evidence_that_disagrees_is_not_a_confirmation(corrupt):
+    """After the PUT there is no safe default: disagreement stays uncertain."""
+
+    class Disagreeing(Sender):
+        def apply_merge_effect(self):
+            super().apply_merge_effect()
+            self.pr.update(corrupt)
+
+    sender = Disagreeing()
+    publisher = transport(sender)
+    publisher.open_publisher()
+    with pytest.raises(GitHubError) as error:
+        publisher.integrate(commit_message=MESSAGE)
+    assert error.value.code == "pull_integration_effect_unverified"
+    assert publisher.integration_attempted is True
+
+
+_DROP = object()
+
+
+def _head(**changes):
+    """The head GitHub reports for the reviewed branch, with fields altered.
+
+    A value of `_DROP` drops the key: an absent field is a different thing
+    from a field that disagrees, and both have to refuse.
+    """
+    head = {
+        "ref": target().head_ref,
+        "sha": HEAD,
+        "repo": {"id": target().repository_id, "node_id": target().repository_node_id},
+    }
+    head.update(changes)
+    return {key: value for key, value in head.items() if value is not _DROP}
+
+
+@pytest.mark.parametrize(
+    "head",
+    [
+        pytest.param(_head(ref="other/branch"), id="ref-renamed"),
+        pytest.param(_head(ref=_DROP), id="ref-absent"),
+        pytest.param(_head(ref=None), id="ref-unreadable"),
+        pytest.param(_head(repo=_DROP), id="repo-absent"),
+        pytest.param(_head(repo=None), id="repo-unreadable"),
+        pytest.param(_head(repo={"node_id": "REPO_123"}), id="repo-id-absent"),
+        pytest.param(_head(repo={"id": "123", "node_id": "REPO_123"}), id="repo-id-string"),
+        pytest.param(_head(repo={"id": 999, "node_id": "REPO_123"}), id="repo-other-id"),
+        pytest.param(_head(repo={"id": 123, "node_id": "REPO_999"}), id="repo-other-node"),
+    ],
+)
+def test_a_post_merge_head_that_is_not_the_reviewed_one_is_not_confirmed(head):
+    """The preflight binds head ref, head SHA and head repository; so must this.
+
+    A pull request that reports a different head branch, or a head in a
+    different repository, after the PUT raises the same question `base.ref`
+    answers for the target: the reviewed branch may not be what landed.
+    Absence is unreadable rather than agreement. The effect stays uncertain
+    and is not retried.
+    """
+
+    class OtherHead(Sender):
+        def apply_merge_effect(self):
+            super().apply_merge_effect()
+            self.pr["head"] = head
+
+    sender = OtherHead()
+    publisher = transport(sender)
+    publisher.open_publisher()
+    with pytest.raises(GitHubError) as error:
+        publisher.integrate(commit_message=MESSAGE)
+    assert error.value.code == "pull_integration_effect_unverified"
+    assert publisher.integration_attempted is True
+    assert len([call for call in sender.calls if call[0] == "PUT"]) == 1
+
+
+def test_a_base_sha_that_advanced_after_the_merge_is_still_confirmed():
+    """The merge moves the protected branch, so the post-merge tip stays free.
+
+    Binding `base.sha` after the effect would make every correct integration
+    unverifiable. Identity is bound; the branch tip it advanced to is not.
+    """
+
+    class Advanced(Sender):
+        def apply_merge_effect(self):
+            super().apply_merge_effect()
+            self.pr["base"]["sha"] = RESULT
+
+    sender = Advanced()
+    publisher = transport(sender)
+    publisher.open_publisher()
+    outcome = publisher.integrate(commit_message=MESSAGE)
+    publisher.close_publisher()
+
+    assert outcome["base_ref"] == "main"
+    assert outcome["parents"] == [BASE, HEAD]
+    assert publisher.cleanup_state == "completed"
+
+
+def test_an_unavailable_post_merge_readback_leaves_the_outcome_uncertain():
+    """Evidence that cannot be read is not evidence of a correct landing."""
+
+    class Unreadable(Sender):
+        def __call__(self, method, url, headers, body, timeout, max_response_bytes):
+            path = url.removeprefix(GITHUB_API_ORIGIN)
+            if (method, path) == ("GET", "/repos/owner/repo/pulls/41") and self.pr["merged"]:
+                raise OSError("connection reset")
