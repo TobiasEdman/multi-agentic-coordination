@@ -123,7 +123,13 @@ def _validate_request(value: Any) -> dict[str, Any]:
         or any(c not in "0123456789abcdef" for c in nonce)
     ):
         raise ValueError("invalid HTTP helper nonce")
-    if value["method"] not in {"GET", "POST", "DELETE"} or not isinstance(value["url"], str):
+    # PUT is admitted only because integrating a pull request has no other
+    # endpoint: GitHub records merged_by on PUT /pulls/{n}/merge and nowhere
+    # else, and POST /merges joins refs without touching the pull request. A
+    # bodyless PUT is refused, so the verb cannot be used as a bare trigger.
+    if value["method"] not in {"GET", "POST", "PUT", "DELETE"} or not isinstance(
+        value["url"], str
+    ):
         raise ValueError("invalid HTTP helper method or URL")
     parsed = urlsplit(value["url"])
     if (
@@ -142,6 +148,8 @@ def _validate_request(value: Any) -> dict[str, Any]:
         raise ValueError("invalid HTTP helper body flag")
     if value["method"] == "DELETE" and value["has_body"]:
         raise ValueError("HTTP helper DELETE must be bodyless")
+    if value["method"] == "PUT" and not value["has_body"]:
+        raise ValueError("HTTP helper PUT must carry a body")
     deadline = value["deadline"]
     if (
         isinstance(deadline, bool)
