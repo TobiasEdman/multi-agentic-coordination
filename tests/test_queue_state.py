@@ -278,12 +278,90 @@ def test_a_verdict_bound_to_another_head_is_not_a_verdict_on_this_one():
 
 
 def test_a_pass_whose_base_moved_without_touching_its_paths_is_a_candidate():
+    """The gate has not yet allowed it (no merge-ref evidence): the stale base
+    stays the blocker, the row names the candidacy and the remedy, and the
+    move is the reviewer's."""
     row = _row(base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
-               base_paths_changed=frozenset({".agents/tasks/0042.json"}))
+               base_paths_changed=frozenset({".agents/tasks/0042.json"}),
+               gate_failures=["tuple-unchanged"])
     assert row["blocker"] == "verdict_base_stale"
     assert row["carry_forward_candidate"] is True
     assert row["base_path_overlap"] == []
+    assert "merge ref" in row["next_action"]
     assert row["next_owner"] == "claude"
+
+
+def test_a_candidate_the_gate_allows_is_ready_despite_the_stale_base_sha():
+    """Phase 2c: an allowing gate on a candidate means the live base is ahead,
+    no path overlaps and the merge ref carries the required checks. The base
+    SHA alone is then not an obstacle and the next action is to integrate."""
+    row = _row(base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
+               base_paths_changed=frozenset({".agents/tasks/0042.json"}),
+               gate_failures=[])
+    assert row["carry_forward_candidate"] is True
+    assert "verdict_base_stale" not in row["blockers"]
+    assert row["blockers"] == [] and row["next_action"] == "integrate"
+    assert row["next_owner"] == "claude"
+
+
+def test_gate_allowed_carry_forward_does_not_require_refresh():
+    """Codex's P1 on #123. In the normal carry-forward graph the reviewed head
+    does NOT contain the live base — that is what moved. `behind_base` is
+    therefore the ordinary state of an allowed carry-forward, not an obstacle;
+    telling the author to bring main in would defeat the carry-forward."""
+    row = _row(
+        base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
+        base_paths_changed=frozenset({"docs/unrelated.md"}),
+        head_contains_base=False, gate_failures=[],
+    )
+    assert row["carry_forward_candidate"] is True
+    assert row["blockers"] == []
+    assert row["next_action"] == "integrate"
+    assert row["next_owner"] == "claude"
+
+
+def test_unreadable_ancestry_still_blocks_an_allowed_carry_forward():
+    row = _row(
+        base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
+        base_paths_changed=frozenset({"docs/unrelated.md"}),
+        head_contains_base=None, gate_failures=[],
+    )
+    assert row["carry_forward_candidate"] is True
+    assert row["blocker"] == "ancestry_unreadable" and row["next_action"] != "integrate"
+
+
+def test_behind_base_stays_when_the_gate_refuses_a_candidate():
+    row = _row(
+        base_tip=OTHER, verdicts=_verdict(base_sha=BASE),
+        base_paths_changed=frozenset({"docs/unrelated.md"}),
+        head_contains_base=False, gate_failures=["tuple-unchanged"],
+    )
+    assert row["carry_forward_candidate"] is True
+    assert "behind_base" in row["blockers"] and "verdict_base_stale" in row["blockers"]
+    assert row["next_action"] != "integrate"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        pytest.param({"base_paths_changed": frozenset({"src/agentic_task/thing.py"})}, id="overlap"),
+        pytest.param({"base_paths_changed": None}, id="unreadable-base-diff"),
+        pytest.param({"verdict_verified": False}, id="unverified-carrier"),
+        pytest.param({"gate_failures": None}, id="gate-unreadable"),
+    ],
+)
+def test_an_allowing_gate_does_not_clear_the_stale_base_for_a_non_candidate(extra):
+    """Only a candidate the gate allowed loses the stale-base blocker. A gate
+    reading of [] with any other candidacy condition missing is not enough:
+    candidacy is derived here, the gate is consulted elsewhere, and both must
+    agree before the row says integrate."""
+    kwargs = {"base_tip": OTHER, "verdicts": _verdict(base_sha=BASE),
+              "base_paths_changed": frozenset({".agents/tasks/0042.json"}), "gate_failures": []}
+    kwargs.update(extra)
+    row = _row(**kwargs)
+    assert row["carry_forward_candidate"] is False or row["gate_failures"] is None
+    assert "verdict_base_stale" in row["blockers"]
+    assert row["next_action"] != "integrate"
 
 
 def test_a_pass_whose_base_touched_one_of_its_paths_is_not_a_candidate():
@@ -443,15 +521,35 @@ def _install(monkeypatch, comments, *, live_tip=NEW_BASE):
 
 
 def test_live_queue_does_not_treat_cached_origin_as_current_main(monkeypatch):
-    """The reviewer's probe. `origin/main` is a cache, not an authority."""
+    """The reviewer's probe. `origin/main` is a cache, not an authority.
+
+    The gate fake answers what the real gate answers for a moved base with no
+    merge-ref evidence: tuple-unchanged. A candidate the gate refuses keeps
+    its stale-base blocker.
+    """
     seen = _install(monkeypatch, [_comment(100)])
+    monkeypatch.setattr(qs, "_gate_failures", lambda verdict: ["tuple-unchanged"])
 
     rows = qs.read_queue("owner", "repo", repo_root="/nonexistent")
 
     assert rows[0]["base_tip"] == NEW_BASE
     assert rows[0]["next_action"] != "integrate"
     assert rows[0]["blocker"] == "verdict_base_stale"
+    assert rows[0]["carry_forward_candidate"] is True
     assert any("/git/ref/heads/main" in " ".join(call) for call in seen)
+
+
+def test_live_queue_reports_a_gate_allowed_candidate_as_ready(monkeypatch):
+    """Phase 2c in the live path: the live tip is read, the verdict's base is
+    behind it, no path overlaps, and the gate (which read the merge-ref
+    evidence) allowed. Then the stale SHA is not a blocker."""
+    _install(monkeypatch, [_comment(100)])
+
+    rows = qs.read_queue("owner", "repo", repo_root="/nonexistent")
+
+    assert rows[0]["base_tip"] == NEW_BASE
+    assert rows[0]["carry_forward_candidate"] is True
+    assert rows[0]["blockers"] == [] and rows[0]["next_action"] == "integrate"
 
 
 def test_block_after_first_hundred_comments_is_not_lost(monkeypatch):
