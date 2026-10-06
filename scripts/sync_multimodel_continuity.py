@@ -31,6 +31,7 @@ from agentic_task.continuity_migration import (
     migration_plan,
     verify_install,
 )
+from agentic_task.runtime_doctor import _gate_configuration
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -224,13 +225,16 @@ def _is_managed_hook_command(command: str, home: Path, runtime: str) -> bool:
         arguments = shlex.split(command)
     except ValueError:
         return False
-    if arguments == [
-        str(_bound_python()),
-        "-I",
-        str(_comms_protocol_payload(home)),
-        "--hook-runtime",
-        runtime,
-    ]:
+    # The installer owns this exact isolated payload invocation across Python
+    # upgrades. The previous environment may already have been removed. Match
+    # only our emitted shell form, not wrappers, expansions or incidental text.
+    if (
+        len(arguments) == 5
+        and Path(arguments[0]).is_absolute()
+        and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", Path(arguments[0]).name)
+        and arguments[1:] == ["-I", str(_comms_protocol_payload(home)), "--hook-runtime", runtime]
+        and command == shlex.join(arguments)
+    ):
         return True
     return (
         len(arguments) == 5
@@ -1088,18 +1092,24 @@ def verify(
     runtime_adapter_smoke = _runtime_adapter_smoke(home)
     codex_hook_execution = _codex_hook_execution(home)
     codex_hook_trust = _codex_hook_trust_attestation(home, trusted_codex_hooks_sha256)
+    gate_configuration_errors = {
+        runtime: [finding.message for finding in _gate_configuration(home, runtime)]
+        for runtime in ("claude", "codex")
+    }
     result["codex_continuity_writable"] = writable
     result["desired_file_mismatches"] = desired_mismatches
     result["adapter_mismatches"] = adapter_mismatches
     result["runtime_adapter_smoke"] = runtime_adapter_smoke
     result["codex_hook_execution"] = codex_hook_execution
     result["codex_hook_trust_attestation"] = codex_hook_trust
+    result["gate_configuration_errors"] = gate_configuration_errors
     result["ok"] = bool(
         result["ok"]
         and writable
         and not desired_mismatches
         and not adapter_mismatches
         and runtime_adapter_smoke["ok"]
+        and not any(gate_configuration_errors.values())
     )
     result["operational_ready"] = bool(
         result["ok"] and codex_hook_execution["observed"] and codex_hook_trust["verified"]

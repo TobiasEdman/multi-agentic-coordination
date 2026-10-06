@@ -1343,3 +1343,157 @@ def test_exact_legacy_launcher_is_migrated(tmp_path, prefix, launcher):
     command = launcher + (shlex.quote(path) if prefix == str(home) else path)
     assert sync._is_managed_hook_command(command, home, "claude")
     assert not sync._is_managed_hook_command(command, home, "codex")
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("old_name", ["python", "python3", "python3.14"])
+def test_migrate_gate_from_previous_interpreter(tmp_path, runtime, old_name):
+    home = tmp_path / "home with spaces"
+    # A removed old environment must still be recognized by its generated form.
+    old_python = tmp_path / "removed runtime" / "bin" / old_name
+    old_command = shlex.join([
+        str(old_python), "-I", str(sync._comms_protocol_payload(home)),
+        "--hook-runtime", runtime,
+    ])
+    unrelated = {"type": "command", "command": "bash /custom/audit.sh", "timeout": 7}
+    value = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": old_command}, dict(unrelated),
+    ]}]}}
+
+    sync._normalize_hooks(value, home, runtime)
+
+    entries = value["hooks"]["PreToolUse"][0]["hooks"]
+    assert unrelated in entries
+    gates = [entry["command"] for entry in entries
+             if str(sync._comms_protocol_payload(home)) in entry["command"]]
+    assert gates == [sync._hook_command(home, runtime, "comms-merge-gate.py")]
+    once = json.dumps(value)
+    sync._normalize_hooks(value, home, runtime)
+    assert json.dumps(value) == once
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("variant", [
+    "other_payload", "other_runtime", "extra_argument", "shell_wrapper",
+    "relative_python", "non_python", "shell_suffix", "shell_expansion",
+])
+def test_previous_interpreter_match_preserves_nonmanaged_commands(tmp_path, runtime, variant):
+    home = tmp_path / "home"
+    arguments = [str(tmp_path / "old/bin/python3.14"), "-I",
+                 str(sync._comms_protocol_payload(home)), "--hook-runtime", runtime]
+    if variant == "other_payload":
+        arguments[2] = str(home / "other/agentic-comms-protocol.py")
+    elif variant == "other_runtime":
+        arguments[-1] = "codex" if runtime == "claude" else "claude"
+    elif variant == "extra_argument":
+        arguments.append("--extra")
+    elif variant == "shell_wrapper":
+        arguments.insert(0, "sh")
+    elif variant == "relative_python":
+        arguments[0] = "python3"
+    elif variant == "non_python":
+        arguments[0] = "/bin/echo"
+    elif variant == "shell_expansion":
+        arguments[0] = "/old/$RUNTIME/bin/python"
+    command = shlex.join(arguments)
+    if variant == "shell_suffix":
+        command += " && /custom/after.sh"
+    elif variant == "shell_expansion":
+        command = command.replace(shlex.quote(arguments[0]), arguments[0])
+    entry = {"type": "command", "command": command, "timeout": 7}
+    value = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [dict(entry)]}]}}
+
+    sync._normalize_hooks(value, home, runtime)
+
+    assert entry in value["hooks"]["PreToolUse"][0]["hooks"]
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_apply_rolls_back_duplicate_gate_if_normalization_regresses(tmp_path, monkeypatch, runtime):
+    home = tmp_path / "home"
+    _seed(home)
+    config = home / (".claude/settings.json" if runtime == "claude" else ".codex/hooks.json")
+    value = json.loads(config.read_text())
+    old_command = shlex.join([
+        str(tmp_path / "old/bin/python"), "-I", str(sync._comms_protocol_payload(home)),
+        "--hook-runtime", runtime,
+    ])
+    value["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": [
+        {"type": "command", "command": old_command},
+    ]}]
+    original = (json.dumps(value, indent=2) + "\n").encode()
+    config.write_bytes(original)
+    classifier = sync._is_managed_hook_command
+    monkeypatch.setattr(sync, "_is_managed_hook_command", lambda command, home, owner:
+                        command != old_command and classifier(command, home, owner))
+
+    with pytest.raises(sync.SyncError, match="provisional post-install verification failed"):
+        sync.apply(home)
+
+    assert config.read_bytes() == original
+    receipts = home / ".agents/continuity/migration/install-manifests"
+    assert not list(receipts.glob("*.json"))
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_apply_replaces_old_interpreter_gate_once(tmp_path, runtime):
+    home = tmp_path / "home"
+    _seed(home)
+    config = home / (".claude/settings.json" if runtime == "claude" else ".codex/hooks.json")
+    value = json.loads(config.read_text())
+    value["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": [{
+        "type": "command", "command": shlex.join([
+            str(tmp_path / "old/bin/python"), "-I", str(sync._comms_protocol_payload(home)),
+            "--hook-runtime", runtime,
+        ]),
+    }]}]
+    config.write_text(json.dumps(value))
+
+    result = sync.apply(home)
+
+    assert result["verification"]["ok"] is True
+    assert not any(result["verification"]["gate_configuration_errors"].values())
+    after = json.loads(config.read_text())
+    payload = str(sync._comms_protocol_payload(home))
+    gates = [entry["command"] for group in after["hooks"]["PreToolUse"]
+             for entry in group["hooks"] if payload in entry.get("command", "")]
+    assert gates == [sync._hook_command(home, runtime, "comms-merge-gate.py")]
+    assert sync.apply(home)["status"] == "unchanged"
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_disabled_gate_group_cannot_seal(tmp_path, runtime):
+    home = tmp_path / "home"
+    _seed(home)
+    config = home / (".claude/settings.json" if runtime == "claude" else ".codex/hooks.json")
+    value = json.loads(config.read_bytes())
+    value["hooks"]["PreToolUse"] = [{"matcher": "Bash", "disabled": True, "hooks": [
+        {"type": "command", "command": "bash /custom/audit.sh"},
+    ]}]
+    original = (json.dumps(value) + "\n").encode()
+    config.write_bytes(original)
+    with pytest.raises(sync.SyncError, match="provisional post-install verification failed"):
+        sync.apply(home)
+    assert config.read_bytes() == original
+    assert not list((home / ".agents/continuity/migration/install-manifests").glob("*.json"))
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("custom", [
+    {"type": "prompt", "prompt": "Review the requested action."},
+    {"type": "agent", "prompt": "Review the requested action."},
+    {"type": "mcp_tool", "server": "scanner", "tool": "scan_patch"},
+    {"type": "http", "url": "https://example.test/hook"},
+])
+def test_unrelated_noncommand_hook_does_not_block_apply(tmp_path, runtime, custom):
+    home = tmp_path / "home"
+    _seed(home)
+    config = home / (".claude/settings.json" if runtime == "claude" else ".codex/hooks.json")
+    value = json.loads(config.read_bytes())
+    value["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": [custom]}]
+    config.write_text(json.dumps(value))
+    result = sync.apply(home)
+    assert result["verification"]["ok"] is True
+    assert result["verification"]["gate_configuration_errors"][runtime] == []
+    after = json.loads(config.read_bytes())
+    assert any(custom in group["hooks"] for group in after["hooks"]["PreToolUse"])
