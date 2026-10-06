@@ -70,8 +70,12 @@ EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
 PULL_INTEGRATION_PERMISSIONS: Mapping[str, str] = {
     "contents": "write", "metadata": "read", "pull_requests": "write",
 }
+# Recheck labels belong to a PR. Live POSTs with issues:write and PR read
+# returned 403; request the documented PR-write alternative for that resource.
+# No issue-write grant is needed; the transport still permits only the fixed
+# ci:recheck cycle on its bound PR, with no content or workflow writes.
 PULL_RECHECK_PERMISSIONS: Mapping[str, str] = {
-    "contents": "read", "metadata": "read", "pull_requests": "read", "issues": "write",
+    "contents": "read", "metadata": "read", "pull_requests": "write",
 }
 PULL_RETARGET_PERMISSIONS: Mapping[str, str] = {
     "contents": "read", "metadata": "read", "pull_requests": "write",
