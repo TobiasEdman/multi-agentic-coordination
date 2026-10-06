@@ -220,7 +220,8 @@ def _reserve_receipt(receipt_path: Path) -> int:
 
 
 def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
-              receipt_path: Path, home: Path | None = None) -> dict[str, Any]:
+              receipt_path: Path, home: Path | None = None,
+              human_approval_ref: str | None = None) -> dict[str, Any]:
     """Integrate one reviewed pull request, or refuse without mutating."""
     home = home or Path.home()
     work_object = f"{owner}/{repository}#{pull}"
@@ -281,7 +282,11 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         # descriptor behind with no transport ever constructed.
         save()  # The reservation is a readable receipt from the moment it exists.
         try:
-            verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
+            verdict = (
+                cp.human_approval_verdict(work_object, human_approval_ref)
+                if human_approval_ref is not None
+                else cp.latest_pass_verdict(work_object, reviewer_runtime)
+            )
         except cp.ProtocolError as error:
             raise IntegrationRefused(
                 f"precondition not met: {error}. Next: Reviewer: verify the "
@@ -293,8 +298,19 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
             ("work_object", "head_sha", "base_ref_name", "base_sha",
              "reviewer_runtime", "author_runtime")
         }
-        _require(verdict["author_runtime"] != reviewer_runtime,
-                 "reviewer and author runtimes are the same; independence is runtime-level")
+        if human_approval_ref is not None:
+            _require(verdict["reviewer_runtime"] == "human"
+                     and verdict["author_runtime"] == reviewer_runtime,
+                     "human approval must name the executing author runtime")
+            receipt["approval_mode"] = "human"
+            receipt["reviewer_runtime"] = "human"
+            receipt["executing_runtime"] = reviewer_runtime
+            receipt["human_approval_ref"] = human_approval_ref
+            receipt["human_approval_created_at"] = verdict["durable_ts"]
+            receipt["cross_runtime_review_replaced"] = True
+        else:
+            _require(verdict["author_runtime"] != reviewer_runtime,
+                     "reviewer and author runtimes are the same; independence is runtime-level")
 
         # The reviewed base branch has to BE the protected branch, not merely
         # agree with itself. The transport names its target `protected_branch`
@@ -326,9 +342,13 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
             "before retrying.",
         )
 
-        allowed, failures, snapshot = cp.merge_gate_reading(
-            verdict, cp.reviewer_credential(reviewer_runtime, home)
-        )
+        credential = cp.reviewer_credential(reviewer_runtime, home)
+        if human_approval_ref is not None:
+            allowed, failures, snapshot = cp.merge_gate_reading(
+                verdict, credential, human_approval=True,
+            )
+        else:
+            allowed, failures, snapshot = cp.merge_gate_reading(verdict, credential)
         receipt["gate_allowed"] = bool(allowed)
         receipt["gate_failures"] = list(failures)
         receipt["gate_at"] = datetime.now(timezone.utc).isoformat()
@@ -350,6 +370,8 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
             "merge gate allowed without a readable snapshot; refusing",
         )
         live_base = snapshot["base_sha"]
+        _require(human_approval_ref is None or live_base == verdict["base_sha"],
+                 "human approval does not carry forward across a base change")
         carried_forward = live_base != verdict["base_sha"]
         receipt["base_sha"] = live_base
         receipt["carried_forward_from"] = verdict["base_sha"] if carried_forward else None
@@ -383,7 +405,15 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         transport.open_publisher()
         receipt["integration"] = "attempted"
         save()  # Persist intent before the one non-retried mutation.
-        outcome = transport.integrate(commit_message=_commit_message(verdict, live_base))
+        message = _commit_message(verdict, live_base)
+        if human_approval_ref is not None:
+            message = (
+                f"Human approval replaced cross-runtime review: {human_approval_ref}\n\n"
+                f"Executed by {reviewer_runtime}; no cross-runtime review claimed.\n\n"
+                f"Verified-by: authenticated human-approval gate on "
+                f"{verdict['head_sha']} against {live_base}\n"
+            )
+        outcome = transport.integrate(commit_message=message)
         receipt["integration"] = "confirmed"
         receipt["result"] = outcome
     except GitHubError as error:
