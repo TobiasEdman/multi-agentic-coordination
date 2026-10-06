@@ -36,6 +36,7 @@ class FakeAPI:
         self.jobs = [dict(name=n, run_id=7, head_sha=HEAD, status="completed", conclusion="success")
                      for n in (*names, "merge-result 3 " + MERGE)]
         self.commit = {"sha": MERGE, "parents": [{"sha": BASE}, {"sha": HEAD}]}
+        self.base_ref = {"ref": "refs/heads/main", "object": {"type": "commit", "sha": BASE}}
         self.blobs = {ref: dict(type="file", path=path, sha=BLOB) for ref in (HEAD, MERGE, TRUST)}
         self.overrides = {}
         self.run_reads = 0
@@ -58,6 +59,8 @@ class FakeAPI:
             return deepcopy(self.pull)
         if path == "/actions/runs/7/attempts/2/jobs?per_page=100":
             return {"jobs": deepcopy(self.jobs), "total_count": len(self.jobs)}
+        if path == "/git/ref/heads/" + reporter.quote(self.repo["default_branch"], safe=""):
+            return deepcopy(self.base_ref)
         if path == f"/git/commits/{MERGE}":
             return deepcopy(self.commit)
         if path.startswith("/contents/"):
@@ -559,3 +562,69 @@ def test_raw_skipped_name_near_miss_is_not_accepted(change):
     with pytest.raises(reporter.Refused, match='ignored jobs not proven skipped'):
         reporter.report(api.event, TRUST, api)
     assert not api.writes
+
+
+@pytest.mark.parametrize("workflow", reporter.POLICIES)
+def test_cached_pr_and_test_merge_cannot_hide_a_new_live_base(workflow):
+    api = FakeAPI(workflow)
+    api.base_ref["object"]["sha"] = "f" * 40
+    with pytest.raises(reporter.Refused, match="stale test merge"):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+    assert not any(path.startswith("/git/commits/") for path, _ in api.calls)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("ref", "refs/heads/other"), ("object", None), ("object", {}),
+    ("object", {"type": "tag", "sha": BASE}),
+    ("object", {"type": "commit", "sha": "not-a-sha"}),
+])
+def test_live_base_near_misses_refuse_reporting(field, value):
+    api = FakeAPI()
+    api.base_ref[field] = value
+    with pytest.raises(reporter.Refused, match="stale test merge"):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+def test_malformed_matching_base_sha_is_not_accepted():
+    api = FakeAPI()
+    api.pull["base"]["sha"] = api.base_ref["object"]["sha"] = "invalid"
+    api.commit["parents"][0]["sha"] = "invalid"
+    with pytest.raises(reporter.Refused, match="stale test merge"):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+@pytest.mark.parametrize("phase,writes", [("collecting", 0), ("reporting", 1), ("reuse", 3)])
+def test_live_base_move_stops_next_report_or_reuse(phase, writes):
+    api = FakeAPI()
+    if phase == "reuse":
+        reporter.report(api.event, TRUST, api)
+
+    def move(path, body=None):
+        result = api(path, body)
+        if ((phase in {"collecting", "reuse"} and path.startswith("/contents/"))
+                or (phase == "reporting" and path == "/check-runs")):
+            api.base_ref["object"]["sha"] = "f" * 40
+        return result
+
+    with pytest.raises(reporter.Refused, match="stale test merge"):
+        reporter.report(api.event, TRUST, move)
+    assert len(api.writes) == writes
+
+
+def test_base_ref_read_failure_prevents_reporting():
+    api = FakeAPI()
+    api.overrides['/git/ref/heads/main'] = TimeoutError('lost')
+    with pytest.raises(TimeoutError):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+def test_default_branch_with_slash_uses_one_encoded_ref_route():
+    api = FakeAPI()
+    api.repo['default_branch'] = api.pull['base']['ref'] = 'release/main'
+    api.base_ref['ref'] = 'refs/heads/release/main'
+    reporter.report(api.event, TRUST, api)
+    assert any(path == '/git/ref/heads/release%2Fmain' for path, _ in api.calls)

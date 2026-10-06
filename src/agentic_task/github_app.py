@@ -1775,6 +1775,20 @@ class PullRecheckTransport(GitHubAppTransport):
         if (branch.get("name") != target.base_ref or branch.get("protected") is not True
                 or not isinstance(commit, Mapping) or commit.get("sha") != target.base_sha):
             raise GitHubError("pull_recheck_base_unverified")
+        # A labeled event can reuse GitHub's cached test merge after main moves.
+        # The live ref above, not the PR's cached base.sha, binds the tested base.
+        merge_sha = pull.get("merge_commit_sha")
+        if not isinstance(merge_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", merge_sha):
+            raise GitHubError("pull_recheck_test_merge_stale")
+        tested = self._send_json(
+            "GET", f"{target.prefix}/git/commits/{merge_sha}",
+            authorization=f"Bearer {self._installation_token()}", body=None,
+        )
+        parents = tested.get("parents")
+        if (tested.get("sha") != merge_sha or not isinstance(parents, list)
+                or any(not isinstance(p, Mapping) for p in parents)
+                or [p.get("sha") for p in parents] != [target.base_sha, target.head_sha]):
+            raise GitHubError("pull_recheck_test_merge_stale")
 
     def _label_present(self, values: Any, label: Mapping[str, Any]) -> bool:
         # Refuse a full page rather than mistaking a truncated list for absence.

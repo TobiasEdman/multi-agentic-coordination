@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+from urllib.parse import quote
 import urllib.request
 
 
@@ -51,6 +52,14 @@ def integer(value):
 
 def sha(value):
     return isinstance(value, str) and SHA.fullmatch(value) is not None
+
+
+def require_current_base(repo, expected, api):
+    ref = api("/git/ref/heads/" + quote(repo["default_branch"], safe=""))
+    obj = ref.get("object")
+    require(ref.get("ref") == "refs/heads/" + repo["default_branch"]
+            and isinstance(obj, dict) and obj.get("type") == "commit"
+            and sha(expected) and obj.get("sha") == expected, "stale test merge")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -155,6 +164,7 @@ def report(event, trusted_sha, api):
             and pull["head"]["repo"]["id"] == repo["id"]
             and pull["head"]["sha"] == head, "stale or foreign PR")
     require(pull["merge_commit_sha"] == merge, "stale merge marker")
+    require_current_base(repo, pull["base"]["sha"], api)
     commit = api(f"/git/commits/{merge}")
     require(commit["sha"] == merge
             and [p["sha"] for p in commit["parents"]] == [pull["base"]["sha"], head],
@@ -194,6 +204,9 @@ def report(event, trusted_sha, api):
     require(all(ignored_label_run(r, workflow, head, repo["id"], api) for r in newer),
             "superseded source run")
     for job in selected[:-1]:
+        # Recheck after collecting evidence and before each effect or reuse.
+        # GitHub offers no atomic base-ref condition on check-run creation.
+        require_current_base(repo, pull["base"]["sha"], api)
         name = job["name"]
         external = f"merge-result:{run_id}:{attempt}:{name}"
         body = dict(name=name, head_sha=merge, status="completed", external_id=external,
