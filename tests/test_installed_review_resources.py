@@ -353,7 +353,7 @@ def test_lock_binds_reproducible_source_wheel_and_dependency_trees() -> None:
     assert source["repository"].startswith("https://github.com/")
     assert len(source["commit"]) == 40
     assert len(source["uv_lock_sha256"]) == 64
-    assert wheel["filename"] == "multi_agentic-0.7.2-py3-none-any.whl"
+    assert wheel["filename"] == "multi_agentic-0.7.3-py3-none-any.whl"
     assert len(wheel["sha256"]) == 64
     assert set(lock["runtime_profiles"]) == {
         "Darwin-arm64-cpython-314",
@@ -797,6 +797,51 @@ def test_release_build_command_is_offline_hash_constrained_and_config_free() -> 
     ]
 
 
+@pytest.mark.parametrize(
+    "script_name",
+    ["prepare-and-generate-darwin.sh", "prepare-and-generate.sh"],
+)
+@pytest.mark.parametrize("ambient_home", [None, "/untrusted-ambient-home"])
+def test_release_generator_has_private_home_without_passwd_entry(
+    tmp_path: Path, script_name: str, ambient_home: str | None
+) -> None:
+    script = REPO_ROOT.joinpath("deploy/release-runtime", script_name).read_text()
+    # Execute the actual generator command, with only its absolute Python
+    # path adapted to the test host. The probe models the CLI's Path.home()
+    # import under a container UID that has no passwd entry.
+    commands = [block for block in script.split("\n\n") if '"$verifier" generate-lock' in block]
+    assert len(commands) == 1
+    command = commands[0].replace("/usr/local/bin/python3.12", shlex.quote(sys.executable))
+    private_home = tmp_path / "private stage" / "home"
+    private_home.mkdir(parents=True, mode=0o700)
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import pwd\n"
+        "from pathlib import Path\n"
+        "def missing_user(uid):\n"
+        "    raise KeyError(uid)\n"
+        "pwd.getpwuid = missing_user\n"
+        "print(Path.home())\n"
+    )
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "temporary_root": str(private_home.parent),
+        "base_python": sys.executable,
+        "verifier": str(probe),
+    }
+    if ambient_home is not None:
+        environment["HOME"] = ambient_home
+    result = subprocess.run(
+        ["/bin/sh", "-c", command],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(private_home)
+
+
 def test_release_preparation_scripts_validate_before_writing_and_clean_partial_state() -> None:
     scripts = {
         "deploy/release-runtime/prepare-and-generate-darwin.sh": (".D", ".DI"),
@@ -827,7 +872,7 @@ def test_release_preparation_scripts_validate_before_writing_and_clean_partial_s
         )
         assert script.index("validate-release-inputs") < script.index("-m venv")
         assert '--snapshot-root "$input_root"' in script
-        assert 'wheel="$input_root/multi_agentic-0.7.2-py3-none-any.whl"' in script
+        assert 'wheel="$input_root/multi_agentic-0.7.3-py3-none-any.whl"' in script
         assert 'template="$input_root/template.json"' in script
         assert 'uv_lock="$input_root/uv.lock"' in script
         assert 'verifier="$input_root/verified_toolchain.py"' in script
@@ -863,7 +908,7 @@ def test_private_release_snapshot_survives_source_path_tampering(tmp_path: Path)
         snapshot,
         {
             "coordination.txt": source.read_bytes(),
-            "multi_agentic-0.7.2-py3-none-any.whl": b"reviewed-wheel",
+            "multi_agentic-0.7.3-py3-none-any.whl": b"reviewed-wheel",
         },
     )
     source.write_bytes(b"tampered after validation\n")
@@ -915,7 +960,7 @@ def test_profile_publication_is_atomic_and_never_replaces(tmp_path: Path) -> Non
 def test_release_bundle_inventory_accepts_canonical_artifacts(tmp_path: Path) -> None:
     root = tmp_path / "release"
     root.mkdir()
-    wheel_name = "multi_agentic-0.7.2-py3-none-any.whl"
+    wheel_name = "multi_agentic-0.7.3-py3-none-any.whl"
     for name in (wheel_name, "toolchain-lock.json", "verified_toolchain.py"):
         root.joinpath(name).write_bytes(b"reviewed\n")
 
