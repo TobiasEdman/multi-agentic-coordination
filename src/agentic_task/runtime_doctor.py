@@ -24,6 +24,10 @@ _PAYLOADS = {
     "continuity.py": "agentic-continuity.py",
     "comms_protocol.py": "agentic-comms-protocol.py",
 }
+_CLI_FILES = (
+    "cli.py", "coordinator_comment.py", "pull_integration.py", "comms_protocol.py",
+    "github_app.py", "github_integration.py", "http_worker.py",
+)
 
 
 def _read(path: Path) -> bytes:
@@ -57,7 +61,10 @@ def _compare(reference: Path, installed: Path, label: str) -> list[Finding]:
     try:
         expected, actual = _digest(reference), _digest(installed)
     except (OSError, ValueError):
-        return [Finding("error", "runtime-file-unreadable", f"{label}: {installed}")]
+        return [Finding(
+            "error", "runtime-file-unreadable",
+            f"{label}: could not compare reference {reference} with installed {installed}",
+        )]
     if actual != expected:
         return [
             Finding(
@@ -175,6 +182,87 @@ def _console_script_ok(source: str) -> bool:
         return False
 
 
+def _inbox_configuration(home: Path, runtime: str) -> list[Finding]:
+    """Inspect the managed delivery/ack routes and Claude's isolated Stop wake.
+
+    Registration is a static observation, not evidence that a recipient was
+    selected, that Codex queue is supported, or that either runtime woke.
+    """
+    path = home / (".codex/hooks.json" if runtime == "codex" else ".claude/settings.json")
+    launcher = str(home / ".agents/bin/agentic-continuity")
+    expected = [
+        ("SessionStart", None, "inbox"), ("PreToolUse", "Bash", "inbox"),
+        ("Stop", None, "inbox-ack"), ("SessionEnd", None, "inbox-ack"),
+    ]
+    if runtime == "claude":
+        expected.append(("Stop", None, "inbox-wake"))
+    detail = ""
+    try:
+        config = _json(path)
+        hooks = config.get("hooks")
+        if not isinstance(hooks, dict) or config.get("disableAllHooks", False) is not False:
+            raise ValueError("hooks are disabled or malformed")
+        seen = []
+        for event, groups in hooks.items():
+            if not isinstance(groups, list):
+                raise ValueError("malformed hook event")
+            for group in groups:
+                if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+                    raise ValueError("malformed hook group")
+                for hook in group["hooks"]:
+                    if not isinstance(hook, dict):
+                        raise ValueError("malformed hook")
+                    if not isinstance(hook.get("command"), str):
+                        # Prompt/agent hooks are unrelated to the managed
+                        # command routes. Missing managed commands are still
+                        # caught by the complete expected-route comparison.
+                        continue
+                    try:
+                        words = shlex.split(hook["command"])
+                    except ValueError:
+                        # Do not echo command arguments, which can be private.
+                        detail = (f"; unparseable hook command in event {event!r}; "
+                                  "managed routes could not be fully checked")
+                        raise
+                    operations = [word for word in words if word.startswith("inbox")]
+                    if launcher not in words or not operations:
+                        continue
+                    operation = operations[0]
+                    valid = (
+                        words == [launcher, "hook", "--runtime", runtime, operation]
+                        and hook.get("type") == "command"
+                        and group.get("disabled", False) is False
+                        and hook.get("disabled", False) is False
+                        and hook.get("async", False) is False
+                    )
+                    if operation == "inbox-wake":
+                        valid = (
+                            valid and hook.get("asyncRewake") is True
+                            and hook.get("timeout") == 86400
+                            and len(group["hooks"]) == 1
+                        )
+                    else:
+                        valid = valid and hook.get("asyncRewake", False) is False
+                    seen.append(((event, group.get("matcher"), operation), valid))
+        valid = len(seen) == len(expected) and all(
+            [ok for signature, ok in seen if signature == route] == [True]
+            for route in expected
+        )
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        valid = False
+    if valid:
+        return []
+    return [Finding(
+        "error", "runtime-inbox-config-unverified",
+        f"{runtime}: {path} needs one synchronous inbox registration at SessionStart and "
+        "PreToolUse/Bash, plus inbox-ack at Stop and SessionEnd"
+        + ("; Claude also needs one separate Stop inbox-wake with asyncRewake=true and "
+           "timeout=86400" if runtime == "claude" else "")
+        + ". Inspect missing, duplicate, disabled or unfamiliar managed-launcher routes"
+        + detail + "; no configuration was changed",
+    )]
+
+
 def _cli_package(executable: Path, reference: Path) -> list[Finding]:
     """Inspect ordinary venv console scripts without executing their interpreter.
 
@@ -223,7 +311,7 @@ def _cli_package(executable: Path, reference: Path) -> list[Finding]:
             )
         ]
     findings = []
-    for name in ("cli.py", "coordinator_comment.py"):
+    for name in _CLI_FILES:
         findings.extend(_compare(reference / name, installed / name, f"CLI {name}"))
     return findings
 
@@ -249,6 +337,7 @@ def inspect_runtime(
     findings.extend(_launcher(home))
     for runtime in ("claude", "codex"):
         findings.extend(_gate_configuration(home, runtime))
+        findings.extend(_inbox_configuration(home, runtime))
     findings.append(
         Finding(
             "warning",
