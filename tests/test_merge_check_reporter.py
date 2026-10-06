@@ -67,6 +67,10 @@ class FakeAPI:
         if path == "/check-runs":
             self.writes.append(deepcopy(body))
             check = dict(body, id=len(self.checks) + 1, app={"id": reporter.APP_ID})
+            # Actions rewrites details_url to the check page (live PR135).
+            check["details_url"] = check["html_url"] = (
+                f"https://github.com/o/r/runs/{check['id']}"
+            )
             self.checks.append(check)
             return deepcopy(check)
         if path.startswith("/check-runs/"):
@@ -85,6 +89,39 @@ def test_reports_exact_results_and_reconciles_repeated_delivery(workflow):
     assert all(b["head_sha"] == MERGE and b["conclusion"] == "success" for b in api.writes)
     assert reporter.report(api.event, TRUST, api) == result
     assert len(api.writes) == len(result["contexts"])
+
+
+@pytest.mark.parametrize("workflow", reporter.POLICIES)
+def test_platform_rewritten_details_url_is_informational(workflow):
+    api = FakeAPI(workflow)
+    result = reporter.report(api.event, TRUST, api)
+    assert len(api.writes) == len(reporter.POLICIES[workflow][1])
+    assert all(c["details_url"] == c["html_url"] for c in api.checks)
+    assert all(b["details_url"] == "https://github.com/o/r/actions/runs/7"
+               for b in api.writes)
+    assert all(c["details_url"] != b["details_url"]
+               for c, b in zip(api.checks, api.writes, strict=True))
+    assert reporter.report(api.event, TRUST, api) == result
+    assert len(api.writes) == len(result["contexts"])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("name", "unrelated"), ("head_sha", BASE), ("status", "in_progress"),
+    ("conclusion", "failure"), ("external_id", "foreign"),
+    ("app", {"id": 999}),
+])
+def test_rewritten_url_does_not_relax_result_identity(field, value):
+    api = FakeAPI()
+
+    def corrupt(path, body=None):
+        result = api(path, body)
+        if path == "/check-runs/1":
+            result[field] = value
+        return result
+
+    with pytest.raises(reporter.Refused, match="check readback mismatch"):
+        reporter.report(api.event, TRUST, corrupt)
+    assert len(api.writes) == 1
 
 
 @pytest.mark.parametrize("workflow", reporter.POLICIES)
@@ -287,7 +324,7 @@ def test_partial_uncertain_publication_is_reconciled_without_replay():
     assert len(api.writes) == 3
 
 
-@pytest.mark.parametrize("change", ["producer", "conclusion", "head", "duplicate"])
+@pytest.mark.parametrize("change", ["producer", "conclusion", "head", "name", "status", "duplicate"])
 def test_existing_conflicting_report_is_not_reused_or_overwritten(change):
     api = FakeAPI()
     reporter.report(api.event, TRUST, api)
@@ -296,7 +333,9 @@ def test_existing_conflicting_report_is_not_reused_or_overwritten(change):
     elif change == "producer":
         api.checks[0]["app"]["id"] = 999
     else:
-        api.checks[0]["head_sha" if change == "head" else "conclusion"] = BASE if change == "head" else "failure"
+        field, value = {"head": ("head_sha", BASE), "conclusion": ("conclusion", "failure"),
+                        "name": ("name", "unrelated"), "status": ("status", "in_progress")}[change]
+        api.checks[0][field] = value
     with pytest.raises(reporter.Refused):
         reporter.report(api.event, TRUST, api)
     assert len(api.writes) == 3

@@ -207,8 +207,11 @@ def report(event, trusted_sha, api):
             created = api("/check-runs", body)
             require(integer(created["id"]), "created check identity")
             check = api(f"/check-runs/{created['id']}")
+        # Actions rewrites details_url to its own check page. It is a display
+        # link; the producer, result, merge SHA and external identity bind proof.
         require(check["app"]["id"] == APP_ID
-                and all(check.get(k) == v for k, v in body.items()), "check readback mismatch")
+                and all(check.get(k) == v for k, v in body.items()
+                        if k != "details_url"), "check readback mismatch")
     return {"merge": merge, "run": run_id, "attempt": attempt, "contexts": list(contexts)}
 
 
