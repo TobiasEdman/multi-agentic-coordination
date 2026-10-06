@@ -795,3 +795,20 @@ def test_valid_unrelated_hook_does_not_mask_or_duplicate_managed_gate(installati
     path.write_text(json.dumps(value))
     assert "runtime-gate-config-unverified" not in codes(installation)
     assert not installation[-1].exists()
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("junk", [
+    {"type": "prompt"}, {"type": "agent", "prompt": 42},
+    {"type": "prompt", "prompt": " "}, {"type": "mcp_tool", "server": "scanner"},
+    {"type": "mcp_tool", "server": "", "tool": "scan"},
+    {"type": "http"}, {"type": "http", "url": 42},
+])
+def test_malformed_noncommand_hook_is_not_hidden(installation, runtime, junk):
+    home = installation[0]
+    path = home / (".codex/hooks.json" if runtime == "codex" else ".claude/settings.json")
+    value = json.loads(path.read_text())
+    value["hooks"]["PreToolUse"][0]["hooks"].append(junk)
+    path.write_text(json.dumps(value))
+    assert "runtime-gate-config-unverified" in codes(installation)
+    assert not installation[-1].exists()

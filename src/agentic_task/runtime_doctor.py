@@ -123,13 +123,32 @@ def _gate_configuration(home: Path, runtime: str) -> list[Finding]:
             if not isinstance(entry, dict) or not isinstance(entry.get("hooks"), list):
                 raise ValueError("malformed hook entry")
             for hook in entry["hooks"]:
-                if not isinstance(hook, dict) or not isinstance(hook.get("command"), str):
+                if not isinstance(hook, dict):
                     raise ValueError("malformed hook")
+                # Other supported handler types do not execute the managed
+                # command payload. Preserve them without treating them as gates.
+                hook_type = hook.get("type")
+                if hook_type in ("prompt", "agent") and "command" not in hook:
+                    if not isinstance(hook.get("prompt"), str) or not hook["prompt"].strip():
+                        raise ValueError("malformed prompt hook")
+                    continue
+                if hook_type == "http" and "command" not in hook:
+                    if not isinstance(hook.get("url"), str) or not hook["url"].strip():
+                        raise ValueError("malformed HTTP hook")
+                    continue
+                if hook_type == "mcp_tool" and "command" not in hook:
+                    if not all(isinstance(hook.get(key), str) and hook[key].strip()
+                               for key in ("server", "tool")):
+                        raise ValueError("malformed MCP hook")
+                    continue
+                if not isinstance(hook.get("command"), str):
+                    raise ValueError("malformed command hook")
                 words = shlex.split(hook["command"])
                 if payload not in words:
                     continue
                 candidates.append(
                     entry.get("matcher") == "Bash"
+                    and entry.get("disabled", False) is False
                     and hook.get("type") == "command"
                     and hook.get("async", False) is False
                     and hook.get("asyncRewake", False) is False
