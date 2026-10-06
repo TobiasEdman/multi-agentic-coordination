@@ -57,10 +57,9 @@ local supervision tests, but it cannot contribute the toolchain evidence needed
 for physical acceptance.
 
 Note also that the systemd unit's `--wheel` names
-`multi_agentic-0.7.3-py3-none-any.whl`, and no 0.7.3 wheel has been published —
-the repository has exactly one release, `v0.6.0`. So the Linux path is not
-currently runnable as written either. Both platforms are blocked on that release
-before either can claim a verified deployment.
+`multi_agentic-0.7.4-py3-none-any.whl`. The Linux path requires that exact
+authenticated release bundle and matching runtime profiles before use. A source
+version bump alone does not make either platform a verified deployment.
 
 **No confinement.** The unit sets `ProtectSystem=strict`, `ProtectHome`,
 `PrivateDevices`, an empty `CapabilityBoundingSet`, `RestrictAddressFamilies`,
