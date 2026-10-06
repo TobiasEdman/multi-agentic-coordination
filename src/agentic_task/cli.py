@@ -358,6 +358,10 @@ def integrate_pull(
         ..., "--reviewer",
         help="Runtime whose canonical PASS authorizes this, and which must be executing.",
     ),
+    human_approval: str | None = typer.Option(
+        None, "--human-approval",
+        help="Exact PR comment URL with a principal's SHA-bound approval. --reviewer names the executing author runtime in this mode.",
+    ),
     receipt: Path = typer.Option(
         ..., "--receipt", dir_okay=False, resolve_path=True,
         help="Where to write the outcome receipt. An existing file stops the run.",
@@ -376,6 +380,7 @@ def integrate_pull(
         result = integrate(
             owner=owner, repository=repository, pull=pull,
             reviewer_runtime=reviewer, receipt_path=receipt,
+            human_approval_ref=human_approval,
         )
     except IntegrationRefused as refusal:
         typer.echo(f"refused: {refusal}", err=True)

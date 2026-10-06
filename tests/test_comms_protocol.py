@@ -6420,3 +6420,156 @@ def test_noisy_numeric_scope_truncation_cannot_erase_malformed_tail():
     body = "R\u034fEVOKE merge to claude object=Other/project#" + "1" * 5000 + "!"
     with pytest.raises(cp.ProtocolError, match="unreadable explicit REVOKE scope"):
         cp._refuse_revocation(body, _authority("principal-direct", work_object=WO))
+
+
+@pytest.fixture
+def human_carrier(monkeypatch):
+    verdict = _verdict(reviewer_runtime="human", author_runtime="codex")
+    body = f"VERDICT PASS {WO} head={HEAD} baseRefName=main base={BASE} reviewer=human author=codex"
+    comment = _comment(body, GOOD_HTML, GOOD_ISSUE, login="TobiasEdman")
+    comment["user"]["type"] = "User"
+    comment["performed_via_github_app"] = None
+    _with_comment(monkeypatch, comment)
+    return verdict, comment
+
+
+def test_human_approval_requires_explicit_mode_and_preserves_normal_discovery(monkeypatch, human_carrier):
+    verdict, comment = human_carrier
+    assert cp.human_approval_verdict(WO, GOOD_HTML) == verdict
+    with pytest.raises(cp.ProtocolError, match="trusted verdict carrier"):
+        cp.verify_durable_verdict(verdict)
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [comment])
+    with pytest.raises(cp.ProtocolError, match="no canonical PASS"):
+        cp.latest_pass_verdict(WO, "human")
+
+
+@pytest.mark.parametrize("field,value", [
+    ("html_url", GOOD_HTML + "0"),
+    ("issue_url", GOOD_ISSUE + "0"),
+    ("updated_at", _iso(NOW)),
+    ("performed_via_github_app", {"id": 17}),
+    ("user", {"login": "multi-agentic-coordinator[bot]", "type": "Bot"}),
+    ("user", {"login": "attacker", "type": "User"}),
+    ("user", {"login": "TobiasEdman", "type": "Bot"}),
+    ("user", {"login": "TobiasEdman"}),
+])
+def test_human_approval_refuses_forged_edited_or_misbound_carrier(human_carrier, field, value):
+    _, comment = human_carrier
+    comment[field] = value
+    with pytest.raises(cp.ProtocolError):
+        cp.human_approval_verdict(WO, GOOD_HTML)
+
+
+@pytest.mark.parametrize("change", [
+    lambda body: "Please " + body,
+    lambda body: "```\n" + body + "\n```",
+    lambda body: body + "\nApproved!",
+    lambda body: body.replace("PASS", "BLOCK"),
+    lambda body: body.replace("reviewer=human", "reviewer=claude"),
+    lambda body: body.replace("author=codex", "author=human"),
+    lambda body: body.replace(WO, "Other/repo#47"),
+])
+def test_human_approval_requires_one_exact_principal_decision(human_carrier, change):
+    _, comment = human_carrier
+    comment["body"] = change(comment["body"])
+    with pytest.raises(cp.ProtocolError):
+        cp.human_approval_verdict(WO, GOOD_HTML)
+
+
+@pytest.mark.parametrize("ref", [GOOD_HTML + "?x=1", GOOD_HTML.replace("47#", "48#"), "1"])
+def test_human_approval_reference_cannot_select_another_object(human_carrier, ref):
+    with pytest.raises(cp.ProtocolError):
+        cp.human_approval_verdict(WO, ref)
+
+
+@pytest.fixture
+def human_gate(monkeypatch, human_carrier):
+    verdict, comment = human_carrier
+    state = {"jit": _jit(), "comments": [comment], "auth": [], "gates": []}
+    monkeypatch.setattr(cp, "authenticate_runtime", lambda *args: state["auth"].append(args))
+    monkeypatch.setattr(cp, "authenticated_gates", lambda obj: state["gates"])
+    def snapshot(v, runtime, gates):
+        return dict(state["jit"], merger_runtime=runtime, open_declared_gates=gates)
+    monkeypatch.setattr(cp, "gh_jit_snapshot", snapshot)
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: state["comments"])
+    state["run"] = lambda: cp.merge_gate_reading(verdict, CRED, NOW, human_approval=True)
+    return state
+
+
+def test_human_approval_gate_authenticates_executor_and_keeps_readings(human_gate):
+    allowed, failures, snapshot = human_gate["run"]()
+    assert allowed and not failures
+    assert snapshot["merger_runtime"] == "codex"
+    assert human_gate["auth"] == [(CRED["runtime"], CRED["app_id"], CRED["private_key_file"])]
+
+
+def test_human_approval_cannot_impersonate_executor(monkeypatch, human_gate):
+    def refuse(*args):
+        raise cp.ProtocolError("wrong App key")
+    monkeypatch.setattr(cp, "authenticate_runtime", refuse)
+    allowed, failures, snapshot = human_gate["run"]()
+    assert not allowed and snapshot is None and "runtime-identity" in failures[0]
+
+
+def test_human_approval_cannot_name_an_unbound_executor(human_carrier, human_gate):
+    verdict, _ = human_carrier
+    allowed, failures, snapshot = cp.merge_gate_reading(
+        verdict, dict(CRED, runtime="claude"), NOW, human_approval=True,
+    )
+    assert not allowed and snapshot is None and "runtime-identity" in failures[0]
+
+
+@pytest.mark.parametrize("changes,expected", [
+    ({"head_sha": "f" * 40}, "tuple-unchanged"),
+    ({"base_ref_name": "feature"}, "tuple-unchanged"),
+    (_moved(), "tuple-unchanged"),
+    ({"mergeable": "CLOSED"}, "mergeable"),
+    ({"review_decision": "CHANGES_REQUESTED"}, "review-decision"),
+    ({"checks": [{"name": "test", "bucket": "fail"}]}, "ci-terminal-green"),
+    ({"required_contexts": None}, "ci-terminal-green"),
+    ({"required_contexts": [{"context": "test", "app_id": 15368}],
+      "check_producers": {"test": [42]}}, "ci-terminal-green"),
+    ({"read_at": _iso(NOW - timedelta(hours=1))}, "jit-freshness"),
+])
+def test_human_approval_does_not_relax_other_gates(human_gate, changes, expected):
+    human_gate["jit"].update(changes)
+    allowed, failures, _ = human_gate["run"]()
+    assert not allowed and expected in failures
+
+
+def test_human_approval_preserves_declared_gates(human_gate):
+    human_gate["gates"] = ["release-hold"]
+    assert "declared-gates" in human_gate["run"]()[1]
+
+
+@pytest.mark.parametrize("comment_id", [1, 3])
+def test_human_approval_never_overrides_earlier_or_later_block(human_gate, human_carrier, comment_id):
+    verdict, approval = human_carrier
+    approval["id"] = 2
+    approval["html_url"] = GOOD_HTML.replace("comment-1", "comment-2")
+    verdict["durable_ref"] = approval["html_url"]
+    block = _comment(CANON.replace("PASS", "BLOCK"),
+                     GOOD_HTML.replace("comment-1", f"comment-{comment_id}"), GOOD_ISSUE)
+    # Keep roles consistent with the current author, regardless of original reviewer.
+    block["body"] = block["body"].replace("reviewer=codex author=claude", "reviewer=claude author=codex")
+    human_gate["comments"] = sorted([approval, block], key=lambda c: c["id"])
+    assert "review-decision" in human_gate["run"]()[1]
+
+
+def test_human_approval_history_does_not_block_unrelated_tuple(human_gate):
+    block = _comment(CANON.replace("PASS", "BLOCK").replace(HEAD, "f" * 40),
+                     GOOD_HTML.replace("comment-1", "comment-3"), GOOD_ISSUE)
+    human_gate["comments"].append(block)
+    assert human_gate["run"]()[0]
+
+
+def test_human_approval_keeps_a_block_seen_before_second_history_read(human_gate):
+    human_gate["jit"]["later_blocks"] = 1
+    assert "review-decision" in human_gate["run"]()[1]
+
+
+@pytest.mark.parametrize("count", [None, True, -1, "0"])
+def test_human_approval_refuses_unreadable_prior_block_count(human_gate, count):
+    human_gate["jit"]["later_blocks"] = count
+    with pytest.raises(cp.ProtocolError, match="previously observed BLOCK"):
+        human_gate["run"]()

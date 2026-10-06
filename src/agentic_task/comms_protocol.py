@@ -2566,7 +2566,9 @@ def _carry_forward_allows(verdict: dict, jit: dict) -> bool:
     return True
 
 
-def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[bool, list[str]]:
+def evaluate_gate_readings(
+    verdict: dict, jit: dict, now: datetime, *, human_approval: bool = False,
+) -> tuple[bool, list[str]]:
     """PURE EVALUATOR — NOT an enforcement entry point (round-5
     compatibility note). This function scores whatever readings it is
     handed and by design cannot know where they came from; a (True, [])
@@ -2609,7 +2611,7 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
         and jit.get("base_ref_name") == verdict["base_ref_name"]
         and (
             jit.get("base_sha") == verdict["base_sha"]
-            or _carry_forward_allows(verdict, jit)
+            or (not human_approval and _carry_forward_allows(verdict, jit))
         )
     ):
         failures.append("tuple-unchanged")
@@ -2690,10 +2692,19 @@ def evaluate_gate_readings(verdict: dict, jit: dict, now: datetime) -> tuple[boo
     elif not all(c.get("bucket") == "pass" for c in checks):
         # Verifiably no required contexts: keep the previous rule whole.
         failures.append("ci-terminal-green")
-    if not (
+    independent = (
         jit.get("merger_runtime") == verdict["reviewer_runtime"]
         and jit.get("merger_runtime") != verdict["author_runtime"]
-    ):
+    )
+    if human_approval:
+        # This pure switch grants no authority. The enforcement entrypoint
+        # separately authenticates the principal's carrier and executing App.
+        independent = (
+            verdict["reviewer_runtime"] == "human"
+            and verdict["author_runtime"] != "human"
+            and jit.get("merger_runtime") == verdict["author_runtime"]
+        )
+    if not independent:
         failures.append("independence")
     return (not failures, failures)
 
@@ -2972,7 +2983,7 @@ def _split_work_object(work_object: str) -> tuple[str, int]:
     return repo, int(number)
 
 
-def verify_durable_verdict(verdict: dict) -> None:
+def verify_durable_verdict(verdict: dict, *, human_approval: bool = False) -> None:
     """Round 4 criterion 2: the durable carrier is fetched from GitHub and
     must be a comment on the verdict's own PR whose body carries the exact
     tuple and decision, and whose server-side created_at equals the
@@ -3008,10 +3019,20 @@ def verify_durable_verdict(verdict: dict) -> None:
         "unreadable verdict carrier author identity",
     )
     author = user["login"]
-    _require(
-        author in TRUSTED_COMMENT_AUTHORS,
-        f"verdict comment authored by {author!r}, not a trusted verdict carrier",
-    )
+    if human_approval:
+        _require(
+            verdict["reviewer_runtime"] == "human"
+            and verdict["author_runtime"] != "human"
+            and author in TRUSTED_PRINCIPALS
+            and user.get("type") == "User"
+            and comment.get("performed_via_github_app") is None,
+            "human approval must be authored directly by a trusted principal",
+        )
+    else:
+        _require(
+            author in TRUSTED_COMMENT_AUTHORS,
+            f"verdict comment authored by {author!r}, not a trusted verdict carrier",
+        )
     _require(
         parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
         "durable verdict is an edited trusted carrier — refusing unknown history",
@@ -3046,6 +3067,30 @@ def verify_durable_verdict(verdict: dict) -> None:
         parse_ts(comment.get("created_at")) == parse_ts(verdict["durable_ts"]),
         "durable_ts does not match the comment's server-side created_at",
     )
+
+
+def human_approval_verdict(work_object: str, durable_ref: str) -> dict:
+    """Read one explicitly selected principal approval; never infer consent.
+
+    The normal PASS lookup continues to accept only Coordinator carriers.
+    This opt-in path needs an unedited principal comment on this exact PR.
+    """
+    repo, number = _split_work_object(work_object)
+    match = re.fullmatch(
+        rf"https://github\.com/{re.escape(repo)}/pull/{number}#issuecomment-([1-9][0-9]*)",
+        durable_ref,
+    )
+    _require(match is not None, "human approval must be a comment URL on this exact PR")
+    comment = _gh_json(["api", f"repos/{repo}/issues/comments/{match.group(1)}"])
+    _require(isinstance(comment, dict), "unreadable human approval comment")
+    lines = _verdict_lines(comment.get("body", ""))
+    _require(len(lines) == 1, "human approval needs exactly one canonical VERDICT line")
+    verdict = _verdict_fields(lines[0])
+    _require(verdict["work_object"] == work_object and verdict["decision"] == "PASS",
+             "human approval must PASS this exact work object")
+    verdict.update(durable_ref=durable_ref, durable_ts=comment.get("created_at"))
+    verify_durable_verdict(verdict, human_approval=True)
+    return verdict
 
 
 def _authenticated_comment(ref: str, actor: str, work_object: str, stamp: str) -> dict:
@@ -3614,6 +3659,7 @@ def merge_gate_reading(
     verdict: dict,
     runtime_credential: dict,
     now: datetime | None = None,
+    *, human_approval: bool = False,
 ) -> tuple[bool, list[str], dict | None]:
     """``run_merge_gate`` plus the snapshot it scored, for callers that must
     act on what the gate SAW rather than only on whether it allowed: the
@@ -3629,19 +3675,37 @@ def merge_gate_reading(
     except (ProtocolError, KeyError) as error:
         return False, [f"runtime-identity: {error}"], None
     try:
-        verify_durable_verdict(verdict)
+        if human_approval:
+            verify_durable_verdict(verdict, human_approval=True)
+        else:
+            verify_durable_verdict(verdict)
     except ProtocolError as error:
         return False, [f"durable-verdict: {error}"], None
-    if runtime_credential["runtime"] != verdict["reviewer_runtime"]:
+    executor = verdict["author_runtime"] if human_approval else verdict["reviewer_runtime"]
+    if runtime_credential["runtime"] != executor:
         return (
             False,
             ["runtime-identity: the executing runtime is not the carrier-bound reviewer"],
             None,
         )
-    merger_runtime = verdict["reviewer_runtime"]
+    merger_runtime = runtime_credential["runtime"]
     declared = authenticated_gates(verdict["work_object"])
     jit = gh_jit_snapshot(verdict, merger_runtime, declared)
-    allowed, failures = evaluate_gate_readings(verdict, jit, now or datetime.now(timezone.utc))
+    if human_approval:
+        # Human consent replaces cross-runtime review, never a BLOCK. Scan
+        # the whole history, including objections predating the approval.
+        repo, number = _split_work_object(verdict["work_object"])
+        observed_blocks = jit.get("later_blocks")
+        _require(type(observed_blocks) is int and observed_blocks >= 0,
+                 "unreadable previously observed BLOCK count")
+        history_blocks = _later_block_count(
+            verdict, _gh_json_all(f"repos/{repo}/issues/{number}/comments"), 0,
+        )
+        # A comment disappearing between reads cannot erase an observed veto.
+        jit["later_blocks"] = max(observed_blocks, history_blocks)
+    allowed, failures = evaluate_gate_readings(
+        verdict, jit, now or datetime.now(timezone.utc), human_approval=human_approval,
+    )
     return allowed, failures, jit
 
 
