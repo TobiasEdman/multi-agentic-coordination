@@ -8,6 +8,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from click import unstyle
@@ -15,6 +16,12 @@ from typer.testing import CliRunner
 
 from agentic_task import runtime_doctor as rd
 from agentic_task.cli import app
+from scripts import sync_multimodel_continuity as sync
+
+CLI_MODULES = (
+    "cli.py", "coordinator_comment.py", "pull_integration.py", "comms_protocol.py",
+    "github_app.py", "github_integration.py", "http_worker.py",
+)
 
 
 @pytest.fixture
@@ -22,7 +29,7 @@ def installation(tmp_path, monkeypatch):
     home = tmp_path / "personal home"
     reference = tmp_path / "source"
     reference.mkdir()
-    for name in ("continuity.py", "comms_protocol.py", "cli.py", "coordinator_comment.py"):
+    for name in ("continuity.py", *CLI_MODULES):
         (reference / name).write_text(f"# reference {name}\n")
     (home / ".agents/lib").mkdir(parents=True)
     for source, target in rd._PAYLOADS.items():
@@ -56,6 +63,11 @@ def installation(tmp_path, monkeypatch):
                 }
             )
         )
+        # Use the actual installer output, so the diagnostic is checked against
+        # its first producer rather than a second copy of its own assumptions.
+        value = json.loads(config.read_text())
+        sync._normalize_hooks(value, home, runtime)
+        config.write_text(json.dumps(value))
     venv = tmp_path / "cli-venv"
     interpreter = venv / "bin/python"
     interpreter.parent.mkdir(parents=True)
@@ -66,7 +78,7 @@ def installation(tmp_path, monkeypatch):
     (venv / "pyvenv.cfg").write_text("include-system-site-packages = false\n")
     package = venv / "lib/python3.12/site-packages/agentic_task"
     package.mkdir(parents=True)
-    for name in ("cli.py", "coordinator_comment.py"):
+    for name in CLI_MODULES:
         shutil.copyfile(reference / name, package / name)
     entry = venv / "bin/agentic-task"
     entry.write_text(
@@ -113,6 +125,167 @@ def test_old_cli_is_detected_separately_from_matching_hook_payload(installation)
     assert "runtime-file-drift" in codes(installation)
 
 
+@pytest.mark.parametrize("name", [
+    "pull_integration.py", "comms_protocol.py", "github_app.py",
+    "github_integration.py", "http_worker.py",
+])
+@pytest.mark.parametrize("change", ["missing", "changed"])
+def test_integration_dependencies_are_compared_without_loading_them(installation, name, change):
+    home, reference, package, _, marker = installation
+    if change == "missing":
+        (package / name).unlink()
+    else:
+        (package / name).write_text(f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n")
+    findings = rd.inspect_runtime(home, reference)
+    code = "runtime-file-unreadable" if change == "missing" else "runtime-file-drift"
+    assert any(f.code == code and str(package / name) in f.message for f in findings)
+    assert not marker.exists()
+
+
+
+def test_compared_modules_exist_in_the_executing_package():
+    package = Path(rd.__file__).parent
+    assert [name for name in rd._CLI_FILES if not (package / name).is_file()] == []
+
+
+@pytest.mark.parametrize("side", ["reference", "installed"])
+def test_unreadable_comparison_names_both_paths(installation, side):
+    home, reference, package, _, marker = installation
+    name = "http_worker.py"
+    (reference if side == "reference" else package).joinpath(name).unlink()
+    findings = rd.inspect_runtime(home, reference)
+    finding = next(f for f in findings
+                   if f.code == "runtime-file-unreadable" and name in f.message)
+    assert str(reference / name) in finding.message
+    assert str(package / name) in finding.message
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_unparseable_unrelated_command_names_its_event(installation, runtime):
+    home, reference, _, _, marker = installation
+    path = home / (".codex/hooks.json" if runtime == "codex" else ".claude/settings.json")
+    config = json.loads(path.read_text())
+    config["hooks"]["PostToolUse"] = [{"hooks": [
+        {"type": "command", "command": 'echo "private-argument'},
+    ]}]
+    path.write_text(json.dumps(config))
+    finding = next(f for f in rd.inspect_runtime(home, reference)
+                   if f.code == "runtime-inbox-config-unverified" and runtime in f.message)
+    assert "PostToolUse" in finding.message
+    assert "unparseable" in finding.message.lower()
+    assert "private-argument" not in finding.message
+    assert not marker.exists()
+
+
+def _inbox_route(home, runtime, event, operation):
+    path = home / (".codex/hooks.json" if runtime == "codex" else ".claude/settings.json")
+    config = json.loads(path.read_text())
+    for group in config["hooks"][event]:
+        for hook in group["hooks"]:
+            if shlex.split(hook["command"])[-1] == operation:
+                return path, config, group, hook
+    raise AssertionError("fixture lacks managed inbox route")
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("event,operation", [
+    ("SessionStart", "inbox"), ("PreToolUse", "inbox"),
+    ("Stop", "inbox-ack"), ("SessionEnd", "inbox-ack"),
+])
+@pytest.mark.parametrize("change", [
+    "missing", "duplicate", "wrong-event", "wrong-matcher", "wrong-runtime",
+    "disabled", "group-disabled", "async", "rewake", "extra-command", "type",
+])
+def test_inbox_delivery_and_ack_routes_are_checked(installation, runtime, event, operation, change):
+    home, reference, _, _, marker = installation
+    path, config, group, hook = _inbox_route(home, runtime, event, operation)
+    if change == "missing":
+        group["hooks"].remove(hook)
+    elif change == "duplicate":
+        group["hooks"].append(dict(hook))
+    elif change == "wrong-event":
+        group["hooks"].remove(hook)
+        config["hooks"].setdefault("UnexpectedEvent", []).append({"hooks": [hook]})
+    elif change == "wrong-matcher":
+        group["matcher"] = "Edit|Write"
+    elif change == "wrong-runtime":
+        hook["command"] = hook["command"].replace(f"--runtime {runtime}", "--runtime other")
+    elif change == "group-disabled":
+        group["disabled"] = True
+    elif change in ("disabled", "async"):
+        hook[change] = True
+    elif change == "rewake":
+        hook["asyncRewake"] = True
+    elif change == "extra-command":
+        hook["command"] += " ; touch " + shlex.quote(str(marker))
+    else:
+        hook["type"] = "prompt"
+    path.write_text(json.dumps(config))
+    findings = rd.inspect_runtime(home, reference)
+    assert any(f.code == "runtime-inbox-config-unverified" and runtime in f.message for f in findings)
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("change", [
+    "missing", "duplicate", "session-start", "synchronous", "async",
+    "no-timeout", "short-timeout", "string-timeout", "shared-group", "disabled-all",
+])
+def test_claude_wake_requires_the_installed_stop_contract(installation, change):
+    home, reference, _, _, marker = installation
+    path, config, group, hook = _inbox_route(home, "claude", "Stop", "inbox-wake")
+    if change == "missing":
+        group["hooks"].remove(hook)
+    elif change == "duplicate":
+        config["hooks"]["Stop"].append({"hooks": [dict(hook)]})
+    elif change == "session-start":
+        config["hooks"]["Stop"].remove(group)
+        config["hooks"]["SessionStart"].append(group)
+    elif change == "synchronous":
+        hook.pop("asyncRewake")
+    elif change == "async":
+        hook["async"] = True
+    elif change == "no-timeout":
+        hook.pop("timeout")
+    elif change == "short-timeout":
+        hook["timeout"] = 60
+    elif change == "string-timeout":
+        hook["timeout"] = "86400"
+    elif change == "shared-group":
+        group["hooks"].append({"type": "command", "command": "true"})
+    else:
+        config["disableAllHooks"] = True
+    path.write_text(json.dumps(config))
+    assert any(f.code == "runtime-inbox-config-unverified" for f in rd.inspect_runtime(home, reference))
+    assert not marker.exists()
+
+
+def test_claude_wake_is_not_a_codex_registration(installation):
+    home, reference, *_ = installation
+    path, config, _, _ = _inbox_route(home, "codex", "Stop", "inbox-ack")
+    _, _, _, wake = _inbox_route(home, "claude", "Stop", "inbox-wake")
+    config["hooks"]["Stop"].append({"hooks": [wake]})
+    path.write_text(json.dumps(config))
+    assert any(f.code == "runtime-inbox-config-unverified" and "codex" in f.message
+               for f in rd.inspect_runtime(home, reference))
+
+
+@pytest.mark.parametrize("hook_type", ["prompt", "agent"])
+def test_unrelated_claude_hooks_do_not_invalidate_managed_inbox_routes(installation, hook_type):
+    home, reference, _, _, marker = installation
+    path = home / ".claude/settings.json"
+    config = json.loads(path.read_text())
+    config["hooks"]["Stop"].append({"hooks": [
+        {"type": hook_type, "prompt": "Review pending work."},
+    ]})
+    sync._normalize_hooks(config, home, "claude")
+    path.write_text(json.dumps(config))
+    assert {f.code for f in rd.inspect_runtime(home, reference)} == {
+        "runtime-release-unverified", "runtime-native-unverified", "runtime-scope-limited",
+    }
+    assert not marker.exists()
+
+
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -135,8 +308,12 @@ def test_gate_route_changes_are_visible(installation, mutation, runtime):
     home = installation[0]
     path = home / (".codex/hooks.json" if runtime == "codex" else ".claude/settings.json")
     value = json.loads(path.read_text())
-    entry = value["hooks"]["PreToolUse"][0]
-    hook = entry["hooks"][0]
+    entry, hook = next(
+        (group, command)
+        for group in value["hooks"]["PreToolUse"]
+        for command in group["hooks"]
+        if "agentic-comms-protocol.py" in command["command"]
+    )
     if mutation == "malformed-hook":
         entry["hooks"] = ["not a hook object"]
     elif mutation == "duplicate":
