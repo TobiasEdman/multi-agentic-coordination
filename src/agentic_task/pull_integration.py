@@ -155,7 +155,12 @@ def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],
     # re-verifies it against GET /app with the App key before mutating.
     app = _app_from_comments(slug, pull, app_id)
 
-    _require(pr.get("state") == "OPEN", "pull request is not open")
+    _require(
+        pr.get("state") == "OPEN",
+        "pull request is not open. Next: Author: check whether it is already "
+        "merged or intentionally closed; stop if completed or no longer wanted, "
+        "otherwise restore an applicable open PR before retrying.",
+    )
     _require(pr.get("isDraft") is False, "pull request is a draft")
     # The reviewed tuple is authority; a live head that has moved is refused
     # here rather than discovered after minting.
@@ -275,7 +280,14 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         # precondition failure, rather than leaving a reserved path and a live
         # descriptor behind with no transport ever constructed.
         save()  # The reservation is a readable receipt from the moment it exists.
-        verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
+        try:
+            verdict = cp.latest_pass_verdict(work_object, reviewer_runtime)
+        except cp.ProtocolError as error:
+            raise IntegrationRefused(
+                f"precondition not met: {error}. Next: Reviewer: verify the "
+                "authenticated review history and publish an applicable canonical PASS "
+                "before retrying."
+            ) from None
         receipt["verdict"] = {
             key: verdict[key] for key in
             ("work_object", "head_sha", "base_ref_name", "base_sha",
@@ -309,7 +321,9 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         _require(
             receipt["protected_branch_verified"],
             f"{protected_branch} does not report live branch protection; "
-            "integration is refused while the control is off",
+            "integration is refused while the control is off. Next: Operator: "
+            "verify the intended policy and restore authorized branch protection "
+            "before retrying.",
         )
 
         allowed, failures, snapshot = cp.merge_gate_reading(
@@ -318,7 +332,10 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         receipt["gate_allowed"] = bool(allowed)
         receipt["gate_failures"] = list(failures)
         receipt["gate_at"] = datetime.now(timezone.utc).isoformat()
-        _require(allowed and not failures, f"authenticated merge gate refused: {failures}")
+        _require(
+            allowed and not failures,
+            f"authenticated merge gate refused: {cp.format_gate_refusal(failures)}",
+        )
         # The merge's first parent is the base the GATE saw, not the base the
         # verdict named. They differ only under a carry-forward (Phase 2c),
         # where the gate has already established that the live base is
@@ -354,7 +371,9 @@ def integrate(*, owner: str, repository: str, pull: int, reviewer_runtime: str,
         transport = PullIntegrationTransport(target, private_key_pem=key)
     except cp.ProtocolError as error:
         release()
-        raise IntegrationRefused(f"precondition not met: {error}") from None
+        raise IntegrationRefused(
+            f"precondition not met: {cp.format_gate_refusal([f'gate-error: {error}'])}"
+        ) from None
     except BaseException:
         # Nothing was minted or mutated before the publisher is opened, so a
         # failure here leaves no receipt and no reservation behind either.
