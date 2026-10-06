@@ -77,7 +77,7 @@ def test_production_integration_honors_required_ci_with_advisory_skip(required_c
     assert sender.calls[-1][:2] == ("DELETE", "/installation/token")
 
 
-@pytest.mark.parametrize("broken", ["head-missing", "head-failed", "head-wrong-app",
+@pytest.mark.parametrize("broken", ["head-missing", "head-failed", "head-cancelled", "head-wrong-app",
                                    "merge-missing", "merge-failed", "merge-wrong-app",
                                    "stale-parents", "later-block"])
 def test_unstable_never_excuses_required_evidence_or_block(required_ci, broken):
@@ -87,6 +87,8 @@ def test_unstable_never_excuses_required_evidence_or_block(required_ci, broken):
         snapshot["checks"] = snapshot["checks"][1:]
     elif broken == "head-failed":
         snapshot["checks"][0]["bucket"] = "fail"
+    elif broken == "head-cancelled":
+        snapshot["checks"][0]["bucket"] = "cancel"
     elif broken == "head-wrong-app":
         snapshot["check_producers"]["test"] = [999]
     elif broken == "merge-missing":
