@@ -31,6 +31,14 @@ env:
   REVIEW_EVENT: COMMENT  # change to REQUEST_CHANGES to block merge
 
 jobs:
+  merge-result:
+    # Server-recorded metadata, in a runner that never executes candidate code.
+    name: merge-result ${{ github.event.pull_request.number }} ${{ github.sha }}
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: 'true'
+
   classify:
     runs-on: ubuntu-latest
     timeout-minutes: 10
