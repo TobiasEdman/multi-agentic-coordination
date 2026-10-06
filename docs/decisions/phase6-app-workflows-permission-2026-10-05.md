@@ -1,6 +1,6 @@
 # Decision needed — Workflows permission for the Coordinator App (Phase 2a)
 
-Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-05 — yes, narrow the installation first** (Tobias, recorded on #127 comment 6002449863). Tobias reports on 2026-10-06 that the installation is narrowed to selected repositories and the Workflows permission is granted and accepted; Codex's audit with the App key is the confirmation of record. The agents cannot
+Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-05 — yes, narrow the installation first** (Tobias, recorded on #127 comment 6002449863). Observed state, which is separate from the decision: Codex's authenticated App audit at 2026-10-06T06:27Z confirms the installation is narrowed to selected repositories and that `workflows: write` is set on the App, but the permission is not yet present on installation 157524445 (the installation has to accept the App's new permission). Phase 2a/2b publication stays pending until an installation-level readback shows the grant; a later readback supersedes this observation. The agents cannot
 and will not change App permissions; this record exists so the decision can be
 made in one reading.
 
