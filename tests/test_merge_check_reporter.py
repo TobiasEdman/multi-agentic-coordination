@@ -26,6 +26,7 @@ class FakeAPI:
                       "workflow_run": {"id": 7, "run_attempt": 2}}
         path, names = reporter.POLICIES[workflow]
         self.path = path
+        self.workflow = {"id": 9, "path": path, "name": workflow}
         self.run = dict(id=7, run_attempt=2, repository=self.repo, head_repository=self.repo,
                         event="pull_request", status="completed", name=workflow,
                         path=path, workflow_id=9, pull_requests=[{"number": 3}], head_sha=HEAD)
@@ -52,7 +53,7 @@ class FakeAPI:
         if path.startswith("/actions/workflows/9/runs?"):
             return {"workflow_runs": [deepcopy(self.run)], "total_count": 1}
         if path.startswith("/actions/workflows/"):
-            return {"id": 9, "path": self.path}
+            return deepcopy(self.workflow)
         if path == "/pulls/3":
             return deepcopy(self.pull)
         if path == "/actions/runs/7/attempts/2/jobs?per_page=100":
@@ -86,6 +87,42 @@ def test_reports_exact_results_and_reconciles_repeated_delivery(workflow):
     assert len(api.writes) == len(result["contexts"])
 
 
+@pytest.mark.parametrize("workflow", reporter.POLICIES)
+@pytest.mark.parametrize("run_name", ["Required PR checks", "Untrusted display title"])
+def test_run_display_name_does_not_select_workflow_authority(workflow, run_name):
+    # PR135 runs37448652336/37448652407 both returned the rendered run-name.
+    api = FakeAPI(workflow)
+    api.run.update(name=run_name, display_title=run_name)
+    result = reporter.report(api.event, TRUST, api)
+    assert set(result["contexts"]) == set(reporter.POLICIES[workflow][1])
+    assert {c["name"] for c in api.writes} == set(result["contexts"])
+    assert all(c["head_sha"] == MERGE for c in api.writes)
+
+
+@pytest.mark.parametrize("workflow", reporter.POLICIES)
+@pytest.mark.parametrize("field,value", [
+    ("path", ".github/workflows/ci.yml/../other.yml"),
+    ("path", ".github/workflows/ci.yml@refs/heads/main"),
+    ("workflow_id", 99),
+])
+def test_rendered_run_title_cannot_bypass_workflow_identity(workflow, field, value):
+    api = FakeAPI(workflow)
+    api.run.update(name="Required PR checks", display_title="Required PR checks")
+    api.run[field] = value
+    with pytest.raises(reporter.Refused):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+@pytest.mark.parametrize("identity", [True, 0, -1, 9.0, "9", None])
+def test_matching_non_integer_workflow_identities_are_refused(identity):
+    api = FakeAPI()
+    api.run["workflow_id"] = api.workflow["id"] = identity
+    with pytest.raises(reporter.Refused, match="workflow identity"):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
 @pytest.mark.parametrize("conclusion", ["failure", "cancelled", "timed_out", "skipped", "neutral"])
 def test_non_success_never_becomes_green(conclusion):
     api = FakeAPI()
@@ -103,9 +140,13 @@ def test_non_success_never_becomes_green(conclusion):
     ("run", "status", "in_progress"),
     ("run", "head_repository", {"id": 43}),
     ("run", "repository", {"id": 43}),
-    ("run", "name", "Impostor"),
     ("run", "path", ".github/workflows/fake.yml"),
     ("run", "workflow_id", 99),
+    ("run", "workflow_id", True),
+    ("workflow", "id", True),
+    ("workflow", "path", ".github/workflows/fake.yml"),
+    ("workflow", "name", "Impostor"),
+    ("workflow", "name", "Agent PR Review (advisory)"),
     ("run", "head_sha", "../evil"),
     ("pull", "number", 4),
     ("pull", "state", "closed"),
@@ -317,7 +358,7 @@ def test_command_refuses_wrong_platform_context_without_leaking_token(tmp_path, 
 def ignored_fixture(api, run_id=8):
     run = dict(api.run, id=run_id, display_title='Ignored label event')
     names = (['ignored-merge-result', 'ignored-test', 'ignored-service-image']
-             if run['name'] == 'CI' else
+             if api.path == reporter.POLICIES['CI'][0] else
              ['ignored-merge-result', 'ignored-classify', 'ignored-review'])
     jobs = [dict(name=n, run_id=run_id, head_sha=HEAD, status='completed', conclusion='skipped')
             for n in names]
@@ -347,10 +388,28 @@ def test_ignored_delivery_is_a_noop_and_never_creates_required_checks(workflow):
     assert not api.writes
 
 
+@pytest.mark.parametrize("workflow", reporter.POLICIES)
+@pytest.mark.parametrize("delivery", ["own", "newer"])
+def test_rendered_ignored_run_name_preserves_skipped_job_proof(workflow, delivery):
+    api = FakeAPI(workflow)
+    api.run.update(name="Required PR checks", display_title="Required PR checks")
+    run, reading = ignored_fixture(api, 7 if delivery == "own" else 8)
+    run["name"] = "Ignored label event"
+    raw_names = {v: k for k, v in reporter.IGNORED_JOB_EXPRESSIONS.items()}
+    for job in reading["jobs"]:
+        job["name"] = raw_names[job["name"]]
+    result = reporter.report(api.event, TRUST, api)
+    if delivery == "own":
+        assert result == {"run": 7, "attempt": 2, "ignored_label": True}
+        assert not api.writes
+    else:
+        assert set(result["contexts"]) == set(reporter.POLICIES[workflow][1])
+        assert len(api.writes) == len(result["contexts"])
+
+
 @pytest.mark.parametrize('field,value', [
     ('id', True), ('run_attempt', True), ('head_sha', BASE), ('status', 'queued'),
     ('event', 'push'), ('workflow_id', 99), ('path', '.github/workflows/other.yml'),
-    ('name', 'other'), ('name', 'Agent PR Review (advisory)'),
     ('repository', {'id': 99}), ('head_repository', {'id': 99}),
 ])
 def test_ignored_run_binding_must_be_proven_before_old_ci_is_used(field, value):
