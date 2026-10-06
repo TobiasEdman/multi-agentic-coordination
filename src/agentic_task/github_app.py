@@ -70,6 +70,9 @@ EFFECT_COMMENT_PERMISSIONS: Mapping[str, str] = {
 PULL_INTEGRATION_PERMISSIONS: Mapping[str, str] = {
     "contents": "write", "metadata": "read", "pull_requests": "write",
 }
+PULL_RECHECK_PERMISSIONS: Mapping[str, str] = {
+    "contents": "read", "metadata": "read", "pull_requests": "read", "issues": "write",
+}
 PULL_RETARGET_PERMISSIONS: Mapping[str, str] = {
     "contents": "read", "metadata": "read", "pull_requests": "write",
 }
@@ -309,7 +312,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             "merge-observer",
             "claim-authority",
             "operator-comment",
-            "pull-integration", "pull-retarget",
+            "pull-integration", "pull-retarget", "pull-recheck",
         }:
             raise ValueError("GitHub App access profile is unsupported")
 
@@ -345,7 +348,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             BoundedGitHubSender(max_response_bytes=max_response_bytes)
             if access_profile in {
                 "effect-comment", "merge-observer", "claim-authority", "operator-comment",
-                "pull-integration", "pull-retarget",
+                "pull-integration", "pull-retarget", "pull-recheck",
             }
             else _default_https_sender
         )
@@ -826,7 +829,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             raise GitHubError("github_request_not_allowed")
 
         repo_prefix = f"/repos/{self._owner}/{self._repository}"
-        if self._access_profile in {"claim-authority", "operator-comment", "pull-integration", "pull-retarget"}:
+        if self._access_profile in {"claim-authority", "operator-comment", "pull-integration", "pull-retarget", "pull-recheck"}:
             # This App profile only mints/revokes. The child API is deliberately
             # on a separate class with no key or token-refresh path.
             raise GitHubError("github_request_not_allowed")
@@ -917,6 +920,8 @@ class GitHubAppTransport(_GitHubJSONTransport):
     def _installation_permissions(self) -> Mapping[str, str]:
         if self._access_profile == "operator-comment":
             return OPERATOR_COMMENT_PERMISSIONS
+        if self._access_profile == "pull-recheck":
+            return PULL_RECHECK_PERMISSIONS
         if self._access_profile == "pull-retarget":
             return PULL_RETARGET_PERMISSIONS
         if self._access_profile == "pull-integration":
@@ -1580,6 +1585,259 @@ class PullRetargetTransport(GitHubAppTransport):
     def close_publisher(self) -> None:
         token, self._retarget_token = self._retarget_token, None
         self._retarget_ready = False
+        try:
+            if token is not None:
+                revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)
+                self.cleanup_state = "completed"
+        except GitHubError as error:
+            self.cleanup_state = ("failed" if error.code in {
+                "github_authentication_failed", "github_permission_denied",
+                "not_found", "github_invalid_request",
+            } else "uncertain")
+            raise
+        except Exception:
+            self.cleanup_state = "uncertain"
+            raise
+        finally:
+            self.close()
+
+
+
+@dataclass(frozen=True)
+class PullRecheckTarget(OperatorCommentTarget):
+    """One current same-repository PR tuple; the label is not configurable."""
+
+
+class PullRecheckTransport(GitHubAppTransport):
+    """One ci:recheck add/remove cycle, never a head push or workflow dispatch.
+
+    Caller persists an attempt before opening and always closes in finally.
+    Existing labels, lost responses and changed tuples require reconciliation,
+    never a blind retry or rollback. GitHub labels have no tuple CAS: before/
+    after reads detect races but cannot prevent them or prove who caused an
+    equivalent concurrent effect. A confirmed label cycle does not prove CI ran.
+    """
+
+    LABEL = "ci:recheck"
+
+    def __init__(self, target: PullRecheckTarget, *, private_key_pem: bytes,
+                 sender: HTTPSender | None = None, jwt_encoder: JWTEncoder | None = None,
+                 clock: Clock = time.time) -> None:
+        if not isinstance(target, PullRecheckTarget):
+            raise ValueError("invalid pull recheck target")
+        super().__init__(
+            owner=target.owner, repository=target.repository,
+            repository_id=target.repository_id, protected_branch=target.base_ref,
+            app_id=target.app_id, installation_id=target.installation_id,
+            private_key_pem=private_key_pem, sender=sender, jwt_encoder=jwt_encoder,
+            clock=clock, access_profile="pull-recheck", timeout=10,
+        )
+        self.target = target
+        self.post_attempted = self.remove_attempted = self._cycle_started = False
+        self.label_state = "unobserved"
+        self._recheck_token: str | None = None
+        self._recheck_credential: _CachedToken | None = None
+        self._recheck_started = self._recheck_ready = False
+        self.cleanup_state = "not_needed"
+
+    def open_publisher(self) -> None:
+        if self._recheck_started:
+            raise GitHubError("pull_recheck_already_started")
+        self._recheck_started = True
+        target = self.target
+        now = self._clock()
+        jwt_value = self._jwt_encoder(
+            {"iat": int(now) - _JWT_CLOCK_SKEW_SECONDS,
+             "exp": int(now) + _JWT_FUTURE_LIFETIME_SECONDS, "iss": str(target.app_id)},
+            self._private_key_pem, "RS256",
+        )
+        if isinstance(jwt_value, bytes):
+            jwt_value = jwt_value.decode("ascii")
+        if not _valid_bearer(jwt_value):
+            raise GitHubError("invalid_app_jwt")
+        app = self._send_json("GET", "/app", authorization=f"Bearer {jwt_value}", body=None)
+        if (type(app.get("id")) is not int or app["id"] != target.app_id
+                or app.get("node_id") != target.app_node_id or app.get("slug") != target.app_slug):
+            raise GitHubError("pull_recheck_app_mismatch")
+        installation = self._send_json(
+            "GET", f"/app/installations/{target.installation_id}",
+            authorization=f"Bearer {jwt_value}", body=None,
+        )
+        if (type(installation.get("id")) is not int
+                or installation["id"] != target.installation_id
+                or type(installation.get("app_id")) is not int
+                or installation.get("app_id") != target.app_id
+                or installation.get("app_slug") != target.app_slug
+                or "suspended_at" not in installation or installation["suspended_at"] is not None):
+            raise GitHubError("pull_recheck_installation_mismatch")
+        self.cleanup_state = "uncertain"  # A lost mint response can leave a live token.
+        envelope = self._send_json(
+            "POST", f"/app/installations/{target.installation_id}/access_tokens",
+            authorization=f"Bearer {jwt_value}", body={
+                "repository_ids": [target.repository_id],
+                "permissions": dict(PULL_RECHECK_PERMISSIONS),
+            },
+        )
+        # Retain the token before validating the envelope so close_publisher()
+        # also revokes an overprivileged or wrongly scoped issued credential.
+        if _valid_bearer(envelope.get("token")):
+            self._recheck_token = str(envelope["token"])
+            self.cleanup_state = "pending"
+        self._recheck_credential = self._verify_installation_token_response(envelope, now)
+        if (self._recheck_token is None
+                or self._recheck_credential.repository_node_id != target.repository_node_id):
+            raise GitHubError("pull_recheck_repository_mismatch")
+        bot = self._recheck_get("/users/" + quote(target.bot_login, safe=""))
+        self._require_bot(bot)
+        self._require_repository()
+        self._recheck_ready = True
+
+
+    def _installation_token(self) -> str:
+        # Never refresh: cleanup owns exactly the one credential minted above.
+        if (self._recheck_token is None or self._recheck_credential is None
+                or self._recheck_credential.expires_at <= self._clock()):
+            raise GitHubError("pull_recheck_token_unavailable")
+        return self._recheck_token
+
+
+    def _installation_credentials(self) -> _CachedToken:
+        # Inherited operations must not mint a second, untracked credential.
+        raise GitHubError("pull_recheck_token_unavailable")
+
+
+    def _require_bot(self, value: Mapping[str, Any]) -> None:
+        target = self.target
+        if (type(value.get("id")) is not int or value["id"] != target.bot_id
+                or value.get("node_id") != target.bot_node_id
+                or value.get("login") != target.bot_login or value.get("type") != "Bot"):
+            raise GitHubError("pull_recheck_bot_mismatch")
+
+
+    def _recheck_get(self, path: str) -> Mapping[str, Any]:
+        target = self.target
+        allowed = {
+            target.prefix,
+            "/users/" + quote(target.bot_login, safe=""),
+            f"{target.prefix}/pulls/{target.pr_number}",
+            f"{target.prefix}/git/ref/heads/{quote(target.base_ref, safe='')}",
+            f"{target.prefix}/branches/{quote(target.base_ref, safe='')}",
+            f"{target.prefix}/labels/{quote(self.LABEL, safe='')}",
+        }
+        if path not in allowed:
+            raise GitHubError("github_request_not_allowed")
+        return self._send_json("GET", path, authorization=f"Bearer {self._installation_token()}",
+                               body=None)
+
+    def _require_repository(self) -> None:
+        target = self.target
+        repository = self._recheck_get(target.prefix)
+        if (type(repository.get("id")) is not int or repository["id"] != target.repository_id
+                or repository.get("node_id") != target.repository_node_id
+                or repository.get("full_name") != f"{target.owner}/{target.repository}"
+                or repository.get("default_branch") != target.base_ref):
+            raise GitHubError("pull_recheck_repository_mismatch")
+
+    def require_target(self) -> None:
+        if not self._recheck_ready:
+            raise GitHubError("pull_recheck_publisher_unverified")
+        self._require_repository()
+        target = self.target
+        pull = self._recheck_get(f"{target.prefix}/pulls/{target.pr_number}")
+        base, head = pull.get("base"), pull.get("head")
+        if not isinstance(base, Mapping) or not isinstance(head, Mapping):
+            raise GitHubError("pull_recheck_target_malformed")
+        if (type(pull.get("number")) is not int or pull["number"] != target.pr_number
+                or pull.get("node_id") != target.pr_node_id
+                or pull.get("state") != "open" or pull.get("merged") is not False
+                or base.get("ref") != target.base_ref or head.get("ref") != target.head_ref
+                or head.get("sha") != target.head_sha):
+            raise GitHubError("pull_recheck_target_moved")
+        for side in (head, base):
+            repo = side.get("repo")
+            if (not isinstance(repo, Mapping) or type(repo.get("id")) is not int
+                    or repo["id"] != target.repository_id
+                    or repo.get("node_id") != target.repository_node_id):
+                raise GitHubError("pull_recheck_repository_mismatch")
+        ref = self._recheck_get(
+            f"{target.prefix}/git/ref/heads/{quote(target.base_ref, safe='')}"
+        )
+        obj = ref.get("object")
+        if (ref.get("ref") != f"refs/heads/{target.base_ref}" or not isinstance(obj, Mapping)
+                or obj.get("type") != "commit" or obj.get("sha") != target.base_sha):
+            raise GitHubError("pull_recheck_base_moved")
+        branch = self._recheck_get(f"{target.prefix}/branches/{quote(target.base_ref, safe='')}")
+        commit = branch.get("commit")
+        if (branch.get("name") != target.base_ref or branch.get("protected") is not True
+                or not isinstance(commit, Mapping) or commit.get("sha") != target.base_sha):
+            raise GitHubError("pull_recheck_base_unverified")
+
+    def _label_present(self, values: Any, label: Mapping[str, Any]) -> bool:
+        # Refuse a full page rather than mistaking a truncated list for absence.
+        if not isinstance(values, list) or len(values) >= 100:
+            raise GitHubError("pull_recheck_labels_incomplete")
+        seen = set()
+        for value in values:
+            if (not isinstance(value, Mapping) or not isinstance(value.get("name"), str)
+                    or type(value.get("id")) is not int or value["id"] <= 0):
+                raise GitHubError("pull_recheck_label_malformed")
+            name = value["name"].casefold()
+            if name in seen:
+                raise GitHubError("pull_recheck_labels_duplicate")
+            seen.add(name)
+            if name == self.LABEL and any(value.get(k) != label[k] for k in ("name", "id", "node_id")):
+                raise GitHubError("pull_recheck_label_changed")
+        return self.LABEL in seen
+
+    def _read_labels(self, label: Mapping[str, Any]) -> bool:
+        value = self._send_json(
+            "GET", f"{self.target.prefix}/issues/{self.target.pr_number}/labels?per_page=100",
+            authorization=f"Bearer {self._installation_token()}", body=None, allow_array=True,
+        )
+        return self._label_present(value, label)
+
+    def recheck(self) -> dict[str, Any]:
+        if self._cycle_started:
+            raise GitHubError("pull_recheck_already_attempted")
+        self._cycle_started = True
+        self.require_target()
+        target = self.target
+        label = self._recheck_get(f"{target.prefix}/labels/{quote(self.LABEL, safe='')}")
+        if (label.get("name") != self.LABEL or type(label.get("id")) is not int
+                or label["id"] <= 0 or not isinstance(label.get("node_id"), str)
+                or not label["node_id"] or label.get("archived_at") is not None):
+            raise GitHubError("pull_recheck_label_unverified")
+        if self._read_labels(label):
+            raise GitHubError("pull_recheck_label_already_present")
+        self.require_target()
+        path = f"{target.prefix}/issues/{target.pr_number}/labels"
+        self.post_attempted = True
+        self.label_state = "uncertain"
+        value = self._send_json(
+            "POST", path, authorization=f"Bearer {self._installation_token()}",
+            body={"labels": [self.LABEL]}, allow_array=True,
+        )
+        if not self._label_present(value, label) or not self._read_labels(label):
+            raise GitHubError("pull_recheck_add_unconfirmed")
+        self.label_state = "present"
+        self.require_target()
+        self.remove_attempted = True
+        self.label_state = "uncertain"
+        value = self._send_json(
+            "DELETE", path + "/" + quote(self.LABEL, safe=""),
+            authorization=f"Bearer {self._installation_token()}", body=None, allow_array=True,
+        )
+        if self._label_present(value, label) or self._read_labels(label):
+            raise GitHubError("pull_recheck_remove_unconfirmed")
+        self.label_state = "absent"
+        self.require_target()
+        return {"pr_number": target.pr_number, "head_sha": target.head_sha,
+                "base_ref": target.base_ref, "base_sha": target.base_sha,
+                "label": self.LABEL, "label_cycle_observed": True, "ci_execution_verified": False}
+
+    def close_publisher(self) -> None:
+        token, self._recheck_token = self._recheck_token, None
+        self._recheck_ready = False
         try:
             if token is not None:
                 revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)

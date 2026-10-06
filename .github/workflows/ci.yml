@@ -1,10 +1,12 @@
 name: CI
+run-name: ${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && 'Ignored label event' || 'Required PR checks' }}
 
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, labeled]
 
 permissions:
   contents: read
@@ -17,20 +19,22 @@ permissions:
 # Measured 2026-08-24..09-21: 246 CI runs, 492 test jobs, most of the
 # stacked ones from rapid successive pushes to one PR.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}-${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && github.run_id || 'ci' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   merge-result:
     # Server-recorded metadata, in a runner that never executes candidate code.
-    if: github.event_name == 'pull_request'
-    name: merge-result ${{ github.event.pull_request.number }} ${{ github.sha }}
+    if: github.event_name == 'pull_request' && (github.event.action != 'labeled' || github.event.label.name == 'ci:recheck')
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && 'ignored-merge-result' || format('merge-result {0} {1}', github.event.pull_request.number, github.sha) }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - run: 'true'
 
   test:
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && 'ignored-test' || format('test ({0})', matrix.python-version) }}
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:recheck'
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -89,6 +93,8 @@ jobs:
           fi
 
   service-image:
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && 'ignored-service-image' || 'service-image' }}
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:recheck'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2

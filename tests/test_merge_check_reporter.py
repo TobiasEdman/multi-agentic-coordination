@@ -272,7 +272,7 @@ def test_workflow_separates_write_credential_from_candidate_code():
         source = (ROOT / workflow).read_text()
         assert "checks: write" not in source
         marker = source.split("  merge-result:\n", 1)[1].split("\n\n", 1)[0]
-        assert "name: merge-result ${{ github.event.pull_request.number }} ${{ github.sha }}" in marker
+        assert "format('merge-result {0} {1}', github.event.pull_request.number, github.sha)" in marker
         assert "permissions: {}" in marker and "uses:" not in marker
 
 
@@ -312,3 +312,121 @@ def test_command_refuses_wrong_platform_context_without_leaking_token(tmp_path, 
     assert result.returncode == 1
     assert expected in result.stdout
     assert "fixture-secret" not in result.stdout + result.stderr
+
+
+def ignored_fixture(api, run_id=8):
+    run = dict(api.run, id=run_id, display_title='Ignored label event')
+    names = (['ignored-merge-result', 'ignored-test', 'ignored-service-image']
+             if run['name'] == 'CI' else
+             ['ignored-merge-result', 'ignored-classify', 'ignored-review'])
+    jobs = [dict(name=n, run_id=run_id, head_sha=HEAD, status='completed', conclusion='skipped')
+            for n in names]
+    reading = {'jobs': jobs, 'total_count': len(jobs)}
+    api.overrides[f'/actions/runs/{run_id}'] = run
+    api.overrides[f'/actions/runs/{run_id}/attempts/2/jobs?per_page=100'] = reading
+    api.overrides[f'/actions/workflows/9/runs?event=pull_request&head_sha={HEAD}&per_page=100'] = {
+        'workflow_runs': [api.run, run], 'total_count': 2}
+    return run, reading
+
+
+@pytest.mark.parametrize('workflow', reporter.POLICIES)
+def test_newer_proven_ignored_label_preserves_required_report(workflow):
+    api = FakeAPI(workflow)
+    ignored_fixture(api)
+    result = reporter.report(api.event, TRUST, api)
+    assert set(result['contexts']) == set(reporter.POLICIES[workflow][1])
+    assert len(api.writes) == len(result['contexts'])
+    assert all(c['head_sha'] == MERGE and c['conclusion'] == 'success' for c in api.writes)
+
+
+@pytest.mark.parametrize('workflow', reporter.POLICIES)
+def test_ignored_delivery_is_a_noop_and_never_creates_required_checks(workflow):
+    api = FakeAPI(workflow)
+    ignored_fixture(api, 7)
+    assert reporter.report(api.event, TRUST, api) == {'run': 7, 'attempt': 2, 'ignored_label': True}
+    assert not api.writes
+
+
+@pytest.mark.parametrize('field,value', [
+    ('id', True), ('run_attempt', True), ('head_sha', BASE), ('status', 'queued'),
+    ('event', 'push'), ('workflow_id', 99), ('path', '.github/workflows/other.yml'),
+    ('name', 'other'), ('name', 'Agent PR Review (advisory)'),
+    ('repository', {'id': 99}), ('head_repository', {'id': 99}),
+])
+def test_ignored_run_binding_must_be_proven_before_old_ci_is_used(field, value):
+    api = FakeAPI()
+    run, _ = ignored_fixture(api)
+    run[field] = value
+    with pytest.raises(reporter.Refused):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+@pytest.mark.parametrize('field,value', [
+    ('run_id', 99), ('head_sha', BASE), ('status', 'in_progress'),
+    ('conclusion', 'success'), ('conclusion', 'failure'), ('name', 'service-image'),
+])
+def test_ignored_jobs_must_all_be_skipped_and_bound(field, value):
+    api = FakeAPI()
+    _, reading = ignored_fixture(api)
+    reading['jobs'][0][field] = value
+    with pytest.raises(reporter.Refused):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+@pytest.mark.parametrize('case', ['empty', 'truncated', 'full_page', 'duplicate', 'missing', 'forged_title'])
+def test_ignored_job_set_must_be_complete(case):
+    api = FakeAPI()
+    _, reading = ignored_fixture(api)
+    if case == 'empty':
+        reading['jobs'] = []
+    elif case == 'truncated':
+        reading['total_count'] += 1
+    elif case == 'full_page':
+        reading['jobs'] *= 40
+        reading['total_count'] = len(reading['jobs'])
+    elif case == 'duplicate':
+        reading['jobs'].append(deepcopy(reading['jobs'][0]))
+        reading['total_count'] += 1
+    elif case == 'missing':
+        reading['jobs'].pop()
+        reading['total_count'] -= 1
+    else:
+        reading['jobs'] = [dict(j, run_id=8) for j in api.jobs]
+        reading['total_count'] = len(reading['jobs'])
+    with pytest.raises(reporter.Refused):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+def test_ignored_run_rerun_during_read_is_refused():
+    api = FakeAPI()
+    run, _ = ignored_fixture(api)
+    api.overrides['/actions/runs/8'] = dict(run, run_attempt=3)
+    with pytest.raises(reporter.Refused, match='ignored attempt changed'):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+@pytest.mark.parametrize('missing', [True, False])
+def test_ignored_run_cannot_hide_a_missing_source_or_unbounded_history(missing):
+    api = FakeAPI()
+    run, _ = ignored_fixture(api)
+    runs = [run] if missing else [api.run] + [ignored_fixture(api, n)[0] for n in range(8, 19)]
+    api.overrides[f'/actions/workflows/9/runs?event=pull_request&head_sha={HEAD}&per_page=100'] = {
+        'workflow_runs': runs, 'total_count': len(runs)}
+    with pytest.raises(reporter.Refused):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes
+
+
+def test_ignored_delivery_rejects_malformed_head_identity():
+    api = FakeAPI()
+    run, reading = ignored_fixture(api, 7)
+    run['head_sha'] = 'bad'
+    for job in reading['jobs']:
+        job['head_sha'] = 'bad'
+    with pytest.raises(reporter.Refused, match='PR head identity'):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes

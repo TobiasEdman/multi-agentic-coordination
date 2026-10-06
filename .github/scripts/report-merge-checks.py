@@ -64,6 +64,42 @@ class API:
             return json.load(response)
 
 
+def ignored_label_run(run, workflow, head, repo_id, api):
+    """Ignore only server-recorded skipped jobs, never a title alone.
+
+    The reporting path already binds this head's workflow blob to trusted
+    policy. Each newer ignored run must bind to that same head and workflow.
+    """
+    if run.get("display_title") != "Ignored label event":
+        return False
+    require(integer(run["id"]) and integer(run["run_attempt"])
+            and run["head_sha"] == head and run["status"] == "completed"
+            and run["event"] == "pull_request" and run["workflow_id"] == workflow["id"]
+            and run["path"] == workflow["path"] and run["name"] in POLICIES
+            and POLICIES[run["name"]][0] == workflow["path"]
+            and run["repository"]["id"] == repo_id and run["head_repository"]["id"] == repo_id,
+            "ignored run binding")
+    reading = api(f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
+    jobs = reading["jobs"]
+    require(type(jobs) is list and 0 < len(jobs) < 100
+            and len(jobs) == reading["total_count"], "incomplete ignored jobs")
+    expected = ({"ignored-merge-result", "ignored-test", "ignored-service-image"}
+                if run["name"] == "CI" else
+                {"ignored-merge-result", "ignored-classify", "ignored-review"})
+    names = [j["name"] for j in jobs]
+    require(set(names) == expected
+            and all(names.count(n) == 1 or (n == "ignored-test" and names.count(n) == 2)
+                    for n in expected)
+            and all(j["run_id"] == run["id"] and j["head_sha"] == head
+                    and j["status"] == "completed" and j["conclusion"] == "skipped" for j in jobs),
+            "ignored jobs not proven skipped")
+    current = api(f"/actions/runs/{run['id']}")
+    require(all(current[k] == run[k] for k in
+                ("id", "run_attempt", "head_sha", "status", "workflow_id", "display_title")),
+            "ignored attempt changed")
+    return True
+
+
 def report(event, trusted_sha, api):
     require(event.get("action") == "completed" and sha(trusted_sha), "reporter event")
     repo, trigger = event["repository"], event["workflow_run"]
@@ -80,6 +116,9 @@ def report(event, trusted_sha, api):
     workflow = api(f"/actions/workflows/{path.rsplit('/', 1)[1]}")
     require(run["path"] == path and workflow["path"] == path
             and run["workflow_id"] == workflow["id"], "workflow identity")
+    require(sha(run["head_sha"]), "PR head identity")
+    if ignored_label_run(run, workflow, run["head_sha"], repo["id"], api):
+        return {"run": run_id, "attempt": attempt, "ignored_label": True}
     jobs_reading = api(f"/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
     jobs = jobs_reading["jobs"]
     require(type(jobs) is list and len(jobs) == jobs_reading["total_count"]
@@ -131,7 +170,11 @@ def report(event, trusted_sha, api):
     require(len(runs) == recent["total_count"] and 0 < len(runs) < 100,
             "incomplete source run list")
     require(all(integer(r["id"]) and r["head_sha"] == head for r in runs)
-            and run_id == max(r["id"] for r in runs), "superseded source run")
+            and any(r["id"] == run_id for r in runs), "source run identity")
+    newer = [r for r in runs if r["id"] > run_id]
+    require(len(newer) <= 10, "too many newer label runs")
+    require(all(ignored_label_run(r, workflow, head, repo["id"], api) for r in newer),
+            "superseded source run")
     for job in selected[:-1]:
         name = job["name"]
         external = f"merge-result:{run_id}:{attempt}:{name}"
