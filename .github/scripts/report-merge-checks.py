@@ -89,8 +89,7 @@ def ignored_label_run(run, workflow, head, repo_id, api):
     require(integer(run["id"]) and integer(run["run_attempt"])
             and run["head_sha"] == head and run["status"] == "completed"
             and run["event"] == "pull_request" and run["workflow_id"] == workflow["id"]
-            and run["path"] == workflow["path"] and run["name"] in POLICIES
-            and POLICIES[run["name"]][0] == workflow["path"]
+            and run["path"] == workflow["path"]
             and run["repository"]["id"] == repo_id and run["head_repository"]["id"] == repo_id,
             "ignored run binding")
     reading = api(f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs?per_page=100")
@@ -98,7 +97,7 @@ def ignored_label_run(run, workflow, head, repo_id, api):
     require(type(jobs) is list and 0 < len(jobs) < 100
             and len(jobs) == reading["total_count"], "incomplete ignored jobs")
     expected = ({"ignored-merge-result", "ignored-test", "ignored-service-image"}
-                if run["name"] == "CI" else
+                if workflow["path"] == POLICIES["CI"][0] else
                 {"ignored-merge-result", "ignored-classify", "ignored-review"})
     names = [IGNORED_JOB_EXPRESSIONS.get(j["name"], j["name"]) for j in jobs]
     require(set(names) == expected
@@ -125,10 +124,15 @@ def report(event, trusted_sha, api):
     require(run["repository"]["id"] == repo["id"]
             and run["head_repository"]["id"] == repo["id"], "source repository")
     require(run["event"] == "pull_request" and run["status"] == "completed", "source event")
-    require(run["name"] in POLICIES, "unknown workflow")
-    path, contexts = POLICIES[run["name"]]
+    # A run's name is its rendered run-name, not the workflow's identity.
+    # Resolve only an allowlisted path, then bind its authenticated workflow.
+    policies_by_path = {path: (name, contexts) for name, (path, contexts) in POLICIES.items()}
+    path = run["path"]
+    require(path in policies_by_path, "unknown workflow")
+    name, contexts = policies_by_path[path]
     workflow = api(f"/actions/workflows/{path.rsplit('/', 1)[1]}")
-    require(run["path"] == path and workflow["path"] == path
+    require(workflow["path"] == path and workflow["name"] == name
+            and integer(run["workflow_id"]) and integer(workflow["id"])
             and run["workflow_id"] == workflow["id"], "workflow identity")
     require(sha(run["head_sha"]), "PR head identity")
     if ignored_label_run(run, workflow, run["head_sha"], repo["id"], api):
