@@ -98,3 +98,29 @@ document.
 ## Trigger logging
 
 When the trigger event occurs, log it in the next checkpoint with the tag `[merge-queue-trigger]` and a one-line description (e.g. "PR #42 vs #43 collided on rebase, cost ~30min cleanup"). Two such events in a month flips this from "design only" to "enable now."
+
+## Explicit human-approval fallback
+
+`agentic-task integrate --human-approval <comment URL> --reviewer <author runtime>`
+selects a separate approval mode. The trusted principal must directly post an
+unedited, separate canonical comment on that PR:
+
+```text
+VERDICT PASS owner/repo#N head=<full SHA> baseRefName=main base=<full SHA> reviewer=human author=codex
+```
+
+Replace the placeholders with the exact target and use the actual author runtime.
+The executing runtime authenticates with its own App and must match that author.
+A conversation, App-posted relay, or general standing approval cannot supply this
+carrier. Ordinary review discovery continues to accept only Coordinator verdicts.
+
+This mode replaces cross-runtime review only. Protection, mergeability, required
+checks and their producers, declared gates, freshness and the exact head/base
+still apply. Human approval cannot carry forward across a base change or override
+any BLOCK on that tuple, including one predating the approval. Edited trusted
+history remains ambiguous and refuses. A new head/base needs a new approval.
+
+The integration receipt and merge message explicitly record the principal's
+comment URL and the substitution. The existing single-attempt transport still
+performs the mutation and verifies its parents. This remains an optional fallback;
+the ordinary flow continues to use an independent runtime's review and integration.

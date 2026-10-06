@@ -54,6 +54,51 @@ def _status(call):
     return json.loads(result.output)
 
 
+@pytest.mark.parametrize("author,receiver", [("codex", "claude"), ("claude", "codex")])
+def test_consumer_cli_full_local_cycle_and_duplicate_receipt(tmp_path, monkeypatch, author, receiver):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    monkeypatch.setattr(cp, "CONTINUITY_ROOT", tmp_path / "state")
+    path = cp.ledger_path(cp.CONTINUITY_ROOT, repository_identity(repo)["key"])
+    runner = CliRunner()
+
+    def call(command, *args, expected=0):
+        result = runner.invoke(app, ["comms", "consumer", command, str(repo), *args])
+        assert result.exit_code == expected, result.output
+        return json.loads(result.output) if expected == 0 else result.output
+
+    initial = call("initialize", "--if-watermark", cp.ledger_watermark([], path=path))
+    registration = _record("registered", author, work_object=WORK,
+                           addressee_runtime=receiver, what="Review",
+                           ts=datetime.now(timezone.utc).isoformat())
+    cp.append_record(path, registration, initialize=True)
+    wm = cp.ledger_watermark(cp.load_ledger(path), path=path)
+    bound = call("bind", "--expectation", "review-1", "--runtime", author,
+                 "--to-runtime", receiver, "--to-session", "recipient",
+                 "--if-watermark", wm, "--if-revision", initial["revision"])
+    common = ["--expectation", "review-1", "--runtime", receiver, "--session", "recipient",
+              "--generation", bound["binding"]["generation"], "--if-watermark", wm]
+    assert "explicit acceptance" in call("begin", *common, expected=2)
+    accepted = call("accept", *common)
+    assert accepted["binding"]["state"] == "accepted" and not accepted["completion_verified"]
+    first = call("begin", *common)
+    assert first["first_attempt"]
+    repeated = call("begin", *common)
+    assert not repeated["first_attempt"] and repeated["reconcile_only"]
+    assert repeated["binding"]["attempt_id"] == first["binding"]["attempt_id"]
+    report = {"attempt_id": first["binding"]["attempt_id"], "work_object": WORK,
+              "source_url": "https://api.github.com/repos/Example/project/pulls/3",
+              "response_sha256": "e" * 64, "observed_at": datetime.now(timezone.utc).isoformat(),
+              "outcome": "effect-present"}
+    source = tmp_path / "observation.json"
+    source.write_text(json.dumps(report))
+    observed = call("observe", *common, "--observation", str(source))
+    assert observed["binding"]["state"] == "observed" and not observed["completion_verified"]
+    assert cp.expectation_state(cp.load_ledger(path), "review-1") == "registered"
+    pending = call("status", "--runtime", receiver, "--session", "recipient")
+    assert pending["bindings"][0]["attempt_id"] == first["binding"]["attempt_id"]
+
+
 @pytest.mark.parametrize("ending", [b"\n", b"\r\n", b"", b"\r", b" \t"])
 def test_complete_tail_requires_separator_before_append(cli, ending):
     call, write, path = cli

@@ -176,6 +176,72 @@ def test_a_refusing_gate_stops_before_anything_is_minted(wired):
     assert written == {}
 
 
+@pytest.mark.parametrize("failures", [["ci-terminal-green"], []])
+def test_gate_remedy_reaches_integrate_before_any_transport(wired, failures):
+    wired["gate"] = (False, failures)
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    assert "authenticated merge gate refused" in str(refusal.value)
+    assert "Next:" in str(refusal.value)
+    assert ("required jobs" if failures else "unspecified gate refusal") in str(refusal.value)
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+    assert wired["gate"] == (False, failures)
+
+
+def test_gate_refusal_has_exactly_one_remedy_per_cause(wired):
+    wired["gate"] = (False, ["tuple-unchanged", "ci-terminal-green"])
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    message = str(refusal.value)
+    assert message.count("Next:") == 2
+    assert "inspect the refusal" not in message
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
+@pytest.mark.parametrize("state", ["CLOSED", "MERGED"])
+def test_closed_pr_refusal_names_author_and_preserves_completed_work(wired, state):
+    wired["pr"]["state"] = state
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    message = str(refusal.value)
+    assert "pull request is not open" in message
+    assert "Next: Author:" in message
+    assert "stop if completed or no longer wanted" in message
+    assert message.count("Next:") == 1
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
+def test_missing_branch_protection_names_operator(wired):
+    wired["branch"]["protected"] = False
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    message = str(refusal.value)
+    assert "does not report live branch protection" in message
+    assert "Next: Operator:" in message
+    assert "authorized branch protection" in message
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
+def test_missing_review_names_reviewer_and_canonical_pass(wired, monkeypatch):
+    def no_pass(work_object, runtime):
+        raise command.cp.ProtocolError(f"no canonical PASS by {runtime} for {work_object}")
+    monkeypatch.setattr(command.cp, "latest_pass_verdict", no_pass)
+    with pytest.raises(command.IntegrationRefused) as refusal:
+        _run(wired)
+    message = str(refusal.value)
+    assert "no canonical PASS" in message
+    assert "Next: Reviewer:" in message
+    assert "publish an applicable canonical PASS" in message
+    assert "inspect the refusal" not in message
+    assert message.count("Next:") == 1
+    assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
+
+
 def test_a_reviewer_integrating_its_own_authorship_is_refused(wired):
     wired["verdict"] = _verdict(author_runtime="claude")
     with pytest.raises(command.IntegrationRefused, match="independence is runtime-level"):
@@ -367,9 +433,12 @@ def test_a_refusing_gate_reported_as_a_protocol_error_is_also_a_refusal(wired, m
         raise command.cp.ProtocolError("durable verdict is an edited trusted carrier")
 
     monkeypatch.setattr(command.cp, "merge_gate_reading", refusing)
-    with pytest.raises(command.IntegrationRefused, match="precondition not met"):
+    with pytest.raises(command.IntegrationRefused, match="precondition not met") as refusal:
         _run(wired)
+    assert "edited trusted carrier" in str(refusal.value)
+    assert "Next: Reviewer:" in str(refusal.value)
     assert FakeTransport.instances == []
+    assert not wired["receipt"].exists()
 
 
 @pytest.mark.parametrize(
@@ -464,3 +533,66 @@ def test_a_refusing_gate_still_refuses_whatever_the_snapshot_says(wired):
     with pytest.raises(command.IntegrationRefused, match="tuple-unchanged"):
         _run(wired)
     assert FakeTransport.instances == []
+
+
+def test_human_approval_runs_full_gate_and_records_substitution(wired, monkeypatch):
+    verdict = _verdict(reviewer_runtime="human", author_runtime="claude",
+                       durable_ts="2026-10-06T05:00:00Z")
+    ref = "https://github.com/owner/repo/pull/41#issuecomment-123"
+    monkeypatch.setattr(command.cp, "human_approval_verdict", lambda obj, url: verdict)
+    calls = []
+    def gate(v, credential, **options):
+        calls.append((v, credential, options))
+        return True, [], wired["snapshot"]
+    monkeypatch.setattr(command.cp, "merge_gate_reading", gate)
+    receipt = _run(wired, human_approval_ref=ref)
+    assert calls[0][2] == {"human_approval": True}
+    assert calls[0][1]["runtime"] == "claude"
+    assert receipt["approval_mode"] == "human"
+    assert receipt["reviewer_runtime"] == "human"
+    assert receipt["executing_runtime"] == "claude"
+    assert receipt["cross_runtime_review_replaced"] is True
+    assert receipt["human_approval_ref"] == ref
+    assert receipt["human_approval_created_at"] == verdict["durable_ts"]
+    message = FakeTransport.instances[-1].commit_message
+    assert "Human approval replaced cross-runtime review" in message and ref in message
+    assert "Reviewed by" not in message
+    assert receipt["integration"] == "confirmed" and receipt["cleanup"] == "completed"
+
+
+@pytest.mark.parametrize("failure", ["ci-terminal-green", "review-decision", "declared-gates"])
+def test_human_approval_refusal_stops_before_transport(wired, monkeypatch, failure):
+    monkeypatch.setattr(command.cp, "human_approval_verdict", lambda *args: _verdict(
+        reviewer_runtime="human", author_runtime="claude", durable_ts="2026-10-06T05:00:00Z"))
+    monkeypatch.setattr(command.cp, "merge_gate_reading", lambda *args, **kwargs:
+                        (False, [failure], wired["snapshot"]))
+    with pytest.raises(command.IntegrationRefused, match="merge gate refused"):
+        _run(wired, human_approval_ref="https://github.com/owner/repo/pull/41#issuecomment-123")
+    assert not FakeTransport.instances and not wired["receipt"].exists()
+
+
+def test_human_approval_defensively_refuses_base_carry_forward(wired, monkeypatch):
+    monkeypatch.setattr(command.cp, "human_approval_verdict", lambda *args: _verdict(
+        reviewer_runtime="human", author_runtime="claude", durable_ts="2026-10-06T05:00:00Z"))
+    monkeypatch.setattr(command.cp, "merge_gate_reading", lambda *args, **kwargs:
+                        (True, [], {"base_sha": "e" * 40}))
+    with pytest.raises(command.IntegrationRefused, match="does not carry forward"):
+        _run(wired, human_approval_ref="https://github.com/owner/repo/pull/41#issuecomment-123")
+    assert not FakeTransport.instances and not wired["receipt"].exists()
+
+
+def test_human_approval_cli_forwards_explicit_selection(monkeypatch, tmp_path):
+    from typer.testing import CliRunner
+    from agentic_task.cli import app
+    calls = []
+    def integrate(**kwargs):
+        calls.append(kwargs)
+        return {"integration": "confirmed", "result": {"sha": RESULT}}
+    monkeypatch.setattr(command, "integrate", integrate)
+    ref = "https://github.com/owner/repo/pull/41#issuecomment-123"
+    result = CliRunner().invoke(app, ["integrate", str(tmp_path), "--owner", OWNER,
+        "--repo-name", REPO, "--pull", str(PULL), "--reviewer", "codex",
+        "--human-approval", ref, "--receipt", str(tmp_path / "receipt.json")])
+    assert result.exit_code == 0, result.output
+    assert calls[0]["human_approval_ref"] == ref
+    assert calls[0]["reviewer_runtime"] == "codex"
