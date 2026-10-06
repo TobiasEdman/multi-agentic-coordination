@@ -34,7 +34,7 @@ and human contributors.
    OPERATOR_RELEASE_ROOT=/absolute/authenticated-release
    OPERATOR_RUNTIME_ROOT=/absolute/reviewed-runtime
    OPERATOR_PREFIX=/absolute/dedicated-operator-venv
-   OPERATOR_WHEEL="$OPERATOR_RELEASE_ROOT/multi_agentic-0.7.3-py3-none-any.whl"
+   OPERATOR_WHEEL="$OPERATOR_RELEASE_ROOT/multi_agentic-0.7.4-py3-none-any.whl"
    RELEASE_LOCK="$OPERATOR_RELEASE_ROOT/toolchain-lock.json"
    OPERATOR_PROFILE=Darwin-arm64-cpython-314
    INSTALL_PROFILE=coordination
@@ -382,7 +382,7 @@ next invocation of the deterministic generator:
 ~~~bash
 PROFILE_TEMPLATE_INPUT=/absolute/external/previous-toolchain-template.json
 PROFILE_TEMPLATE_OUTPUT=/absolute/external/next-toolchain-template.json
-PROFILE_WHEEL=/absolute/external/provisional/multi_agentic-0.7.3-py3-none-any.whl
+PROFILE_WHEEL=/absolute/external/provisional/multi_agentic-0.7.4-py3-none-any.whl
 
 "$OPERATOR_PYTHON" -I -S -B \
   -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled \
@@ -445,7 +445,7 @@ preflight before one candidate is promoted:
 
 ~~~bash
 "$OPERATOR_PYTHON" -I -S -B -c \
-  'import pathlib,sys; roots=[pathlib.Path(p) for p in sys.argv[1:]]; names=("multi_agentic-0.7.3-py3-none-any.whl","toolchain-lock.json","verified_toolchain.py"); assert roots and all((root/name).read_bytes()==(roots[0]/name).read_bytes() for root in roots[1:] for name in names)' \
+  'import pathlib,sys; roots=[pathlib.Path(p) for p in sys.argv[1:]]; names=("multi_agentic-0.7.4-py3-none-any.whl","toolchain-lock.json","verified_toolchain.py"); assert roots and all((root/name).read_bytes()==(roots[0]/name).read_bytes() for root in roots[1:] for name in names)' \
   "$RELEASE_OUTPUT_PARENT/Darwin-arm64-cpython-314-coordination" \
   "$RELEASE_OUTPUT_PARENT/Darwin-arm64-cpython-314-operator" \
   "$RELEASE_OUTPUT_PARENT/Darwin-arm64-cpython-314-worker" \

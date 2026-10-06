@@ -9,12 +9,12 @@
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",
       "repository": "https://github.com/TobiasEdman/multi-agentic.git",
-      "uv_lock_sha256": "efd12e365f296ecf3e19cf7a3c2ca1e2901abab6944077c9effadf5df12af732"
+      "uv_lock_sha256": "852ba3e7b9ba70958ed0ceb549aeb7c224f1d63ec6ca936c9193e119db17d565"
     },
-    "version": "0.7.3",
+    "version": "0.7.4",
     "wheel": {
       "embedded_lock_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "filename": "multi_agentic-0.7.3-py3-none-any.whl",
+      "filename": "multi_agentic-0.7.4-py3-none-any.whl",
       "metadata_sha256": {
         "METADATA": "1814592ba66b3a91790fab321814052d65523390e16fd6c6174a817785aa99a7",
         "WHEEL": "61532836a2b3111b7ec23519c09df7c41180c27165fb872a6d8913b566b88ad1",
@@ -351,10 +351,10 @@
         },
         "multi-agentic": {
           "artifact": {
-            "filename": "multi_agentic-0.7.3-py3-none-any.whl",
+            "filename": "multi_agentic-0.7.4-py3-none-any.whl",
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
-          "version": "0.7.3",
+          "version": "0.7.4",
           "tree_sha256": "8939e464d2f874fe55315b2a7181bcfab8c6f90fad49e0b1e996cf469660a8c3"
         },
         "pygments": {
@@ -731,10 +731,10 @@
         },
         "multi-agentic": {
           "artifact": {
-            "filename": "multi_agentic-0.7.3-py3-none-any.whl",
+            "filename": "multi_agentic-0.7.4-py3-none-any.whl",
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
-          "version": "0.7.3",
+          "version": "0.7.4",
           "tree_sha256": "8939e464d2f874fe55315b2a7181bcfab8c6f90fad49e0b1e996cf469660a8c3"
         },
         "pygments": {
