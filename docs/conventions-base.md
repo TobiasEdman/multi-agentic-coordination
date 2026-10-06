@@ -58,6 +58,8 @@ Per `~/.claude/CLAUDE.md` §6: **every non-trivial commit ships with a verify ar
 
 Trivial changes (typo fix, log line added, single-file rename) are exempt but should still describe how a human would verify if they wanted.
 
+**A guard change names the mutant a test kills.** A commit that adds or changes a refusal, guard or validation names in its `Verified-by:` trailer at least one mutation that removes or bypasses the guard and the test that fails under it, for example `mutant allow_missing_protection killed by test_unprotected_target_refused`. Counts (`17 killed, 0 survived`) may supplement the named evidence but do not replace it; a surviving mutant is explained. A change that touches no guard says `mutants: none — not a guard`. A green suite says nothing about a guard no test observes; only a killed mutant does. Decided by Tobias 2026-10-05, convention only, no hook change; the decision record is `docs/decisions/phase6-verified-by-names-killed-mutants-2026-10-05.md`, landing with pull request #127.
+
 ## <a id="attribution"></a>4. Attribution — single trailer
 
 Every agent-authored commit names its true contributor. The **agent** is `author` and committer of work it wrote (`claude-agent <noreply@anthropic.com>`); the trailer names the exact model.
@@ -105,6 +107,8 @@ Same lifecycle for every runtime; per-runtime hooks implement it:
 6. **Stale** — branch with no commits 7 days + no PR → human deletes or hands off.
 
 Worktree path (Claude default, others may differ): `.claude/worktrees/<slug>`.
+
+**Concurrent writing sessions never share a working tree.** This binds every runtime, as [`governance/session-governance.md`](governance/session-governance.md) §11 already states. A tree is handed off or resumed by one session at a time; it is never written by two sessions at once. Reviews run in a detached worktree at the exact reviewed head. Decided by Tobias 2026-10-05 as a consolidation of the existing rule, not a new one; the decision record is `docs/decisions/phase6-one-worktree-per-agent-binds-all-runtimes-2026-10-05.md`, landing with pull request #127.
 
 Implementation: `~/.claude/hooks/worktree-{create,remove}.sh` — global-canonical hooks per `multi-agentic/CLAUDE.md` § Files that must match other files. Per-repo behaviour overrides via `~/.claude/worktree-config/<repo>.env`.
 
