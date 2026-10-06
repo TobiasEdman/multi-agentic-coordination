@@ -797,6 +797,51 @@ def test_release_build_command_is_offline_hash_constrained_and_config_free() -> 
     ]
 
 
+@pytest.mark.parametrize(
+    "script_name",
+    ["prepare-and-generate-darwin.sh", "prepare-and-generate.sh"],
+)
+@pytest.mark.parametrize("ambient_home", [None, "/untrusted-ambient-home"])
+def test_release_generator_has_private_home_without_passwd_entry(
+    tmp_path: Path, script_name: str, ambient_home: str | None
+) -> None:
+    script = REPO_ROOT.joinpath("deploy/release-runtime", script_name).read_text()
+    # Execute the actual generator command, with only its absolute Python
+    # path adapted to the test host. The probe models the CLI's Path.home()
+    # import under a container UID that has no passwd entry.
+    commands = [block for block in script.split("\n\n") if '"$verifier" generate-lock' in block]
+    assert len(commands) == 1
+    command = commands[0].replace("/usr/local/bin/python3.12", shlex.quote(sys.executable))
+    private_home = tmp_path / "private stage" / "home"
+    private_home.mkdir(parents=True, mode=0o700)
+    probe = tmp_path / "probe.py"
+    probe.write_text(
+        "import pwd\n"
+        "from pathlib import Path\n"
+        "def missing_user(uid):\n"
+        "    raise KeyError(uid)\n"
+        "pwd.getpwuid = missing_user\n"
+        "print(Path.home())\n"
+    )
+    environment = {
+        "PATH": "/usr/bin:/bin",
+        "temporary_root": str(private_home.parent),
+        "base_python": sys.executable,
+        "verifier": str(probe),
+    }
+    if ambient_home is not None:
+        environment["HOME"] = ambient_home
+    result = subprocess.run(
+        ["/bin/sh", "-c", command],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == str(private_home)
+
+
 def test_release_preparation_scripts_validate_before_writing_and_clean_partial_state() -> None:
     scripts = {
         "deploy/release-runtime/prepare-and-generate-darwin.sh": (".D", ".DI"),

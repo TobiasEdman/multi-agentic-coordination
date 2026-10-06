@@ -110,7 +110,7 @@ main() {
         --python "$prefix/bin/python" \
         --no-deps "$wheel"
 
-    /usr/local/bin/python3.12 -I -S -B \
+    HOME="$temporary_root/home" /usr/local/bin/python3.12 -I -S -B \
       -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled \
       "$verifier" generate-lock \
       --template "$template" \
