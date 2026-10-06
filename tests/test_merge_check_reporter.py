@@ -430,3 +430,34 @@ def test_ignored_delivery_rejects_malformed_head_identity():
     with pytest.raises(reporter.Refused, match='PR head identity'):
         reporter.report(api.event, TRUST, api)
     assert not api.writes
+
+
+@pytest.mark.parametrize('workflow', reporter.POLICIES)
+@pytest.mark.parametrize('representation', ['raw', 'mixed'])
+def test_live_skipped_name_representation_preserves_ignored_run_proof(workflow, representation):
+    api = FakeAPI(workflow)
+    _, reading = ignored_fixture(api)
+    raw_names = {v: k for k, v in reporter.IGNORED_JOB_EXPRESSIONS.items()}
+    for job in reading['jobs']:
+        if representation == 'raw' or job['name'] in {'ignored-review', 'ignored-test'}:
+            job['name'] = raw_names[job['name']]
+    result = reporter.report(api.event, TRUST, api)
+    assert len(api.writes) == len(result['contexts'])
+    assert all(c['conclusion'] == 'success' for c in api.writes)
+
+
+@pytest.mark.parametrize('change', ['label', 'tail', 'prefix'])
+def test_raw_skipped_name_near_miss_is_not_accepted(change):
+    api = FakeAPI('Agent PR Review (advisory)')
+    _, reading = ignored_fixture(api)
+    raw = next(k for k, v in reporter.IGNORED_JOB_EXPRESSIONS.items() if v == 'ignored-review')
+    if change == 'label':
+        raw = raw.replace('ci:recheck', 'ci:recheck-other')
+    elif change == 'tail':
+        raw = raw.replace('matrix.model', 'matrix.other')
+    else:
+        raw = 'prefix ' + raw
+    reading['jobs'][-1]['name'] = raw
+    with pytest.raises(reporter.Refused, match='ignored jobs not proven skipped'):
+        reporter.report(api.event, TRUST, api)
+    assert not api.writes

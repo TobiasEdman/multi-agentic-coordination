@@ -18,6 +18,20 @@ POLICIES = {
     "CI": (".github/workflows/ci.yml", ("test (3.11)", "test (3.12)", "service-image")),
     "Agent PR Review (advisory)": (".github/workflows/agent-review.yml", ("classify",)),
 }
+# GitHub may leave a skipped matrix job's name expression unevaluated. Bind
+# that exact server representation to its ignored name; never evaluate it.
+IGNORED_NAME_CONDITION = "github.event.action == 'labeled' && github.event.label.name != 'ci:recheck'"
+IGNORED_JOB_EXPRESSIONS = {
+    f"{IGNORED_NAME_CONDITION} && '{ignored}' || {normal}": ignored
+    for ignored, normal in {
+        "ignored-merge-result": "format('merge-result {0} {1}', github.event.pull_request.number, github.sha)",
+        "ignored-test": "format('test ({0})', matrix.python-version)",
+        "ignored-service-image": "'service-image'",
+        "ignored-classify": "'classify'",
+        "ignored-review": "format('review ({0}, {1})', matrix.lens, matrix.model)",
+    }.items()
+}
+
 APP_ID = 15368
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -86,7 +100,7 @@ def ignored_label_run(run, workflow, head, repo_id, api):
     expected = ({"ignored-merge-result", "ignored-test", "ignored-service-image"}
                 if run["name"] == "CI" else
                 {"ignored-merge-result", "ignored-classify", "ignored-review"})
-    names = [j["name"] for j in jobs]
+    names = [IGNORED_JOB_EXPRESSIONS.get(j["name"], j["name"]) for j in jobs]
     require(set(names) == expected
             and all(names.count(n) == 1 or (n == "ignored-test" and names.count(n) == 2)
                     for n in expected)

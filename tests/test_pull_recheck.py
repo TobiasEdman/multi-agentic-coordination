@@ -517,3 +517,16 @@ def test_ignored_reporter_delivery_cannot_replace_a_pending_required_report():
     assert _evaluate(isolation, '', 'Ignored label event', run_id=987) == 987
     assert _evaluate(isolation, '', 'Required PR checks', run_id=987) == 'ci'
     assert 'cancel-in-progress: false' in text
+
+
+def test_raw_skipped_name_aliases_match_exact_trusted_workflow_expressions():
+    from test_merge_check_reporter import reporter
+    seen = set()
+    for filename in ['ci.yml', 'agent-review.yml']:
+        text = (Path(__file__).parents[1] / '.github/workflows' / filename).read_text()
+        jobs = re.split(r'^  ([a-z-]+):\n', text.split('\njobs:\n')[1], flags=re.M)
+        for job, body in zip(jobs[1::2], jobs[2::2]):
+            expression = re.search(r'^    name: \$\{\{ (.*?) \}\}$', body, re.M)[1]
+            assert reporter.IGNORED_JOB_EXPRESSIONS[expression] == 'ignored-' + job
+            seen.add(expression)
+    assert set(reporter.IGNORED_JOB_EXPRESSIONS) == seen
