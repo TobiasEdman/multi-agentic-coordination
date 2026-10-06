@@ -14,12 +14,16 @@ import typer
 
 from agentic_task import comms_protocol as protocol
 from agentic_task.continuity import ContinuityError, repository_identity
+from agentic_task.expectation_consumer import ExpectationConsumer
 
 comms_app = typer.Typer(
     help="Record and inspect addressed expectations in the shared continuity ledger.",
     no_args_is_help=True,
     add_completion=False,
 )
+consumer_app = typer.Typer(help="Bind and consume existing expectations; no effect authority.",
+                           no_args_is_help=True, add_completion=False)
+comms_app.add_typer(consumer_app, name="consumer")
 
 
 def expectation_summary(records: list[dict], now: datetime) -> dict:
@@ -151,3 +155,92 @@ def record(
         "durable_local_append": True,
         "execution_verified": False,
     }, ensure_ascii=False, sort_keys=True))
+
+
+def _consumer_call(repo: Path, method: str, **kwargs) -> None:
+    try:
+        result = getattr(ExpectationConsumer(repo), method)(**kwargs)
+    except (OSError, ValueError, ContinuityError) as error:
+        _fail(error)
+    typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
+
+
+@consumer_app.command("initialize")
+def consumer_initialize(
+    repo: Path = typer.Argument(...),
+    if_watermark: str = typer.Option(...),
+) -> None:
+    """Create progress history; pre-existing expectations remain recovery-only."""
+    _consumer_call(repo, "initialize", watermark=if_watermark)
+
+
+@consumer_app.command("status")
+def consumer_status(
+    repo: Path = typer.Argument(...), runtime: str = typer.Option(...),
+    session: str = typer.Option(...),
+) -> None:
+    """Read this exact session's progress, including stale unresolved attempts."""
+    _consumer_call(repo, "status", runtime=runtime, session=session)
+
+
+@consumer_app.command("bind")
+def consumer_bind(
+    repo: Path = typer.Argument(...), expectation: str = typer.Option(...),
+    runtime: str = typer.Option(...), to_runtime: str = typer.Option(...),
+    to_session: str = typer.Option(...), if_watermark: str = typer.Option(...),
+    if_revision: str = typer.Option(...),
+) -> None:
+    """Registrant binds the next action to a native session with two-store CAS."""
+    _consumer_call(repo, "bind", expectation_id=expectation, runtime=runtime,
+                   recipient_runtime=to_runtime, recipient_session=to_session,
+                   watermark=if_watermark, revision=if_revision)
+
+
+@consumer_app.command("notify")
+def consumer_notify(
+    repo: Path = typer.Argument(...), expectation: str = typer.Option(...),
+    runtime: str = typer.Option(...), session: str = typer.Option(...),
+    generation: str = typer.Option(...), if_watermark: str = typer.Option(...),
+) -> None:
+    """Send a pointer through the existing inbox; delivery does not imply acceptance."""
+    _consumer_call(repo, "notify", expectation_id=expectation, runtime=runtime, session=session,
+                   generation=generation, watermark=if_watermark)
+
+
+@consumer_app.command("accept")
+def consumer_accept(
+    repo: Path = typer.Argument(...), expectation: str = typer.Option(...),
+    runtime: str = typer.Option(...), session: str = typer.Option(...),
+    generation: str = typer.Option(...), if_watermark: str = typer.Option(...),
+) -> None:
+    """Designated session explicitly accepts its current action."""
+    _consumer_call(repo, "progress", event="accept", expectation_id=expectation,
+                   runtime=runtime, session=session, generation=generation, watermark=if_watermark)
+
+
+@consumer_app.command("begin")
+def consumer_begin(
+    repo: Path = typer.Argument(...), expectation: str = typer.Option(...),
+    runtime: str = typer.Option(...), session: str = typer.Option(...),
+    generation: str = typer.Option(...), if_watermark: str = typer.Option(...),
+) -> None:
+    """Persist an attempt before acting; repeats require primary-source reconciliation."""
+    _consumer_call(repo, "progress", event="begin", expectation_id=expectation,
+                   runtime=runtime, session=session, generation=generation, watermark=if_watermark)
+
+
+@consumer_app.command("observe")
+def consumer_observe(
+    repo: Path = typer.Argument(...), expectation: str = typer.Option(...),
+    runtime: str = typer.Option(...), session: str = typer.Option(...),
+    generation: str = typer.Option(...), if_watermark: str = typer.Option(...),
+    observation: Path = typer.Option(..., help="Local report of an independently read primary result."),
+) -> None:
+    """Record a primary-readback report; never grants completion or retry authority."""
+    try:
+        value = json.loads(observation.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        _fail(error)
+    _consumer_call(repo, "progress", event="observe", expectation_id=expectation,
+                   runtime=runtime, session=session, generation=generation,
+                   watermark=if_watermark, observation=value)
