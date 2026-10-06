@@ -45,6 +45,9 @@ class Sender(CommentSender):
         self.calls.append((method, path, payload))
         if path.startswith('/repos/') or path.startswith('/users/'):
             assert headers['Authorization'] == 'Bearer ' + TOKEN
+        response = self.overrides.get((method, path))
+        if isinstance(response, HTTPResponse):
+            return response
         if (method, path) == ('POST', LABELS):
             assert payload == {'labels': ['ci:recheck']}
             self.labels.append(deepcopy(self.label))
@@ -105,7 +108,7 @@ def test_exact_label_cycle_preserves_other_labels_and_never_claims_ci():
                       'label_cycle_observed': True, 'ci_execution_verified': False}
     assert sender.calls[2] == ('POST', '/app/installations/23/access_tokens', {
         'repository_ids': [123], 'permissions': {
-            'contents': 'read', 'metadata': 'read', 'pull_requests': 'read', 'issues': 'write'}})
+            'contents': 'read', 'metadata': 'read', 'pull_requests': 'write'}})
     assert sender.calls[-1] == ('DELETE', '/installation/token', None)
     assert t.label_state == 'absent' and t.cleanup_state == 'completed'
     assert TOKEN not in json.dumps(result) and KEY.decode() not in json.dumps(result)
@@ -182,11 +185,15 @@ def test_unproven_label_absence_never_starts_a_cycle(case):
         t.close_publisher()
 
 
-@pytest.mark.parametrize('case', ['contents', 'pull_requests', 'extra_repo', 'wrong_node', 'expiry'])
+@pytest.mark.parametrize('case', [
+    'contents', 'pull_requests', 'issues', 'extra_repo', 'wrong_node', 'expiry',
+])
 def test_bad_issued_credential_is_revoked(case):
     sender = Sender()
-    if case in {'contents', 'pull_requests'}:
+    if case in {'contents', 'issues'}:
         sender.envelope['permissions'][case] = 'write'
+    elif case == 'pull_requests':
+        sender.envelope['permissions'][case] = 'read'
     elif case == 'extra_repo':
         sender.envelope['repositories'].append(sender.repo.copy())
     elif case == 'wrong_node':
@@ -201,6 +208,35 @@ def test_bad_issued_credential_is_revoked(case):
         t.close_publisher()
     assert not sender.writes and t.cleanup_state == 'completed'
     assert sender.calls[-1] == ('DELETE', '/installation/token', None)
+
+
+def test_rejected_label_post_reports_exact_request_without_retry_and_revokes():
+    sender = Sender()
+    original_labels = deepcopy(sender.labels)
+    sender.overrides[('POST', LABELS)] = HTTPResponse(
+        403, {'x-accepted-github-permissions': 'issues=write; pull_requests=write'},
+        b'{"message":"Resource not accessible by integration"}',
+        GITHUB_API_ORIGIN + LABELS,
+    )
+    t = transport(sender)
+    try:
+        t.open_publisher()
+        with pytest.raises(GitHubError) as failure:
+            t.recheck()
+        assert failure.value.code == 'github_permission_denied'
+        assert failure.value.details == {'status': 403, 'method': 'POST', 'path': LABELS}
+        assert t.post_attempted and not t.remove_attempted
+        assert t.label_state == 'uncertain'
+        assert sender.labels == original_labels
+        calls = list(sender.calls)
+        with pytest.raises(GitHubError, match='already_attempted'):
+            t.recheck()
+        assert sender.calls == calls
+    finally:
+        t.close_publisher()
+    assert sender.writes == [('POST', LABELS, {'labels': ['ci:recheck']})]
+    assert sender.calls[-1] == ('DELETE', '/installation/token', None)
+    assert t.cleanup_state == 'completed'
 
 
 @pytest.mark.parametrize('method,path', [('POST', LABELS), ('DELETE', LABELS + '/ci%3Arecheck')])
