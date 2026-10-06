@@ -634,3 +634,38 @@ def test_test_merge_read_failure_refuses_without_label_effect():
     finally:
         t.close_publisher()
     assert t.cleanup_state == 'completed'
+
+
+def test_versioned_pull_payload_keeps_fresh_recheck_usable():
+    """2026 removes merge_commit_sha; all other requests keep their API version."""
+    class VersionedSender(Sender):
+        def __init__(self):
+            super().__init__()
+            self.versions = []
+
+        def __call__(self, method, url, headers, body, timeout, max_response_bytes):
+            path = url.removeprefix(GITHUB_API_ORIGIN)
+            version = headers['X-GitHub-Api-Version']
+            self.versions.append((method, path, version))
+            response = super().__call__(method, url, headers, body, timeout, max_response_bytes)
+            if method == 'GET' and path == '/repos/owner/repo/pulls/41' and version == '2026-03-10':
+                payload = json.loads(response.body)
+                payload.pop('merge_commit_sha')
+                return HTTPResponse(200, {}, json.dumps(payload).encode(), url)
+            return response
+
+    sender = VersionedSender()
+    t = transport(sender)
+    try:
+        t.open_publisher()
+        result = t.recheck()
+    finally:
+        t.close_publisher()
+    assert result['label_cycle_observed'] is True
+    assert sender.labels == [{'id': 8, 'node_id': 'LABEL_8', 'name': 'keep-me'}]
+    pull_reads = [version for method, path, version in sender.versions
+                  if method == 'GET' and path == '/repos/owner/repo/pulls/41']
+    assert len(pull_reads) >= 3 and set(pull_reads) == {'2022-11-28'}
+    assert {version for method, path, version in sender.versions
+            if (method, path) != ('GET', '/repos/owner/repo/pulls/41')} == {'2026-03-10'}
+    assert t.cleanup_state == 'completed'

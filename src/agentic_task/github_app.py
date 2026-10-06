@@ -36,6 +36,9 @@ GITHUB_API_VERSION = "2026-03-10"
 # result binding is refused: an effect read that does not identify the
 # commit it produced is not an effect read.
 GITHUB_EFFECT_READ_API_VERSION = "2022-11-28"
+# Recheck also needs merge_commit_sha to verify the actual test-merge parents.
+# The 2026 PR response omits it; pin only this PR read to the supported contract.
+GITHUB_RECHECK_READ_API_VERSION = "2022-11-28"
 INSTALLATION_PERMISSIONS: Mapping[str, str] = {
     "contents": "write",
     "statuses": "write",
@@ -1730,8 +1733,10 @@ class PullRecheckTransport(GitHubAppTransport):
         }
         if path not in allowed:
             raise GitHubError("github_request_not_allowed")
+        api_version = (GITHUB_RECHECK_READ_API_VERSION
+                       if path == f"{target.prefix}/pulls/{target.pr_number}" else None)
         return self._send_json("GET", path, authorization=f"Bearer {self._installation_token()}",
-                               body=None)
+                               body=None, api_version=api_version)
 
     def _require_repository(self) -> None:
         target = self.target
