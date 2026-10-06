@@ -302,6 +302,16 @@ def test_unsafe_journal_cannot_be_consumed(flow, tmp_path, attack):
     assert path.read_bytes() == before
 
 
+def test_unsafe_journal_directory_cannot_be_consumed(flow):
+    started(flow)
+    path = flow.directory / flow.filename
+    before = path.read_bytes()
+    flow.directory.chmod(0o755)
+    with pytest.raises(ConsumerError, match="unsafe consumer journal directory"):
+        status(flow)
+    assert path.read_bytes() == before
+
+
 def test_actionability_flip_invalidates_old_action_without_erasing_acceptance(flow):
     append(flow)
     bind(flow)
@@ -374,6 +384,33 @@ def test_notify_inactive_session_is_addressed_without_acceptance(flow, monkeypat
     progress(flow, "accept")
     assert progress(flow, "begin")["first_attempt"]
     assert not progress(flow, "begin")["first_attempt"]
+
+
+def test_notify_rejects_non_registrant_without_appending_inbox(flow, monkeypatch):
+    append(flow)
+    bound = bind(flow)
+    monkeypatch.setattr("agentic_task.continuity._codex_queue_executable", lambda _: None)
+    inbox = flow.root / "session-inbox" / (flow.identity["key"] + ".jsonl")
+    before = (flow.directory / flow.filename).read_bytes()
+    assert not inbox.exists()
+    with pytest.raises(ConsumerError, match="only registrant may notify"):
+        flow.notify("review", runtime="claude", session="receiver",
+                    generation=bound["binding"]["generation"], watermark=bound["watermark"])
+    assert not inbox.exists()
+    assert (flow.directory / flow.filename).read_bytes() == before
+
+
+@pytest.mark.parametrize("first,second", [("effect-present", "terminal-no-effect"),
+                                        ("terminal-no-effect", "effect-present")])
+def test_terminal_observation_cannot_be_overwritten(flow, first, second):
+    binding = started(flow)["binding"]
+    report = observation(binding, first)
+    progress(flow, "observe", observation=report)
+    before = (flow.directory / flow.filename).read_bytes()
+    with pytest.raises(ConsumerError, match="terminal observation already recorded"):
+        progress(flow, "observe", observation={**report, "outcome": second})
+    assert (flow.directory / flow.filename).read_bytes() == before
+    assert status(flow)["bindings"][0]["observation"] == report
 
 
 @pytest.mark.parametrize("field,value", [("attempt_id", "wrong"), ("work_object", "Other/repo#2"),
