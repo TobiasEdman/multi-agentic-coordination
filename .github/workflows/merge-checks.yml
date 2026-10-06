@@ -8,7 +8,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: merge-checks-${{ github.event.workflow_run.workflow_id }}-${{ github.event.workflow_run.head_sha }}
+  group: merge-checks-${{ github.event.workflow_run.workflow_id }}-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.display_title == 'Ignored label event' && github.run_id || 'ci' }}
   cancel-in-progress: false
 
 jobs:

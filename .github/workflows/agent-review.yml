@@ -15,13 +15,14 @@
 # .agents/prompts/ along with it. See multi-agentic/CLAUDE.md
 # § Files that must match other files for the formal pairing.
 name: Agent PR Review (advisory)
+run-name: ${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && 'Ignored label event' || 'Required PR checks' }}
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
 
 concurrency:
-  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}-${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && github.run_id || 'ci' }}
   cancel-in-progress: true
 
 permissions:
@@ -32,14 +33,17 @@ env:
 
 jobs:
   merge-result:
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:recheck'
     # Server-recorded metadata, in a runner that never executes candidate code.
-    name: merge-result ${{ github.event.pull_request.number }} ${{ github.sha }}
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && 'ignored-merge-result' || format('merge-result {0} {1}', github.event.pull_request.number, github.sha) }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
       - run: 'true'
 
   classify:
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && 'ignored-classify' || 'classify' }}
+    if: github.event.action != 'labeled' || github.event.label.name == 'ci:recheck'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions: { contents: read }
@@ -102,8 +106,9 @@ jobs:
           fi
 
   review:
+    name: ${{ github.event.action == 'labeled' && github.event.label.name != 'ci:recheck' && 'ignored-review' || format('review ({0}, {1})', matrix.lens, matrix.model) }}
     needs: classify
-    if: needs.classify.outputs.review_enabled == 'true'
+    if: needs.classify.outputs.review_enabled == 'true' && (github.event.action != 'labeled' || github.event.label.name == 'ci:recheck')
     runs-on: ubuntu-latest
     timeout-minutes: 35
     # id-token is deliberately NOT granted here: the hardened review contract
