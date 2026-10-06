@@ -1,6 +1,6 @@
 # Decision needed — Workflows permission for the Coordinator App (Phase 2a)
 
-Prepared 2026-10-05 by Claude for Tobias. **Status: open.** The agents cannot
+Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-05 — yes, narrow the installation first** (Tobias, recorded on #127 comment 6002449863). Tobias reports on 2026-10-06 that the installation is narrowed to selected repositories and the Workflows permission is granted and accepted; Codex's audit with the App key is the confirmation of record. The agents cannot
 and will not change App permissions; this record exists so the decision can be
 made in one reading.
 

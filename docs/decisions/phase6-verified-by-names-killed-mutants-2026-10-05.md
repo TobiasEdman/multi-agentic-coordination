@@ -1,6 +1,6 @@
 # Decision needed — should `Verified-by:` name the killed mutants?
 
-Prepared 2026-10-05 by Claude for Tobias. **Status: open.**
+Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-05 — yes, convention only** (Tobias, recorded on #127 comment 6002449863). No hook; the convention landed with #128.
 
 ## The question
 

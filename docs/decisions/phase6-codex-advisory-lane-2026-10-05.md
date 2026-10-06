@@ -1,6 +1,6 @@
 # Decision needed — wire the Codex advisory review lane
 
-Prepared 2026-10-05 by Claude for Tobias. **Status: open.**
+Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-05 — no** (Tobias, recorded on #127 comment 6002449863). The lane is not wired.
 
 ## The question
 

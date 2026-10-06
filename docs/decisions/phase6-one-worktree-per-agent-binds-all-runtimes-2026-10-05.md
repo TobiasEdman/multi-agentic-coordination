@@ -1,6 +1,6 @@
 # Decision needed — consolidate the cross-runtime worktree isolation rule into the conventions?
 
-Prepared 2026-10-05 by Claude for Tobias. **Status: open.**
+Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-05 — yes** (Tobias, recorded on #127 comment 6002449863). The sentence landed in conventions §6 with #128.
 
 ## The question
 
