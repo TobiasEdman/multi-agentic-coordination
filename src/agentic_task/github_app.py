@@ -2045,10 +2045,12 @@ class PullIntegrationTransport(GitHubAppTransport):
         if fresh:
             if not current:
                 raise GitHubError("pull_integration_target_moved")
-            # Integrating a PR GitHub reports as dirty would resolve conflicts
-            # that no reviewer saw. "unknown" is a pending computation, not a
-            # clean answer, and is refused rather than retried here.
-            if pull.get("mergeable") is not True or pull.get("mergeable_state") != "clean":
+            # "unstable" can reflect non-required checks. The authenticated
+            # merge gate scores the required contexts and their producers;
+            # GitHub still enforces branch protection on the merge request.
+            # Conflicts, pending computations and other states remain refused.
+            if (pull.get("mergeable") is not True
+                    or pull.get("mergeable_state") not in ("clean", "unstable")):
                 raise GitHubError("pull_integration_not_clean")
         return current
 

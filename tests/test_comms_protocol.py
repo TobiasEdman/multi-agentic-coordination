@@ -2709,6 +2709,37 @@ def jit_sources(monkeypatch):
     return sources
 
 
+@pytest.mark.parametrize("latest", ["success", "cancelled"])
+@pytest.mark.parametrize("reverse_history", [False, True])
+def test_jit_distinguishes_old_cancelled_run_from_current_required_check(
+    jit_sources, latest, reverse_history,
+):
+    """Record both GitHub surfaces: old run history and current PR checks.
+
+    GitHub/gh supplies the current check bucket; this code does not choose a
+    latest run itself. Historical conclusions cannot replace that reading.
+    """
+    jit_sources["branch"] = {"protected": True, "protection": {"enabled": True}}
+    jit_sources["protection"] = {"required_status_checks": {
+        "checks": [{"context": "test", "app_id": 15368}],
+    }}
+    runs = [
+        {"id": 10, "name": "test", "status": "completed", "conclusion": "cancelled",
+         "started_at": "2026-09-08T11:00:00Z", "app": {"id": 15368}},
+        {"id": 20, "name": "test", "status": "completed", "conclusion": latest,
+         "started_at": "2026-09-08T11:30:00Z", "app": {"id": 15368}},
+    ]
+    jit_sources["check_runs"] = [{"check_runs": runs[::-1] if reverse_history else runs}]
+    jit_sources["checks"] = [{"name": "test", "bucket": "pass" if latest == "success" else "cancel"}]
+    verdict = _verdict()
+    snapshot = cp.gh_jit_snapshot(verdict, "codex", [])
+    assert snapshot["check_producers"] == {"test": [15368]}
+    assert any("/check-runs" in call[-1] for call in jit_sources["calls"])
+    assert any(call[:2] == ["pr", "checks"] for call in jit_sources["calls"])
+    expected = (True, []) if latest == "success" else (False, ["ci-terminal-green"])
+    assert cp.evaluate_gate_readings(verdict, snapshot, cp.parse_ts(snapshot["read_at"])) == expected
+
+
 @pytest.mark.parametrize(
     "live_sha,approved_sha,expected",
     [(BASE, BASE, True), ("f" * 40, BASE, False), ("f" * 40, "f" * 40, True)],

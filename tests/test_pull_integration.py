@@ -135,8 +135,10 @@ def transport(sender):
     )
 
 
-def test_integration_pins_the_head_and_verifies_reviewed_parents():
+@pytest.mark.parametrize("merge_state", ["clean", "unstable"])
+def test_integration_pins_the_head_and_verifies_reviewed_parents(merge_state):
     sender = Sender()
+    sender.pr["mergeable_state"] = merge_state
     publisher = transport(sender)
     publisher.open_publisher()
     outcome = publisher.integrate(commit_message=MESSAGE)
@@ -231,9 +233,17 @@ def test_a_moved_or_ineligible_target_refuses_before_any_mutation(mutation):
     [
         ("mergeable", False),
         ("mergeable", None),
+        ("mergeable", 1),
+        ("mergeable", "true"),
         ("mergeable_state", "dirty"),
         ("mergeable_state", "unknown"),
         ("mergeable_state", "behind"),
+        ("mergeable_state", "blocked"),
+        ("mergeable_state", "draft"),
+        ("mergeable_state", None),
+        ("mergeable_state", "future-state"),
+        ("mergeable_state", ["clean"]),
+        ("mergeable_state", {"state": "clean"}),
     ],
 )
 def test_an_unclean_pull_request_is_refused(state):
