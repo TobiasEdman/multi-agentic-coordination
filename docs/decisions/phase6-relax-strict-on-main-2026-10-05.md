@@ -1,6 +1,6 @@
 # Decision needed — relax `strict` on `main` branch protection
 
-Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-05 — yes, in sequence** (Tobias, recorded on #127 comment 6002449863): preflight with `strict` on, then one named landing with `strict` off and the rollback written first, then the general decision. Tobias authorizes the window.
+Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-06 — keep `strict` on; decide the general question later** (Tobias, in chat ~18:20Z). The 2026-10-05 sequence was run as far as it could be: the preflight is complete and recorded on #135 (reopen → `ci:recheck` → four App 15368 contexts on the fresh test merge → authenticated carry-forward gate `allowed=true`, 16:14–16:23Z); the one named landing with `strict` off was attempted at 17:14Z and refused by our own transport on `mergeable_state=unstable` (fixed by #141) before any merge, with protection restored. Tobias then chose to keep `strict` on: refresh-and-review stays the landing route, the carry-forward gate stays dormant although proven up to the merge call, and the Phase 3 note's item stands. Revisit when queue pressure makes the one-landing-per-round cost noticeable; one exercised landing through a single approval channel would precede turning it off.
 
 ## The question
 
