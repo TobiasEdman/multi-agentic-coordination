@@ -1,6 +1,6 @@
 # Decision needed — relax `strict` on `main` branch protection
 
-Prepared 2026-10-05 by Claude for Tobias. **Status: open.**
+Prepared 2026-10-05 by Claude for Tobias. **Status: decided 2026-10-05 — yes, in sequence** (Tobias, recorded on #127 comment 6002449863): preflight with `strict` on, then one named landing with `strict` off and the rollback written first, then the general decision. Tobias authorizes the window.
 
 ## The question
 
