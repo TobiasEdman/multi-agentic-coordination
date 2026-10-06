@@ -552,6 +552,124 @@ def test_codex_session_registration_queues_only_a_wake_pointer(
     assert "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE" not in environment
 
 
+@pytest.mark.parametrize("recipient_runtime", ["codex", "claude"])
+def test_addressed_inbox_reaches_only_designated_session(repo, tmp_path, recipient_runtime):
+    root = tmp_path / "continuity"
+    sessions = ["designated", "bystander"]
+    payloads = [{"session_id": s, "cwd": str(repo)} for s in sessions]
+    for payload in payloads:
+        hook_inbox(payload, recipient_runtime, root=root)
+    executable = tmp_path / "codex"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o700)
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    sent = send_message(
+        repo, "codex", "sender", "Read the existing expectation; no authority here",
+        root=root, recipient_runtime=recipient_runtime, recipient_session="designated",
+        wake_runner=runner, codex_executable=executable,
+    )
+    assert sent["message"]["to"] == continuity._session_component(
+        recipient_runtime, "designated"
+    )
+    if recipient_runtime == "codex":
+        assert len(calls) == 1 and calls[0][3] == "designated"
+        assert sent["message"]["message"] not in calls[0][-1]
+    else:
+        assert calls == []
+        assert wait_for_inbox_wake(payloads[1], "claude", root=root,
+                                   timeout_seconds=0.03, poll_seconds=0.01) is None
+        assert wait_for_inbox_wake(payloads[0], "claude", root=root,
+                                   timeout_seconds=0.03, poll_seconds=0.01) is not None
+    assert hook_inbox(payloads[1], recipient_runtime, root=root) is None
+    delivered = hook_inbox(payloads[0], recipient_runtime, root=root)
+    assert delivered is not None
+    context = delivered["hookSpecificOutput"]["additionalContext"]
+    assert "UNTRUSTED" in context and sent["message"]["id"] in context
+    # A matching raw session name in the other runtime is not the addressee.
+    other_runtime = "claude" if recipient_runtime == "codex" else "codex"
+    assert hook_inbox(payloads[0], other_runtime, root=root) is None
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_explicit_self_address_can_resume_the_same_session(repo, tmp_path, runtime):
+    root = tmp_path / "continuity"
+    payload = {"session_id": "same-session", "cwd": str(repo)}
+    hook_inbox(payload, runtime, root=root)
+    executable = tmp_path / "codex"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o700)
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    send_message(repo, runtime, "same-session", "Explicit pending-work pointer",
+                 recipient_runtime=runtime, recipient_session="same-session", root=root,
+                 wake_runner=runner, codex_executable=executable)
+    if runtime == "codex":
+        assert len(calls) == 1 and calls[0][3] == "same-session"
+    else:
+        assert wait_for_inbox_wake(payload, runtime, root=root,
+                                   timeout_seconds=0.03, poll_seconds=0.01) is not None
+    assert hook_inbox(payload, runtime, root=root) is not None
+
+
+@pytest.mark.parametrize("address", [
+    {"recipient_runtime": "claude"}, {"recipient_session": "some-session"},
+    {"recipient_runtime": "unknown", "recipient_session": "some-session"},
+    {"recipient_runtime": "claude", "recipient_session": ""},
+    {"recipient_runtime": [], "recipient_session": "some-session"},
+    {"recipient_runtime": "claude", "recipient_session": 42},
+])
+def test_invalid_recipient_is_refused_before_append(repo, tmp_path, address):
+    root = tmp_path / "continuity"
+    with pytest.raises(ContinuityError, match="recipient|runtime|session"):
+        send_message(repo, "codex", "sender", "Must not become a broadcast",
+                     root=root, **address)
+    assert not (root / "session-inbox").exists()
+
+
+@pytest.mark.parametrize("address", [
+    {"to": "claude-0000000000000000"}, {"to_runtime": "claude"},
+    {"to": None, "to_runtime": "claude"},
+    {"to": "codex-0000000000000000", "to_runtime": "claude"},
+    {"to": {}, "to_runtime": "claude"},
+    {"to": "claude-0000000000000000", "to_runtime": []},
+    {"to": continuity._session_component("claude", "receiver")},
+    {"to": continuity._session_component("claude", "receiver"), "to_runtime": "codex"},
+])
+def test_malformed_address_never_falls_back_to_broadcast(repo, tmp_path, address):
+    root = tmp_path / "continuity"
+    sent = send_message(repo, "codex", "sender", "Address is untrusted", root=root,
+                        codex_executable=tmp_path / "absent-codex")
+    record = dict(sent["message"], **address)
+    Path(sent["path"]).write_text(json.dumps(record) + "\n")
+    payload = {"session_id": "receiver", "cwd": str(repo)}
+    assert wait_for_inbox_wake(payload, "claude", root=root,
+                               timeout_seconds=0.03, poll_seconds=0.01) is None
+    assert hook_inbox(payload, "claude", root=root) is None
+
+
+def test_tell_cli_passes_the_explicit_recipient(repo, tmp_path, monkeypatch, capsys):
+    root = tmp_path / "continuity"
+    monkeypatch.setattr(continuity, "continuity_root", lambda: root)
+    code = continuity_main([
+        "tell", "--repo", str(repo), "--runtime", "codex", "--session", "sender",
+        "--message", "An existing work reference", "--to-runtime", "claude",
+        "--to-session", "designated",
+    ])
+    assert code == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["message"]["to_runtime"] == "claude"
+    assert receipt["message"]["to"] == continuity._session_component("claude", "designated")
+
+
 def test_codex_queue_failure_does_not_lose_jsonl_message(repo: Path, tmp_path: Path) -> None:
     root = tmp_path / "continuity"
     thread_id = "018f9a31-35a4-7d87-8b90-1264aef42d11"

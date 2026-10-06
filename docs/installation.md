@@ -121,10 +121,16 @@ PYTHONPATH=src /absolute/path/to/python -m agentic_task.cli doctor \
 ```
 
 This opt-in diagnostic reads the continuity and merge-gate payloads, the bound
-continuity launcher, both runtimes' merge-hook configuration, and the ordinary
-venv package behind `--runtime-cli` (or `agentic-task` on the current PATH when
+continuity launcher, both runtimes' merge-hook and inbox configuration, and the
+ordinary venv package behind `--runtime-cli` (or `agentic-task` on the current PATH when
 omitted). `--runtime-cli` requires `--runtime-home`. It compares payload,
-CLI and Coordinator publisher bytes with the executing doctor package. Thus a
+CLI, Coordinator publisher, integration command, gate and App transport/helper
+bytes with the executing doctor package. The CLI comparison is limited to
+`cli.py`, `coordinator_comment.py`, `pull_integration.py`, `comms_protocol.py`,
+`github_app.py`, `github_integration.py` and `http_worker.py`; other package
+modules and dependencies are not compared. Missing or changed files on this
+list are errors even when the CLI entry point itself matches. Unreadable-file
+findings name both the reference and installed paths. Thus a
 new source checkout running doctor can expose an old PATH installation even
 when repository checks pass. The reference is **not automatically the latest
 or an authenticated release**; its path and the differing file hashes appear
@@ -142,6 +148,20 @@ Shell wrappers, editable packages and unfamiliar package layouts remain explicit
 unverified and produce an error. A matching launcher only establishes its
 static shape and that the interpreter exists; dependencies and native
 execution still need a runtime test.
+
+The inbox checks expect the installer-managed synchronous `SessionStart` and
+`PreToolUse/Bash` delivery registrations and `Stop`/`SessionEnd` acknowledgements
+in both runtimes. Claude additionally needs its isolated `Stop` wake command,
+`asyncRewake: true` and the managed 86400-second timeout. Missing, duplicate,
+disabled, misplaced or unfamiliar managed-launcher registrations produce
+`runtime-inbox-config-unverified`. Only commands referencing the managed
+`agentic-continuity` launcher and an `inbox*` operation are counted; legacy
+script routes and unrelated entries are not audited for duplicate delivery.
+An unparseable command prevents the audit from completing even if unrelated;
+the finding names its event without echoing potentially private arguments.
+This reads configuration only: it neither
+changes hooks nor starts a watcher, selects a recipient, or proves support for
+Codex's queue or actual wake delivery.
 
 The inspected hook sources are only user-level `.claude/settings.json` and
 `.codex/hooks.json`. Project, local, managed and plugin configuration layers

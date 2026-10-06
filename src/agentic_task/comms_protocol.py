@@ -1236,7 +1236,20 @@ def _collapse_render_sentinels(text: str) -> str:
     # literal space. Outer sentinels come from the enclosing block rather than
     # from hidden markup. Sentinels inside a token are kept, so a construct
     # that vanished mid-token is still bridgeable by the noisy scan.
-    return re.sub(r"\x00*([ \n])\x00*", r"\1", text).strip("\x00")
+    # Visit each sentinel run once. Searching for optional sentinels followed
+    # by whitespace retries every suffix of a run without whitespace.
+    def collapse(match: re.Match[str]) -> str:
+        start, end = match.span()
+        if (
+            start == 0
+            or end == len(text)
+            or text[start - 1] in " \n"
+            or text[end] in " \n"
+        ):
+            return ""
+        return match[0]
+
+    return re.sub(r"\x00+", collapse, text)
 
 
 def _render_tokens(tokens) -> str:

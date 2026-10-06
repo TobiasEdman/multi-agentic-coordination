@@ -6350,6 +6350,40 @@ def test_presentation_block_from_untrusted_author_is_inert(jit_sources):
     assert cp.gh_jit_snapshot(_verdict(), "codex", [])["later_blocks"] == 0
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", ""),
+        ("\x00\x00", ""),
+        ("\x00a\x00", "a"),
+        ("a\x00\x00b", "a\x00\x00b"),
+        ("a\x00 \x00b", "a b"),
+        ("a\x00\n\x00b", "a\nb"),
+        ("a\x00\t\x00b", "a\x00\t\x00b"),
+        ("\x00 \x00\n\x00", " \n"),
+        ("a\x00 \n\x00b\x00c", "a \nb\x00c"),
+    ],
+)
+def test_render_sentinels_preserve_visible_boundaries(text, expected):
+    assert cp._collapse_render_sentinels(text) == expected
+
+
+def test_render_sentinel_runs_are_bounded_without_whitespace():
+    import subprocess
+    import sys
+
+    script = r"""
+from agentic_task import comms_protocol as cp
+run = "\x00" * 100000
+assert cp._collapse_render_sentinels(run) == ""
+assert cp._collapse_render_sentinels("A" + run + "B") == "A" + run + "B"
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=5
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_presentation_scans_are_bounded_on_repeated_near_matches():
     import subprocess
     import sys
