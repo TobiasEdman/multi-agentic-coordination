@@ -18,6 +18,7 @@ from agentic_task.github_app import (
 from agentic_task.github_integration import GitHubError
 from test_coordinator_comment import KEY, NOW, TOKEN, Sender as CommentSender, target as comment_target
 
+MERGE = 'c' * 40
 LABELS = '/repos/owner/repo/issues/41/labels'
 LABEL = {'id': 7, 'node_id': 'LABEL_7', 'name': 'ci:recheck', 'archived_at': None}
 
@@ -33,6 +34,9 @@ class Sender(CommentSender):
         self.installation = {'id': 23, 'app_id': 17, 'app_slug': 'coordinator', 'suspended_at': None}
         self.envelope['permissions'] = dict(PULL_RECHECK_PERMISSIONS)
         self.branch = {'name': 'main', 'protected': True, 'commit': {'sha': target().base_sha}}
+        self.pr['merge_commit_sha'] = MERGE
+        self.test_merge = {'sha': MERGE, 'parents': [
+            {'sha': target().base_sha}, {'sha': target().head_sha}]}
         self.label = deepcopy(LABEL)
         self.labels = [{'id': 8, 'node_id': 'LABEL_8', 'name': 'keep-me'}]
         self.after_write = None
@@ -62,6 +66,7 @@ class Sender(CommentSender):
             ('GET', '/repos/owner/repo/pulls/41'): self.pr,
             ('GET', '/repos/owner/repo/git/ref/heads/main'): self.ref,
             ('GET', '/repos/owner/repo/branches/main'): self.branch,
+            ('GET', '/repos/owner/repo/git/commits/' + MERGE): self.test_merge,
             ('GET', '/repos/owner/repo/labels/ci%3Arecheck'): self.label,
             ('GET', LABELS + '?per_page=100'): self.labels,
             ('POST', LABELS): self.labels,
@@ -259,7 +264,7 @@ def test_uncertain_add_or_remove_cannot_be_replayed(method, path, response):
 
 
 @pytest.mark.parametrize('phase', ['before_add', 'after_add', 'after_remove'])
-@pytest.mark.parametrize('drift', ['head', 'base', 'default_branch'])
+@pytest.mark.parametrize('drift', ['head', 'base', 'default_branch', 'test_merge'])
 def test_tuple_races_stop_without_retry_or_compensating_write(phase, drift):
     sender = Sender()
     def move(s):
@@ -267,6 +272,8 @@ def test_tuple_races_stop_without_retry_or_compensating_write(phase, drift):
             s.pr['head']['sha'] = 'e' * 40
         elif drift == 'base':
             s.ref['object']['sha'] = 'e' * 40
+        elif drift == 'test_merge':
+            s.test_merge['parents'][0]['sha'] = 'e' * 40
         else:
             s.repo['default_branch'] = 'replacement'
     if phase == 'before_add':
@@ -566,3 +573,64 @@ def test_raw_skipped_name_aliases_match_exact_trusted_workflow_expressions():
             assert reporter.IGNORED_JOB_EXPRESSIONS[expression] == 'ignored-' + job
             seen.add(expression)
     assert set(reporter.IGNORED_JOB_EXPRESSIONS) == seen
+
+
+@pytest.mark.parametrize('merge_sha', [None, '', '../other', 'c' * 39, 'c' * 41,
+                                      'C' * 40, 123, ['c' * 40]])
+def test_invalid_test_merge_identity_never_becomes_a_route(merge_sha):
+    sender = Sender()
+    sender.pr['merge_commit_sha'] = merge_sha
+    t = transport(sender)
+    try:
+        t.open_publisher()
+        with pytest.raises(GitHubError, match='pull_recheck_test_merge_stale'):
+            t.recheck()
+        assert not sender.writes
+        assert not any('/git/commits/' in path for _, path, _ in sender.calls)
+    finally:
+        t.close_publisher()
+    assert t.cleanup_state == 'completed'
+
+
+@pytest.mark.parametrize('field,value', [
+    ('sha', 'd' * 40),
+    ('parents', None), ('parents', {}), ('parents', []),
+    ('parents', [{'sha': 'b' * 40}]),
+    ('parents', [None, {'sha': 'a' * 40}]),
+    ('parents', [{}, {'sha': 'a' * 40}]),
+    ('parents', [{'sha': 'd' * 40}, {'sha': 'a' * 40}]),
+    ('parents', [{'sha': 'b' * 40}, {'sha': 'd' * 40}]),
+    ('parents', [{'sha': 'a' * 40}, {'sha': 'b' * 40}]),
+    ('parents', [{'sha': 'b' * 40}, {'sha': 'a' * 40}, {'sha': 'd' * 40}]),
+])
+def test_stale_or_malformed_test_merge_refuses_before_labeling(field, value):
+    sender = Sender()
+    sender.test_merge[field] = value
+    # Live PR135: cached PR base and test merge agree, but main has moved.
+    if field == 'parents' and value and isinstance(value, list) and isinstance(value[0], dict):
+        sender.pr['base']['sha'] = value[0].get('sha')
+    t = transport(sender)
+    try:
+        t.open_publisher()
+        with pytest.raises(GitHubError, match='pull_recheck_test_merge_stale'):
+            t.recheck()
+        assert not sender.writes and not t.post_attempted
+        with pytest.raises(GitHubError, match='already_attempted'):
+            t.recheck()
+    finally:
+        t.close_publisher()
+    assert t.cleanup_state == 'completed'
+
+
+def test_test_merge_read_failure_refuses_without_label_effect():
+    sender = Sender()
+    sender.overrides[('GET', '/repos/owner/repo/git/commits/' + MERGE)] = TimeoutError('lost')
+    t = transport(sender)
+    try:
+        t.open_publisher()
+        with pytest.raises(GitHubError):
+            t.recheck()
+        assert not sender.writes
+    finally:
+        t.close_publisher()
+    assert t.cleanup_state == 'completed'
