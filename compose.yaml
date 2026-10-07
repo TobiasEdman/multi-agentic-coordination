@@ -33,7 +33,7 @@ services:
         max-file: "3"
 
   migrate:
-    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.5 image digest}
+    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.6 image digest}
     platform: linux/arm64
     user: "10001:10001"
     restart: "no"
@@ -74,7 +74,7 @@ services:
 
   operator:
     profiles: ["operator"]
-    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.5 image digest}
+    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.6 image digest}
     platform: linux/arm64
     user: "10001:10001"
     restart: "no"
@@ -119,7 +119,7 @@ services:
         max-file: "3"
 
   governance:
-    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.5 image digest}
+    image: ${AGENTIC_SERVICE_IMAGE:?Set AGENTIC_SERVICE_IMAGE to the reviewed 0.7.6 image digest}
     platform: linux/arm64
     user: "10001:10001"
     restart: unless-stopped
