@@ -83,7 +83,9 @@ MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 MD_INLINE_CODE_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 # Lines that start a new Markdown block. A code span never continues past one.
 MD_SINGLE_LINE_BLOCK_RE = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$)")
-MD_BLOCK_START_RE = re.compile(r"^ {0,3}(?:>|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$))")
+MD_QUOTE_RE = re.compile(r"^ {0,3}>")
+MD_BULLET_RE = re.compile(r"^ {0,3}[-+*](?:[ \t]|$)")
+MD_ORDERED_RE = re.compile(r"^ {0,3}(\d{1,9})[.)](?:[ \t]|$)")
 MD_SUFFIXES = (".md", ".markdown")
 MD_ESCAPABLE = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 LATEX_COMMENT_RE = re.compile(r"(?<!\\)%.*$", re.MULTILINE)
@@ -206,14 +208,32 @@ def _blank(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
+def _interrupts_paragraph(line: str, previous: str) -> bool:
+    """Whether ``line`` starts a new block after the paragraph line ``previous``.
+
+    CommonMark rules, limited to what bounds a code span: a blockquote starts
+    a block only on the transition into a quote (consecutive quoted lines are
+    one paragraph); a bullet item always interrupts; an ordered item
+    interrupts only when it starts at 1, so ``2. text`` continues the
+    paragraph.
+    """
+    if MD_QUOTE_RE.match(line):
+        return not MD_QUOTE_RE.match(previous)
+    if MD_BULLET_RE.match(line):
+        return True
+    ordered = MD_ORDERED_RE.match(line)
+    return bool(ordered) and int(ordered.group(1)) == 1
+
+
 def _mask_markdown_code(text: str) -> str:
     """Blank fenced code blocks (backtick or tilde, CommonMark closing rule)
     and inline code spans; keep every newline.
 
     A code span may continue across lines within a paragraph, so spans are
-    matched over each paragraph: a run of prose lines ended by a blank line, a
-    fence, or a line that starts another block (heading, thematic break, list
-    item, blockquote). Headings and thematic breaks are blocks of one line.
+    matched over each paragraph: a run of prose lines ended by a blank line
+    (including an empty ``>`` line inside a quote), a fence, or a line that
+    starts another block (see ``_interrupts_paragraph``). Headings and
+    thematic breaks are blocks of one line.
     """
     out: list[str] = []
     paragraph: list[str] = []
@@ -231,7 +251,7 @@ def _mask_markdown_code(text: str) -> str:
                 flush()
                 fence = opener.group(1)
                 out.append(_blank(line))
-            elif not line.strip():
+            elif not line.strip() or (MD_QUOTE_RE.match(line) and not MD_QUOTE_RE.sub("", line, count=1).strip()):
                 flush()
                 out.append(line)
             elif MD_SINGLE_LINE_BLOCK_RE.match(line):
@@ -239,7 +259,7 @@ def _mask_markdown_code(text: str) -> str:
                 paragraph.append(line)
                 flush()
             else:
-                if MD_BLOCK_START_RE.match(line):
+                if paragraph and _interrupts_paragraph(line, paragraph[-1]):
                     flush()
                 paragraph.append(line)
             continue

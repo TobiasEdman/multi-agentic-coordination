@@ -421,3 +421,34 @@ def test_code_span_continues_within_a_list_item_paragraph(tmp_path, capsys):
     root = _repo(tmp_path, {"README.md": "- item `code\n  [missing](gone.md)\n  end`\n"})
     code, findings = _run_json(root, capsys, "--check", "links")
     assert code == 0 and findings == []
+
+
+# ----------------------------------------- regression from PR152 fourth review
+#
+# Comment 6042531435 at head 3162744: the block-start rule split quoted
+# paragraphs on every line and let any ordered marker interrupt a paragraph.
+# Fixtures from the review's cases.json, with exact assertions.
+
+
+@pytest.mark.parametrize("content,check", [
+    ("> Example `code\n> [missing](gone.md)\n> end`\n", "links"),
+    ("> Example `code\n> [@missing]\n> end`\n", "references"),
+    ("Example `code\n2. [missing](gone.md)\nend`\n", "links"),
+    ("- item `code\n  [missing](gone.md)\n  end`\n", "links"),
+])
+def test_code_span_continues_where_commonmark_continues_the_paragraph(tmp_path, capsys, content, check):
+    root = _repo(tmp_path, {"references.bib": BIB, "README.md": content})
+    code, findings = _run_json(root, capsys, "--check", check)
+    assert code == 0 and findings == []
+
+
+@pytest.mark.parametrize("content,line", [
+    ("Stray `backtick\n1. [missing](gone.md) and `x`\n", 2),
+    ("Stray `backtick\n> [missing](gone.md) and `x`\n", 2),
+    # An empty quoted line ends the quoted paragraph.
+    ("> Stray `backtick\n>\n> [missing](gone.md) and `x`\n", 3),
+])
+def test_real_block_transitions_still_end_code_spans(tmp_path, capsys, content, line):
+    root = _repo(tmp_path, {"README.md": content})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", line)]
