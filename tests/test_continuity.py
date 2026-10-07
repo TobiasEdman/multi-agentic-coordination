@@ -1115,6 +1115,35 @@ def test_snapshot_is_runtime_tagged_and_visible_to_recall(repo: Path, tmp_path: 
     assert recall(repo, root=root)["newer_snapshots"][0]["path"] == str(snapshot)
 
 
+@pytest.mark.parametrize("runtime", ["codex", "claude"])
+@pytest.mark.parametrize("event", ["Stop", "SessionEnd"])
+def test_snapshot_cli_keeps_internal_receipt_off_hook_stdout(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runtime: str,
+    event: str,
+) -> None:
+    root = tmp_path / "continuity"
+    payload = {"session_id": "native-stop", "cwd": str(repo), "hook_event_name": event}
+    hook_cadence(payload, runtime, root=root)
+    active = next((root / "active-sessions").glob("*.json"))
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    assert continuity_main([
+        "hook", "--runtime", runtime, "--root", str(root), "snapshot"
+    ]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err == ""
+    snapshot = next((root / "session-snapshots" / runtime).glob("*.md"))
+    assert f"**Event:** {event}" in snapshot.read_text()
+    assert recall(repo, root=root)["newer_snapshots"][0]["path"] == str(snapshot)
+    assert active.exists() == (event == "Stop")
+
+
 def test_session_end_clears_only_its_ephemeral_liveness_state(repo: Path, tmp_path: Path) -> None:
     root = tmp_path / "continuity"
     hook_cadence({"session_id": "ended", "cwd": str(repo)}, "claude", root=root)
