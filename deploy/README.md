@@ -97,7 +97,7 @@ docker compose --env-file "$AGENTIC_COMPOSE_ENV_FILE" config --quiet
 Do not start Compose yet. After the verified operator runtime below is present,
 create and publish the external secret files exactly as described in
 `deploy/secrets/README.md`.
-`AGENTIC_SERVICE_IMAGE` must be the reviewed `0.7.5` linux/arm64 image by full
+`AGENTIC_SERVICE_IMAGE` must be the reviewed `0.7.6` linux/arm64 image by full
 digest; its SBOM and provenance receipt are release inputs, not values inferred
 from a mutable tag. Compose never builds an authority image from the live
 checkout.
@@ -119,7 +119,7 @@ source revision in the authenticated release receipt:
 ```bash
 export AGENTIC_RELEASE_SOURCE_COMMIT=replace-with-reviewed-40-hex-commit
 export AGENTIC_SERVICE_IMAGE_REPOSITORY=registry.example.invalid/multi-agentic-governance-pilot
-export AGENTIC_SERVICE_IMAGE_TAG="$AGENTIC_SERVICE_IMAGE_REPOSITORY:0.7.5"
+export AGENTIC_SERVICE_IMAGE_TAG="$AGENTIC_SERVICE_IMAGE_REPOSITORY:0.7.6"
 export AGENTIC_SERVICE_BUILD_METADATA="$AGENTIC_DEPLOY_ROOT/release/service-image-metadata.json"
 export OPERATOR_RUNTIME_ROOT="$AGENTIC_DEPLOY_ROOT/runtime-profile"
 export OPERATOR_PYTHON="$OPERATOR_RUNTIME_ROOT/local/bin/python3.12"
@@ -155,7 +155,7 @@ test "${#AGENTIC_SERVICE_IMAGE_DIGEST}" -eq 64
 case "$AGENTIC_SERVICE_IMAGE_DIGEST" in *[!0-9a-f]*) exit 2 ;; esac
 docker run --rm --network none --read-only --platform linux/arm64 \
   --entrypoint /app/.venv/bin/python "$AGENTIC_SERVICE_IMAGE" -I -c \
-  'import importlib.metadata,os,platform,sys; assert sys.version_info[:3] == (3,12,14); assert platform.machine() == "aarch64"; assert importlib.metadata.version("multi-agentic") == "0.7.5"; assert os.environ["AGENTIC_SERVICE_SOURCE_COMMIT"] == sys.argv[1]' \
+  'import importlib.metadata,os,platform,sys; assert sys.version_info[:3] == (3,12,14); assert platform.machine() == "aarch64"; assert importlib.metadata.version("multi-agentic") == "0.7.6"; assert os.environ["AGENTIC_SERVICE_SOURCE_COMMIT"] == sys.argv[1]' \
   "$AGENTIC_RELEASE_SOURCE_COMMIT"
 ```
 
@@ -184,7 +184,7 @@ export OPERATOR_PREFIX="$AGENTIC_DEPLOY_ROOT/noneditable-venv"
 export OPERATOR_SITE="$OPERATOR_PREFIX/lib/python3.12/site-packages"
 export OPERATOR_VERIFIER="$OPERATOR_SITE/agentic_task/verified_toolchain.py"
 export RELEASE_LOCK="$OPERATOR_RELEASE_ROOT/toolchain-lock.json"
-export OPERATOR_WHEEL="$OPERATOR_RELEASE_ROOT/multi_agentic-0.7.5-py3-none-any.whl"
+export OPERATOR_WHEEL="$OPERATOR_RELEASE_ROOT/multi_agentic-0.7.6-py3-none-any.whl"
 export AGENTIC_POLICY_VERIFIER_PRIVATE_KEY_FILE="$OPERATOR_RELEASE_ROOT/policy-app.pem"
 export PILOT_REPO=/absolute/collaborator/example-consumer
 export POLICY_OUTPUT_ROOT="$AGENTIC_DEPLOY_ROOT/policy-output"
