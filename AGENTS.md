@@ -9,6 +9,7 @@
 - **Purpose:** Vendor-neutral toolkit for multi-agent collaborative coding — implementation home for the Tier 2 plan.
 - **Source spec:** [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md) (v2, multi-vendor). Translated from `lessons-repo/docs/plans/tier2_multi_agent.md` commit `2563a7ec`; that path is now a redirect stub.
 - **Status:** alpha, private. No public release. No external consumers.
+- **Cooperation tier:** 3 — production. See [`docs/conventions-multi-agent.md` §11](docs/conventions-multi-agent.md#cooperation-tiers). Changing it is a reviewed change to this file.
 
 ## Who you are coordinating with
 
