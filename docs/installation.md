@@ -277,6 +277,47 @@ Connecting an approved review runner remains a separate repository-specific
 action; the resource-only workflow is not evidence that a reviewer ran and
 must not be made a required review gate before that runner exists.
 
+### Upgrading an installed published release
+
+Use a verified release containing task 0043; releases through 0.7.6 do not
+support this path. Keep the previous authenticated detached release receipt
+outside the repository. The replacement launcher, wheel, runtime and receipt
+must come from the new authenticated release, using its ordinary full verified
+invocation. Add these two **launcher options before the tool name**:
+
+```text
+--previous-trust-root /absolute/authenticated/previous-release
+--previous-release-lock /absolute/authenticated/previous-release/toolchain-lock.json
+```
+
+Forward exactly the existing apply operation, naming the installed profile:
+
+```text
+agentic-task -- init /absolute/path/to/repo --profile coordination --apply --json
+```
+
+The previous receipt must be a canonical published schema-3 release receipt,
+directly inside its dedicated operator root. That root must be disjoint from
+the repository, its Git storage, and the new release, runtime and operator
+roots. The repository lock must match the old receipt byte for byte, or already
+match the new verified release for an unchanged repeat. A repository-owned
+receipt cannot supply the old trust. Both options are required together and
+are refused for other commands, including dry-run init and uninit.
+
+Only the old receipt's stable package provenance is interpreted; historical
+runtime profiles, including 0.7.1's older entrypoint matrix, remain data. Old
+code is never executed. The replacement retains full current profile, wheel
+and runtime verification. The child rechecks the previous root and receipt
+throughout the installation, as well as the expected old and target lock.
+
+The existing manifest and machine-local installer receipt must also match.
+The installer preserves unmanaged content, updates its receipt atomically,
+and restores prior files and receipt if a later step fails. Profile conversion
+remains separate. After reviewing and committing the resulting diff, an
+unchanged repeat can use the same command or omit the previous-release options.
+Keep this apply output and the before/after receipts as migration evidence;
+source integration alone does not demonstrate a successful consumer upgrade.
+
 ## Roll back
 
 Preview first, then apply:

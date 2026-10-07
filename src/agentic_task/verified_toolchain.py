@@ -734,7 +734,8 @@ def _valid_distribution_specification(name: object, spec: object) -> bool:
     )
 
 
-def _load_lock(content: bytes) -> dict[str, Any]:
+def _load_lock_provenance(content: bytes) -> dict[str, Any]:
+    """Read the stable release envelope without interpreting runtime profiles."""
     try:
         value = json.loads(content)
     except (UnicodeError, json.JSONDecodeError) as exc:
@@ -794,7 +795,12 @@ def _load_lock(content: bytes) -> dict[str, Any]:
         )
     ):
         raise VerificationError("toolchain package provenance is invalid")
-    for profile_key, profile in profiles.items():
+    return value
+
+
+def _load_lock(content: bytes) -> dict[str, Any]:
+    value = _load_lock_provenance(content)
+    for profile_key, profile in value["runtime_profiles"].items():
         if (
             not isinstance(profile_key, str)
             or not isinstance(profile, dict)
@@ -965,8 +971,8 @@ def _canonical_lock_bytes(lock: dict[str, Any]) -> bytes:
     return (json.dumps(lock, indent=2) + "\n").encode()
 
 
-def _require_published_lock(lock: dict[str, Any]) -> None:
-    """Reject every placeholder in every advertised runtime profile."""
+def _require_published_package(lock: dict[str, Any]) -> None:
+    """Require the release envelope to identify a published package."""
     zero = "0" * 64
     package = lock["package"]
     if (
@@ -980,6 +986,12 @@ def _require_published_lock(lock: dict[str, Any]) -> None:
         or lock["package_file_count"] < 10
     ):
         raise VerificationError("operator lock contains unpublished package provenance")
+
+
+def _require_published_lock(lock: dict[str, Any]) -> None:
+    """Reject every placeholder in every advertised runtime profile."""
+    _require_published_package(lock)
+    zero = "0" * 64
     for profile in lock["runtime_profiles"].values():
         runtime_python = profile["python"]
         if (
@@ -1842,10 +1854,10 @@ def _bootstrap_repository_lock(repo: Path) -> bytes | None:
     return None if snapshot is None else snapshot[0]
 
 
-def _operator_release_receipt(
+def _operator_receipt_bytes(
     trust_root: Path,
     release_lock: Path,
-) -> tuple[bytes, dict[str, Any], tuple[bytes, str], str]:
+) -> tuple[bytes, tuple[bytes, str], str]:
     """Read a direct-child receipt under a descriptor-proven operator root."""
     trust_root = _absolute_normalized(trust_root, "operator trust root")
     release_lock = _absolute_normalized(release_lock, "detached release lock")
@@ -1856,11 +1868,51 @@ def _operator_release_receipt(
     trust_root_identity = _directory_marker(trust_root)
     release_snapshot = _config_snapshot(trust_root, release_lock.name, optional=False)
     assert release_snapshot is not None
-    release_bytes = release_snapshot[0]
+    return release_snapshot[0], release_snapshot, trust_root_identity
+
+
+def _operator_release_receipt(
+    trust_root: Path,
+    release_lock: Path,
+) -> tuple[bytes, dict[str, Any], tuple[bytes, str], str]:
+    release_bytes, release_snapshot, trust_root_identity = _operator_receipt_bytes(
+        trust_root, release_lock
+    )
     lock = _load_lock(release_bytes)
     if release_bytes != _canonical_lock_bytes(lock):
         raise VerificationError("detached release lock is not in canonical form")
     return release_bytes, lock, release_snapshot, trust_root_identity
+
+
+def _previous_release_receipt(
+    trust_root: Path,
+    release_lock: Path,
+) -> tuple[bytes, tuple[bytes, str], str]:
+    """Authenticate old receipt bytes as data, never as an executable contract.
+
+    Historical profile matrices can differ from this release. Only their
+    stable package provenance is interpreted; no old code or runtime is used.
+    The replacement still goes through the complete current verifier.
+    """
+    content, snapshot, identity = _operator_receipt_bytes(trust_root, release_lock)
+    lock = _load_lock_provenance(content)
+    if content != _canonical_lock_bytes(lock):
+        raise VerificationError("previous release lock is not in canonical form")
+    _require_published_package(lock)
+    return content, snapshot, identity
+
+
+def _require_previous_release_options(
+    bootstrap: bool,
+    trust_root: Path | None,
+    release_lock: Path | None,
+) -> None:
+    if trust_root is None and release_lock is None:
+        return
+    if trust_root is None or release_lock is None:
+        raise VerificationError("previous trust root and release lock are required together")
+    if not bootstrap:
+        raise VerificationError("previous release trust is allowed only for exact init --apply")
 
 
 def _detached_release_lock(
@@ -1870,6 +1922,7 @@ def _detached_release_lock(
     *,
     bootstrap: bool,
     legacy_bootstrap_lock: bytes,
+    previous_release_bytes: bytes | None = None,
 ) -> tuple[
     bytes,
     dict[str, Any],
@@ -1883,7 +1936,15 @@ def _detached_release_lock(
     )
     _require_disjoint_trust_root(trust_root, repo)
     repository_snapshot = _repository_lock_snapshot(repo, missing_ok=True)
-    if repository_snapshot is None:
+    if previous_release_bytes is not None:
+        if not bootstrap:
+            raise VerificationError("published lock upgrade requires exact init --apply")
+        if repository_snapshot is None or repository_snapshot[0] not in {
+            previous_release_bytes,
+            release_bytes,
+        }:
+            raise VerificationError("repository lock differs from the previous release receipt")
+    elif repository_snapshot is None:
         if not bootstrap:
             raise VerificationError(
                 "repository lock may be absent only for an exact verified bootstrap"
@@ -4423,7 +4484,10 @@ def verify(
     *,
     bootstrap: bool = False,
     install_profile: str = "coordination",
+    previous_trust_root: Path | None = None,
+    previous_release_lock: Path | None = None,
 ) -> tuple[dict[str, Any], dict[str, str]]:
+    _require_previous_release_options(bootstrap, previous_trust_root, previous_release_lock)
     _require_platform()
     repo = _absolute_normalized(repo, "repository")
     package_root = _absolute_normalized(Path(__file__).parent, "operator package root")
@@ -4439,6 +4503,13 @@ def verify(
     # final wheel digest, embedded-lock digest, and source commit) lives in an
     # operator-held detached receipt.  A repository copy is data, not a trust
     # root, and must match that receipt byte-for-byte on every invocation.
+    previous_receipt = None
+    if previous_trust_root is not None:
+        assert previous_release_lock is not None
+        _require_disjoint_trust_root(previous_trust_root, repo, trust_root)
+        previous_receipt = _previous_release_receipt(
+            previous_trust_root, previous_release_lock
+        )
     (
         release_bytes,
         lock,
@@ -4451,6 +4522,7 @@ def verify(
         release_lock,
         bootstrap=bootstrap,
         legacy_bootstrap_lock=legacy_bootstrap_lock,
+        previous_release_bytes=previous_receipt[0] if previous_receipt is not None else None,
     )
     if _lock_contract(lock) != _lock_contract(embedded_value):
         raise VerificationError("detached release lock differs from the operator wheel contract")
@@ -4532,6 +4604,25 @@ def verify(
         Path(environment["AGENTIC_VERIFIED_GIT_DIR"]),
         Path(environment["AGENTIC_VERIFIED_GIT_COMMON_DIR"]),
     )
+    if previous_receipt is not None:
+        assert previous_trust_root is not None and previous_release_lock is not None
+        _require_disjoint_trust_root(
+            previous_trust_root,
+            repo,
+            trust_root,
+            runtime_root,
+            operator_prefix,
+            Path(environment["AGENTIC_VERIFIED_GIT_DIR"]),
+            Path(environment["AGENTIC_VERIFIED_GIT_COMMON_DIR"]),
+        )
+        environment["AGENTIC_VERIFIED_PREVIOUS_RELEASE_ROOT"] = os.fspath(previous_trust_root)
+        environment["AGENTIC_VERIFIED_PREVIOUS_RELEASE_ROOT_IDENTITY"] = previous_receipt[2]
+        _store_config_binding(
+            environment,
+            "AGENTIC_VERIFIED_PREVIOUS_RELEASE_LOCK",
+            previous_release_lock,
+            previous_receipt[1],
+        )
     _audit_local_git_config(repo, trusted_git, environment)
     top = _run_bounded(
         [os.fspath(trusted_git), "-C", os.fspath(repo), "rev-parse", "--show-toplevel"],
@@ -4933,6 +5024,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--author-email", required=True)
     parser.add_argument("--trust-root", type=Path, required=True)
     parser.add_argument("--release-lock", type=Path, required=True)
+    parser.add_argument("--previous-trust-root", type=Path)
+    parser.add_argument("--previous-release-lock", type=Path)
     parser.add_argument("--governance-url")
     parser.add_argument("--governance-credential-root", type=Path)
     parser.add_argument("--governance-origin-file", type=Path)
@@ -6889,6 +6982,15 @@ def main(argv: list[str] | None = None) -> int:
             )
         service_command = _require_bound_repo(args.tool, forwarded, args.repo, args.trust_root)
         bootstrap = _is_bootstrap_request(args.tool, forwarded, args.repo)
+        _require_previous_release_options(
+            bootstrap, args.previous_trust_root, args.previous_release_lock
+        )
+        upgrade_options = {}
+        if args.previous_trust_root is not None:
+            upgrade_options = {
+                "previous_trust_root": args.previous_trust_root,
+                "previous_release_lock": args.previous_release_lock,
+            }
         lock, environment = verify(
             args.repo,
             args.operator_prefix,
@@ -6901,6 +7003,7 @@ def main(argv: list[str] | None = None) -> int:
             args.release_lock,
             bootstrap=bootstrap,
             install_profile=args.install_profile,
+            **upgrade_options,
         )
         _configure_governance_service(
             environment,
