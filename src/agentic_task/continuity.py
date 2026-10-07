@@ -2780,7 +2780,9 @@ def _hook(command: str, runtime: str, root: Path | None) -> None:
             _emit(_guard_block(payload, f"{type(exc).__name__}: {exc}"))
             return
         raise
-    if result is not None:
+    # Snapshot receipts are internal return values, not hook protocol output.
+    # In particular, Codex rejects their extra field in a Stop response.
+    if result is not None and command != "snapshot":
         _emit(result)
 
 
