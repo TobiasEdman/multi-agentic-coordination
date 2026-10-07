@@ -75,6 +75,7 @@ INBOX_WAKE_WINDOW_SECONDS = 600
 INBOX_WAKE_MAX_PER_WINDOW = 8
 WAKE_TARGET_MAX_AGE_SECONDS = 24 * 60 * 60
 CODEX_QUEUE_TIMEOUT_SECONDS = 5
+CODEX_DESKTOP_QUEUE_EXECUTABLE = Path("/Applications/ChatGPT.app/Contents/Resources/codex")
 WAKE_TARGET_SCAN_LIMIT = 256
 WAKE_TARGET_RAW_SCAN_LIMIT = 4096
 WAKE_TARGET_FILE_BYTES = 4096
@@ -643,7 +644,16 @@ def _codex_queue_environment() -> dict[str, str]:
 
 
 def _codex_queue_executable(explicit: Path | None) -> Path | None:
+    """Find the CLI without requiring GUI-launched peers to inherit its PATH.
+
+    Explicit and PATH selections remain authoritative, including an unusable
+    selection. Only a missing PATH entry permits the known macOS desktop CLI;
+    no executable path is taken from an inbox message or wake registration.
+    """
+
     candidate = str(explicit) if explicit is not None else shutil.which("codex")
+    if not candidate and explicit is None and sys.platform == "darwin":
+        candidate = str(CODEX_DESKTOP_QUEUE_EXECUTABLE)
     if not candidate:
         return None
     path = Path(candidate).expanduser().resolve()

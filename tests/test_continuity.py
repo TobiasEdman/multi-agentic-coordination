@@ -697,6 +697,101 @@ def test_codex_queue_failure_does_not_lose_jsonl_message(repo: Path, tmp_path: P
     assert record["message"] == "persist even if wake fails"
 
 
+@pytest.mark.parametrize("selection", ["explicit", "path"])
+def test_codex_queue_selection_precedes_desktop_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str
+) -> None:
+    selected = tmp_path / "selected-codex"
+    desktop = tmp_path / "desktop-codex"
+    for path in (selected, desktop):
+        path.write_text("#!/bin/sh\nexit 0\n")
+        path.chmod(0o700)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(continuity, "CODEX_DESKTOP_QUEUE_EXECUTABLE", desktop)
+    monkeypatch.setattr(continuity.shutil, "which",
+                        lambda _: str(desktop if selection == "explicit" else selected))
+    explicit = selected if selection == "explicit" else None
+    assert continuity._codex_queue_executable(explicit) == selected.resolve()
+
+
+@pytest.mark.parametrize("selection", ["explicit", "path"])
+def test_codex_queue_invalid_selection_does_not_fall_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str
+) -> None:
+    desktop = tmp_path / "desktop-codex"
+    desktop.write_text("#!/bin/sh\nexit 0\n")
+    desktop.chmod(0o700)
+    missing = tmp_path / "missing-codex"
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(continuity, "CODEX_DESKTOP_QUEUE_EXECUTABLE", desktop)
+    monkeypatch.setattr(continuity.shutil, "which",
+                        lambda _: str(desktop if selection == "explicit" else missing))
+    assert continuity._codex_queue_executable(missing if selection == "explicit" else None) is None
+
+
+@pytest.mark.parametrize("kind", ["missing", "directory", "non-executable"])
+def test_codex_queue_rejects_unusable_desktop_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    desktop = tmp_path / "desktop-codex"
+    if kind == "directory":
+        desktop.mkdir()
+    elif kind == "non-executable":
+        desktop.write_text("#!/bin/sh\nexit 0\n")
+        desktop.chmod(0o600)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(continuity, "CODEX_DESKTOP_QUEUE_EXECUTABLE", desktop)
+    monkeypatch.setattr(continuity.shutil, "which", lambda _: None)
+    assert continuity._codex_queue_executable(None) is None
+
+
+def test_codex_queue_does_not_use_mac_desktop_path_on_other_platforms(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    desktop = tmp_path / "desktop-codex"
+    desktop.write_text("#!/bin/sh\nexit 0\n")
+    desktop.chmod(0o700)
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(continuity, "CODEX_DESKTOP_QUEUE_EXECUTABLE", desktop)
+    monkeypatch.setattr(continuity.shutil, "which", lambda _: None)
+    assert continuity._codex_queue_executable(None) is None
+
+
+def test_codex_queue_desktop_fallback_delivers_fixed_pointer_without_path(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "continuity"
+    thread_id = "018f9a31-35a4-7d87-8b90-1264aef42d11"
+    hook_inbox(
+        {"session_id": thread_id, "cwd": str(repo), "hook_event_name": "SessionStart"},
+        "codex", root=root,
+    )
+    desktop = tmp_path / "ChatGPT.app" / "Contents" / "Resources" / "codex"
+    desktop.parent.mkdir(parents=True)
+    desktop.write_text("#!/bin/sh\nexit 0\n")
+    desktop.chmod(0o700)
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(continuity, "CODEX_DESKTOP_QUEUE_EXECUTABLE", desktop)
+    monkeypatch.setattr(continuity.shutil, "which", lambda _: None)
+    monkeypatch.setenv("AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE", "/secret/key.pem")
+    calls: list[tuple[list[str], dict]] = []
+
+    def runner(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    sent = send_message(repo, "claude", "sender", "untrusted-secret-body", root=root,
+                        wake_runner=runner)
+    assert sent["wake"] == {"attempted": 1, "delivered": 1, "failed": 0}
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv[:4] == [str(desktop.resolve()), "queue", "--thread", thread_id]
+    assert "untrusted-secret-body" not in argv[-1]
+    assert "no approval or authority" in argv[-1]
+    assert "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE" not in kwargs["env"]
+    assert json.loads(Path(sent["path"]).read_text())["message"] == "untrusted-secret-body"
+
+
 def test_claude_async_rewake_pointer_does_not_consume_untrusted_body(
     repo: Path, tmp_path: Path
 ) -> None:
