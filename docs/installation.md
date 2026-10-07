@@ -61,8 +61,16 @@ resumes a turn, and a second message resumes another turn after rearming.
 
 Codex registers its exact local task address through the existing SessionStart
 inbox hook, and `tell` queues a body-free pointer with the supported
-`codex queue` command. Restart both runtimes after applying: hook configuration
-is loaded at session start.
+`codex queue` command. The sender first looks for `codex` on its `PATH`. On
+macOS, when that entry is absent, it also checks the desktop CLI at
+`/Applications/ChatGPT.app/Contents/Resources/codex`. This lets GUI-launched
+Claude sessions wake local Codex sessions without inheriting the app's PATH.
+The candidate must be an executable regular file. Explicit executable choices
+and existing PATH selections are never replaced by this fallback. If no CLI
+is available, the inbox record remains durable and the wake receipt reports
+`codex_queue_unavailable`; that receipt does not prove delivery or acceptance.
+Restart both runtimes after applying: hook configuration is loaded at session
+start.
 
 Codex treats user hooks as untrusted until their exact definitions have been
 reviewed. After `--apply`, open `/hooks`, review the listed commands, and trust
