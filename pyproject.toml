@@ -1,6 +1,6 @@
 [project]
 name = "multi-agentic"
-version = "0.7.5"
+version = "0.7.6"
 description = "Vendor-neutral toolkit for multi-agent collaborative coding (writer/reviewer pattern, branch-per-agent, file-locks)"
 requires-python = ">=3.11"
 license = {text = "MIT"}
