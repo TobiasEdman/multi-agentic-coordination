@@ -16,6 +16,7 @@ from jsonschema import ValidationError
 from jsonschema import validate as _jsonschema_validate
 
 from agentic_task.study import STUDY_SCHEMA, validate_study_references
+from agentic_task.experiment import EXPERIMENT_SCHEMA, validate_experiment_references
 
 from agentic_task.goal_contract import (
     ESCALATION_REASONS,
@@ -300,6 +301,7 @@ HANDOFF_SCHEMA: dict[str, Any] = {
         "commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
         "verification": {"type": "string", "minLength": 1},
         "study": STUDY_SCHEMA,
+        "experiment": EXPERIMENT_SCHEMA,
     },
 }
 
@@ -351,3 +353,5 @@ def validate_handoff(handoff: dict[str, Any]) -> None:
     _jsonschema_validate(instance=handoff, schema=HANDOFF_SCHEMA)
     if "study" in handoff:
         validate_study_references(handoff["study"])
+    if "experiment" in handoff:
+        validate_experiment_references(handoff["experiment"])
