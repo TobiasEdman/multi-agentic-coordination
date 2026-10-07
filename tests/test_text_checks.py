@@ -394,3 +394,30 @@ def test_root_that_is_not_a_directory_is_an_input_error(tmp_path, capsys, make):
     code = text_checks.main(["--root", str(root), "--json"])
     captured = capsys.readouterr()
     assert code == 2 and captured.out == "" and "not an existing directory" in captured.err
+
+
+# ----------------------------------------- regression from PR152 third review
+#
+# Comment 6042334834 at head 0621fea: grouping prose lines across block starts
+# let a stray backtick pair with one in a later block and hide a real link.
+
+
+@pytest.mark.parametrize("content,check,line", [
+    ("Stray `backtick\n# Heading\n[missing](gone.md) and `x`\n", "links", 3),
+    ("Stray `backtick\n- [missing](gone.md) and `x`\n", "links", 2),
+    ("Stray `backtick\n1. [missing](gone.md) and `x`\n", "links", 2),
+    ("Stray `backtick\n> [missing](gone.md) and `x`\n", "links", 2),
+    ("Stray `backtick\n***\n[missing](gone.md) and `x`\n", "links", 3),
+    ("Stray `backtick\n# Heading\n[@missing] and `x`\n", "references", 3),
+    ("# Heading with `stray\nprose [missing](gone.md) and `x`\n", "links", 2),
+])
+def test_code_spans_end_at_block_boundaries(tmp_path, capsys, content, check, line):
+    root = _repo(tmp_path, {"references.bib": BIB, "README.md": content})
+    code, findings = _run_json(root, capsys, "--check", check)
+    assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", line)]
+
+
+def test_code_span_continues_within_a_list_item_paragraph(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "- item `code\n  [missing](gone.md)\n  end`\n"})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 0 and findings == []

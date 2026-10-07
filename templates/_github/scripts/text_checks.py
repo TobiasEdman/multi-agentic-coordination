@@ -81,6 +81,9 @@ MD_REFERENCE_DEF_RE = re.compile(
 )
 MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 MD_INLINE_CODE_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
+# Lines that start a new Markdown block. A code span never continues past one.
+MD_SINGLE_LINE_BLOCK_RE = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$)")
+MD_BLOCK_START_RE = re.compile(r"^ {0,3}(?:>|[-+*](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$))")
 MD_SUFFIXES = (".md", ".markdown")
 MD_ESCAPABLE = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 LATEX_COMMENT_RE = re.compile(r"(?<!\\)%.*$", re.MULTILINE)
@@ -208,8 +211,9 @@ def _mask_markdown_code(text: str) -> str:
     and inline code spans; keep every newline.
 
     A code span may continue across lines within a paragraph, so spans are
-    matched over each run of non-blank prose lines, never across a blank line
-    or a fence.
+    matched over each paragraph: a run of prose lines ended by a blank line, a
+    fence, or a line that starts another block (heading, thematic break, list
+    item, blockquote). Headings and thematic breaks are blocks of one line.
     """
     out: list[str] = []
     paragraph: list[str] = []
@@ -230,7 +234,13 @@ def _mask_markdown_code(text: str) -> str:
             elif not line.strip():
                 flush()
                 out.append(line)
+            elif MD_SINGLE_LINE_BLOCK_RE.match(line):
+                flush()
+                paragraph.append(line)
+                flush()
             else:
+                if MD_BLOCK_START_RE.match(line):
+                    flush()
                 paragraph.append(line)
             continue
         out.append(_blank(line))
