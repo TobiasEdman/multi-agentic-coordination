@@ -119,11 +119,12 @@ Two roles, never the same context:
 - **Writer** — implements the change. Holds the design context built up across the planning conversation.
 - **Reviewer** — opens with no design context. Reads the diff fresh. Catches what the writer was too close to see.
 
-Reviewer prompts live in `.agents/prompts/` — three lenses, vendor-neutral:
+Reviewer prompts live in `.agents/prompts/` — four lenses, vendor-neutral:
 
 - `pragmatic-reviewer.md` — code quality, design judgment.
 - `security-reviewer.md` — concrete security risk introduced by the diff (≥ 80% confidence threshold).
 - `docs-reviewer.md` — README / CHANGELOG / docstring drift caused by the diff.
+- `source-fidelity-reviewer.md` — whether each added or changed claim in a text says what its cited source says at the cited place; for studies and text repositories, beside the docs lens. Not in the installed review profile; a profile that ships it is a release change.
 
 Comment format (single-runtime): `[<lens>] <verdict>`. If your repo coordinates multiple runtimes, see `conventions-multi-agent.md` §Writer/reviewer for the `[<runtime>/<lens>]` extended form.
 
