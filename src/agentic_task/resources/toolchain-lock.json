@@ -16,7 +16,7 @@
       "embedded_lock_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
       "filename": "multi_agentic-0.7.7-py3-none-any.whl",
       "metadata_sha256": {
-        "METADATA": "7abb4495c5fbd24550cca9b9bcfd6d1c786b8707fb66c761bb95f5b661d3d6cc",
+        "METADATA": "5e1803e3fb5677e449b73aaf3eb1609a750556269003794416d8c701dd0a9e1c",
         "WHEEL": "61532836a2b3111b7ec23519c09df7c41180c27165fb872a6d8913b566b88ad1",
         "entry_points.txt": "4a96518d9995ddcd274eae3ee981d2ba5b1ecb4a980f0df5a43b286f153068e0",
         "top_level.txt": "6409d146d1f6ce742b0338d1be33f8da344a0cadfef1c24467cc71d706cbe332"
@@ -25,7 +25,7 @@
     }
   },
   "package_file_count": 115,
-  "package_tree_sha256": "6be02753eea39a31d2b481c41ae975e0cf0fe8d205f83ee887ad38a5dd8d1620",
+  "package_tree_sha256": "e885a4dbc6671d4818ea2f0c32b5d6563b3c397ef40155c5b24d78f50f7b0409",
   "runtime_profiles": {
     "Darwin-arm64-cpython-314": {
       "authentication": {
@@ -355,7 +355,7 @@
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
           "version": "0.7.7",
-          "tree_sha256": "81cb6574c86b9b8c23ce3b3210e80d4eaf48ebd58d417aef7722951e1e379832"
+          "tree_sha256": "153ac8541f0bb744a156c18d780122d173a1cca6032a845f773e447519f8545e"
         },
         "pygments": {
           "artifact": {
