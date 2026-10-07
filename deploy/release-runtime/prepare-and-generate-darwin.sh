@@ -12,7 +12,7 @@ main() {
   runtime_root=$3
   base_python="$runtime_root/cpython-3.14.3-macos-aarch64-none/bin/python3.14"
   runtime_library="$runtime_root/cpython-3.14.3-macos-aarch64-none/lib/libpython3.14.dylib"
-  source_wheel="$stage_root/multi_agentic-0.7.6-py3-none-any.whl"
+  source_wheel="$stage_root/multi_agentic-0.7.7-py3-none-any.whl"
   source_template="$source_root/src/agentic_task/resources/toolchain-lock.json"
   source_requirements_root="$source_root/deploy/release-runtime/requirements"
   output_root="$stage_root/Darwin-arm64-cpython-314"
@@ -73,7 +73,7 @@ main() {
     --reviewed-input deploy/release-runtime/requirements/operator.txt \
     --reviewed-input deploy/release-runtime/requirements/service.txt
 
-  wheel="$input_root/multi_agentic-0.7.6-py3-none-any.whl"
+  wheel="$input_root/multi_agentic-0.7.7-py3-none-any.whl"
   template="$input_root/template.json"
   uv_lock="$input_root/uv.lock"
   verifier="$input_root/verified_toolchain.py"
@@ -151,7 +151,7 @@ main() {
     "$input_root/template.json" \
     "$input_root/uv.lock" \
     "$input_root/verified_toolchain.py" \
-    "$input_root/multi_agentic-0.7.6-py3-none-any.whl"
+    "$input_root/multi_agentic-0.7.7-py3-none-any.whl"
   rmdir "$input_root"
   rmdir "$input_parent"
   input_parent=
