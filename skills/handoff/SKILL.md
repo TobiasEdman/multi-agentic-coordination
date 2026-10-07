@@ -25,3 +25,12 @@ tasks and worktrees would race on one mutable pointer.
 
 This is a compact execution handoff, not a conversation export. Do not include
 secrets, credentials, raw environment dumps, transcripts, or private reasoning.
+
+
+For a Tier 0 study, add the optional `study` object described in
+[`docs/study-handoffs.md`](../../docs/study-handoffs.md): question, sources,
+cited claims, open questions, and the independent review's findings and
+author dispositions. Each draft, review and response is a new immutable
+handoff. Use a tool version that supports the extension; validate received
+records with `agentic-continuity validate-handoff --repo <path>` before use.
+Schema validity is not a review verdict or proof of source fidelity.

@@ -15,6 +15,8 @@ from typing import Any
 from jsonschema import ValidationError
 from jsonschema import validate as _jsonschema_validate
 
+from agentic_task.study import STUDY_SCHEMA, validate_study_references
+
 from agentic_task.goal_contract import (
     ESCALATION_REASONS,
     MAX_GOAL_LIST_ITEMS,
@@ -297,6 +299,7 @@ HANDOFF_SCHEMA: dict[str, Any] = {
         "active_rules": {"type": "array", "items": {"type": "string"}},
         "commit": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
         "verification": {"type": "string", "minLength": 1},
+        "study": STUDY_SCHEMA,
     },
 }
 
@@ -346,3 +349,5 @@ def validate_task(task: dict[str, Any]) -> None:
 def validate_handoff(handoff: dict[str, Any]) -> None:
     """Validate a committable task-scoped handoff record."""
     _jsonschema_validate(instance=handoff, schema=HANDOFF_SCHEMA)
+    if "study" in handoff:
+        validate_study_references(handoff["study"])
