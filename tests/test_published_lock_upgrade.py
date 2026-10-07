@@ -1,7 +1,7 @@
 """Published receipt upgrades with real filesystem and installer transactions.
 
-The old receipt is frozen release data. Runtime/wheel hashing is stubbed only
-in the fixture below; receipt validation, root separation, child revalidation
+The old receipt is frozen release data. Runtime identity and wheel hashing are
+stubbed in the fixture below; receipt validation, root separation, child revalidation
 and installer mutations use their real implementations.
 """
 from __future__ import annotations
@@ -147,6 +147,9 @@ def upgrade(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, previous_bytes: byt
     monkeypatch.setattr(toolchain, "_verify_runtime", lambda *args: (
         Path(runtime["AGENTIC_VERIFIED_PYTHON"]), runtime
     ))
+    # The runtime is synthetic: select its declared profile independently of
+    # the test host's architecture/Python ABI, including x86 CI runners.
+    monkeypatch.setattr(toolchain, "_runtime_profile_key", lambda: "Darwin-arm64-cpython-314")
     monkeypatch.setattr(toolchain, "_profile_tool", lambda *args: Path("/usr/bin/git"))
     kwargs = dict(
         repo=repo,
