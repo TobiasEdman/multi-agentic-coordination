@@ -1,0 +1,35 @@
+# Text checks — the required CI for Tier 1 repositories (articles, proposals,
+# memos). Offline, standard library only, read-only: references resolve to a
+# bibliography, relative links resolve to files, no secrets or repository-
+# forbidden content, required files present, no stray bibliography copies.
+#
+# Materialised at `<target-repo>/.github/workflows/text-checks.yml` together
+# with `<target-repo>/.github/scripts/text_checks.py`. Configuration lives in
+# `<target-repo>/.agents/text-checks.json` (see docs/text-checks.md in
+# multi-agentic). A hosted model review is NOT part of this workflow; see
+# docs/plans/tiers-2026-10-06.md decision 2.
+
+name: text-checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  text-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Run text checks
+        run: python3 -I .github/scripts/text_checks.py --root . {{TEXT_CHECKS_ARGS}}
