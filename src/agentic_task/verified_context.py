@@ -447,6 +447,31 @@ def _require_config_binding(prefix: str) -> None:
         os.close(parent_fd)
 
 
+def _require_previous_release_binding() -> None:
+    root_key = "AGENTIC_VERIFIED_PREVIOUS_RELEASE_ROOT"
+    lock_prefix = "AGENTIC_VERIFIED_PREVIOUS_RELEASE_LOCK"
+    names = (root_key, f"{root_key}_IDENTITY", *(
+        f"{lock_prefix}_{suffix}"
+        for suffix in ("PATH", "STATE", "MARKER", "SHA256", "MAX_BYTES")
+    ))
+    values = [os.environ.get(name) for name in names]
+    if all(value is None for value in values):
+        return
+    if not all(values):
+        raise VerifiedContextError("verified previous release binding is incomplete")
+    root = Path(_required_environment(root_key))
+    if (
+        Path(_required_environment(f"{lock_prefix}_PATH")).parent != root
+        or _required_environment(f"{lock_prefix}_STATE") != "present"
+    ):
+        raise VerifiedContextError("verified previous release binding is invalid")
+    if _directory_identity(root, "previous release trust root") != _required_environment(
+        f"{root_key}_IDENTITY"
+    ):
+        raise VerifiedContextError("verified previous release trust root changed")
+    _require_config_binding(lock_prefix)
+
+
 def _require_repository_lock_binding(repo: Path) -> None:
     state = _required_environment("AGENTIC_VERIFIED_REPO_LOCK_STATE")
     expected_path = Path(_required_environment("AGENTIC_VERIFIED_REPO_LOCK_PATH"))
@@ -629,6 +654,7 @@ def require_verified_repo(repo: Path | str) -> Path:
     _require_config_binding("AGENTIC_VERIFIED_STDLIB_ZIP")
     _require_config_binding("AGENTIC_VERIFIED_RUNTIME_LIBRARY")
     _require_config_binding("AGENTIC_VERIFIED_RELEASE_LOCK")
+    _require_previous_release_binding()
     service_origin = os.environ.get("AGENTIC_VERIFIED_GOVERNANCE_ORIGIN")
     service_values = (
         service_origin,
