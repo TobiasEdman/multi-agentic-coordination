@@ -1144,6 +1144,33 @@ def test_snapshot_cli_keeps_internal_receipt_off_hook_stdout(
     assert active.exists() == (event == "Stop")
 
 
+@pytest.mark.parametrize("runtime", ["codex", "claude"])
+def test_inbox_cli_still_emits_protocol_context(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runtime: str,
+) -> None:
+    root = tmp_path / "continuity"
+    sender = "claude" if runtime == "codex" else "codex"
+    sent = send_message(repo, sender, "sender", "pending review pointer", root=root)
+    payload = {"session_id": "receiver", "cwd": str(repo), "hook_event_name": "SessionStart"}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+
+    assert continuity_main([
+        "hook", "--runtime", runtime, "--root", str(root), "inbox"
+    ]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    output = json.loads(captured.out)["hookSpecificOutput"]
+    assert output["hookEventName"] == "SessionStart"
+    assert "pending review pointer" in output["additionalContext"]
+    assert sent["message"]["id"] in output["additionalContext"]
+    assert "UNTRUSTED" in output["additionalContext"]
+
+
 def test_session_end_clears_only_its_ephemeral_liveness_state(repo: Path, tmp_path: Path) -> None:
     root = tmp_path / "continuity"
     hook_cadence({"session_id": "ended", "cwd": str(repo)}, "claude", root=root)
