@@ -70,16 +70,17 @@ BIB_ENTRY_RE = re.compile(r"@(?!comment\b|string\b|preamble\b)(\w+)\s*\{\s*([^,\
 # Inline link destinations are parsed by hand (``_inline_destination``): a
 # regex cannot balance parentheses. Reference definitions are line-anchored
 # and, as in CommonMark, end after the destination or a quoted title: prose
-# such as ``[note]: **bold** text`` is not a definition. ``[^n]:`` is a Pandoc
+# such as ``[note]: **bold** text`` is not a definition. The destination may
+# sit on the line after the colon. ``[^n]:`` is a Pandoc
 # footnote, not a link.
 MD_INLINE_OPEN_RE = re.compile(r"\]\(")
 MD_REFERENCE_DEF_RE = re.compile(
-    r"^ {0,3}\[(?!\^)(?:[^\]\\\n]|\\.)+\]:[ \t]*(<[^<>\n]*>|\S+)"
+    r"^ {0,3}\[(?!\^)(?:[^\]\\\n]|\\.)+\]:[ \t]*(?:\n[ \t]*)?(<[^<>\n]*>|\S+)"
     r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*$""",
     re.MULTILINE,
 )
 MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-MD_INLINE_CODE_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)")
+MD_INLINE_CODE_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 MD_SUFFIXES = (".md", ".markdown")
 MD_ESCAPABLE = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 LATEX_COMMENT_RE = re.compile(r"(?<!\\)%.*$", re.MULTILINE)
@@ -116,13 +117,20 @@ def load_config(root: Path, config_path: Path | None) -> dict:
         if unknown:
             raise ValueError(f"unknown text-checks config keys: {sorted(unknown)}")
         config.update(loaded)
-    return validate_config(config)
+    validated = validate_config(config)
+    validated["_config_path"] = config_path.resolve() if config_path is not None else None
+    return validated
 
 
 def _string_list(value: object, label: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
         raise ValueError(f"'{label}' must be a list of non-empty strings")
     return value
+
+
+def _relative_glob(pattern: str, label: str) -> None:
+    if pattern.startswith(("/", "\\")) or Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+        raise ValueError(f"'{label}' patterns must be relative to the repository root: {pattern!r}")
 
 
 def validate_config(config: dict) -> dict:
@@ -133,6 +141,9 @@ def validate_config(config: dict) -> dict:
     """
     for key in CONFIG_LIST_KEYS:
         _string_list(config[key], key)
+    for key in ("text_globs", "bib_globs", "forbidden_globs"):
+        for pattern in config[key]:
+            _relative_glob(pattern, key)
     for key in NON_EMPTY_KEYS:
         if not config[key]:
             raise ValueError(f"'{key}' may not be empty: it would silently disable a check")
@@ -155,6 +166,7 @@ def validate_config(config: dict) -> dict:
         if (not isinstance(rule, dict) or set(rule) != {"glob", "files"}
                 or not isinstance(rule["glob"], str) or not rule["glob"]):
             raise ValueError("'required' entries are {\"glob\": non-empty string, \"files\": [names]}")
+        _relative_glob(rule["glob"], "required.glob")
         _string_list(rule["files"], "required.files")
     validated = dict(config)
     validated["_forbidden_compiled"] = compiled
@@ -193,23 +205,39 @@ def _blank(text: str) -> str:
 
 def _mask_markdown_code(text: str) -> str:
     """Blank fenced code blocks (backtick or tilde, CommonMark closing rule)
-    and inline code spans; keep every newline."""
-    lines = text.splitlines(keepends=True)
+    and inline code spans; keep every newline.
+
+    A code span may continue across lines within a paragraph, so spans are
+    matched over each run of non-blank prose lines, never across a blank line
+    or a fence.
+    """
     out: list[str] = []
+    paragraph: list[str] = []
     fence: str | None = None
-    for line in lines:
+
+    def flush() -> None:
+        if paragraph:
+            out.append(MD_INLINE_CODE_RE.sub(lambda m: _blank(m.group(0)), "".join(paragraph)))
+            paragraph.clear()
+
+    for line in text.splitlines(keepends=True):
         opener = MD_FENCE_RE.match(line)
         if fence is None:
             if opener and not (opener.group(1)[0] == "`" and "`" in line[opener.end():]):
+                flush()
                 fence = opener.group(1)
                 out.append(_blank(line))
-                continue
-            out.append(MD_INLINE_CODE_RE.sub(lambda m: _blank(m.group(0)), line))
+            elif not line.strip():
+                flush()
+                out.append(line)
+            else:
+                paragraph.append(line)
             continue
         out.append(_blank(line))
         if (opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence)
                 and not line[opener.end():].strip()):
             fence = None
+    flush()
     return "".join(out)
 
 
@@ -313,7 +341,7 @@ def check_links(root: Path, config: dict) -> list[Finding]:
     for path in markdown:
         text = _strip(path.read_text(encoding="utf-8", errors="replace"), ".md")
         for target, offset in _link_targets(text):
-            if SCHEME_RE.match(target) or target.startswith("#"):
+            if SCHEME_RE.match(target) or target.startswith(("#", "//")):
                 continue
             clean = unquote(_unescape(target).split("#", 1)[0].split("?", 1)[0])
             if not clean:
@@ -332,12 +360,17 @@ def _is_binary(path: Path) -> bool:
 
 def check_forbidden(root: Path, config: dict) -> list[Finding]:
     patterns = config["_forbidden_compiled"]
+    builtin = patterns[:len(SECRET_PATTERNS)]
+    declaration = config.get("_config_path")
     findings: list[Finding] = []
     for path in _files(root, config["forbidden_globs"], config, skip_frozen=False):
         if _is_binary(path):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
-        for pattern, reason in patterns:
+        # The configuration file declares the repository's own patterns, so
+        # only the built-in secret patterns apply to it.
+        applicable = builtin if declaration is not None and path.resolve() == declaration else patterns
+        for pattern, reason in applicable:
             for match in pattern.finditer(text):
                 findings.append(Finding("forbidden", str(path.relative_to(root)), _line_of(text, match.start()),
                                         f"{reason} (pattern {pattern.pattern!r})"))
@@ -387,6 +420,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="emit findings as JSON")
     args = parser.parse_args(argv)
     root = Path(args.root).resolve()
+    if not root.is_dir():
+        print(f"text-checks: input error: root {str(root)!r} is not an existing directory", file=sys.stderr)
+        return 2
     try:
         config = load_config(root, Path(args.config).resolve() if args.config else None)
         findings = run(root, config, args.check or sorted(CHECKS))

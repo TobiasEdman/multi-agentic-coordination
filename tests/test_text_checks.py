@@ -159,6 +159,10 @@ def test_latex_comments_and_markdown_code_are_not_scanned_for_citations(tmp_path
     ('{"forbidden": [{"pattern": "x", "severity": 1}]}', "'forbidden' entries are"),
     ('{"exclude_dirs": "build"}', "'exclude_dirs' must be a list"),
     ('{"bib_globs": [1]}', "'bib_globs' must be a list"),
+    # Second Codex review of PR152: pathlib raises on absolute patterns.
+    ('{"text_globs": ["/etc/*.md"]}', "'text_globs' patterns must be relative"),
+    ('{"forbidden_globs": ["../**/*"]}', "'forbidden_globs' patterns must be relative"),
+    ('{"required": [{"glob": "/tmp/*", "files": ["README.md"]}]}', "'required.glob' patterns must be relative"),
 ])
 def test_bad_configuration_exits_2_without_findings(tmp_path, capsys, config, message):
     (tmp_path / ".agents").mkdir()
@@ -313,3 +317,80 @@ def test_workflow_template_runs_unedited_on_an_empty_repository(tmp_path):
     result = subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "text-checks: 0 finding(s)" in result.stdout
+
+
+# ------------------------------------------- regressions from PR152 re-review
+#
+# The second Codex review (comment 6041884806) at head 1df86eb. Fixtures are
+# adopted from its executable test_regressions.py, with exact assertions.
+
+
+def test_custom_rule_does_not_reject_its_own_declaration(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "# clean\n"}, config={"forbidden": [{"pattern": "ACME"}]})
+    code, findings = _run_json(root, capsys, "--check", "forbidden")
+    assert code == 0 and findings == []
+
+
+def test_custom_rule_still_matches_real_content(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "ACME\n"}, config={"forbidden": [{"pattern": "ACME"}]})
+    code, findings = _run_json(root, capsys, "--check", "forbidden")
+    assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", 1)]
+
+
+def test_builtin_secret_patterns_still_apply_to_the_config_file(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "# clean\n"},
+                 config={"forbidden": [{"pattern": "ACME", "reason": KEY_HEADER}]})
+    code, findings = _run_json(root, capsys, "--check", "forbidden")
+    assert code == 1
+    assert [f["path"] for f in findings] == [".agents/text-checks.json"]
+
+
+def test_wrapped_reference_definition_is_checked(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "[notes][n]\n\n[n]:\n  gone.md\n"})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 1
+    assert findings == [{"check": "links", "path": "README.md", "line": 3,
+                         "message": "link target 'gone.md' does not exist"}]
+
+
+def test_label_line_followed_by_prose_is_not_a_definition(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "[note]:\nthis line is prose, not a destination\n"})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 0 and findings == []
+
+
+@pytest.mark.parametrize("check", ["links", "references"])
+def test_multiline_inline_code_is_not_prose(tmp_path, capsys, check):
+    root = _repo(tmp_path, {"references.bib": BIB,
+                            "README.md": "Example `code\n[missing](gone.md) [@missing]\nend`\n"})
+    code, findings = _run_json(root, capsys, "--check", check)
+    assert code == 0 and findings == []
+
+
+def test_a_blank_line_ends_an_unclosed_code_span(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "Stray `backtick\n\n[missing](gone.md) and `x`\n"})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", 3)]
+
+
+def test_line_numbers_survive_multiline_code_spans(tmp_path, capsys):
+    root = _repo(tmp_path, {"references.bib": BIB,
+                            "README.md": "A `span\nacross` lines\n\n[@missing]\n"})
+    code, findings = _run_json(root, capsys, "--check", "references")
+    assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", 4)]
+
+
+def test_protocol_relative_urls_are_external(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "[cdn](//example.org/lib.js)\n"})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 0 and findings == []
+
+
+@pytest.mark.parametrize("make", ["absent", "file"])
+def test_root_that_is_not_a_directory_is_an_input_error(tmp_path, capsys, make):
+    root = tmp_path / "target"
+    if make == "file":
+        root.write_text("not a directory\n")
+    code = text_checks.main(["--root", str(root), "--json"])
+    captured = capsys.readouterr()
+    assert code == 2 and captured.out == "" and "not an existing directory" in captured.err

@@ -28,8 +28,8 @@ protected branch.
 
 | Check | Finding when |
 |---|---|
-| `references` | A key cited in `*.tex` (`\cite`, `\citep`, `\citet`, `\textcite`, `\parencite`, `\autocite`, `\footcite`, starred, optional-argument and whitespace-separated forms) or in Markdown inside brackets (`[@key]`, `[see @a; @b, p. 3]`) is in no `*.bib` file; or a bibliography key is defined twice. A bare `@name` in prose is not a citation: it is a mention, an e-mail address or an import. LaTeX comments and Markdown code (backtick or tilde fences, inline spans) are not scanned. |
-| `links` | A relative destination in a Markdown file (`.md`, `.markdown`, selected from `text_globs` after expansion) does not exist: inline links and images, including balanced parentheses, `<angle brackets>`, backslash escapes and percent-encoding such as `my%20notes.md`, and reference definitions (`[label]: target`). External URLs, `mailto:` and `#anchors` are not fetched or checked; `[^n]:` footnotes are not links. |
+| `references` | A key cited in `*.tex` (`\cite`, `\citep`, `\citet`, `\textcite`, `\parencite`, `\autocite`, `\footcite`, starred, optional-argument and whitespace-separated forms) or in Markdown inside brackets (`[@key]`, `[see @a; @b, p. 3]`) is in no `*.bib` file; or a bibliography key is defined twice. A bare `@name` in prose is not a citation: it is a mention, an e-mail address or an import. LaTeX comments and Markdown code (backtick or tilde fences, inline spans including spans that continue across lines within a paragraph) are not scanned. |
+| `links` | A relative destination in a Markdown file (`.md`, `.markdown`, selected from `text_globs` after expansion) does not exist: inline links and images, including balanced parentheses, `<angle brackets>`, backslash escapes and percent-encoding such as `my%20notes.md`, and reference definitions (`[label]: target`). External URLs (including protocol-relative `//host/...`), `mailto:` and `#anchors` are not fetched or checked; a reference definition's destination may be on the line after the colon; `[^n]:` footnotes are not links. |
 | `forbidden` | A built-in secret pattern (private key block, GitHub, OpenAI-style, AWS or Slack token shapes) or a repository-declared pattern appears in any file selected by `forbidden_globs` (default: every file), including bibliographies, dotfiles such as `.env` and frozen directories. Binary files are skipped. |
 | `structure` | A directory matching a `required` rule lacks one of its required files (a directory of that name does not count); or a `singleton_files` entry exists anywhere except the repository root or a frozen directory. |
 
@@ -57,7 +57,12 @@ secret in a frozen copy is still a leak. The configuration is validated
 before any check runs: an unknown key, a value of the wrong type, an empty
 `text_globs` or `forbidden_globs`, a malformed rule, an invalid regular
 expression or unreadable JSON exits with code 2 and no findings, so a broken
-configuration cannot pass as a clean run.
+configuration cannot pass as a clean run. Glob patterns must be relative to
+the repository root. A `--root` that is not an existing directory also exits 2.
+
+The configuration file itself is scanned only for the built-in secret
+patterns: it declares the repository's own `forbidden` patterns, so matching
+them there would make every rule reject its own declaration.
 
 ## Running it locally
 
