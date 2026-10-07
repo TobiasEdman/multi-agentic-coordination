@@ -484,3 +484,35 @@ def test_code_span_continues_inside_one_container_paragraph(tmp_path, capsys, co
     root = _repo(tmp_path, {"README.md": content})
     code, findings = _run_json(root, capsys, "--check", "links")
     assert code == 0 and findings == []
+
+
+# ------------------------------------------ regression from PR152 sixth review
+#
+# Comment 6043332696 at head e4d732b: an indented marker inside a list item is
+# nested content, not the next sibling item. Fixtures from parent-results.json.
+
+
+@pytest.mark.parametrize("content", [
+    "1. item `code\n   2. [missing](gone.md)\n   end`\n",
+    "> 1. item `code\n>    2. [missing](gone.md)\n>    end`\n",
+    "- item `code\n  2. [missing](gone.md)\n  end`\n",
+])
+def test_nested_ordered_marker_continues_the_item_paragraph(tmp_path, capsys, content):
+    root = _repo(tmp_path, {"README.md": content})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 0 and findings == []
+
+
+@pytest.mark.parametrize("content,line", [
+    ("1. Stray `backtick\n2. [missing](gone.md) and `x`\n", 2),
+    ("10. Stray `backtick\n11. [missing](gone.md) and `x`\n", 2),
+    ("  1. Stray `backtick\n  2. [missing](gone.md) and `x`\n", 2),
+    # Left of the item's content column (4 for "10. "), so a sibling, not nested.
+    ("10. Stray `backtick\n  2. [missing](gone.md) and `x`\n", 2),
+    # A nested list that starts at 1 interrupts the item paragraph.
+    ("1. Stray `backtick\n   1. [missing](gone.md) and `x`\n", 2),
+])
+def test_sibling_or_new_list_markers_still_end_the_item_paragraph(tmp_path, capsys, content, line):
+    root = _repo(tmp_path, {"README.md": content})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", line)]

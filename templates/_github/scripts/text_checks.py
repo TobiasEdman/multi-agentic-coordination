@@ -86,6 +86,7 @@ MD_SINGLE_LINE_BLOCK_RE = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|([-*_])(?:[ \
 MD_QUOTE_PREFIX_RE = re.compile(r" {0,3}> ?")
 MD_BULLET_RE = re.compile(r"^ {0,3}[-+*](?:[ \t]|$)")
 MD_ORDERED_RE = re.compile(r"^ {0,3}(\d{1,9})[.)](?:[ \t]|$)")
+MD_LIST_MARKER_RE = re.compile(r"^( {0,3})([-+*]|\d{1,9}[.)])([ \t]*)")
 MD_SUFFIXES = (".md", ".markdown")
 MD_ESCAPABLE = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 LATEX_COMMENT_RE = re.compile(r"(?<!\\)%.*$", re.MULTILINE)
@@ -217,26 +218,44 @@ def _container(line: str) -> tuple[int, str]:
     return depth, line
 
 
-def _list_item(content: str) -> bool:
-    return bool(MD_BULLET_RE.match(content) or MD_ORDERED_RE.match(content))
+def _item_content_column(content: str) -> int | None:
+    """The column where a list item's content starts, or None if not an item.
+
+    CommonMark: marker indent + marker width + the spaces after it, where more
+    than four spaces count as one (the rest is indented code).
+    """
+    match = MD_LIST_MARKER_RE.match(content)
+    if not match or not (MD_BULLET_RE.match(content) or MD_ORDERED_RE.match(content)):
+        return None
+    spaces = len(match.group(3).expandtabs(4))
+    return len(match.group(1)) + len(match.group(2)) + (spaces if 1 <= spaces <= 4 else 1)
 
 
-def _interrupts_paragraph(depth: int, content: str, paragraph_depth: int, paragraph_is_item: bool) -> bool:
+def _marker_indent(content: str) -> int:
+    return len(content) - len(content.lstrip(" "))
+
+
+def _interrupts_paragraph(depth: int, content: str, paragraph_depth: int, item_column: int | None) -> bool:
     """Whether a line starts a new block inside an open paragraph.
 
     CommonMark rules, limited to what bounds a code span. Block rules apply to
     the content inside any blockquote markers. Moving into a deeper quote
     starts a block; a shallower line is a lazy continuation. A bullet item
     always interrupts. An ordered item interrupts a plain paragraph only when
-    it starts at 1 (``2. text`` continues it), but always ends a paragraph that
-    is itself a list item, because it is the next item of that list.
+    it starts at 1 (``2. text`` continues it). Inside a list item
+    (``item_column`` is its content column) a marker indented less than that
+    column is the next sibling item and always ends the paragraph; a marker at
+    or beyond it is nested content and follows the plain-paragraph rule.
     """
     if depth > paragraph_depth:
         return True
     if MD_BULLET_RE.match(content):
         return True
     ordered = MD_ORDERED_RE.match(content)
-    return bool(ordered) and (paragraph_is_item or int(ordered.group(1)) == 1)
+    if not ordered:
+        return False
+    sibling = item_column is not None and _marker_indent(content) < item_column
+    return sibling or int(ordered.group(1)) == 1
 
 
 def _mask_markdown_code(text: str) -> str:
@@ -252,7 +271,7 @@ def _mask_markdown_code(text: str) -> str:
     out: list[str] = []
     paragraph: list[str] = []
     paragraph_depth = 0
-    paragraph_is_item = False
+    item_column: int | None = None
     fence: str | None = None
 
     def flush() -> None:
@@ -277,10 +296,10 @@ def _mask_markdown_code(text: str) -> str:
                 paragraph.append(line)
                 flush()
             else:
-                if paragraph and _interrupts_paragraph(depth, content, paragraph_depth, paragraph_is_item):
+                if paragraph and _interrupts_paragraph(depth, content, paragraph_depth, item_column):
                     flush()
                 if not paragraph:
-                    paragraph_depth, paragraph_is_item = depth, _list_item(content)
+                    paragraph_depth, item_column = depth, _item_content_column(content)
                 paragraph.append(line)
             continue
         out.append(_blank(line))
