@@ -1,9 +1,10 @@
 """Structural tests for the vendor-neutral reviewer prompts.
 
-The three reviewer prompts (pragmatic / security / docs) are inputs to
-the per-runtime review steps in the GH Action (Track 1 #6, separate
-session). They are vendor-neutral by construction: capabilities, not
-tool names; severity tags, not vendor-specific comment APIs.
+The reviewer prompts (pragmatic / security / docs, and the
+source-fidelity lens for Tier 0 and Tier 1 text) are inputs to the
+per-runtime review steps. They are vendor-neutral by construction:
+capabilities, not tool names; severity tags, not vendor-specific comment
+APIs.
 
 These tests assert the **structure** so a careless edit can't drop a
 required section. Content quality is reviewed by humans.
@@ -30,20 +31,22 @@ _REQUIRED_SECTIONS = (
     "## Anti-patterns",
 )
 _SEVERITY_TAGS = ("[BLOCKER]", "[MAJOR]", "[MINOR]", "[NIT]", "[NOTE]")
-
-
-@pytest.mark.parametrize(
-    "prompt_name", ["pragmatic-reviewer", "security-reviewer", "docs-reviewer"]
+_LENSES = (
+    "pragmatic-reviewer",
+    "security-reviewer",
+    "docs-reviewer",
+    "source-fidelity-reviewer",
 )
+
+
+@pytest.mark.parametrize("prompt_name", _LENSES)
 def test_prompt_has_required_sections(prompt_name: str) -> None:
     text = (_PROMPTS_DIR / f"{prompt_name}.md").read_text()
     missing = [s for s in _REQUIRED_SECTIONS if s not in text]
     assert not missing, f"{prompt_name}.md missing sections: {missing}"
 
 
-@pytest.mark.parametrize(
-    "prompt_name", ["pragmatic-reviewer", "security-reviewer", "docs-reviewer"]
-)
+@pytest.mark.parametrize("prompt_name", _LENSES)
 def test_prompt_references_severity_tags(prompt_name: str) -> None:
     """Every reviewer must reference at least the [BLOCKER] and [NOTE] tags
     so its output is interoperable with the standard summary template."""
@@ -52,9 +55,7 @@ def test_prompt_references_severity_tags(prompt_name: str) -> None:
         assert tag in text, f"{prompt_name}.md doesn't mention {tag}"
 
 
-@pytest.mark.parametrize(
-    "prompt_name", ["pragmatic-reviewer", "security-reviewer", "docs-reviewer"]
-)
+@pytest.mark.parametrize("prompt_name", _LENSES)
 def test_prompt_has_runtime_placeholder_in_summary(prompt_name: str) -> None:
     """The summary template prefixes comments with [<runtime>/lens] so the
     same prompt can be driven by Claude / Codex / Mistral and the comments
@@ -289,3 +290,65 @@ def test_verdict_step_runs_after_a_failed_review() -> None:
     condition = step[step.index("if:") : step.index("env:")]
     assert "!cancelled()" in condition, condition
     assert "'failure'" in condition, condition
+
+
+# ------------------------------------------------------ source-fidelity lens
+
+_REPO = Path(__file__).resolve().parent.parent
+_SOURCE_FIDELITY = _PROMPTS_DIR / "source-fidelity-reviewer.md"
+_CLAUDE_SOURCE_FIDELITY = (
+    _REPO / "templates" / "_claude" / "agents" / "source-fidelity-reviewer.md"
+)
+
+
+def test_every_lens_on_disk_is_covered_by_the_structural_tests() -> None:
+    """A new lens dropped into the prompts directory without joining
+    ``_LENSES`` would skip the section, tag and runtime-prefix checks."""
+    on_disk = {p.stem for p in _PROMPTS_DIR.glob("*-reviewer.md")}
+    assert on_disk == set(_LENSES)
+
+
+def test_source_fidelity_severities_map_onto_the_study_review_schema() -> None:
+    """The Tier 0 mapping in the lens must name severities the study review
+    schema accepts, and every finding of the two blocking tags must map to
+    ``blocking``. Read from the schema, not restated here, so a schema
+    change that renames the enum fails this test."""
+    import json
+
+    schema = json.loads((_REPO / ".agents" / "handoff-schema.json").read_text())
+    finding = schema["properties"]["study"]["properties"]["review"]["properties"][
+        "findings"
+    ]["items"]["properties"]
+    allowed = set(finding["severity"]["enum"])
+    assert "claim_id" in finding
+
+    text = _SOURCE_FIDELITY.read_text(encoding="utf-8")
+    mapping = text[text.index("In a Tier 0 review record") :]
+    mapping = mapping[: mapping.index("## Anti-patterns")]
+    assert "`claim_id`" in mapping
+    named = {word for word in ("blocking", "nonblocking") if f"`{word}`" in mapping}
+    assert named == allowed, (named, allowed)
+    assert "Record `[BLOCKER]` and `[MAJOR]` as severity `blocking`" in mapping
+
+
+def test_source_fidelity_pass_rule_excludes_unverified_claims() -> None:
+    """The lens's central rule: an unopened source is not support. Dropping
+    the sentence that makes an unverified claim block PASS must fail."""
+    text = _SOURCE_FIDELITY.read_text(encoding="utf-8")
+    assert "every in-scope claim was checked against an\nopened source" in text
+    assert "An unverified claim\nblocks PASS" in text
+    assert "never treat an unopened source as support" in text
+
+
+def test_claude_source_fidelity_agent_is_read_only_and_adds_no_policy() -> None:
+    """The Claude wrapper binds the vendor-neutral lens; it must stay
+    read-only and load the contract before the lens."""
+    text = _CLAUDE_SOURCE_FIDELITY.read_text(encoding="utf-8")
+    front = text.split("---", 2)[1]
+    tools = next(
+        line.split(":", 1)[1] for line in front.splitlines() if line.startswith("tools:")
+    )
+    assert {t.strip() for t in tools.split(",")} == {"Read", "Grep", "Glob"}
+    contract = text.index(".agents/prompts/reviewer-system-contract.md")
+    lens = text.index(".agents/prompts/source-fidelity-reviewer.md")
+    assert contract < lens
