@@ -16,6 +16,9 @@ Source spec: [`docs/specs/tier2_multi_agent.md`](specs/tier2_multi_agent.md) (v2
 6. [Agent-as-CI-bot — risk-tier × lens × model](#agent-as-ci-bot-extended)
 7. [Shared context (cross-runtime)](#shared-context-extended)
 8. [Non-goals (multi-agent-specific)](#non-goals-extended)
+9. [Claim the work object before editing it](#claim-before-editing)
+10. [A transported decision carries its evidence](#transported-decisions)
+11. [Cooperation tiers — what a repository class gets](#cooperation-tiers)
 
 ---
 
@@ -227,3 +230,36 @@ Transport is not authorship: the comment states which runtime decided and which
 transported, and the carrier authenticates neither.
 
 See [`docs/lessons-2026-10.md`](lessons-2026-10.md) section 4.
+
+## <a id="cooperation-tiers"></a>11. Cooperation tiers — what a repository class gets
+
+Not every repository needs the whole system. A **cooperation tier** is the
+smallest set of mechanisms from this spec that a repository class needs for
+two runtimes to work in it as writer and reviewer. A repository is in exactly
+one tier at a time and declares it in the **Repo identity** section of its
+`AGENTS.md` as `**Cooperation tier:** <n> — <name>`. Changing the tier is a
+reviewed change to `AGENTS.md`, not an installer side effect. Higher tiers
+include the lower ones. The plan that introduced the tiers, with the
+co-development items and Tobias's open decisions, is
+[`plans/tiers-2026-10-06.md`](plans/tiers-2026-10-06.md).
+
+| Tier | Repository class | The two runtimes | Mechanisms from this spec | Withheld |
+|---|---|---|---|---|
+| **0 — local study** | docs-first, no remote by the repository's own rule; one folder per study | one drafts a study (question, sources, synthesis), the other reviews source fidelity and reasoning; both record claims and handoffs locally | §4 claims and handoffs (coordination profile), `tell` for collisions, a study handoff and a review record per study (schema: plan item 2) | PRs, canonical verdicts, CI, the Coordinator App; the handoff files are the record |
+| **1 — private text with a remote** | articles, proposals, memos; private; the content is the product | writer/reviewer through PRs on the private remote with the docs lens and a source-fidelity lens; the reviewer integrates | §§1–5, 9–10; the proposed `text` installer profile (the review profile's static resources plus a text CI: references, links, forbidden content, structure) as required checks; the merge gate | a hosted model review lane by default: drafts leave the machine only if the repository opts in; mutation evidence; release profiles |
+| **2 — experiment** | code without operating duty; results matter, uptime does not | full code writer/reviewer with tests and classify; pragmatic and security lenses as the risk classifier selects; experiments handed off as hypothesis, data, method, result, verdict | §§1–6, 9–10; the proposed `experiment` installer profile; tests and classify as required checks; the merge gate; the repository's installer manifest and trusted receipt | merge-ref reporter, recheck, carry-forward, release profiles, deployment and release acceptance records |
+| **3 — production** | code with operating duty: deploys, installs, consumers | everything in Tier 2 plus mutation evidence for guards, the merge-ref reporter, recheck, carry-forward when enabled, release profiles with receipts, installation and native acceptance | the whole spec | nothing |
+
+Two rules hold in every tier. **Independence is runtime-level**: author and
+reviewer are different runtimes, recorded in the handoff in Tier 0 and bound
+by the canonical verdict line in Tiers 1–3. **A report is not an
+observation**: the reviewer checks claims against the primary source, whether
+that is a cited paper, a data file, a test log or a live GitHub run.
+
+Work graduates between tiers by a handoff with citations, never by copying:
+a study's synthesis is cited by the article section built on it; a hypothesis
+stated in a text becomes an experiment handoff that cites the text; an
+experiment result that is to be operated enters the production repository
+through a task record and the Tier 3 route. When a study grows code worth
+keeping, it is split out with history (`git subtree split`) into a repository
+that starts in Tier 2.

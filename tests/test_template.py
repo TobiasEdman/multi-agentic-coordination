@@ -95,7 +95,16 @@ _BASE_CONTEXT = {
     "BUILD_CMD": "uv sync && uv run pytest",
     "SMOKE_NOTE": "Smoke gate: imports clean.",
     "PATHS_TABLE": "| `src/` | source |",
+    "TIER": "2 — experiment",
 }
+
+
+def test_both_profiles_declare_a_cooperation_tier(template_text: str) -> None:
+    """Every rendered AGENTS.md names its tier and points at the definitions."""
+    for profile in ("multi-agent", "single-agent"):
+        out = render(template_text, _ctx(profile))
+        assert "**Cooperation tier:** 2 — experiment" in out, profile
+        assert "conventions-multi-agent.md#cooperation-tiers" in out, profile
 
 
 def _ctx(profile: str) -> dict[str, object]:
