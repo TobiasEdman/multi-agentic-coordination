@@ -23,6 +23,7 @@ from agentic_task import verified_toolchain as toolchain
 from tests.test_installed_review_resources import (
     LEGACY_V4_LOCK,
     _activate_verified_environment,
+    _git,
     _repository,
     _synthetic_published_lock,
     _verified_environment,
@@ -256,6 +257,79 @@ def test_previous_compatibility_never_weakens_target_profile_validation(upgrade)
     assert not upgrade.verified_wheels
 
 
+def test_operator_directory_cannot_admit_repository_supplied_provenance(upgrade):
+    unknown = json.loads(upgrade.previous_bytes)
+    unknown["package"]["reviewed_source"]["commit"] = "f" * 40
+    content = toolchain._canonical_lock_bytes(unknown)
+    # Still canonical and published-looking; both locations agree. Only the
+    # authenticated replacement's historical digest admission must refuse it.
+    toolchain._require_published_package(toolchain._load_lock_provenance(content))
+    upgrade.previous.write_bytes(content)
+    (upgrade.repo / ".agents/toolchain-lock.json").write_bytes(content)
+    before = _snapshot(upgrade)
+    with pytest.raises(toolchain.VerificationError, match="not an admitted published receipt"):
+        toolchain.verify(**upgrade.kwargs)
+    assert not upgrade.verified_wheels and _snapshot(upgrade) == before
+
+
+@pytest.mark.parametrize("version", ["0.7.0", "0.7.1", "0.7.2rc1", "0.07.2"])
+def test_upgrade_requires_a_strictly_newer_numeric_release(upgrade, version):
+    replacement = deepcopy(upgrade.target)
+    replacement["package"]["version"] = version
+    replacement["package"]["wheel"]["filename"] = f"multi_agentic-{version}-py3-none-any.whl"
+    upgrade.release.write_bytes(toolchain._canonical_lock_bytes(replacement))
+    before = _snapshot(upgrade)
+    with pytest.raises(toolchain.VerificationError, match="newer|numeric release versions"):
+        toolchain._detached_release_lock(
+            upgrade.repo, upgrade.target_root, upgrade.release, bootstrap=True,
+            legacy_bootstrap_lock=LEGACY_V4_LOCK, previous_release_bytes=upgrade.previous_bytes,
+        )
+    assert _snapshot(upgrade) == before
+
+
+def test_identical_previous_and_replacement_bytes_are_not_an_upgrade(upgrade):
+    (upgrade.repo / ".agents/toolchain-lock.json").write_bytes(upgrade.target_bytes)
+    with pytest.raises(toolchain.VerificationError, match="must be newer"):
+        toolchain._detached_release_lock(
+            upgrade.repo, upgrade.target_root, upgrade.release, bootstrap=True,
+            legacy_bootstrap_lock=LEGACY_V4_LOCK, previous_release_bytes=upgrade.target_bytes,
+        )
+
+
+def test_release_order_compares_numeric_components(previous_bytes):
+    for version in ("0.7.2", "0.7.10", "0.10.0", "1.0.0"):
+        toolchain._require_newer_release(previous_bytes, {"package": {"version": version}})
+
+
+@pytest.mark.parametrize("missing", [None, "previous_trust_root", "previous_release_lock"])
+def test_direct_verify_enforces_previous_option_boundary_before_io(upgrade, monkeypatch, missing):
+    kwargs = dict(upgrade.kwargs)
+    if missing is None:
+        kwargs["bootstrap"] = False
+    else:
+        del kwargs[missing]
+    monkeypatch.setattr(toolchain, "_require_platform", lambda: pytest.fail("verification IO reached"))
+    with pytest.raises(toolchain.VerificationError, match="required together|exact init"):
+        toolchain.verify(**kwargs)
+
+
+def test_detached_receipt_boundary_refuses_upgrade_outside_bootstrap(upgrade):
+    with pytest.raises(toolchain.VerificationError, match="requires exact init"):
+        toolchain._detached_release_lock(
+            upgrade.repo, upgrade.target_root, upgrade.release, bootstrap=False,
+            legacy_bootstrap_lock=LEGACY_V4_LOCK, previous_release_bytes=upgrade.previous_bytes,
+        )
+
+
+def test_repository_overlap_is_refused_before_reading_previous_receipt(upgrade, monkeypatch):
+    monkeypatch.setattr(toolchain, "_previous_release_receipt",
+                        lambda *args: pytest.fail("untrusted receipt read reached"))
+    kwargs = {**upgrade.kwargs, "previous_trust_root": upgrade.repo,
+              "previous_release_lock": upgrade.repo / "toolchain-lock.json"}
+    with pytest.raises(toolchain.VerificationError, match="disjoint"):
+        toolchain.verify(**kwargs)
+
+
 @pytest.mark.parametrize("root", ["repo", "git", "runtime_root", "operator_prefix", "trust_root"])
 def test_previous_root_must_be_separate_from_every_other_bound_root(upgrade, root):
     parent = upgrade.repo / ".git" if root == "git" else upgrade.kwargs[root]
@@ -265,6 +339,34 @@ def test_previous_root_must_be_separate_from_every_other_bound_root(upgrade, roo
     previous.write_bytes(upgrade.previous_bytes)
     kwargs = {**upgrade.kwargs, "previous_trust_root": previous_root,
               "previous_release_lock": previous}
+    with pytest.raises(toolchain.VerificationError, match="disjoint"):
+        toolchain.verify(**kwargs)
+
+
+@pytest.mark.parametrize("storage", ["git-dir", "common-dir"])
+def test_previous_root_is_disjoint_from_external_linked_worktree_git_storage(
+    upgrade, tmp_path, storage,
+):
+    linked = tmp_path / "linked"
+    _git(upgrade.repo, "worktree", "add", "--detach", str(linked))
+    original_git_dir = Path(_git(linked, "rev-parse", "--absolute-git-dir").stdout.strip())
+    common_dir = upgrade.repo / ".git"
+    # Separate the per-worktree directory from the common directory too, so
+    # each guard has an independent counterexample and cannot mask the other.
+    git_dir = tmp_path / "external-worktree-git"
+    original_git_dir.rename(git_dir)
+    (linked / ".git").write_text(f"gitdir: {git_dir}\n")
+    (git_dir / "commondir").write_text(str(common_dir) + "\n")
+    assert Path(_git(linked, "rev-parse", "--absolute-git-dir").stdout.strip()) == git_dir
+    assert Path(_git(linked, "rev-parse", "--git-common-dir").stdout.strip()) == common_dir
+    (linked / ".agents").mkdir()
+    (linked / ".agents/toolchain-lock.json").write_bytes(upgrade.previous_bytes)
+    root = (git_dir if storage == "git-dir" else common_dir) / "previous-release"
+    root.mkdir(mode=0o700)
+    receipt = root / "toolchain-lock.json"
+    receipt.write_bytes(upgrade.previous_bytes)
+    kwargs = {**upgrade.kwargs, "repo": linked, "previous_trust_root": root,
+              "previous_release_lock": receipt}
     with pytest.raises(toolchain.VerificationError, match="disjoint"):
         toolchain.verify(**kwargs)
 
@@ -301,6 +403,25 @@ def test_changed_prior_trust_is_rechecked_before_installer_mutation(upgrade, mon
         assert "AGENTIC_VERIFIED_PREVIOUS_RELEASE_ROOT_IDENTITY" in environment
         monkeypatch.delenv("AGENTIC_VERIFIED_PREVIOUS_RELEASE_ROOT_IDENTITY")
     with pytest.raises((installer.InstallerError, context.VerifiedContextError)):
+        installer.apply_plan(plan)
+    assert _snapshot(upgrade) == before
+
+
+def test_child_root_identity_recheck_detects_safe_mode_change_without_receipt_drift(
+    upgrade, monkeypatch,
+):
+    _activate(upgrade, monkeypatch)
+    plan = installer.plan_init(upgrade.repo)
+    before = _snapshot(upgrade)
+    receipt_identity = context._regular_identity(upgrade.previous)
+    # Both modes pass the no-group-write safety rule. The receipt's inode,
+    # content and metadata stay identical, isolating the root identity guard.
+    upgrade.previous_root.chmod(0o750)
+    assert context._regular_identity(upgrade.previous) == receipt_identity
+    context._require_config_binding("AGENTIC_VERIFIED_PREVIOUS_RELEASE_LOCK")
+    with pytest.raises(context.VerifiedContextError, match="trust root changed"):
+        context._require_previous_release_binding()
+    with pytest.raises(context.VerifiedContextError, match="trust root changed"):
         installer.apply_plan(plan)
     assert _snapshot(upgrade) == before
 

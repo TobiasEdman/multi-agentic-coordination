@@ -297,7 +297,15 @@ agentic-task -- init /absolute/path/to/repo --profile coordination --apply --jso
 ```
 
 The previous receipt must be a canonical published schema-3 release receipt,
-directly inside its dedicated operator root. That root must be disjoint from
+whose exact SHA-256 is admitted by the replacement's authenticated source.
+Initial support admits the 0.7.1-ce102a6 receipt
+`64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0`.
+Other historical receipts require a reviewed digest addition; copying a
+repository lock into an operator directory does not establish its provenance.
+The replacement must have a strictly newer numeric `major.minor.patch` version.
+Same-version requests and downgrades are refused; use ordinary init for an
+identical release. Keep the previous receipt directly inside its dedicated
+operator root. That root must be disjoint from
 the repository, its Git storage, and the new release, runtime and operator
 roots. The repository lock must match the old receipt byte for byte, or already
 match the new verified release for an unchanged repeat. A repository-owned

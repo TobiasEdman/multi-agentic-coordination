@@ -49,6 +49,12 @@ EMBEDDED_LOCK = "agentic_task/resources/toolchain-lock.json"
 # migrate. Bootstrap accepts this one historical byte string exactly, read from
 # the authenticated operator package rather than from the repository.
 LEGACY_INSTALLER_V4_LOCK = "agentic_task/resources/toolchain-lock-installer-v4.json"
+# Immutable detached receipt from the authenticated 0.7.1-ce102a6 release.
+# A directory chosen by the operator cannot admit new historical provenance.
+# Supporting another previous release requires a reviewed digest addition.
+_PUBLISHED_PREVIOUS_RECEIPTS = frozenset({
+    "64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0",
+})
 BUILD_CONSTRAINTS = "build-constraints.txt"
 _RELEASE_REQUIREMENT_INPUTS = (
     "deploy/release-runtime/requirements/coordination.txt",
@@ -1890,16 +1896,28 @@ def _previous_release_receipt(
 ) -> tuple[bytes, tuple[bytes, str], str]:
     """Authenticate old receipt bytes as data, never as an executable contract.
 
-    Historical profile matrices can differ from this release. Only their
-    stable package provenance is interpreted; no old code or runtime is used.
+    The replacement's authenticated source admits exact published digests.
+    Historical profile matrices remain data; no old code or runtime is used.
     The replacement still goes through the complete current verifier.
     """
     content, snapshot, identity = _operator_receipt_bytes(trust_root, release_lock)
-    lock = _load_lock_provenance(content)
-    if content != _canonical_lock_bytes(lock):
-        raise VerificationError("previous release lock is not in canonical form")
-    _require_published_package(lock)
+    if hashlib.sha256(content).hexdigest() not in _PUBLISHED_PREVIOUS_RECEIPTS:
+        raise VerificationError("previous release receipt is not an admitted published receipt")
     return content, snapshot, identity
+
+
+def _require_newer_release(previous_bytes: bytes, replacement: dict[str, Any]) -> None:
+    previous = _load_lock_provenance(previous_bytes)
+    versions = []
+    for lock in (previous, replacement):
+        version = lock["package"]["version"]
+        if len(version) > 64 or re.fullmatch(
+            r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version
+        ) is None:
+            raise VerificationError("published lock upgrade requires numeric release versions")
+        versions.append(tuple(int(part) for part in version.split(".")))
+    if versions[0] >= versions[1]:
+        raise VerificationError("replacement release must be newer than the previous release")
 
 
 def _require_previous_release_options(
@@ -1939,6 +1957,7 @@ def _detached_release_lock(
     if previous_release_bytes is not None:
         if not bootstrap:
             raise VerificationError("published lock upgrade requires exact init --apply")
+        _require_newer_release(previous_release_bytes, lock)
         if repository_snapshot is None or repository_snapshot[0] not in {
             previous_release_bytes,
             release_bytes,
