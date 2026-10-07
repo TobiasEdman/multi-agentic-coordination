@@ -6,7 +6,8 @@
 # Materialised at `<target-repo>/.github/workflows/text-checks.yml` together
 # with `<target-repo>/.github/scripts/text_checks.py`. Configuration lives in
 # `<target-repo>/.agents/text-checks.json` (see docs/text-checks.md in
-# multi-agentic). A hosted model review is NOT part of this workflow; see
+# multi-agentic). The file has no placeholders: it runs as copied. A hosted
+# model review is NOT part of this workflow; see
 # docs/plans/tiers-2026-10-06.md decision 2.
 
 name: text-checks
@@ -32,4 +33,4 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Run text checks
-        run: python3 -I .github/scripts/text_checks.py --root . {{TEXT_CHECKS_ARGS}}
+        run: python3 -I .github/scripts/text_checks.py --root .

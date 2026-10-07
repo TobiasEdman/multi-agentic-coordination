@@ -147,8 +147,18 @@ def test_latex_comments_and_markdown_code_are_not_scanned_for_citations(tmp_path
 @pytest.mark.parametrize("config,message", [
     ("[]", "must be a JSON object"),
     ('{"unknown_key": 1}', "unknown text-checks config keys"),
-    ('{"forbidden": ["not-an-object"]}', "forbidden entries need"),
-    ('{"required": [{"glob": "x"}]}', "required entries need"),
+    ('{"forbidden": ["not-an-object"]}', "'forbidden' entries are"),
+    ('{"required": [{"glob": "x"}]}', "'required' entries are"),
+    # Review of PR152: each of these used to run, and the first two passed.
+    ('{"text_globs": {}}', "'text_globs' must be a list"),
+    ('{"text_globs": []}', "'text_globs' may not be empty"),
+    ('{"forbidden_globs": []}', "'forbidden_globs' may not be empty"),
+    ('{"required": {}}', "'required' must be a list"),
+    ('{"required": [{"glob": "x", "files": "README.md"}]}', "'required.files' must be a list"),
+    ('{"forbidden": [{"pattern": "["}]}', "invalid forbidden pattern"),
+    ('{"forbidden": [{"pattern": "x", "severity": 1}]}', "'forbidden' entries are"),
+    ('{"exclude_dirs": "build"}', "'exclude_dirs' must be a list"),
+    ('{"bib_globs": [1]}', "'bib_globs' must be a list"),
 ])
 def test_bad_configuration_exits_2_without_findings(tmp_path, capsys, config, message):
     (tmp_path / ".agents").mkdir()
@@ -172,3 +182,134 @@ def test_workflow_template_runs_the_script_read_only():
     assert "permissions:\n  contents: read" in text
     assert "python3 -I .github/scripts/text_checks.py --root ." in text
     assert "name: text-checks" in text
+
+
+# ------------------------------------------------- regressions from PR152 review
+#
+# One test per reproduced probe in the Codex review of PR152. Each asserts the
+# exact finding (or its absence), not only the exit code, so a fix that fails
+# for a different reason does not pass.
+
+KEY_HEADER = "-----BEGIN RSA PRIVATE KEY-----"
+
+
+def test_malformed_text_globs_never_disables_the_forbidden_scan(tmp_path, capsys):
+    root = _repo(tmp_path, {"a.md": KEY_HEADER + "\n"}, config={"text_globs": {}})
+    code = text_checks.main(["--root", str(root)])
+    captured = capsys.readouterr()
+    assert code == 2 and captured.out == ""
+
+
+@pytest.mark.parametrize("name,content", [
+    ("references.bib", "@misc{x, note={" + KEY_HEADER + "}}\n"),
+    (".env", "KEY=" + KEY_HEADER + "\n"),
+    ("notes/config.yaml", "key: " + KEY_HEADER + "\n"),
+])
+def test_forbidden_scan_covers_non_prose_text_files(tmp_path, capsys, name, content):
+    root = _repo(tmp_path, {name: content})
+    code, findings = _run_json(root, capsys, "--check", "forbidden")
+    assert code == 1
+    assert [(f["path"], f["line"]) for f in findings] == [(name, 1)]
+
+
+def test_forbidden_scan_skips_binary_files(tmp_path, capsys):
+    (tmp_path / "figure.png").write_bytes(b"\x89PNG\0\0" + KEY_HEADER.encode())
+    code, findings = _run_json(tmp_path, capsys, "--check", "forbidden")
+    assert code == 0 and findings == []
+
+
+def test_forbidden_globs_narrow_the_scan(tmp_path, capsys):
+    root = _repo(tmp_path, {"a.md": KEY_HEADER + "\n", "vendor/b.txt": KEY_HEADER + "\n"},
+                 config={"forbidden_globs": ["**/*.md"]})
+    code, findings = _run_json(root, capsys, "--check", "forbidden")
+    assert code == 1 and [f["path"] for f in findings] == ["a.md"]
+
+
+@pytest.mark.parametrize("readme,files", [
+    ("[notes](notes(v1).md)\n", {"notes(v1).md": "ok\n"}),
+    ("[notes](my%20notes.md)\n", {"my notes.md": "ok\n"}),
+    ("[notes](<my notes.md>)\n", {"my notes.md": "ok\n"}),
+    ("[notes](a\\(b.md)\n", {"a(b.md": "ok\n"}),
+    ("[notes](notes.md \"title\")\n", {"notes.md": "ok\n"}),
+    ("[^1]: a footnote, not a link\n", {}),
+    # Prose that merely starts with a bracketed label is not a definition.
+    ("[user-stated 2026-08-31]: **the cluster runs on cluster, but\n", {}),
+    ("[ref]: notes.md \"Title\"\n", {"notes.md": "ok\n"}),
+])
+def test_existing_link_forms_pass(tmp_path, capsys, readme, files):
+    root = _repo(tmp_path, {"README.md": readme, **files})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 0 and findings == []
+
+
+@pytest.mark.parametrize("readme,target,line", [
+    ("[notes][n]\n\n[n]: does-not-exist.md\n", "does-not-exist.md", 3),
+    ("[n]: <missing file.md>\n", "missing file.md", 1),
+    ("[n]: missing.md 'Title'\n", "missing.md", 1),
+    ("ok\n[notes](gone(v2).md)\n", "gone(v2).md", 2),
+    ("[notes](missing%20notes.md)\n", "missing%20notes.md", 1),
+])
+def test_broken_link_forms_are_reported(tmp_path, capsys, readme, target, line):
+    root = _repo(tmp_path, {"README.md": readme})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 1
+    assert findings == [{"check": "links", "path": "README.md", "line": line,
+                         "message": f"link target '{target}' does not exist"}]
+
+
+def test_markdown_files_are_selected_after_glob_expansion(tmp_path, capsys):
+    root = _repo(tmp_path, {"README.md": "[missing](does-not-exist.md)\n"},
+                 config={"text_globs": ["**/*"]})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 1 and [f["path"] for f in findings] == ["README.md"]
+
+
+def test_tilde_fenced_code_is_not_scanned_for_citations(tmp_path, capsys):
+    root = _repo(tmp_path, {"references.bib": BIB, "README.md": "~~~text\n[@example]\n~~~\n"})
+    code, findings = _run_json(root, capsys, "--check", "references")
+    assert code == 0 and findings == []
+
+
+def test_line_numbers_survive_fenced_code_masking(tmp_path, capsys):
+    root = _repo(tmp_path, {"references.bib": BIB,
+                            "README.md": "```text\nexample\n```\n\n[@missing]\n"})
+    code, findings = _run_json(root, capsys, "--check", "references")
+    assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", 5)]
+
+
+def test_latex_cite_with_whitespace_is_checked(tmp_path, capsys):
+    root = _repo(tmp_path, {"references.bib": BIB,
+                            "draft.tex": "\\cite {missing2099}\n\\citep * [p.~3] {jones2020bar}\n"})
+    code, findings = _run_json(root, capsys, "--check", "references")
+    assert code == 1
+    assert [(f["line"], f["message"]) for f in findings] == [
+        (1, "cited key 'missing2099' is not in any bibliography")]
+
+
+def test_a_directory_does_not_satisfy_a_required_file(tmp_path, capsys):
+    root = _repo(tmp_path, {"2026-paper/README.md/placeholder": ""},
+                 config={"required": [{"glob": "2026-*", "files": ["README.md"]}]})
+    code, findings = _run_json(root, capsys, "--check", "structure")
+    assert code == 1
+    assert findings == [{"check": "structure", "path": "2026-paper", "line": None,
+                         "message": "required file 'README.md' is missing"}]
+
+
+def test_workflow_template_runs_unedited_on_an_empty_repository(tmp_path):
+    """The documented install route is a plain copy. Run the workflow's own
+    command, extracted from the template, in a copied empty repository."""
+    import re
+    import shlex
+    import subprocess
+    import sys
+
+    workflow = (ROOT / "templates/_github/workflows/text-checks.yml.tmpl").read_text()
+    assert not re.search(r"(?<!\$)\{\{", workflow), "template still carries a placeholder"
+    command = re.search(r"^\s+run: (python3 .+)$", workflow, re.MULTILINE).group(1)
+    (tmp_path / ".github/scripts").mkdir(parents=True)
+    (tmp_path / ".github/scripts/text_checks.py").write_bytes(SCRIPT.read_bytes())
+    argv = shlex.split(command)
+    argv[0] = sys.executable
+    result = subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "text-checks: 0 finding(s)" in result.stdout

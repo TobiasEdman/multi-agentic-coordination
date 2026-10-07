@@ -10,6 +10,7 @@ Configuration is a JSON file in the target repository (default
     {
       "text_globs": ["**/*.md", "**/*.tex"],
       "bib_globs": ["references.bib", "**/*.bib"],
+      "forbidden_globs": ["**/*"],
       "exclude_dirs": [".git", "build", "node_modules", ".venv"],
       "frozen_dirs": ["submitted"],
       "forbidden": [{"pattern": "regex", "reason": "why it may not appear"}],
@@ -20,7 +21,13 @@ Configuration is a JSON file in the target repository (default
 ``frozen_dirs`` name directories whose contents are build artefacts: they are
 skipped by the reference and link checks and are the only place a
 ``singleton_file`` may be duplicated. The built-in secret patterns always
-apply; ``forbidden`` adds repository-specific ones.
+apply; ``forbidden`` adds repository-specific ones. The forbidden scan has its
+own file selection, ``forbidden_globs`` (default: every non-binary file,
+frozen directories included), independent of the citation inputs.
+
+The whole configuration is validated before any check runs. A wrong type, an
+empty file selection, an unknown key or an invalid regex exits 2, so a broken
+configuration can never pass as a clean run.
 """
 from __future__ import annotations
 
@@ -29,10 +36,12 @@ import json
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 DEFAULTS: dict = {
     "text_globs": ["**/*.md", "**/*.tex"],
     "bib_globs": ["references.bib", "**/*.bib"],
+    "forbidden_globs": ["**/*"],
     "exclude_dirs": [".git", "build", "node_modules", ".venv", "__pycache__"],
     "frozen_dirs": ["submitted"],
     "forbidden": [],
@@ -50,18 +59,34 @@ SECRET_PATTERNS = [
 ]
 
 LATEX_CITE_RE = re.compile(
-    r"\\(?:[Cc]ite[a-zA-Z]*|[Tt]extcite|[Pp]arencite|[Aa]utocite|[Ff]ootcite)\*?"
-    r"(?:\[[^\]]*\]){0,2}\{([^}]*)\}"
+    r"\\(?:[Cc]ite[a-zA-Z]*|[Tt]extcite|[Pp]arencite|[Aa]utocite|[Ff]ootcite)(?![a-zA-Z])"
+    r"\s*\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}"
 )
 # Pandoc citations count only inside square brackets: `[@key]`, `[see @a; @b, p. 3]`.
 # A bare `@name` in prose is a mention, an e-mail or an import, not a citation.
 PANDOC_BRACKET_RE = re.compile(r"\[[^\]\n]*@[^\]\n]*\]")
 PANDOC_KEY_RE = re.compile(r"(?<![\w@])@\{?([A-Za-z0-9_][A-Za-z0-9_:.\-]*)\}?")
 BIB_ENTRY_RE = re.compile(r"@(?!comment\b|string\b|preamble\b)(\w+)\s*\{\s*([^,\s]+)\s*,", re.IGNORECASE)
-MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
+# Inline link destinations are parsed by hand (``_inline_destination``): a
+# regex cannot balance parentheses. Reference definitions are line-anchored
+# and, as in CommonMark, end after the destination or a quoted title: prose
+# such as ``[note]: **bold** text`` is not a definition. ``[^n]:`` is a Pandoc
+# footnote, not a link.
+MD_INLINE_OPEN_RE = re.compile(r"\]\(")
+MD_REFERENCE_DEF_RE = re.compile(
+    r"^ {0,3}\[(?!\^)(?:[^\]\\\n]|\\.)+\]:[ \t]*(<[^<>\n]*>|\S+)"
+    r"""(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'|\([^()\n]*\)))?[ \t]*$""",
+    re.MULTILINE,
+)
+MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+MD_INLINE_CODE_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)")
+MD_SUFFIXES = (".md", ".markdown")
+MD_ESCAPABLE = set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
 LATEX_COMMENT_RE = re.compile(r"(?<!\\)%.*$", re.MULTILINE)
-MD_CODE_RE = re.compile(r"```.*?```|`[^`\n]*`", re.DOTALL)
 SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
+CONFIG_LIST_KEYS = ("text_globs", "bib_globs", "forbidden_globs", "exclude_dirs", "frozen_dirs", "singleton_files")
+NON_EMPTY_KEYS = ("text_globs", "forbidden_globs")
+BINARY_SNIFF_BYTES = 8192
 
 
 class Finding:
@@ -91,7 +116,49 @@ def load_config(root: Path, config_path: Path | None) -> dict:
         if unknown:
             raise ValueError(f"unknown text-checks config keys: {sorted(unknown)}")
         config.update(loaded)
-    return config
+    return validate_config(config)
+
+
+def _string_list(value: object, label: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(item, str) and item for item in value):
+        raise ValueError(f"'{label}' must be a list of non-empty strings")
+    return value
+
+
+def validate_config(config: dict) -> dict:
+    """Reject every malformed value before a check can run on it.
+
+    Returns the configuration with ``forbidden`` patterns compiled under
+    ``_forbidden_compiled``. Raises ValueError, which ``main`` turns into exit 2.
+    """
+    for key in CONFIG_LIST_KEYS:
+        _string_list(config[key], key)
+    for key in NON_EMPTY_KEYS:
+        if not config[key]:
+            raise ValueError(f"'{key}' may not be empty: it would silently disable a check")
+    if not isinstance(config["forbidden"], list):
+        raise ValueError("'forbidden' must be a list")
+    compiled = [(re.compile(p), reason) for p, reason in SECRET_PATTERNS]
+    for entry in config["forbidden"]:
+        if (not isinstance(entry, dict) or set(entry) - {"pattern", "reason"}
+                or not isinstance(entry.get("pattern"), str) or not entry["pattern"]
+                or not isinstance(entry.get("reason", ""), str)):
+            raise ValueError("'forbidden' entries are {\"pattern\": non-empty string, \"reason\": string}")
+        try:
+            pattern = re.compile(entry["pattern"])
+        except re.error as exc:
+            raise ValueError(f"invalid forbidden pattern {entry['pattern']!r}: {exc}") from exc
+        compiled.append((pattern, entry.get("reason") or "forbidden pattern"))
+    if not isinstance(config["required"], list):
+        raise ValueError("'required' must be a list")
+    for rule in config["required"]:
+        if (not isinstance(rule, dict) or set(rule) != {"glob", "files"}
+                or not isinstance(rule["glob"], str) or not rule["glob"]):
+            raise ValueError("'required' entries are {\"glob\": non-empty string, \"files\": [names]}")
+        _string_list(rule["files"], "required.files")
+    validated = dict(config)
+    validated["_forbidden_compiled"] = compiled
+    return validated
 
 
 def _excluded(relative: Path, config: dict, *, frozen_counts: bool) -> bool:
@@ -118,11 +185,39 @@ def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
+def _blank(text: str) -> str:
+    """Replace every character except newlines with a space, so offsets and
+    line numbers computed on the masked text stay those of the source."""
+    return re.sub(r"[^\n]", " ", text)
+
+
+def _mask_markdown_code(text: str) -> str:
+    """Blank fenced code blocks (backtick or tilde, CommonMark closing rule)
+    and inline code spans; keep every newline."""
+    lines = text.splitlines(keepends=True)
+    out: list[str] = []
+    fence: str | None = None
+    for line in lines:
+        opener = MD_FENCE_RE.match(line)
+        if fence is None:
+            if opener and not (opener.group(1)[0] == "`" and "`" in line[opener.end():]):
+                fence = opener.group(1)
+                out.append(_blank(line))
+                continue
+            out.append(MD_INLINE_CODE_RE.sub(lambda m: _blank(m.group(0)), line))
+            continue
+        out.append(_blank(line))
+        if (opener and opener.group(1)[0] == fence[0] and len(opener.group(1)) >= len(fence)
+                and not line[opener.end():].strip()):
+            fence = None
+    return "".join(out)
+
+
 def _strip(text: str, suffix: str) -> str:
     if suffix == ".tex":
-        return LATEX_COMMENT_RE.sub("", text)
-    if suffix == ".md":
-        return MD_CODE_RE.sub(lambda m: " " * len(m.group(0)), text)
+        return LATEX_COMMENT_RE.sub(lambda m: _blank(m.group(0)), text)
+    if suffix in MD_SUFFIXES:
+        return _mask_markdown_code(text)
     return text
 
 
@@ -146,7 +241,7 @@ def check_references(root: Path, config: dict) -> list[Finding]:
                 key = key.strip()
                 if key:
                     cited.append((key, _line_of(text, match.start())))
-        if path.suffix == ".md":
+        if path.suffix in MD_SUFFIXES:
             for bracket in PANDOC_BRACKET_RE.finditer(text):
                 for match in PANDOC_KEY_RE.finditer(bracket.group(0)):
                     cited.append((match.group(1).rstrip(".:"), _line_of(text, bracket.start())))
@@ -157,32 +252,90 @@ def check_references(root: Path, config: dict) -> list[Finding]:
     return findings
 
 
+def _unescape(destination: str) -> str:
+    return re.sub(r"\\(.)", lambda m: m.group(1) if m.group(1) in MD_ESCAPABLE else m.group(0), destination)
+
+
+def _inline_destination(text: str, start: int) -> str | None:
+    """Parse a CommonMark inline link destination beginning at ``start``
+    (just after ``](``). Returns the raw destination, or None when the text
+    there is not a link destination."""
+    index = start
+    while index < len(text) and text[index] in " \t\n":
+        index += 1
+    if index < len(text) and text[index] == "<":
+        end = index + 1
+        while end < len(text) and text[end] not in "<>\n":
+            end += 2 if text[end] == "\\" else 1
+        return text[index + 1:end] if end < len(text) and text[end] == ">" else None
+    depth = 0
+    end = index
+    while end < len(text):
+        char = text[end]
+        if char == "\\" and end + 1 < len(text):
+            end += 2
+            continue
+        if char.isspace() or ord(char) < 0x20:
+            break
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if depth == 0:
+                break
+            depth -= 1
+        end += 1
+    if depth != 0:
+        return None
+    return text[index:end]
+
+
+def _link_targets(text: str) -> list[tuple[str, int]]:
+    """Every local-candidate destination in Markdown text with its offset:
+    inline links and images, and reference definitions."""
+    targets: list[tuple[str, int]] = []
+    for match in MD_INLINE_OPEN_RE.finditer(text):
+        destination = _inline_destination(text, match.end())
+        if destination:
+            targets.append((destination, match.start()))
+    for match in MD_REFERENCE_DEF_RE.finditer(text):
+        destination = match.group(1)
+        if destination.startswith("<"):
+            destination = destination[1:-1]
+        if destination:
+            targets.append((destination, match.start()))
+    return sorted(targets, key=lambda item: item[1])
+
+
 def check_links(root: Path, config: dict) -> list[Finding]:
     findings: list[Finding] = []
-    for path in _files(root, [g for g in config["text_globs"] if g.endswith(".md")], config, skip_frozen=True):
+    markdown = [p for p in _files(root, config["text_globs"], config, skip_frozen=True)
+                if p.suffix.lower() in MD_SUFFIXES]
+    for path in markdown:
         text = _strip(path.read_text(encoding="utf-8", errors="replace"), ".md")
-        for match in MD_LINK_RE.finditer(text):
-            target = match.group(1)
+        for target, offset in _link_targets(text):
             if SCHEME_RE.match(target) or target.startswith("#"):
                 continue
-            clean = target.split("#", 1)[0].split("?", 1)[0]
+            clean = unquote(_unescape(target).split("#", 1)[0].split("?", 1)[0])
             if not clean:
                 continue
             resolved = (path.parent / clean).resolve() if not clean.startswith("/") else (root / clean.lstrip("/")).resolve()
             if not resolved.exists():
-                findings.append(Finding("links", str(path.relative_to(root)), _line_of(text, match.start()),
+                findings.append(Finding("links", str(path.relative_to(root)), _line_of(text, offset),
                                         f"link target '{target}' does not exist"))
     return findings
 
 
+def _is_binary(path: Path) -> bool:
+    with path.open("rb") as handle:
+        return b"\0" in handle.read(BINARY_SNIFF_BYTES)
+
+
 def check_forbidden(root: Path, config: dict) -> list[Finding]:
-    patterns = [(re.compile(p), reason) for p, reason in SECRET_PATTERNS]
-    for entry in config["forbidden"]:
-        if not isinstance(entry, dict) or not isinstance(entry.get("pattern"), str):
-            raise ValueError("forbidden entries need a 'pattern' string")
-        patterns.append((re.compile(entry["pattern"]), str(entry.get("reason", "forbidden pattern"))))
+    patterns = config["_forbidden_compiled"]
     findings: list[Finding] = []
-    for path in _files(root, config["text_globs"], config, skip_frozen=False):
+    for path in _files(root, config["forbidden_globs"], config, skip_frozen=False):
+        if _is_binary(path):
+            continue
         text = path.read_text(encoding="utf-8", errors="replace")
         for pattern, reason in patterns:
             for match in pattern.finditer(text):
@@ -194,13 +347,11 @@ def check_forbidden(root: Path, config: dict) -> list[Finding]:
 def check_structure(root: Path, config: dict) -> list[Finding]:
     findings: list[Finding] = []
     for rule in config["required"]:
-        if not isinstance(rule, dict) or not isinstance(rule.get("glob"), str) or not isinstance(rule.get("files"), list):
-            raise ValueError("required entries need 'glob' and 'files'")
         for directory in sorted(root.glob(rule["glob"].rstrip("/"))):
             if not directory.is_dir() or _excluded(directory.relative_to(root) / "x", config, frozen_counts=False):
                 continue
             for name in rule["files"]:
-                if not (directory / name).exists():
+                if not (directory / name).is_file():
                     findings.append(Finding("structure", str(directory.relative_to(root)), None,
                                             f"required file '{name}' is missing"))
     for name in config["singleton_files"]:
