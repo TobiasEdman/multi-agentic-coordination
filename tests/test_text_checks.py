@@ -452,3 +452,35 @@ def test_real_block_transitions_still_end_code_spans(tmp_path, capsys, content, 
     root = _repo(tmp_path, {"README.md": content})
     code, findings = _run_json(root, capsys, "--check", "links")
     assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", line)]
+
+
+# ------------------------------------------ regression from PR152 fifth review
+#
+# Comment 6042724551 at head 9513ab8: continuing a container (a list, a quote)
+# was confused with continuing a paragraph. Fixtures from its cases.json plus
+# controls for every container shape the masking now distinguishes.
+
+
+@pytest.mark.parametrize("content,line", [
+    ("1. Stray `backtick\n2. [missing](gone.md) and `x`\n", 2),
+    ("- Stray `backtick\n- [missing](gone.md) and `x`\n", 2),
+    ("> Stray `backtick\n> # Heading\n> [missing](gone.md) and `x`\n", 3),
+    ("> Stray `backtick\n> ***\n> [missing](gone.md) and `x`\n", 3),
+    ("> Stray `backtick\n> - [missing](gone.md) and `x`\n", 2),
+    ("> Stray `backtick\n> > [missing](gone.md) and `x`\n", 2),
+])
+def test_container_boundaries_end_code_spans(tmp_path, capsys, content, line):
+    root = _repo(tmp_path, {"README.md": content})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", line)]
+
+
+@pytest.mark.parametrize("content", [
+    "1. item `code\n   [missing](gone.md)\n   end`\n",
+    "> > nested `code\n> > [missing](gone.md)\n> > end`\n",
+    "> lazy `code\n[missing](gone.md) end`\n",
+])
+def test_code_span_continues_inside_one_container_paragraph(tmp_path, capsys, content):
+    root = _repo(tmp_path, {"README.md": content})
+    code, findings = _run_json(root, capsys, "--check", "links")
+    assert code == 0 and findings == []

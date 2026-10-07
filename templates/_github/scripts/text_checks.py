@@ -83,7 +83,7 @@ MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 MD_INLINE_CODE_RE = re.compile(r"(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 # Lines that start a new Markdown block. A code span never continues past one.
 MD_SINGLE_LINE_BLOCK_RE = re.compile(r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$)")
-MD_QUOTE_RE = re.compile(r"^ {0,3}>")
+MD_QUOTE_PREFIX_RE = re.compile(r" {0,3}> ?")
 MD_BULLET_RE = re.compile(r"^ {0,3}[-+*](?:[ \t]|$)")
 MD_ORDERED_RE = re.compile(r"^ {0,3}(\d{1,9})[.)](?:[ \t]|$)")
 MD_SUFFIXES = (".md", ".markdown")
@@ -208,21 +208,35 @@ def _blank(text: str) -> str:
     return re.sub(r"[^\n]", " ", text)
 
 
-def _interrupts_paragraph(line: str, previous: str) -> bool:
-    """Whether ``line`` starts a new block after the paragraph line ``previous``.
+def _container(line: str) -> tuple[int, str]:
+    """Split a line into its blockquote depth and the content inside the quotes."""
+    depth = 0
+    while match := MD_QUOTE_PREFIX_RE.match(line):
+        depth += 1
+        line = line[match.end():]
+    return depth, line
 
-    CommonMark rules, limited to what bounds a code span: a blockquote starts
-    a block only on the transition into a quote (consecutive quoted lines are
-    one paragraph); a bullet item always interrupts; an ordered item
-    interrupts only when it starts at 1, so ``2. text`` continues the
-    paragraph.
+
+def _list_item(content: str) -> bool:
+    return bool(MD_BULLET_RE.match(content) or MD_ORDERED_RE.match(content))
+
+
+def _interrupts_paragraph(depth: int, content: str, paragraph_depth: int, paragraph_is_item: bool) -> bool:
+    """Whether a line starts a new block inside an open paragraph.
+
+    CommonMark rules, limited to what bounds a code span. Block rules apply to
+    the content inside any blockquote markers. Moving into a deeper quote
+    starts a block; a shallower line is a lazy continuation. A bullet item
+    always interrupts. An ordered item interrupts a plain paragraph only when
+    it starts at 1 (``2. text`` continues it), but always ends a paragraph that
+    is itself a list item, because it is the next item of that list.
     """
-    if MD_QUOTE_RE.match(line):
-        return not MD_QUOTE_RE.match(previous)
-    if MD_BULLET_RE.match(line):
+    if depth > paragraph_depth:
         return True
-    ordered = MD_ORDERED_RE.match(line)
-    return bool(ordered) and int(ordered.group(1)) == 1
+    if MD_BULLET_RE.match(content):
+        return True
+    ordered = MD_ORDERED_RE.match(content)
+    return bool(ordered) and (paragraph_is_item or int(ordered.group(1)) == 1)
 
 
 def _mask_markdown_code(text: str) -> str:
@@ -233,10 +247,12 @@ def _mask_markdown_code(text: str) -> str:
     matched over each paragraph: a run of prose lines ended by a blank line
     (including an empty ``>`` line inside a quote), a fence, or a line that
     starts another block (see ``_interrupts_paragraph``). Headings and
-    thematic breaks are blocks of one line.
+    thematic breaks, also inside a quote, are blocks of one line.
     """
     out: list[str] = []
     paragraph: list[str] = []
+    paragraph_depth = 0
+    paragraph_is_item = False
     fence: str | None = None
 
     def flush() -> None:
@@ -251,16 +267,20 @@ def _mask_markdown_code(text: str) -> str:
                 flush()
                 fence = opener.group(1)
                 out.append(_blank(line))
-            elif not line.strip() or (MD_QUOTE_RE.match(line) and not MD_QUOTE_RE.sub("", line, count=1).strip()):
+                continue
+            depth, content = _container(line)
+            if not content.strip():
                 flush()
                 out.append(line)
-            elif MD_SINGLE_LINE_BLOCK_RE.match(line):
+            elif MD_SINGLE_LINE_BLOCK_RE.match(content):
                 flush()
                 paragraph.append(line)
                 flush()
             else:
-                if paragraph and _interrupts_paragraph(line, paragraph[-1]):
+                if paragraph and _interrupts_paragraph(depth, content, paragraph_depth, paragraph_is_item):
                     flush()
+                if not paragraph:
+                    paragraph_depth, paragraph_is_item = depth, _list_item(content)
                 paragraph.append(line)
             continue
         out.append(_blank(line))
