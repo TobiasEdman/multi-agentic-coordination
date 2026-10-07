@@ -53,7 +53,9 @@ handoff fields until evidence exists. `open_questions` may be empty.
    The handoff's `commit` and `changed_paths` identify the repository revision
    and files; they retain their ordinary handoff meaning.
 2. The other runtime reads the actual sources and the draft record, checks
-   reasoning and source fidelity, then creates a new handoff containing the
+   reasoning and source fidelity with the
+   [source-fidelity lens](../.agents/prompts/source-fidelity-reviewer.md),
+   then creates a new handoff containing the
    same `study` content plus `review`. Its `source_runtime` identifies the
    runtime writing that handoff; `study.author_runtime` continues to identify
    the study author. They need not be equal.
