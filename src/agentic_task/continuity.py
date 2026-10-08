@@ -36,6 +36,7 @@ from jsonschema import ValidationError as SchemaValidationError
 
 from agentic_task.record_policy import SECRET_IDENTITY_KEYS
 from agentic_task.study import validate_study_references
+from agentic_task.experiment import validate_experiment_references
 from agentic_task.verified_context import require_verified_repo
 
 
@@ -2605,6 +2606,8 @@ def validate_handoff(value: Mapping[str, Any], repo: Path) -> dict[str, Any]:
     }
     if "study" in value:
         record["study"] = value["study"]
+    if "experiment" in value:
+        record["experiment"] = value["experiment"]
     _validate_final_handoff(record)
     return record
 
@@ -2709,6 +2712,8 @@ def _validate_final_handoff(record: Mapping[str, Any]) -> None:
         _handoff_validator().validate(dict(record))
         if "study" in record:
             validate_study_references(record["study"])
+        if "experiment" in record:
+            validate_experiment_references(record["experiment"])
     except SchemaValidationError as exc:
         raise ContinuityError(
             f"handoff record violates the canonical schema: {exc.message}"
