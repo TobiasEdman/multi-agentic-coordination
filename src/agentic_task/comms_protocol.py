@@ -5685,6 +5685,8 @@ def _shell_lex(command: str) -> tuple[list[list[_ShellWord]], list[str]]:
             return end
         if command.startswith("${", at):
             end = _shell_capture(command, at + 1, "{", "}")
+            # `${X:-$(cmd)}` and `${X:+$(cmd)}` run cmd: scan the word part too.
+            nested.extend(_shell_lex(command[at + 2:end - 1])[1])
             text.append(command[at:end])
             return end
         text.append("$")
@@ -5813,7 +5815,9 @@ def _graphql_merge_mutation(document: str, operation_name: str | None = None) ->
     definitions and directives are consumed before the selection set, and only
     field selections (aliases resolved, arguments skipped) are collected, so
     an operation named `query` or a `$mergePullRequest` variable is not
-    mistaken for anything else. Fragment spreads are resolved. With
+    mistaken for anything else. Arguments, values, variable definitions
+    and types are checked against the GraphQL grammar, not schema.
+    Fragment spreads are resolved. With
     `operation_name`, only that operation runs, as GitHub executes it.
     """
     try:
@@ -5839,21 +5843,71 @@ def _graphql_merge_mutation(document: str, operation_name: str | None = None) ->
             raise _GraphQLSyntaxError(f"expected a name, found {token!r}")
         return token
 
-    def balanced(opener: str, closer: str) -> None:
-        depth = 0
-        while True:
-            token = take()
-            depth += token == opener
-            depth -= token == closer
-            if depth == 0:
-                return
+    def value() -> None:
+        token = peek()
+        if token == "$":
+            take("$")
+            name()
+        elif token == '"':
+            take()
+        elif token == "[":
+            take("[")
+            while peek() != "]":
+                value()
+            take("]")
+        elif token == "{":
+            take("{")
+            while peek() != "}":
+                name()
+                take(":")
+                value()
+            take("}")
+        elif token is not None and re.fullmatch(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", token):
+            take()
+        else:
+            name()  # true, false, null or an enum value
+
+    def arguments() -> None:
+        take("(")
+        if peek() == ")":
+            raise _GraphQLSyntaxError("empty argument list")
+        while peek() != ")":
+            name()
+            take(":")
+            value()
+        take(")")
+
+    def type_reference() -> None:
+        if peek() == "[":
+            take("[")
+            type_reference()
+            take("]")
+        else:
+            name()
+        if peek() == "!":
+            take("!")
+
+    def variable_definitions() -> None:
+        take("(")
+        if peek() == ")":
+            raise _GraphQLSyntaxError("empty variable definitions")
+        while peek() != ")":
+            take("$")
+            name()
+            take(":")
+            type_reference()
+            if peek() == "=":
+                take("=")
+                value()
+            directives()
+        take(")")
 
     def directives() -> None:
         while peek() == "@":
             take("@")
             name()
             if peek() == "(":
-                balanced("(", ")")
+                arguments()
 
     def selection_set() -> tuple[list[str], list[str]]:
         fields: list[str] = []
@@ -5880,7 +5934,7 @@ def _graphql_merge_mutation(document: str, operation_name: str | None = None) ->
                 field = name()
             fields.append(field)
             if peek() == "(":
-                balanced("(", ")")
+                arguments()
             directives()
             if peek() == "{":
                 inner_fields, inner_spreads = selection_set()
@@ -5901,7 +5955,7 @@ def _graphql_merge_mutation(document: str, operation_name: str | None = None) ->
                 if peek() not in ("(", "@", "{"):
                     operation = name()
                 if peek() == "(":
-                    balanced("(", ")")
+                    variable_definitions()
                 directives()
                 operations.append((kind, operation, *selection_set()))
             elif peek() == "fragment":
@@ -6023,18 +6077,7 @@ def _api_merge_reason(args: list[_ShellWord]) -> str | None:
 
 
 def _api_merge_in_words(command: str, depth: int) -> str | None:
-    try:
-        segments, nested = _shell_lex(command)
-    except _ShellSyntaxError as error:
-        # Unparseable text that only reads (a GET with a heredoc body that
-        # has an apostrophe) must not be refused; one that may write is.
-        if (
-            re.search(r"\bgh\b.*\bapi\b", command)
-            and re.search(r"/merges?\b|\bgraphql\b", command)
-            and _API_MUTATION_SIGN.search(command)
-        ):
-            raise ProtocolError(f"cannot parse gh api command: {error}") from error
-        return None
+    segments, nested = _shell_lex(command)
     for words in segments:
         texts = [word.text for word in words]
         # The lexer already split at real, unquoted operators; a word that
@@ -6072,17 +6115,28 @@ def _api_merge_in_command(command: str, depth: int = 0) -> str | None:
     ``bash -c``, ``eval`` and command substitutions. Arguments that merely
     mention one are data.
 
-    The whole command is read first; if it cannot be lexed (a heredoc body with
-    an apostrophe), each line is read on its own.
+    The whole command is read first, and its result stands: quoted multi-line
+    text stays one argument. Only when the whole command cannot be lexed (a
+    heredoc body with an apostrophe) is each line read on its own.
     """
-    reason = _api_merge_in_words(command, depth)
-    if reason or "\n" not in command or depth >= 4:
-        return reason
-    for line in command.splitlines():
-        reason = _api_merge_in_command(line, depth + 1)
-        if reason:
-            return reason
-    return None
+    try:
+        return _api_merge_in_words(command, depth)
+    except _ShellSyntaxError as error:
+        if "\n" in command and depth < 4:
+            for line in command.splitlines():
+                reason = _api_merge_in_command(line, depth + 1)
+                if reason:
+                    return reason
+            return None
+        # Unparseable text that only reads must not be refused; one that may
+        # write is.
+        if (
+            re.search(r"\bgh\b.*\bapi\b", command)
+            and re.search(r"/merges?\b|\bgraphql\b", command)
+            and _API_MUTATION_SIGN.search(command)
+        ):
+            raise ProtocolError(f"cannot parse gh api command: {error}") from error
+        return None
 
 
 def api_merge_from_hook(payload: dict) -> str | None:

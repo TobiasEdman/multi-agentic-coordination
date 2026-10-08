@@ -3419,6 +3419,13 @@ def test_merge_hook_refuses_gh_pr_merge_even_with_a_pass(monkeypatch):
         "echo `gh api -X PUT repos/A/B/pulls/47/merge`",
         "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"X\"}) "
         "{ clientMutationId } ...Unknown }'",
+        # Codex review 6070909454 on head b67d212e; each returned no decision.
+        'echo "${MISSING:-$(gh api -X PUT repos/A/B/pulls/47/merge)}"',
+        'echo "${SET:+$(gh api -X PUT repos/A/B/pulls/47/merge)}"',
+        "gh api graphql -f query='query Read($x:) { viewer { login } }'",
+        "gh api graphql -f query='query { repository(owner:, name: \"B\") { name } }'",
+        # A real merge on a later line of a script must still be refused.
+        "echo start\ngh api -X PUT repos/A/B/pulls/47/merge\necho end",
     ],
 )
 def test_merge_hook_refuses_gh_api_merges(monkeypatch, command):
@@ -3475,6 +3482,12 @@ def test_merge_hook_refuses_gh_api_merges(monkeypatch, command):
         "mutation Merge { mergePullRequest(input: {pullRequestId: \"X\"}) "
         "{ clientMutationId } }'",
         "gh api -XGET repos/A/B/pulls/47/merge -f detail=true",
+        # Codex review 6070909454 on head b67d212e; each was refused.
+        "echo 'example:\ngh api -X PUT repos/A/B/pulls/47/merge\nend'",
+        'echo "example:\ngh api -X PUT repos/A/B/pulls/47/merge\nend"',
+        # Inert parameter-expansion controls.
+        "echo \"${MISSING:-gh api -X PUT repos/A/B/pulls/47/merge}\"",
+        "echo ${SET:+'$(gh api -X PUT repos/A/B/pulls/47/merge)'}",
     ],
 )
 def test_merge_hook_leaves_reads_and_mentions_alone(monkeypatch, command):
