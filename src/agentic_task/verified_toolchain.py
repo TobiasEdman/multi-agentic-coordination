@@ -6901,6 +6901,9 @@ def _require_bound_repo(
         }
         if service_command:
             pass
+        elif command == "comms" and len(arguments) == 3 and arguments[1] == "status":
+            # Observation only: never admit a whole comms command family.
+            candidate = arguments[2]
         elif command == "receipt" and len(arguments) > 2 and arguments[1] == "materialize":
             candidate = arguments[2]
         elif command in positions and len(arguments) > positions[command]:

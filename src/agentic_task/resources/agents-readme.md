@@ -130,6 +130,18 @@ and human contributors.
 
    Only the coordination profile performs repository bootstrap or refresh.
 
+   After installation, the same verified coordination wrapper can forward
+   exactly `agentic-task -- comms status "$REPOSITORY"` to observe existing
+   local communication history. No additional forwarded arguments are
+   accepted. This reads `Path.home()/.agents/continuity/comms-protocol/` and
+   does not honor `AGENT_CONTINUITY_HOME`. Missing, empty or corrupt history
+   exits 2; valid history retains `authority: local-coordination-only` and
+   `completion_verified: false`. It creates no state or locks and grants no
+   review, claim or integration authority. Record/consumer mutations,
+   `author` and `integrate` remain outside this dispatch. The installed
+   release must contain this admission; candidate tests are not a runtime
+   upgrade or native acceptance.
+
    A missing lock or canonical v4 placeholder is intentionally accepted only
    by the exact coordination bootstrap command below, so standalone `verify`
    refuses those two pre-migration states. Run this command directly instead;
