@@ -114,7 +114,7 @@ acceptance is supplied by admitting this specification.
         "full_name",
         "default_branch"
       ],
-      "binding": "Exact expected immutable repository ids and owner/name; default branch must equal the intended integration base.",
+      "binding": "Exact expected immutable repository ids and owner/name. The intended base must equal the authenticated default_branch; this is an explicitly admitted new-reader refusal, not a claim about legacy gate policy.",
       "pagination": "none"
     },
     {
@@ -132,7 +132,7 @@ acceptance is supplied by admitting this specification.
         "protected",
         "protection.enabled"
       ],
-      "binding": "Base name is validated before interpolation; protected is a real boolean and integration requires true; a protected branch requires boolean protection.enabled to classify classic policy.",
+      "binding": "Base name is validated before interpolation. protected must be a real boolean; this reader explicitly refuses false. For true, boolean protection.enabled classifies classic policy. Requiring a protected base is an admitted additional refusal; the legacy gate remains unchanged.",
       "pagination": "none"
     },
     {
@@ -159,7 +159,7 @@ acceptance is supplied by admitting this specification.
       "permissions": [
         "metadata:read"
       ],
-      "trigger": "Always, including classic-protected, rulesets-only and unprotected branches.",
+      "trigger": "For every candidate reaching policy collection, including classic-protected and rulesets-only branches. A verified unprotected branch is refused by the explicit new-reader target guard; this does not reinterpret legacy empty-contract policy as unreadable.",
       "fields": [
         "[].type",
         "[].parameters.required_status_checks[].context",
@@ -176,7 +176,7 @@ acceptance is supplied by admitting this specification.
       "permissions": [
         "pull_requests:read"
       ],
-      "trigger": "Latest canonical PASS discovery, authenticated GATE replay and later BLOCK collection.",
+      "trigger": "Separate fresh complete collections for canonical PASS discovery, authenticated GATE replay and later-BLOCK scanning, in the order specified by evidence_read_timing. No cross-phase cache reuse.",
       "fields": [
         "[].id",
         "[].html_url",
@@ -310,7 +310,7 @@ acceptance is supplied by admitting this specification.
         "base.repo.node_id",
         "merge_commit_sha"
       ],
-      "binding": "Bound PR and same repository identities; head exact; base ref exact. merge_commit_sha is a candidate only until its parents and CI are authenticated.",
+      "binding": "Bound PR number and immutable id/node_id; base.repo and head.repo must both be non-null objects with id/node_id equal to the expected base repository. Different-repository forks and null/missing head.repo (including a deleted fork) are explicit additional refusals. Head SHA and base ref must be exact. merge_commit_sha is only a candidate until parents and CI are authenticated.",
       "pagination": "none",
       "api_version": "2022-11-28 for the carry-forward merge_commit_sha read; do not change the global API version"
     },
@@ -456,15 +456,16 @@ acceptance is supplied by admitting this specification.
       "body": "Exactly repository_ids:[expected repository_id] plus the final fixed read permission mapping. No all-repository token, supplied bearer fallback or arbitrary additional permission.",
       "count": "At most once per reader instance; no automatic refresh or mint retry.",
       "response": "Retain any returned usable token before validating expiry, exact permissions, one repository and immutable repository identity, so a rejected envelope can still be revoked.",
-      "uncertainty": "Lost mint response may leave an unknown live token. Report credential cleanup uncertainty; do not mint another."
+      "uncertainty": "A mint send attempt always enters the private finally cleanup path, including a lost or rejected response. Retain any usable returned token before envelope validation. With no recoverable token value, revocation cannot be addressed: report cleanup uncertain and never fabricate a token, retry mint, or claim successful revocation."
     },
     {
       "method": "DELETE",
       "path": "/installation/token",
       "authorization": "exact token minted by this instance",
       "body": null,
-      "count": "At most one automatic revoke attempt; no repository mutations.",
-      "result": "Cleanup completed/failed/uncertain remains separate from gate result; expiry does not retroactively turn failed reads into valid evidence."
+      "count": "In a finally entered after any mint send attempt, issue exactly one automatic DELETE if a usable minted token was captured, whether evidence succeeds or fails, including validation, page/item/request/byte/wall-time limits. With no usable token after an attempted mint, report cleanup uncertainty instead of issuing an unauthenticated or guessed-token request. No revoke retry or repository mutation.",
+      "result": "Record cleanup completed/failed/uncertain separately from evidence/gate outcome. A failed evidence read remains failed after successful cleanup; cleanup failure or uncertainty cannot become operational success. Tests exhaust request, page/item, byte and wall-time budgets after a captured mint and still observe the one bounded DELETE; also test malformed mint with captured token, lost mint response without a token, and revoke failure/timeout.",
+      "budget": "Revocation is outside the 256-request, 32MiB aggregate-response and 120-second reader evidence budgets, so their exhaustion cannot suppress cleanup. The single revoke attempt retains its own 15-second total request deadline, 1MiB response bound, same restricted sender and fixed DELETE route. Keep the sender alive through finally and retire it afterward. A cleanup exception never erases the primary evidence failure."
     }
   ],
   "pagination_and_resource_bounds": {
@@ -478,7 +479,7 @@ acceptance is supplied by admitting this specification.
       "max_request_seconds": 15,
       "max_reader_wall_seconds": 120
     },
-    "limit_semantics": "New aggregate bounds may reject exceptionally large otherwise-readable histories; they must be explicit documented resource refusals and can never turn a truncated collection into a successful empty/partial history.",
+    "limit_semantics": "New aggregate bounds may reject exceptionally large otherwise-readable histories; they must be explicit documented resource refusals and can never turn a truncated collection into a successful empty/partial history. These aggregate limits govern authentication/mint/evidence work, never the mandatory finally cleanup attempt; that attempt has its own fixed per-request limits as specified above.",
     "rest": [
       "Expose validated response headers from the bounded transport; current _send_json returns JSON only, so pagination must not pretend Link metadata is already available.",
       "Validate Link origin, route identity, fixed query and advancing page number. A /repositories/{expected immutable repository_id}/... alias is valid metadata only when suffix exactly matches the current bound resource. Reconstruct the next URL from the fixed canonical /repos/{owner}/{repo}/... builder; never send the Link URL directly. Reject foreign ids/routes, added filters, cycles or conflicting relations.",
@@ -520,7 +521,7 @@ acceptance is supplied by admitting this specification.
     {
       "id": "P05",
       "case": "Presentation/refusal grammar",
-      "must_preserve": "Canonical positive decisions remain strict while hidden/noisy/Unicode/rendered malformed vetoes cannot disappear. Preserve all existing parser fixtures and mutation proof; do not reimplement weaker parsing in reader."
+      "must_preserve": "Canonical positive decisions remain strict while hidden/noisy/Unicode/rendered malformed vetoes cannot disappear. Preserve all existing parser fixtures and mutation proof; do not reimplement weaker parsing in reader. The sole positive path is merge_gate_reading with the explicit reader dependency followed by evaluate_gate_readings; pure evaluator output alone grants no authority."
     },
     {
       "id": "P06",
@@ -535,7 +536,7 @@ acceptance is supplied by admitting this specification.
     {
       "id": "P08",
       "case": "Exact target and freshness",
-      "must_preserve": "Open nondraft bound PR, same repository identities, intended default protected base, full exact head and base ref; live ref replaces frozen PR base oid; successful read stamp is reader-owned and 0..300 seconds old; verdict predates it."
+      "must_preserve": "Preserve full exact head and base ref, authenticated live base tip rather than frozen PR base oid, reader-owned read_at freshness of 0..300 seconds and verdict timestamp not later than read_at. Capture read_at immediately after the final successful primary evidence read, including final PR/head/base rechecks, before token cleanup; never at reader creation or first request, and never refresh it with cleanup completion. Failed or incomplete evidence gets no successful snapshot timestamp. Immutable target identity, nondraft/same-repository head and default protected base are explicitly listed additional new-reader refusals, not assertions of legacy behavior."
     },
     {
       "id": "P09",
@@ -690,6 +691,21 @@ acceptance is supplied by admitting this specification.
     ],
     "nonvacuous_tests": "Clear both autouse NO_PROXY/no_proxy wildcards; prove default mode contacts a synthetic local proxy while restricted mode reaches the local target with zero proxy hits. Prove ambient private-CA overrides are honored only by default mode, preserve hostname verification, interleave instances and retain task0058 PID publication and deadline/cleanup regressions.",
     "trust_boundary": "The proven dependency is caller proxy and SSL_CERT_FILE/SSL_CERT_DIR inheritance. Retain ordinary platform trust roots and certificate/hostname verification; do not add a CA store policy, certificate pinning or OS-trust redesign."
+  },
+  "admitted_additional_target_refusals": {
+    "applicability": "Only the new explicitly injected reader path; legacy integration and human-approval behavior remain unchanged.",
+    "base": "Require the intended base to equal R03 default_branch and require R04 protected to be true. Legacy _required_contexts can accept verified protected=false and an empty policy contract; this new-reader restriction is intentional, not preservation of that behavior.",
+    "pull": "Require an open, nondraft, unmerged PR with exact expected immutable PR/repository identities. Both head.repo and base.repo must be present and equal the expected repository ids. Reject forks, missing/null head.repo and mismatched identities before positive evaluation.",
+    "policy": "A protected base may still have a verified empty required-check contract; preserve the canonical rule requiring every normalized observed check to pass in that case. Rulesets-only protected bases remain supported. Do not convert unreadable policy into an empty contract.",
+    "tests": "Distinguish protected nondefault, default unprotected, different-repository fork, deleted-fork null head.repo and missing/malformed identities from a valid same-repository default protected base. Prove legacy paths retain their prior behavior."
+  },
+  "canonical_positive_path": "The only positive gate path is existing merge_gate_reading with an explicit instance-scoped reader dependency, then existing evaluate_gate_readings over the internally authenticated verdict and snapshot. Inject the same reader into canonical PASS discovery, durable-carrier verification, authenticated GATE replay and snapshot construction. Preserve those parsers and the evaluator; do not add a parallel evaluator, direct reader.allow method, global monkeypatch or caller-supplied positive snapshot. A direct call to the pure evaluator alone grants no authority.",
+  "evidence_read_timing": {
+    "read_at": "Reader-owned UTC timestamp immediately after the last successful evidence read and final tuple rechecks, before cleanup; preserve the existing evaluator 0..300-second bound. Cleanup consumes no evidence budget and cannot refresh this stamp.",
+    "comment_collections": "Use three separate complete bounded R07 collections in canonical order: PASS discovery; authenticated GATE replay after selected R08 carrier verification; later-BLOCK scanning during the snapshot after check-rollup reads. Do not share one R07 collection across these phases. Within the later-BLOCK phase, one complete collection serves all authenticated spanned base SHAs. Every phase counts toward the same finite evidence budgets and incomplete collection refuses.",
+    "carrier": "R08 independently verifies the selected immutable carrier and its exact body before positive evaluation. A later collection must not silently select a different PASS to rescue the originally selected invalid carrier.",
+    "limitations": "Separate reads and final tuple rechecks do not make GitHub history atomic, preserve deleted comments, or close the read/effect race. Preserve P07; do not invent a durable ledger authority.",
+    "tests": "Record a deterministic clock and distinct phase response envelopes; assert late/same-second BLOCK appears in the later collection, discovery cache is not reused for gates or BLOCKs, and read_at is taken after final evidence but before cleanup. A 120-second evidence span must not start with a pre-aged read_at."
   }
 }
 ```
