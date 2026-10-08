@@ -127,7 +127,10 @@ def test_review_workflow_pins_actions_and_uses_trusted_base_policy() -> None:
     arguments = text[text.index("claude_args: |") :]
     arguments = arguments[: arguments.index("\n      #")]
     assert '--disallowedTools "*"' in arguments
-    assert "--permissionMode dontAsk" in arguments
+    assert "--permission-mode dontAsk" in arguments
+    # The action forwards flags it does not parse to the CLI unchanged, and
+    # the CLI rejects the camelCase spelling, failing every lens before review.
+    assert "--permissionMode" not in arguments
     assert "--allowedTools" not in arguments
     assert "track_progress: false" in text
     assert "is advisory and is not a required reviewer gate" in text

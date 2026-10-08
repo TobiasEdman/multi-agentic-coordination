@@ -302,7 +302,7 @@ jobs:
           claude_args: |
             --max-turns 1
             --disallowedTools "*"
-            --permissionMode dontAsk
+            --permission-mode dontAsk
 
       # What actually bounds this step, in order of how well it is established:
       #
@@ -313,9 +313,13 @@ jobs:
       #      is declared in this file, and the tests assert it — including by
       #      forbidding the write scope anywhere in this workflow, which is
       #      why it is described here rather than spelled.
-      #   2. `--disallowedTools "*"` with `--permissionMode dontAsk`, so the
+      #   2. `--disallowedTools "*"` with `--permission-mode dontAsk`, so the
       #      model is offered no tools and any call that reached the permission
-      #      layer is denied rather than prompted.
+      #      layer is denied rather than prompted. The pinned action consumes
+      #      `--disallowedTools` itself, in either spelling, but passes every
+      #      flag it does not recognise to the CLI verbatim. The CLI only
+      #      accepts the hyphenated `--permission-mode`; the camelCase form
+      #      used here earlier made every lens exit before reviewing.
       #   3. `--max-turns 1`.
       #
       # An earlier version passed `--allowedTools ""` and claimed on this line
