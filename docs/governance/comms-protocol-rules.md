@@ -447,14 +447,17 @@ citattecken och escape: bara en ociterad operator — även fasthängd
 (`merge;echo`) — avgränsar kommandon, medan `';'` och `\;` är data; `#`
 inleder en kommentar bara i början av ett ord, så `X-Note:\ #tag` är ett ord;
 omdirigeringar (`graphql>/dev/null`) skiljs från endpointen; `$(…)`,
-backticks och `<(…)` — även inom dubbla citattecken — läses som egna
-kommandon. Korta flaggkluster och `=`-former tolkas som i gh (`-iX PUT`,
+backticks och `<(…)` — även inom dubbla citattecken och i `${X:-…}` — läses
+som egna kommandon. Lyckas läsningen av hela kommandot gäller dess resultat,
+så citerad flerradstext förblir ett argument; bara ett kommando som inte kan
+läsas (en heredoc-kropp med apostrof) läses rad för rad. Korta flaggkluster och `=`-former tolkas som i gh (`-iX PUT`,
 `-iXPUT`, `-X=GET`, `--method=PUT`). GraphQL tolkas strukturellt:
 operationstyp, valfritt namn, variabeldefinitioner och direktiv konsumeras
 innan urvalet, och bara fältval räknas — alias, argument, strängar och
 `$variabler` gör det inte; fragment följs; `operationName` väljer den operation
-GitHub kör. En fråga med skalexpansion (`"$Q"`, `"mutation { $FIELD … }"`)
-eller syntaxfel kan inte granskas och nekas.
+GitHub kör. Argument, värden, variabeldefinitioner och typer prövas mot
+GraphQL-grammatiken (inte mot schemat). En fråga med skalexpansion (`"$Q"`,
+`"mutation { $FIELD … }"`) eller grammatikfel kan inte granskas och nekas.
 
 Läsningar förblir obeslutade: `GET pulls/<n>/merge` (även `-X=GET`),
 `merged_by`-frågor, mutationer som inte mergar och kommandon som bara nämner
