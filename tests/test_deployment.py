@@ -1283,7 +1283,7 @@ def test_policy_resolver_rechecks_db_and_bundle_and_fails_closed(tmp_path: Path)
     registration["active_policy_hash"] = "f" * 64
     with pytest.raises(pilot.ConfigurationError, match="does not match"):
         resolve()
-    assert store.calls == 4
+    assert store.calls == 5  # Initial read freezes the exact current owner binding.
 
     registration["active_policy_hash"] = pilot._canonical_hash(policy_value)
     stale = now + pilot.MAX_POLICY_EVIDENCE_TTL_SECONDS
@@ -2764,6 +2764,11 @@ def test_github_merge_gateway_builder_requires_explicit_app_configuration(
         "AGENTIC_GITHUB_INSTALLATION_ID": "456",
     }
     evidence = {
+        "organization_id": pilot.EXPECTED_ORGANIZATION_ID,
+        "project_id": pilot.EXPECTED_PROJECT_ID,
+        "git_host_repository_id": pilot.EXPECTED_GIT_HOST_REPOSITORY_ID,
+        "service_identity": pilot.EXPECTED_SERVICE_IDENTITY,
+        "target_branch": pilot.EXPECTED_TARGET_BRANCH,
         "policy_version": "2026-08-21.1",
         "policy_commit": "a" * 40,
         "policy_hash": "b" * 64,
@@ -3428,3 +3433,46 @@ def test_launchd_readme_tracks_current_release_wheel() -> None:
 
     assert "multi_agentic-0.7.7-py3-none-any.whl" in readme
     assert "multi_agentic-0.7.0-py3-none-any.whl" not in readme
+
+
+@pytest.mark.parametrize("field,value", [
+    ("project_id", "synthetic-business-app-project"), ("git_host_repository_id", "900000000001"),
+    ("canonical_remote", "https://github.com/SyntheticPerson/synthetic-business-app.git"), ("enabled", False),
+])
+def test_factory_restore_rejects_foreign_in_memory_registration(field, value):
+    catalog = pilot.load_worker_catalog(ROOT / "deploy" / "worker-catalog.empty.json",
+                                        canonical_remote=pilot.BOOTSTRAP_CANONICAL_REMOTE)
+    factory = pilot.GovernanceBackendFactory(catalog, b"s" * 32,
+                                            canonical_remote=pilot.BOOTSTRAP_CANONICAL_REMOTE)
+    state = factory.create().export_state()
+    state["coordination"]["repositories"][pilot.EXPECTED_PROJECT_ID][field] = value
+    before = json.dumps(state, sort_keys=True)
+    with pytest.raises(pilot.ConfigurationError, match="restored repository"):
+        factory.restore(state)
+    assert json.dumps(state, sort_keys=True) == before
+
+
+def test_unchanged_worker_rejects_synthetic_business_app_before_model_or_git(tmp_path):
+    path = tmp_path / "synthetic-business-app-bundle.json"
+    path.write_text(json.dumps({"canonical_remote": "https://github.com/SyntheticPerson/synthetic-business-app.git",
+                                "policy": {}, "policy_commit": "a" * 40}))
+    before = path.read_bytes()
+    with pytest.raises(pilot_worker.WorkerConfigurationError, match="repository binding"):
+        pilot_worker._load_policy(path, b"s" * 32)
+    assert path.read_bytes() == before
+
+
+def test_unchanged_merge_effect_builder_rejects_synthetic_business_app(monkeypatch):
+    from agentic_task import pilot_merge_recovery
+    from agentic_task.merge_recovery import MergeRecoveryRegistry
+
+    config = SimpleNamespace(enabled=True, project_id="synthetic-business-app-project")
+    monkeypatch.setattr(MergeRecoveryRegistry, "config", lambda _self, _cursor: config)
+
+    class Store:
+        @contextmanager
+        def transaction(self):
+            yield object()
+
+    with pytest.raises(pilot.ConfigurationError, match="registered pilot"):
+        pilot_merge_recovery.build_dispatcher({"AGENTIC_GITHUB_APP_ID": "4242"}, Store(), object(), object())

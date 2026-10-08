@@ -22,25 +22,23 @@ import stat
 import sys
 from typing import Any
 
+from agentic_task.deployment_profile import (DeploymentProfile, DeploymentProfileError,
+    PILOT_BOOTSTRAP, pilot_context, require_pilot)
 from agentic_task.github_app import GitHubAppTransport
 from agentic_task.github_integration import GitHubError
 from agentic_task.governance_policy import validate_policy
 
 
-PROJECT_ID = "example-consumer-pilot"
-ORGANIZATION_ID = "example-consumer-pilot-org"
-GIT_HOST_REPOSITORY_ID = "1000000001"
-SERVICE_IDENTITY = "github-app:example-consumer-governance"
-INTEGRATION_APP_SLUG = "example-consumer-governance"
+PROJECT_ID = PILOT_BOOTSTRAP.project_id
+ORGANIZATION_ID = PILOT_BOOTSTRAP.organization_id
+GIT_HOST_REPOSITORY_ID = PILOT_BOOTSTRAP.git_host_repository_id
+SERVICE_IDENTITY = PILOT_BOOTSTRAP.service_identity
+INTEGRATION_APP_SLUG = PILOT_BOOTSTRAP.integration_app_slug
 GITHUB_ACTIONS_APP_ID = 15368
-TARGET_BRANCH = "main"
-POLICY_PATH = ".agents/agent-governance.json"
-GOVERNANCE_CHECK = "agent-governance/quorum"
-REQUIRED_CHECK_APPS = {
-    "lint": GITHUB_ACTIONS_APP_ID,
-    "project-build": GITHUB_ACTIONS_APP_ID,
-    "project-check": GITHUB_ACTIONS_APP_ID,
-}
+TARGET_BRANCH = PILOT_BOOTSTRAP.target_branch
+POLICY_PATH = PILOT_BOOTSTRAP.policy_path
+GOVERNANCE_CHECK = PILOT_BOOTSTRAP.governance_check
+REQUIRED_CHECK_APPS = dict(PILOT_BOOTSTRAP.required_check_apps)
 MAX_EVIDENCE_TTL_SECONDS = 300
 MAX_PRIVATE_FILE_BYTES = 65_536
 _SHA_RE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})?\Z")
@@ -60,16 +58,13 @@ def canonical_hash(value: object) -> str:
 
 
 def pilot_repository_identity(repository: object) -> tuple[str, str]:
-    if not isinstance(repository, str) or repository != repository.strip():
-        raise VerificationError("GitHub repository must be an exact owner/name binding")
-    parts = repository.split("/")
-    if (
-        len(parts) != 2
-        or _GITHUB_OWNER_RE.fullmatch(parts[0]) is None
-        or parts[1] != "example-consumer"
-    ):
-        raise VerificationError("GitHub repository must be an exact owner/example-consumer binding")
-    return repository, f"https://github.com/{repository}.git"
+    try:
+        if not isinstance(repository, str):
+            raise DeploymentProfileError("invalid GitHub repository")
+        context = pilot_context(f"https://github.com/{repository}.git")
+        return repository, context.canonical_remote
+    except DeploymentProfileError as exc:
+        raise VerificationError(str(exc)) from exc
 
 
 def sign_bundle(payload: Mapping[str, Any], key: bytes) -> str:
@@ -92,7 +87,7 @@ def _commit_sha(branch: Mapping[str, Any]) -> str:
 
 
 def _verify_protection(
-    protection: Mapping[str, Any], *, integration_app_id: int
+    protection: Mapping[str, Any], *, integration_app_id: int, context: DeploymentProfile = PILOT_BOOTSTRAP
 ) -> dict[str, bool]:
     if (
         not isinstance(integration_app_id, int)
@@ -122,7 +117,7 @@ def _verify_protection(
                 app_bound = False
                 break
             observed[str(item["context"])] = int(item["app_id"])
-    expected = {**REQUIRED_CHECK_APPS, GOVERNANCE_CHECK: integration_app_id}
+    expected = {**dict(context.required_check_apps), context.governance_check: integration_app_id}
     app_bound = app_bound and observed == expected
     users = restrictions.get("users") if isinstance(restrictions, Mapping) else None
     teams = restrictions.get("teams") if isinstance(restrictions, Mapping) else None
@@ -131,7 +126,7 @@ def _verify_protection(
         isinstance(apps, list)
         and len(apps) == 1
         and isinstance(apps[0], Mapping)
-        and apps[0].get("slug") == INTEGRATION_APP_SLUG
+        and apps[0].get("slug") == context.integration_app_slug
         and apps[0].get("id") == integration_app_id
     )
     summary = {
@@ -159,6 +154,7 @@ def build_signed_bundle(
     ttl_seconds: int = MAX_EVIDENCE_TTL_SECONDS,
     gh_json: Callable[[str], Mapping[str, Any]],
     now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    context: DeploymentProfile | None = None,
 ) -> dict[str, Any]:
     if (
         isinstance(ttl_seconds, bool)
@@ -166,14 +162,21 @@ def build_signed_bundle(
         or not 1 <= ttl_seconds <= MAX_EVIDENCE_TTL_SECONDS
     ):
         raise VerificationError("policy evidence TTL must be between 1 and 300 seconds")
-    repository_full_name, canonical_remote = pilot_repository_identity(repository)
+    try:
+        context = pilot_context(f"https://github.com/{repository}.git") if context is None else context
+        require_pilot(context)
+        if repository != f"{context.github_owner}/{context.github_repository}":
+            raise DeploymentProfileError("repository conflicts with selected deployment context")
+    except DeploymentProfileError as exc:
+        raise VerificationError(str(exc)) from exc
+    repository_full_name, canonical_remote = repository, context.canonical_remote
     repository_record = gh_json(f"repos/{repository_full_name}")
     owner = repository_record.get("owner")
     if (
-        str(repository_record.get("id")) != GIT_HOST_REPOSITORY_ID
+        str(repository_record.get("id")) != context.git_host_repository_id
         or repository_record.get("full_name") != repository_full_name
         or repository_record.get("private") is not True
-        or repository_record.get("default_branch") != TARGET_BRANCH
+        or repository_record.get("default_branch") != context.target_branch
     ):
         raise VerificationError("authenticated repository identity does not match the pilot")
     if not isinstance(owner, Mapping) or owner.get("type") != "Organization":
@@ -181,17 +184,17 @@ def build_signed_bundle(
             "private app-only branch restriction requires an organization-owned repository"
         )
 
-    branch_endpoint = f"repos/{repository_full_name}/branches/{TARGET_BRANCH}"
+    branch_endpoint = f"repos/{repository_full_name}/branches/{context.target_branch}"
     first_branch = gh_json(branch_endpoint)
     if first_branch.get("protected") is not True:
         raise VerificationError("main is not reported as a protected branch")
     commit = _commit_sha(first_branch)
     protection = gh_json(f"{branch_endpoint}/protection")
     protection_summary = _verify_protection(
-        protection, integration_app_id=integration_app_id
+        protection, integration_app_id=integration_app_id, context=context
     )
     content = gh_json(
-        f"repos/{repository_full_name}/contents/{POLICY_PATH}?ref={commit}"
+        f"repos/{repository_full_name}/contents/{context.policy_path}?ref={commit}"
     )
     if content.get("encoding") != "base64" or not isinstance(content.get("content"), str):
         raise VerificationError("protected policy content is not base64 encoded")
@@ -212,11 +215,11 @@ def build_signed_bundle(
     policy_repository = policy.get("repository")
     if not isinstance(policy_repository, Mapping) or not all(
         (
-            policy.get("project_id") == PROJECT_ID,
-            policy.get("service_identity") == SERVICE_IDENTITY,
-            TARGET_BRANCH in policy.get("target_branches", []),
+            policy.get("project_id") == context.project_id,
+            policy.get("service_identity") == context.service_identity,
+            context.target_branch in policy.get("target_branches", []),
             policy_repository.get("canonical_remote") == canonical_remote,
-            str(policy_repository.get("git_host_repository_id")) == GIT_HOST_REPOSITORY_ID,
+            str(policy_repository.get("git_host_repository_id")) == context.git_host_repository_id,
         )
     ):
         raise VerificationError("protected policy is bound to another authority domain")
@@ -230,11 +233,11 @@ def build_signed_bundle(
     verified_at = int(timestamp.astimezone(timezone.utc).timestamp())
     payload: dict[str, Any] = {
         "schema_version": "1.0",
-        "organization_id": ORGANIZATION_ID,
-        "project_id": PROJECT_ID,
+        "organization_id": context.organization_id,
+        "project_id": context.project_id,
         "canonical_remote": canonical_remote,
-        "git_host_repository_id": GIT_HOST_REPOSITORY_ID,
-        "target_branch": TARGET_BRANCH,
+        "git_host_repository_id": context.git_host_repository_id,
+        "target_branch": context.target_branch,
         "policy_commit": commit,
         "policy": policy,
         "verified_at": verified_at,
@@ -245,13 +248,13 @@ def build_signed_bundle(
             "repository_private": True,
             "repository_owner_type": "Organization",
             "organization_owned": True,
-            "default_branch": TARGET_BRANCH,
+            "default_branch": context.target_branch,
             "branch_protected": True,
             "branch_protection_hash": canonical_hash(protection),
             "protection": protection_summary,
-            "required_check_apps": REQUIRED_CHECK_APPS,
+            "required_check_apps": dict(context.required_check_apps),
             "integration_app_id": integration_app_id,
-            "integration_app_slug": INTEGRATION_APP_SLUG,
+            "integration_app_slug": context.integration_app_slug,
             "policy_blob_sha": blob_sha,
         },
     }

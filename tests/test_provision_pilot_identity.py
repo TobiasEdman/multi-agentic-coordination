@@ -519,3 +519,128 @@ def test_rotation_requires_old_coordination_session_to_be_stopped_or_expired() -
     second = provisioner._rotated_session_id("b" * 64, "principal-1")
     assert first.startswith("pilot-session-")
     assert first != second
+
+
+def _fixture_manifest(context, private_key):
+    manifest = _operator_manifest(private_key)
+    manifest["organization"]["id"] = context.organization_id
+    manifest["repository"] = {name: getattr(context, name) for name in (
+        "project_id", "canonical_remote", "git_host_repository_id", "service_identity", "target_branch")}
+    return manifest
+
+
+def _fixture_authorization(context, manifest, key, operation="pilot.identity.provision"):
+    artifact = signer.build_authorization(manifest, key, operation=operation,
+        human_principal_id="human:tobias", device_id="test-tobias-device-id", issued_at=1000,
+        ttl_seconds=120, nonce="synthetic-authorization-nonce", context=context)
+    return artifact, provisioner.verify_operator_authorization(artifact, manifest,
+        operation=operation, now_epoch=1001, context=context)
+
+
+def test_interleaved_context_catalogs_and_signed_wire_format(tmp_path):
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import synthetic_business_app
+    key = Ed25519PrivateKey.generate()
+    contexts = [PILOT_BOOTSTRAP, synthetic_business_app(), PILOT_BOOTSTRAP]
+    for context in contexts:
+        manifest = _fixture_manifest(context, key)
+        path = tmp_path / "synthetic-manifest.json"
+        path.write_text(json.dumps(manifest))
+        assert provisioner.load_manifest(path, context=context) == manifest
+        catalog = provisioner._build_catalog(manifest, context=context)
+        artifact, authorization = _fixture_authorization(context, manifest, key)
+        assert set(artifact) == provisioner.OPERATOR_AUTHORIZATION_FIELDS
+        assert artifact["project_id"] == authorization.project_id == context.project_id
+        assert authorization.manifest_identity == context.identity
+        assert authorization.manifest_hash == provisioner._canonical_hash(manifest)
+        assert catalog["project_id"] == context.project_id
+        assert {item["canonical_remote"] for item in catalog["clones"]} == {context.canonical_remote}
+        if context == PILOT_BOOTSTRAP:
+            # Context threading must not change a single signed byte.
+            without_context = signer.build_authorization(manifest, key, operation="pilot.identity.provision",
+                human_principal_id="human:tobias", device_id="test-tobias-device-id", issued_at=1000,
+                ttl_seconds=120, nonce="synthetic-authorization-nonce")
+            assert artifact == without_context
+
+
+@pytest.mark.parametrize("field", ["organization_id", "project_id", "canonical_remote", "git_host_repository_id", "service_identity", "target_branch"])
+def test_manifest_identity_must_match_before_signing_or_verification(field):
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    key = Ed25519PrivateKey.generate()
+    context = PILOT_BOOTSTRAP
+    manifest = _fixture_manifest(context, key)
+    artifact, _ = _fixture_authorization(context, manifest, key)
+    if field == "organization_id":
+        manifest["organization"]["id"] = "synthetic-other-domain"
+    elif field == "canonical_remote":
+        manifest["repository"][field] = "https://github.com/OtherOwner/example-consumer.git"
+    else:
+        manifest["repository"][field] = "different"
+    with pytest.raises(provisioner.ProvisioningError, match="another repository"):
+        _fixture_authorization(context, manifest, key)
+    with pytest.raises(provisioner.ProvisioningError, match="another repository"):
+        provisioner.verify_operator_authorization(artifact, manifest, operation="pilot.identity.provision",
+            now_epoch=1001, context=context)
+
+
+@pytest.mark.parametrize("operation", ["pilot.policy.activate", "pilot.repository.rebind", "pilot.credentials.rotate"])
+def test_pax_signing_verification_and_all_consumers_reject_active_authority(operation):
+    from test_deployment_profile import synthetic_business_app, NoEffects
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    key = Ed25519PrivateKey.generate()
+    context = synthetic_business_app()
+    manifest = _fixture_manifest(context, key)
+    artifact, authorization = _fixture_authorization(context, manifest, key)
+    with pytest.raises(provisioner.ProvisioningError, match="exact reviewed"):
+        _fixture_authorization(context, manifest, key, operation)
+    with pytest.raises(provisioner.ProvisioningError, match="exact reviewed"):
+        provisioner.verify_operator_authorization(artifact, manifest, operation=operation,
+            now_epoch=1001, context=context)
+    consumers = [
+        lambda: provisioner.provision(NoEffects(), manifest, b"s" * 32, authorization,
+            ttl_seconds=300, now_epoch=1001, context=context),
+        lambda: provisioner.rotate_credentials(NoEffects(), manifest, b"s" * 32, authorization,
+            ttl_seconds=300, context=context),
+        lambda: provisioner.rebind_repository(NoEffects(), manifest, authorization,
+            bundle_path=Path("/unused"), policy_evidence_key=b"s" * 32, integration_app_id=42, context=context),
+        lambda: provisioner.activate_registration(NoEffects(), authorization=authorization,
+            manifest_hash=authorization.manifest_hash, bundle_path=Path("/unused"),
+            policy_evidence_key=b"s" * 32, integration_app_id=42, context=context),
+    ]
+    for consume in consumers:
+        with pytest.raises(provisioner.ProvisioningError, match="exact reviewed"):
+            consume()
+    # The same verified tenant authorization cannot be transplanted onto pilot.
+    pilot_manifest = _fixture_manifest(PILOT_BOOTSTRAP, key)
+    with pytest.raises(provisioner.ProvisioningError, match="selected context"):
+        provisioner.provision(NoEffects(), pilot_manifest, b"s" * 32, authorization,
+            ttl_seconds=300, now_epoch=1001, context=PILOT_BOOTSTRAP)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("project_id", "synthetic-other-project"), ("manifest_identity", ("wrong",) * 6),
+    ("manifest_hash", "f" * 64), ("operation", "pilot.other"),
+])
+def test_every_consumer_compares_retained_authorization_before_sql(field, value):
+    from dataclasses import replace
+    from test_deployment_profile import NoEffects
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    key = Ed25519PrivateKey.generate()
+    context = PILOT_BOOTSTRAP
+    manifest = _fixture_manifest(context, key)
+    for operation in ("pilot.identity.provision", "pilot.policy.activate", "pilot.repository.rebind", "pilot.credentials.rotate"):
+        _, authorization = _fixture_authorization(context, manifest, key, operation)
+        authorization = replace(authorization, **{field: value})
+        kwargs = dict(bundle_path=Path("/unused"), policy_evidence_key=b"s" * 32, integration_app_id=42, context=context)
+        with pytest.raises(provisioner.ProvisioningError, match="selected context"):
+            if operation == "pilot.identity.provision":
+                provisioner.provision(NoEffects(), manifest, b"s" * 32, authorization,
+                    ttl_seconds=300, now_epoch=1001, context=context)
+            elif operation == "pilot.policy.activate":
+                provisioner.activate_registration(NoEffects(), authorization=authorization,
+                    manifest_hash=provisioner._canonical_hash(manifest), **kwargs)
+            elif operation == "pilot.repository.rebind":
+                provisioner.rebind_repository(NoEffects(), manifest, authorization, **kwargs)
+            else:
+                provisioner.rotate_credentials(NoEffects(), manifest, b"s" * 32, authorization,
+                    ttl_seconds=300, context=context)

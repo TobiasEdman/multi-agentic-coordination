@@ -21,9 +21,11 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 import uuid
 
+from agentic_task.deployment_profile import (DeploymentProfile, DeploymentProfileError,
+    PILOT_BOOTSTRAP, pilot_context, require_pilot, remote_identity, lock_repository_registration)
 from agentic_task.approval import (
     AgentIdentity,
     ApprovalEngine,
@@ -38,7 +40,7 @@ from agentic_task.claim_authority import (
     claim_authority_digest,
 )
 from agentic_task.coordination import InMemoryCoordinationBackend
-from agentic_task.governance_policy import validate_policy
+from agentic_task.governance_policy import normalize_remote, validate_policy
 from agentic_task.postgres import PostgresStore
 from agentic_task.protected_paths import is_protected_control_path
 from agentic_task.remote import OPERATION_PATHS
@@ -50,18 +52,18 @@ from agentic_task.service import POLICY_BINDING_FIELDS, create_app
 from agentic_task.vendor_identity import require_canonical_vendor
 
 
-EXPECTED_PROJECT_ID = "example-consumer-pilot"
-EXPECTED_ORGANIZATION_ID = "example-consumer-pilot-org"
-BOOTSTRAP_CANONICAL_REMOTE = "https://github.com/TobiasEdman/example-consumer.git"
-EXPECTED_GIT_HOST_REPOSITORY_ID = "1000000001"
-EXPECTED_SERVICE_IDENTITY = "github-app:example-consumer-governance"
-EXPECTED_TARGET_BRANCH = "main"
-EXPECTED_GITHUB_OWNER = "TobiasEdman"
-EXPECTED_GITHUB_REPOSITORY = "example-consumer"
-GOVERNANCE_CHECK = "agent-governance/quorum"
-ISOLATED_VERIFICATION_CHECK = "agent-governance/isolated-verification"
-REQUIRED_GITHUB_CHECKS = ("lint", "project-build", "project-check")
-REQUIRED_GITHUB_CHECK_APPS = {name: 15368 for name in REQUIRED_GITHUB_CHECKS}
+EXPECTED_PROJECT_ID = PILOT_BOOTSTRAP.project_id
+EXPECTED_ORGANIZATION_ID = PILOT_BOOTSTRAP.organization_id
+BOOTSTRAP_CANONICAL_REMOTE = PILOT_BOOTSTRAP.canonical_remote
+EXPECTED_GIT_HOST_REPOSITORY_ID = PILOT_BOOTSTRAP.git_host_repository_id
+EXPECTED_SERVICE_IDENTITY = PILOT_BOOTSTRAP.service_identity
+EXPECTED_TARGET_BRANCH = PILOT_BOOTSTRAP.target_branch
+EXPECTED_GITHUB_OWNER = PILOT_BOOTSTRAP.github_owner
+EXPECTED_GITHUB_REPOSITORY = PILOT_BOOTSTRAP.github_repository
+GOVERNANCE_CHECK = PILOT_BOOTSTRAP.governance_check
+ISOLATED_VERIFICATION_CHECK = PILOT_BOOTSTRAP.isolated_verification_check
+REQUIRED_GITHUB_CHECKS = tuple(PILOT_BOOTSTRAP.required_check_apps)
+REQUIRED_GITHUB_CHECK_APPS = dict(PILOT_BOOTSTRAP.required_check_apps)
 REQUIRED_PROTECTION_ASSERTIONS = frozenset(
     {
         "strict_app_bound_status_checks",
@@ -107,34 +109,23 @@ def _canonical_bytes(value: object) -> bytes:
 
 
 def pilot_remote_identity(remote: object) -> tuple[str, str, str]:
-    """Return the one repo-ID-bound pilot remote without following redirects."""
-
-    if not isinstance(remote, str) or not remote or remote != remote.strip():
-        raise ConfigurationError("pilot canonical remote is invalid")
     try:
-        parsed = urlsplit(remote)
-        port = parsed.port
-    except ValueError as exc:
-        raise ConfigurationError("pilot canonical remote is invalid") from exc
-    parts = parsed.path.split("/")
-    owner = parts[1] if len(parts) == 3 else ""
-    repository = parts[2] if len(parts) == 3 else ""
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname != "github.com"
-        or port not in {None, 443}
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-        or _GITHUB_OWNER_RE.fullmatch(owner) is None
-        or repository != f"{EXPECTED_GITHUB_REPOSITORY}.git"
-    ):
-        raise ConfigurationError("pilot canonical remote is invalid")
-    canonical = f"https://github.com/{owner}/{EXPECTED_GITHUB_REPOSITORY}.git"
-    if remote != canonical:
-        raise ConfigurationError("pilot canonical remote must use its exact HTTPS form")
-    return canonical, owner, EXPECTED_GITHUB_REPOSITORY
+        context = pilot_context(remote)
+        return context.canonical_remote, context.github_owner, context.github_repository
+    except DeploymentProfileError as exc:
+        raise ConfigurationError(str(exc)) from exc
+
+
+def _context(remote: object, context: DeploymentProfile | None = None, *, active: bool = False) -> DeploymentProfile:
+    try:
+        selected = pilot_context(remote) if context is None else context
+        if type(selected) is not DeploymentProfile or selected.canonical_remote != remote:
+            raise DeploymentProfileError("canonical remote conflicts with selected deployment context")
+        if active:
+            require_pilot(selected)
+        return selected
+    except DeploymentProfileError as exc:
+        raise ConfigurationError(str(exc)) from exc
 
 
 def _valid_policy_evidence_signature(bundle: Mapping[str, Any], key: bytes) -> bool:
@@ -211,8 +202,13 @@ def database_dsn(environment: Mapping[str, str]) -> str:
     return dsn
 
 
-def load_registration(path: Path) -> dict[str, Any]:
+def load_registration(path: Path, *, context: DeploymentProfile = PILOT_BOOTSTRAP) -> dict[str, Any]:
     registration = _load_json_object(path, "pilot registration")
+    return _validate_registration_template(registration, context)
+
+
+def _validate_registration_template(registration: Mapping[str, Any], context: DeploymentProfile) -> dict[str, Any]:
+    _context(registration.get("canonical_remote"), context)
     required = {
         "schema_version",
         "organization_id",
@@ -231,90 +227,91 @@ def load_registration(path: Path) -> dict[str, Any]:
         raise ConfigurationError("pilot registration has unexpected fields")
     expected = {
         "schema_version": "1.0",
-        "organization_id": EXPECTED_ORGANIZATION_ID,
-        "project_id": EXPECTED_PROJECT_ID,
-        "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
-        "service_identity": EXPECTED_SERVICE_IDENTITY,
-        "target_branch": EXPECTED_TARGET_BRANCH,
+        "organization_id": context.organization_id,
+        "project_id": context.project_id,
+        "git_host_repository_id": context.git_host_repository_id,
+        "service_identity": context.service_identity,
+        "target_branch": context.target_branch,
         "enabled": False,
         "active_policy_commit": None,
         "active_policy_hash": None,
         "policy_version": None,
     }
-    if any(registration.get(key) != value for key, value in expected.items()):
+    if registration.get("enabled") is not False or any(registration.get(key) != value for key, value in expected.items()):
         raise ConfigurationError("pilot registration is not the disabled example-consumer binding")
-    if pilot_remote_identity(registration["canonical_remote"])[0] != BOOTSTRAP_CANONICAL_REMOTE:
+    if registration["canonical_remote"] != context.canonical_remote:
         raise ConfigurationError(
             "pilot registration canonical remote does not match example-consumer"
         )
     organization_name = registration.get("organization_name")
     if not isinstance(organization_name, str) or not organization_name.strip():
         raise ConfigurationError("pilot registration organization name is invalid")
-    return registration
+    return dict(registration)
+
+
+REGISTRATION_FIELDS = (
+    "project_id", "organization_id", "canonical_remote", "git_host_repository_id",
+    "service_identity", "target_branch", "enabled", "active_policy_commit",
+    "active_policy_hash", "policy_version", "emergency_stopped_at",
+)
 
 
 def ensure_disabled_registration(
-    store: PostgresStore, template: Mapping[str, Any]
+    store: PostgresStore, template: Mapping[str, Any], *,
+    context: DeploymentProfile | None = None,
 ) -> dict[str, Any]:
-    """Insert only the disabled pilot binding; never mutate an existing row."""
-
+    """Seed a disabled binding; default pilot migration preserves existing state."""
+    selected_context = PILOT_BOOTSTRAP if context is None else context
+    _validate_registration_template(template, selected_context)
     with store.transaction() as cursor:
-        cursor.execute(
-            "INSERT INTO organizations(id, name) VALUES (%s, %s) ON CONFLICT (id) DO NOTHING",
-            (template["organization_id"], template["organization_name"]),
-        )
-        cursor.execute(
-            "INSERT INTO repositories("
-            "project_id, organization_id, canonical_remote, git_host_repository_id, "
-            "service_identity, target_branch, enabled"
-            ") VALUES (%s, %s, %s, %s, %s, %s, false) "
-            "ON CONFLICT (project_id) DO NOTHING",
-            (
-                template["project_id"],
-                template["organization_id"],
-                template["canonical_remote"],
-                template["git_host_repository_id"],
-                template["service_identity"],
-                template["target_branch"],
-            ),
-        )
-        cursor.execute(
-            "SELECT project_id, organization_id, canonical_remote, git_host_repository_id, "
-            "service_identity, target_branch, enabled, active_policy_commit, "
-            "active_policy_hash, policy_version, emergency_stopped_at "
-            "FROM repositories WHERE project_id = %s",
-            (EXPECTED_PROJECT_ID,),
-        )
+        try:
+            lock_repository_registration(cursor, selected_context)
+        except DeploymentProfileError as exc:
+            raise ConfigurationError(str(exc)) from exc
+        cursor.execute("SELECT " + ",".join(REGISTRATION_FIELDS) +
+                       " FROM repositories WHERE project_id=%s FOR UPDATE", (selected_context.project_id,))
         row = cursor.fetchone()
-    if row is None:
-        raise ConfigurationError("pilot registration could not be provisioned")
-    fields = (
-        "project_id",
-        "organization_id",
-        "canonical_remote",
-        "git_host_repository_id",
-        "service_identity",
-        "target_branch",
-        "enabled",
-        "active_policy_commit",
-        "active_policy_hash",
-        "policy_version",
-        "emergency_stopped_at",
-    )
-    registration = dict(zip(fields, row, strict=True))
-    _require_database_registration_scope(registration)
-    return registration
+        if row is not None:
+            registration = dict(zip(REGISTRATION_FIELDS, row, strict=True))
+            _require_database_registration_scope(registration, context=context)
+            if context is None:
+                # Redeployment retains the stored pilot owner and policy state.
+                # Explicit contexts still require the exact inactive binding below.
+                return registration
+            if registration["enabled"] is not False or any(registration[key] is not None for key in (
+                    "active_policy_commit", "active_policy_hash", "policy_version", "emergency_stopped_at")):
+                raise ConfigurationError("registration must be disabled with null active policy fields")
+            return registration
+        cursor.execute(
+            "INSERT INTO organizations(id,name) VALUES (%s,%s) ON CONFLICT (id) DO NOTHING",
+            (selected_context.organization_id, template["organization_name"]),
+        )
+        cursor.execute(
+            "INSERT INTO repositories(project_id,organization_id,canonical_remote,git_host_repository_id,"
+            "service_identity,target_branch,enabled) VALUES (%s,%s,%s,%s,%s,%s,false)",
+            (selected_context.project_id, selected_context.organization_id, selected_context.canonical_remote,
+             selected_context.git_host_repository_id, selected_context.service_identity, selected_context.target_branch),
+        )
+        cursor.execute("SELECT " + ",".join(REGISTRATION_FIELDS) +
+                       " FROM repositories WHERE project_id=%s", (selected_context.project_id,))
+        row = cursor.fetchone()
+        if row is None:
+            raise ConfigurationError("registration could not be provisioned")
+        registration = dict(zip(REGISTRATION_FIELDS, row, strict=True))
+        _require_database_registration_scope(registration, context=selected_context)
+        return registration
 
 
 def require_existing_registration(
-    store: PostgresStore, template: Mapping[str, Any]
+    store: PostgresStore, template: Mapping[str, Any], *,
+    context: DeploymentProfile | None = None,
 ) -> dict[str, Any]:
     """Read and verify the provisioned pilot binding without mutating PostgreSQL."""
 
-    registration = store.registered_repository(EXPECTED_PROJECT_ID)
+    registration = store.registered_repository(context.project_id if context else PILOT_BOOTSTRAP.project_id)
     if registration is None:
         raise ConfigurationError("pilot registration has not been migrated")
-    _require_database_registration_scope(registration)
+    _require_database_registration_scope(registration, context=context)
     if registration["organization_id"] != template["organization_id"]:
         raise ConfigurationError("database registration organization conflicts with the pilot")
     return registration
@@ -327,11 +324,11 @@ def derive_policy_evidence(
     *,
     clock: Callable[[], int] = lambda: int(datetime.now(timezone.utc).timestamp()),
     expected_integration_app_id: int | None = None,
+    context: DeploymentProfile | None = None,
 ) -> tuple[dict[str, Any], Mapping[str, Any] | None]:
-    _require_database_registration_scope(registration)
-    expected_remote, expected_owner, expected_repository = pilot_remote_identity(
-        registration.get("canonical_remote")
-    )
+    context = _context(registration.get("canonical_remote"), context)
+    _require_database_registration_scope(registration, context=context)
+    expected_remote, expected_owner, expected_repository = remote_identity(context.canonical_remote)
     expected_repository_full_name = f"{expected_owner}/{expected_repository}"
     now = clock()
     if isinstance(now, bool) or not isinstance(now, int) or now < 0:
@@ -354,15 +351,15 @@ def derive_policy_evidence(
     if set(bundle) != required or bundle.get("schema_version") != "1.0":
         raise ConfigurationError("protected policy bundle has unexpected fields")
     static_expected = {
-        "organization_id": EXPECTED_ORGANIZATION_ID,
-        "project_id": EXPECTED_PROJECT_ID,
-        "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
-        "target_branch": EXPECTED_TARGET_BRANCH,
+        "organization_id": context.organization_id,
+        "project_id": context.project_id,
+        "git_host_repository_id": context.git_host_repository_id,
+        "target_branch": context.target_branch,
     }
     if any(str(bundle.get(key)) != value for key, value in static_expected.items()):
         raise ConfigurationError("protected policy bundle is bound to another repository")
     try:
-        bundle_remote = pilot_remote_identity(bundle.get("canonical_remote"))[0]
+        bundle_remote = _context(bundle.get("canonical_remote"), context).canonical_remote
     except ConfigurationError as exc:
         raise ConfigurationError("protected policy bundle canonical remote is invalid") from exc
     if bundle_remote != expected_remote:
@@ -388,12 +385,12 @@ def derive_policy_evidence(
             raise ConfigurationError("enabled registration lacks protected-branch policy evidence")
         return (
             {
-                "organization_id": EXPECTED_ORGANIZATION_ID,
-                "project_id": EXPECTED_PROJECT_ID,
+                "organization_id": context.organization_id,
+                "project_id": context.project_id,
                 "canonical_remote": expected_remote,
-                "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
-                "service_identity": EXPECTED_SERVICE_IDENTITY,
-                "target_branch": EXPECTED_TARGET_BRANCH,
+                "git_host_repository_id": context.git_host_repository_id,
+                "service_identity": context.service_identity,
+                "target_branch": context.target_branch,
                 "policy_version": INACTIVE_POLICY_VERSION,
                 "policy_commit": INACTIVE_POLICY_COMMIT,
                 "policy_hash": INACTIVE_POLICY_HASH,
@@ -405,6 +402,7 @@ def derive_policy_evidence(
             },
             None,
         )
+    _context(context.canonical_remote, context, active=True)
     if not _valid_policy_evidence_signature(bundle, policy_evidence_key):
         raise ConfigurationError("protected policy bundle signature is invalid")
     if not isinstance(policy, dict) or not isinstance(commit, str) or not _SHA_RE.fullmatch(commit):
@@ -434,17 +432,17 @@ def derive_policy_evidence(
             verification.get("repository_private") is True,
             verification.get("repository_owner_type") == "Organization",
             verification.get("organization_owned") is True,
-            verification.get("default_branch") == EXPECTED_TARGET_BRANCH,
+            verification.get("default_branch") == context.target_branch,
             verification.get("branch_protected") is True,
             isinstance(verification.get("branch_protection_hash"), str)
             and bool(re.fullmatch(r"[0-9a-f]{64}", verification["branch_protection_hash"])),
             isinstance(verification.get("policy_blob_sha"), str)
             and bool(_SHA_RE.fullmatch(verification["policy_blob_sha"])),
-            verification.get("required_check_apps") == REQUIRED_GITHUB_CHECK_APPS,
+            verification.get("required_check_apps") == context.required_check_apps,
             isinstance(verification.get("integration_app_id"), int)
             and not isinstance(verification.get("integration_app_id"), bool)
             and verification["integration_app_id"] > 0,
-            verification.get("integration_app_slug") == "example-consumer-governance",
+            verification.get("integration_app_slug") == context.integration_app_slug,
             isinstance(protection, dict)
             and set(protection) == REQUIRED_PROTECTION_ASSERTIONS
             and all(protection[name] is True for name in REQUIRED_PROTECTION_ASSERTIONS),
@@ -481,11 +479,11 @@ def derive_policy_evidence(
     assert isinstance(repository, Mapping)
     policy_binding_matches = all(
         (
-            policy.get("project_id") == EXPECTED_PROJECT_ID,
-            policy.get("service_identity") == EXPECTED_SERVICE_IDENTITY,
-            EXPECTED_TARGET_BRANCH in policy.get("target_branches", []),
-            pilot_remote_identity(repository.get("canonical_remote"))[0] == expected_remote,
-            str(repository.get("git_host_repository_id")) == EXPECTED_GIT_HOST_REPOSITORY_ID,
+            policy.get("project_id") == context.project_id,
+            policy.get("service_identity") == context.service_identity,
+            context.target_branch in policy.get("target_branches", []),
+            _context(repository.get("canonical_remote"), context).canonical_remote == expected_remote,
+            str(repository.get("git_host_repository_id")) == context.git_host_repository_id,
         )
     )
     registration_matches = all(
@@ -506,12 +504,12 @@ def derive_policy_evidence(
         )
     return (
         {
-            "organization_id": EXPECTED_ORGANIZATION_ID,
-            "project_id": EXPECTED_PROJECT_ID,
+            "organization_id": context.organization_id,
+            "project_id": context.project_id,
             "canonical_remote": expected_remote,
-            "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
-            "service_identity": EXPECTED_SERVICE_IDENTITY,
-            "target_branch": EXPECTED_TARGET_BRANCH,
+            "git_host_repository_id": context.git_host_repository_id,
+            "service_identity": context.service_identity,
+            "target_branch": context.target_branch,
             "policy_version": policy.get("policy_version"),
             "policy_commit": commit,
             "policy_hash": policy_hash,
@@ -525,17 +523,18 @@ def derive_policy_evidence(
     )
 
 
-def _require_database_registration_scope(registration: Mapping[str, Any]) -> None:
+def _require_database_registration_scope(registration: Mapping[str, Any], *, context: DeploymentProfile | None = None) -> None:
+    context = _context(registration.get("canonical_remote"), context)
     exact = {
-        "organization_id": EXPECTED_ORGANIZATION_ID,
-        "project_id": EXPECTED_PROJECT_ID,
-        "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
-        "service_identity": EXPECTED_SERVICE_IDENTITY,
-        "target_branch": EXPECTED_TARGET_BRANCH,
+        "canonical_remote": context.canonical_remote,
+        "organization_id": context.organization_id,
+        "project_id": context.project_id,
+        "git_host_repository_id": context.git_host_repository_id,
+        "service_identity": context.service_identity,
+        "target_branch": context.target_branch,
     }
-    if any(str(registration.get(key)) != value for key, value in exact.items()):
+    if any(registration.get(key) != value for key, value in exact.items()):
         raise ConfigurationError("database registration is outside the example-consumer pilot")
-    pilot_remote_identity(registration.get("canonical_remote"))
     if not isinstance(registration.get("enabled"), bool):
         raise ConfigurationError("database registration enabled flag is invalid")
 
@@ -547,12 +546,18 @@ def policy_evidence_resolver(
     *,
     clock: Callable[[], int] = lambda: int(datetime.now(timezone.utc).timestamp()),
     expected_integration_app_id: int | None = None,
+    context: DeploymentProfile | None = None,
     allow_active: bool,
 ) -> Callable[[], Mapping[str, Any]]:
     """Resolve current DB registration plus current signed bundle for every request."""
 
+    initial = store.registered_repository(context.project_id if context else PILOT_BOOTSTRAP.project_id)
+    if initial is None:
+        raise ConfigurationError("pilot registration disappeared from PostgreSQL")
+    context = _context(initial.get("canonical_remote"), context)
+
     def resolve() -> Mapping[str, Any]:
-        registration = store.registered_repository(EXPECTED_PROJECT_ID)
+        registration = store.registered_repository(context.project_id)
         if registration is None:
             raise ConfigurationError("pilot registration disappeared from PostgreSQL")
         evidence, _ = derive_policy_evidence(
@@ -561,6 +566,7 @@ def policy_evidence_resolver(
             policy_evidence_key,
             clock=clock,
             expected_integration_app_id=expected_integration_app_id,
+            context=context,
         )
         if evidence.get("active") is True and not allow_active:
             raise ConfigurationError(
@@ -934,7 +940,9 @@ class GovernanceBackendFactory:
         watcher_credential_revoked: Callable[[str], bool] | None = None,
         watcher_credential_current: Callable[[Mapping[str, Any]], bool] | None = None,
         canonical_remote: str,
+        context: DeploymentProfile | None = None,
     ) -> None:
+        self.context = _context(canonical_remote, context, active=True)
         self.catalog = catalog
         self.selection_secret = selection_secret
         self.high_risk_patterns = high_risk_patterns
@@ -953,23 +961,24 @@ class GovernanceBackendFactory:
         self.canonical_remote = pilot_remote_identity(canonical_remote)[0]
         self.repository_binding_hash = _canonical_hash(
             {
-                "project_id": EXPECTED_PROJECT_ID,
-                "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+                "project_id": self.context.project_id,
+                "git_host_repository_id": self.context.git_host_repository_id,
                 "canonical_remote": self.canonical_remote,
-                "target_branch": EXPECTED_TARGET_BRANCH,
+                "target_branch": self.context.target_branch,
             }
         )
 
     def create(self) -> Any:
+        _context(self.canonical_remote, self.context, active=True)
         from agentic_task.governance_backend import GovernanceCoordinationBackend
 
         coordination = InMemoryCoordinationBackend()
         result = coordination.register_repository(
             {
                 "request_id": "bootstrap:repository",
-                "project_id": EXPECTED_PROJECT_ID,
+                "project_id": self.context.project_id,
                 "canonical_remote": self.canonical_remote,
-                "git_host_repository_id": EXPECTED_GIT_HOST_REPOSITORY_ID,
+                "git_host_repository_id": self.context.git_host_repository_id,
                 "enabled": True,
             }
         )
@@ -979,7 +988,7 @@ class GovernanceBackendFactory:
             request = {
                 **clone,
                 "request_id": f"bootstrap:clone:{index}",
-                "project_id": EXPECTED_PROJECT_ID,
+                "project_id": self.context.project_id,
             }
             if coordination.register_clone(request).get("ok") is not True:
                 raise ConfigurationError("could not bootstrap a registered clone")
@@ -1012,7 +1021,22 @@ class GovernanceBackendFactory:
         )
 
     def restore(self, state: Mapping[str, Any]) -> Any:
+        _context(self.canonical_remote, self.context, active=True)
         from agentic_task.governance_backend import GovernanceCoordinationBackend
+
+        coordination = state.get("coordination")
+        repositories = coordination.get("repositories") if isinstance(coordination, Mapping) else None
+        expected = {
+            "project_id": self.context.project_id,
+            "canonical_remote": normalize_remote(self.context.canonical_remote),
+            "git_host_repository_id": self.context.git_host_repository_id,
+            "enabled": True,
+        }
+        if (not isinstance(repositories, Mapping) or set(repositories) != {self.context.project_id}
+                or not isinstance(repositories[self.context.project_id], Mapping)
+                or any(repositories[self.context.project_id].get(key) != value for key, value in expected.items())
+                or repositories[self.context.project_id].get("enabled") is not True):
+            raise ConfigurationError("restored repository differs from the selected pilot context")
 
         return GovernanceCoordinationBackend.from_state(
             state,
@@ -1050,7 +1074,9 @@ class PilotGitHubMergeGateway:
         integration_app_id: int,
         isolated_verification_check: str,
         merge_recovery: Any | None = None,
+        context: DeploymentProfile | None = None,
     ) -> None:
+        self.context = _context(f"https://github.com/{repository}.git", context, active=True)
         try:
             _, repository_owner, repository_name = pilot_remote_identity(
                 f"https://github.com/{repository}.git"
@@ -1058,18 +1084,18 @@ class PilotGitHubMergeGateway:
         except ConfigurationError as exc:
             raise ConfigurationError("GitHub gateway configuration exceeds the pilot scope") from exc
         if (
-            project_id != EXPECTED_PROJECT_ID
-            or git_host_repository_id != EXPECTED_GIT_HOST_REPOSITORY_ID
+            project_id != self.context.project_id
+            or git_host_repository_id != self.context.git_host_repository_id
             or repository != f"{repository_owner}/{repository_name}"
-            or target_branch != EXPECTED_TARGET_BRANCH
-            or tuple(sorted(required_checks)) != tuple(sorted(REQUIRED_GITHUB_CHECKS))
+            or target_branch != self.context.target_branch
+            or tuple(sorted(required_checks)) != tuple(sorted(self.context.required_check_apps))
             or not policy_version
             or not _SHA_RE.fullmatch(policy_commit)
             or not re.fullmatch(r"[0-9a-f]{64}", policy_hash)
             or not isinstance(integration_app_id, int)
             or isinstance(integration_app_id, bool)
             or integration_app_id <= 0
-            or isolated_verification_check != ISOLATED_VERIFICATION_CHECK
+            or isolated_verification_check != self.context.isolated_verification_check
         ):
             raise ConfigurationError("GitHub gateway configuration exceeds the pilot scope")
         self._integration = integration
@@ -1554,10 +1580,12 @@ def _positive_integer(environment: Mapping[str, str], name: str) -> int:
 
 def build_github_merge_gateway(
     environment: Mapping[str, str], policy_evidence: Mapping[str, Any],
-    *, merge_recovery: Any | None = None,
+    *, merge_recovery: Any | None = None, context: DeploymentProfile | None = None,
 ) -> PilotGitHubMergeGateway:
     """Construct Git-host authority only from the active pilot's explicit config."""
 
+    context = _context(policy_evidence.get("canonical_remote"), context, active=True)
+    _require_database_registration_scope({**policy_evidence, "enabled": True}, context=context)
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric.rsa import RSAPrivateKey
 
@@ -1581,33 +1609,34 @@ def build_github_merge_gateway(
     transport = GitHubAppTransport(
         owner=repository_owner,
         repository=repository_name,
-        repository_id=int(EXPECTED_GIT_HOST_REPOSITORY_ID),
-        protected_branch=EXPECTED_TARGET_BRANCH,
+        repository_id=int(context.git_host_repository_id),
+        protected_branch=context.target_branch,
         app_id=integration_app_id,
         installation_id=_positive_integer(environment, "AGENTIC_GITHUB_INSTALLATION_ID"),
         private_key_pem=private_key,
-        governance_check=GOVERNANCE_CHECK,
-        isolated_verification_check=ISOLATED_VERIFICATION_CHECK,
+        governance_check=context.governance_check,
+        isolated_verification_check=context.isolated_verification_check,
     )
     return PilotGitHubMergeGateway(
         GitHubIntegration(
             transport,
-            required_check_apps=REQUIRED_GITHUB_CHECK_APPS,
+            required_check_apps=context.required_check_apps,
             integration_app_id=integration_app_id,
-            governance_check=GOVERNANCE_CHECK,
-            isolated_verification_check=ISOLATED_VERIFICATION_CHECK,
+            governance_check=context.governance_check,
+            isolated_verification_check=context.isolated_verification_check,
         ),
-        project_id=EXPECTED_PROJECT_ID,
-        git_host_repository_id=EXPECTED_GIT_HOST_REPOSITORY_ID,
+        project_id=context.project_id,
+        git_host_repository_id=context.git_host_repository_id,
         repository=repository_full_name,
-        target_branch=EXPECTED_TARGET_BRANCH,
-        required_checks=REQUIRED_GITHUB_CHECKS,
+        target_branch=context.target_branch,
+        required_checks=tuple(context.required_check_apps),
         policy_version=str(policy_evidence.get("policy_version", "")),
         policy_commit=str(policy_evidence.get("policy_commit", "")),
         policy_hash=str(policy_evidence.get("policy_hash", "")),
         integration_app_id=integration_app_id,
-        isolated_verification_check=ISOLATED_VERIFICATION_CHECK,
+        isolated_verification_check=context.isolated_verification_check,
         merge_recovery=merge_recovery,
+        context=context,
     )
 
 
@@ -1687,8 +1716,11 @@ def build_worker_attestation_verifier(
 def assignment_credential_issuer(
     signing_key: bytes,
     catalog: PilotCatalog,
+    *, context: DeploymentProfile = PILOT_BOOTSTRAP,
 ) -> Callable[[Any, AgentIdentity, datetime], Any]:
     """Create the canonical short-lived issuer without persisting raw tokens."""
+
+    _context(context.canonical_remote, context, active=True)
 
     def encode(assignment: Any, actor: AgentIdentity, issued_epoch: int,
                expiry_epoch: int, credential_id: str) -> Any:
@@ -1701,8 +1733,8 @@ def assignment_credential_issuer(
         if not 0 < ttl_seconds <= 3600:
             raise ConfigurationError("assignment credential lifetime is invalid")
         token = CredentialIssuer(signing_key, clock=lambda: float(issued_epoch)).issue(
-            organization_id=EXPECTED_ORGANIZATION_ID,
-            project_id=EXPECTED_PROJECT_ID,
+            organization_id=context.organization_id,
+            project_id=context.project_id,
             human_principal_id=human_principal_id,
             agent_principal_id=actor.principal_id,
             delegation_root_id=actor.delegation_root_id,
@@ -2117,7 +2149,9 @@ def _listen_configuration(environment: Mapping[str, str]) -> tuple[str, int, str
     return host, port, log_level
 
 
-def build_application(environment: Mapping[str, str] = os.environ) -> HealthcheckApp:
+def build_application(environment: Mapping[str, str] = os.environ, *, context: DeploymentProfile | None = None) -> HealthcheckApp:
+    if context is not None:
+        _context(context.canonical_remote, context, active=True)
     if environment.get("AGENTIC_DB_USER") != "agentic_runtime":
         raise ConfigurationError("governance service requires the restricted database role")
     store = PostgresStore(database_dsn(environment))
@@ -2140,7 +2174,12 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         raise ConfigurationError("governance database role is not restricted exactly")
     require_runtime_database_privileges(store)
     template = load_registration(_required_path(environment, "AGENTIC_REGISTRATION_FILE"))
-    registration = require_existing_registration(store, template)
+    registration = (
+        require_existing_registration(store, template)
+        if context is None
+        else require_existing_registration(store, template, context=context)
+    )
+    context = _context(registration["canonical_remote"], context, active=True)
     policy_evidence_key = _read_secret(
         environment, "AGENTIC_POLICY_EVIDENCE_KEY_FILE", minimum_bytes=32
     )
@@ -2155,12 +2194,14 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         registration,
         policy_evidence_key,
         expected_integration_app_id=configured_integration_app_id,
+        context=context,
     )
     resolve_policy_evidence = policy_evidence_resolver(
         store,
         bundle_path,
         policy_evidence_key,
         expected_integration_app_id=configured_integration_app_id,
+        context=context,
         allow_active=evidence.get("active") is True,
     )
     catalog = load_worker_catalog(
@@ -2195,10 +2236,10 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
                 high_risk_patterns = tuple(str(path) for path in high_risk["paths"])
     from agentic_task.merge_recovery import MergeRecoveryRegistry
 
-    merge_recovery = MergeRecoveryRegistry(store, EXPECTED_PROJECT_ID)
+    merge_recovery = MergeRecoveryRegistry(store, context.project_id)
     git_host_gateway = (
         build_github_merge_gateway(
-            environment, evidence, merge_recovery=merge_recovery,
+            environment, evidence, merge_recovery=merge_recovery, context=context,
         )
         if evidence.get("active") is True
         and environment.get("AGENTIC_PROCESS_MODE") != "dispatch-merges"
@@ -2211,21 +2252,22 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
         and worker_attestation_key is not None
         else None
     )
-    credential_authority = PostgresCredentialAuthority(store, EXPECTED_PROJECT_ID)
+    credential_authority = PostgresCredentialAuthority(store, context.project_id)
     backend = PostgresSnapshotBackend(
         store,
-        EXPECTED_PROJECT_ID,
+        context.project_id,
         GovernanceBackendFactory(
             catalog,
             selection_secret,
             high_risk_patterns=high_risk_patterns,
-            assignment_credential_issuer=assignment_credential_issuer(signing_key, catalog),
+            assignment_credential_issuer=assignment_credential_issuer(signing_key, catalog, context=context),
             git_host_gateway=git_host_gateway,
             monitor_signal_gateway=git_host_gateway,
             worker_attestation_verifier=worker_attestation_verifier,
             active_binding_signing_key=signing_key,
             watcher_credential_current=credential_authority.actor_is_current,
             canonical_remote=str(registration["canonical_remote"]),
+            context=context,
         ),
         credential_authority=credential_authority,
         indexed_sessions=True,
@@ -2239,8 +2281,8 @@ def build_application(environment: Mapping[str, str] = os.environ) -> Healthchec
     app = create_app(
         backend,
         verifier,
-        organization_id=EXPECTED_ORGANIZATION_ID,
-        project_id=EXPECTED_PROJECT_ID,
+        organization_id=context.organization_id,
+        project_id=context.project_id,
         policy_binding={field: evidence[field] for field in POLICY_BINDING_FIELDS},
         policy_evidence_resolver=resolve_policy_evidence,
     )
