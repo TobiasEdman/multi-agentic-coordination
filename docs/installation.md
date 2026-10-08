@@ -264,6 +264,45 @@ verifier, or install an unverified local build — each defeats the verification
 path by design. A build that predates #79 cannot perform this migration, whatever
 its version string says.
 
+#### Recovering a receipt the installer cannot match
+
+The machine-local receipt binds an installation to the absolute path where it
+was applied. A placeholder-lock repository can therefore be refused for reasons
+unrelated to its contents: a fresh clone or linked worktree has no receipt for
+its own path (often no receipts directory at all), and an original checkout may
+hold a valid receipt from an earlier, uncommitted run that records a different
+manifest digest.
+
+The same exact `init --apply` rebuilds trust from what the package can vouch
+for, and only under these conditions, all checked before any write:
+
+- the manifest is installer v4 and the repository lock is byte-identical to the
+  packaged installer-v4 placeholder;
+- every managed artifact equals the current packaged rendering or a byte-exact
+  pinned snapshot such as `agents-readme-installer-v4-initial.md` and
+  `handoff-schema-installer-v4.json` from the first installer-v4 release;
+- the working tree and index are clean, and the manifest and every managed
+  artifact are tracked at `HEAD`.
+
+A one-byte difference in the lock falls through to the ordinary receipt
+refusal. A difference in any managed file is refused as `managed artifact is
+not a packaged rendering: <path>`, and an uncommitted manifest or artifact as
+`installed artifact differs from HEAD: <path>`; each message also carries the
+receipt refusal that triggered recovery. A corrupt receipt, or one for another
+path, keeps its own refusal. A stale receipt is never discarded: its bytes are
+preserved as `<identity>.superseded.<sha256 of its bytes>.json`, a name the
+identity check rejects. Output reports `recover trusted receipt (missing)`, or
+`(stale)` with `preserve superseded trusted receipt` unless an identical copy
+already exists. A repeated `init` must then report `unchanged`.
+
+Accepted limit: a recovered receipt vouches for content, not for rollback
+history. The manifest's rollback fields are constrained to packaged resources
+and the file's own prefix, so a later `uninit` can only restore packaged bytes,
+but which legacy resource it restores is taken from the committed manifest.
+Receipts for published release locks are out of scope; `receipt materialize`
+covers them when a trusted source receipt exists in the same Git common
+directory.
+
 The optional review profile is explicit because CI configuration can affect
 repository policy:
 
