@@ -434,26 +434,35 @@ gh, med orsakskoden `human-token-merge` och `integrate` som nästa steg:
 - `gh pr merge`, oavsett PASS, grind eller huvud — även på en senare rad i
   ett flerradskommando, som POSIX-shlex annars viker ihop till ett enda
   kommando;
-- `gh api` med annan metod än GET mot `pulls/<n>/merge`, eller mot `merges`,
-  även med påhängd omdirigering eller pipe (`…/merge>/dev/null`);
-- `gh api` mot `graphql` (även som URL) med `mergePullRequest`,
-  `enablePullRequestAutoMerge`, `mergeBranch` eller `enqueuePullRequest`,
-  samt en fråga som läses från fil (`--input`, `-F query=@…`) och därför
-  inte kan granskas. `-f`/`--raw-field` läser aldrig filer, så `-f owner=@me`
-  är ett värde.
+- `gh api` med annan metod än GET mot `pulls/<n>/merge`, eller mot `merges`;
+- `gh api` mot `graphql` (även som URL) där en `mutation`-operation, eller ett
+  fragment `on Mutation`, anropar fältet `mergePullRequest`,
+  `enablePullRequestAutoMerge`, `mergeBranch` eller `enqueuePullRequest`;
+  samt en fråga som inte kan granskas: läst från fil (`--input`,
+  `-F query=@…`) eller utan GraphQL-dokument (`-f query="$Q"`).
 
-Läsningar förblir obeslutade: `GET pulls/<n>/merge`, `merged_by`-frågor och
-kommandon som bara nämner en merge (`echo`, `grep`). Hooken följer
-`gh api` in i `bash -c` (även `-lc`, `-ec`), `sh -c` och `eval`. En människa
-som själv mergar i GitHub påverkas inte.
+`gh api` läses som skalet och CLI:t läser det, inte som text (varv på #171,
+Codex-granskning 6069355929): kommentarer (`#` först i ett ord) och
+kommandoseparatorer — även fasthängda (`merge;echo`) — avgränsar kommandon,
+så ett senare `-X GET` ändrar inte metoden; omdirigeringar (`graphql>/dev/null`)
+skiljs från endpointen; korta flaggkluster och `=`-former tolkas som i gh
+(`-iX PUT`, `-iXPUT`, `-X=GET`, `--method=PUT`). GraphQL klassas per
+operation efter att strängar och kommentarer tagits bort, så ett alias
+(`mergePullRequest: viewer`) eller ordet i en sökning är en läsning.
+
+Läsningar förblir obeslutade: `GET pulls/<n>/merge` (även `-X=GET`),
+`merged_by`-frågor, mutationer som inte mergar och kommandon som bara nämner
+en merge (`echo`, `grep`). Hooken följer `gh api` in i `bash -c` (även `-lc`,
+`-ec`), `sh -c`, `eval` och `$(…)`/`(…)`. En människa som själv mergar i
+GitHub påverkas inte.
 
 Kända luckor, som bekvämlighetsgrind (se *Vad hooken INTE är*):
-`$(…)`- och `(…)`-subshells, `timeout`/`xargs` framför `gh`, en separator
-fasthängd vid ett kommandoord (`if true; then …`), en GraphQL-fråga i en
-skalvariabel, `curl` och andra interpretatorer, samt merge genom att flytta
-målgrenens ref (`PATCH git/refs/heads/<bas>`), som GitHub också tillskriver
-tokenägaren. En heredoc-rad som själv är ett merge-kommando nekas, eftersom
-varje rad läses för sig; skriv sådana filer med ett filverktyg.
+`timeout`/`xargs` framför `gh`, `curl` och andra interpretatorer, merge genom
+att flytta målgrenens ref (`PATCH git/refs/heads/<bas>`), som GitHub också
+tillskriver tokenägaren, samt `gh pr merge` via de skalformer som den äldre
+`merge_target_from_hook` inte når. En heredoc-rad som själv är ett
+merge-kommando nekas, eftersom varje rad läses för sig; skriv sådana filer med
+ett filverktyg.
 
 **Acceptanstest:** `test_comms_protocol.py::test_merge_hook_refuses_gh_pr_merge_even_with_a_pass`,
 `::test_merge_hook_refuses_gh_api_merges`,

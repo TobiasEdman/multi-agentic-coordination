@@ -5582,130 +5582,237 @@ def format_gate_refusal(failures: list[str]) -> str:
 
 
 # `gh api` endpoints that integrate a pull request or join refs. GET on
-# `pulls/N/merge` only asks whether the PR is merged, so it stays a read. The
-# endpoint may carry an attached redirect or pipe (`…/merge>/dev/null`).
-_API_PULL_MERGE = re.compile(r"(?:^|/)pulls/[^/\s]+/merge(?=$|[/?<>|;&])")
-_API_REF_MERGES = re.compile(r"(?:^|/)merges(?=$|[/?<>|;&])")
+# `pulls/N/merge` only asks whether the PR is merged, so it stays a read.
+_API_PULL_MERGE = re.compile(r"(?:^|/)pulls/[^/\s]+/merge(?=$|[/?])")
+_API_REF_MERGES = re.compile(r"(?:^|/)merges(?=$|[/?])")
 _API_GRAPHQL_ENDPOINT = re.compile(r"(?:^|/)graphql/?(?:\?.*)?$")
-_API_GRAPHQL_MERGE = re.compile(
-    r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch|enqueuePullRequest)\b"
-)
-# Only `-F`/`--field` expand `@file`; `-f`/`--raw-field` send `@me` verbatim.
-_API_FILE_FIELD_OPTIONS = frozenset({"-F", "--field"})
-_API_BODY_OPTIONS = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
-_API_VALUE_OPTIONS = frozenset({
-    "-H", "--header", "-q", "--jq", "-t", "--template", "--hostname", "--cache",
-    "-p", "--preview",
+_API_GRAPHQL_MERGE_FIELDS = frozenset({
+    "mergePullRequest", "enablePullRequestAutoMerge", "mergeBranch", "enqueuePullRequest",
 })
-_API_TRAILING_SEPARATOR = re.compile(r"(?:;|&&|\|\||\||&)$")
+# gh api flags, as pflag parses them. Short value flags take the rest of the
+# cluster (after an optional `=`) or the next word; `-i` and `-h` are boolean.
+_API_SHORT_VALUE = frozenset("XHfFpqt")
+_API_LONG_VALUE = {
+    "--method": "X", "--header": "H", "--raw-field": "f", "--field": "F",
+    "--preview": "p", "--jq": "q", "--template": "t", "--input": "input",
+    "--hostname": "hostname", "--cache": "cache",
+}
+_API_CONTROL_TOKENS = frozenset({";", "&&", "||", "|", "|&", "&", ";;", "(", ")"})
 _API_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 # `-c`, and combined short flags that include it: `-lc`, `-ec`, `-xec`.
 _API_SCRIPT_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
-# Signs that an unparseable `gh api` command is not a plain GET.
+_API_COMMENT_BOUNDARY = frozenset(" \t\n;&|()<>")
+# Signs that an unparseable `gh api` command is not a plain GET, including
+# short clusters such as -iX and -fquery=.
 _API_MUTATION_SIGN = re.compile(
-    r"(?:^|\s)(?:-X|--method|-f|-F|--field|--raw-field|--input)\b|\bgraphql\b"
+    r"(?:^|\s)(?:-[A-Za-z]*[XfF]|--method|--field|--raw-field|--input)|\bgraphql\b"
 )
+
+
+def _strip_shell_comments(command: str) -> str:
+    """Remove `#` comments as the shell does: only at the start of a word.
+
+    shlex's own comment handling also cuts `a#b`, which would hide a later
+    `-X PUT` from the parser while the shell still runs it.
+    """
+    out: list[str] = []
+    quote = ""
+    index = 0
+    while index < len(command):
+        char = command[index]
+        if quote:
+            out.append(char)
+            if char == "\\" and quote == '"' and index + 1 < len(command):
+                out.append(command[index + 1])
+                index += 1
+            elif char == quote:
+                quote = ""
+        elif char == "\\" and index + 1 < len(command):
+            out.append(command[index:index + 2])
+            index += 1
+        elif char in "'\"":
+            quote = char
+            out.append(char)
+        elif char == "#" and (index == 0 or command[index - 1] in _API_COMMENT_BOUNDARY):
+            while index < len(command) and command[index] != "\n":
+                index += 1
+            continue
+        else:
+            out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def _shell_segments(command: str) -> list[list[str]]:
+    """Split a command into simple commands at real control operators.
+
+    Attached operators (`merge;echo`, `graphql>/dev/null`) become their own
+    tokens; redirections are dropped with their target, so neither a later
+    command nor a redirect target can be read as a gh option or endpoint.
+    """
+    lexer = shlex.shlex(_strip_shell_comments(command), posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    segments: list[list[str]] = [[]]
+    tokens = list(lexer)
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in _API_CONTROL_TOKENS:
+            segments.append([])
+        elif token and set(token) <= set("<>&") and ("<" in token or ">" in token):
+            if segments[-1] and segments[-1][-1].isdigit():
+                segments[-1].pop()  # the `2` of `2>file`
+            index += 1  # skip the redirect target
+        else:
+            segments[-1].append(token)
+        index += 1
+    return [segment for segment in segments if segment]
+
+
+def _graphql_merge_mutation(document: str) -> bool | None:
+    """True if a mutation (or a fragment on Mutation) invokes a merge field.
+
+    Strings and comments are removed first, so a search for the word is a
+    read; an alias (`mergePullRequest: viewer`) is not a field. None means
+    the text is not an inspectable GraphQL document.
+    """
+    text = re.sub(r'"""(?:\\"""|[^"]|"(?!""))*"""', " ", document)
+    text = re.sub(r'"(?:\\.|[^"\\\n])*"', " ", text)
+    text = re.sub(r"#[^\n]*", " ", text)
+    if "{" not in text or text.count("{") != text.count("}") or '"' in text:
+        return None
+    tokens = re.findall(r"[_A-Za-z][_0-9A-Za-z]*|\.\.\.|[^\s,]", text)
+    depth = 0
+    mutating = False
+    found = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if depth == 0:
+            if token in ("query", "subscription"):
+                mutating = False
+            elif token == "mutation":
+                mutating = True
+            elif token == "fragment":
+                mutating = index + 3 < len(tokens) and tokens[index + 2] == "on" \
+                    and tokens[index + 3] == "Mutation"
+            elif token == "{" and (index == 0 or tokens[index - 1] == "}"):
+                mutating = False  # query shorthand
+        if token == "{":
+            depth += 1
+        elif token == "}":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif (
+            depth > 0 and mutating and token in _API_GRAPHQL_MERGE_FIELDS
+            and (index + 1 >= len(tokens) or tokens[index + 1] != ":")
+        ):
+            found = True
+        index += 1
+    return None if depth else found
 
 
 def _api_merge_reason(args: list[str]) -> str | None:
     """Name the merge one ``gh api`` argument list performs, if it performs one."""
     method = None
     endpoint = None
-    bodies: list[tuple[str, str]] = []
+    fields: list[tuple[str, str]] = []  # (option letter, "key=value")
+    reads_input = False
     index = 0
     while index < len(args):
         arg = args[index]
-        if arg in ("-X", "--method"):
-            method = args[index + 1] if index + 1 < len(args) else ""
-            index += 2
-            continue
-        if arg.startswith("--method="):
-            method = arg.partition("=")[2]
-        elif arg.startswith("-X") and len(arg) > 2:
-            method = arg[2:]
-        elif arg in _API_BODY_OPTIONS:
-            bodies.append((arg, args[index + 1] if index + 1 < len(args) else ""))
-            index += 2
-            continue
-        elif arg.startswith(("--field=", "--raw-field=", "--input=")):
-            option, _, value = arg.partition("=")
-            bodies.append((option, value))
-        elif arg[:2] in ("-f", "-F") and len(arg) > 2:
-            bodies.append((arg[:2], arg[2:]))
-        elif arg in _API_VALUE_OPTIONS:
-            index += 2
-            continue
-        elif not arg.startswith("-") and endpoint is None:
+        if arg.startswith("--"):
+            name, has_value, value = arg.partition("=")
+            option = _API_LONG_VALUE.get(name)
+            if option is not None and not has_value:
+                value = args[index + 1] if index + 1 < len(args) else ""
+                index += 1
+            if option == "X":
+                method = value
+            elif option in ("f", "F"):
+                fields.append((option, value))
+            elif option == "input":
+                reads_input = True
+        elif arg.startswith("-") and len(arg) > 1:
+            for position, letter in enumerate(arg[1:], start=1):
+                if letter not in _API_SHORT_VALUE:
+                    continue  # boolean cluster member such as -i
+                value = arg[position + 1:]
+                if value.startswith("="):
+                    value = value[1:]
+                if not value:
+                    value = args[index + 1] if index + 1 < len(args) else ""
+                    index += 1
+                if letter == "X":
+                    method = value
+                elif letter in "fF":
+                    fields.append((letter, value))
+                break
+        elif endpoint is None:
             endpoint = arg
         index += 1
     if endpoint is None:
         return None
     # gh sends GET unless told otherwise or given a body, which turns it into
     # POST. A method we cannot read (`-X "$M"`) is not GET.
-    effective = method.upper() if method is not None else ("POST" if bodies else "GET")
+    has_body = bool(fields) or reads_input
+    effective = method.upper() if method is not None else ("POST" if has_body else "GET")
     if _API_PULL_MERGE.search(endpoint) and effective != "GET":
         return f"gh api {effective} {endpoint} merges a pull request"
     if _API_REF_MERGES.search(endpoint) and effective != "GET":
         return f"gh api {effective} {endpoint} merges refs"
     if _API_GRAPHQL_ENDPOINT.search(endpoint):
-        if any(_API_GRAPHQL_MERGE.search(value) for _, value in bodies):
-            return "gh api graphql runs a merge mutation"
-        # A query read from a file cannot be inspected, and a mutation that
-        # cannot be read must not resolve to "not a merge".
-        reads_file = any(
-            option == "--input"
-            or (option in _API_FILE_FIELD_OPTIONS and "=@" in value)
-            for option, value in bodies
-        )
-        if reads_file:
-            return "gh api graphql reads its query from a file; it may merge a pull request"
+        if reads_input:
+            return "gh api graphql reads its request from a file; it may merge a pull request"
+        for option, field in fields:
+            key, _, value = field.partition("=")
+            if key != "query":
+                continue
+            if option == "F" and value.startswith("@"):
+                return "gh api graphql reads its query from a file; it may merge a pull request"
+            verdict = _graphql_merge_mutation(value)
+            if verdict is None:
+                return "gh api graphql query cannot be inspected; it may merge a pull request"
+            if verdict:
+                return "gh api graphql runs a merge mutation"
     return None
 
 
 def _api_merge_in_words(command: str, depth: int) -> str | None:
     try:
-        words = shlex.split(command)
+        segments = _shell_segments(command)
     except ValueError as error:
+        # Unparseable text that only reads (a GET with a heredoc body that
+        # has an apostrophe) must not be refused; one that may write is.
         if (
             re.search(r"\bgh\b.*\bapi\b", command)
-            and (_API_GRAPHQL_MERGE.search(command) or re.search(r"/merges?\b", command))
+            and re.search(r"/merges?\b|\bgraphql\b", command)
             and _API_MUTATION_SIGN.search(command)
         ):
             raise ProtocolError(f"cannot parse gh api command: {error}") from error
         return None
-    literal_separators = _literal_separator_tokens(command, words)
-    for position in sorted(_command_positions(words, literal_separators)):
-        executable = Path(words[position]).name
-        rest = words[position + 1:]
-        if executable == "gh" and rest[:1] == ["api"]:
-            args = []
-            for offset, word in enumerate(rest[1:], start=position + 2):
-                if offset not in literal_separators and word in SEGMENT_SEPARATORS:
-                    break
-                # `gh api … ;next` leaves the separator attached to the last
-                # word. A separator INSIDE a word is usually a quoted URL
-                # query (`?a=1&b=2`) and stays part of the argument.
-                trailing = _API_TRAILING_SEPARATOR.search(word)
-                if offset not in literal_separators and trailing:
-                    if word[:trailing.start()]:
-                        args.append(word[:trailing.start()])
-                    break
-                args.append(word)
-            reason = _api_merge_reason(args)
-            if reason:
-                return reason
-        elif depth < 4 and executable in _API_INTERPRETERS:
-            flag = next(
-                (i for i, word in enumerate(rest) if _API_SCRIPT_FLAG.fullmatch(word)), None
-            )
-            if flag is not None and flag + 1 < len(rest):
-                reason = _api_merge_in_command(rest[flag + 1], depth + 1)
+    for words in segments:
+        for position in sorted(_command_positions(words)):
+            executable = Path(words[position]).name
+            rest = words[position + 1:]
+            if executable == "gh" and rest[:1] == ["api"]:
+                reason = _api_merge_reason(rest[1:])
                 if reason:
                     return reason
-        elif depth < 4 and executable == "eval" and rest:
-            reason = _api_merge_in_command(" ".join(rest), depth + 1)
-            if reason:
-                return reason
+            elif depth < 4 and executable in _API_INTERPRETERS:
+                flag = next(
+                    (i for i, word in enumerate(rest) if _API_SCRIPT_FLAG.fullmatch(word)), None
+                )
+                if flag is not None and flag + 1 < len(rest):
+                    reason = _api_merge_in_command(rest[flag + 1], depth + 1)
+                    if reason:
+                        return reason
+            elif depth < 4 and executable == "eval" and rest:
+                reason = _api_merge_in_command(" ".join(rest), depth + 1)
+                if reason:
+                    return reason
     return None
 
 
@@ -5713,10 +5820,9 @@ def _api_merge_in_command(command: str, depth: int = 0) -> str | None:
     """Find a merging ``gh api`` call in COMMAND position, including inside
     ``bash -c`` and ``eval`` strings. Arguments that merely mention one are data.
 
-    POSIX shlex folds an unquoted newline into whitespace, so a merge on the
-    second line of a script never reaches command position. Each line is also
-    read on its own; the whole command is still read first so that a quoted
-    multi-line GraphQL query stays one argument.
+    The whole command is read first so that a quoted multi-line GraphQL query
+    stays one argument; each line is then also read on its own, since an
+    unquoted newline separates commands.
     """
     reason = _api_merge_in_words(command, depth)
     if reason or "\n" not in command or depth >= 4:

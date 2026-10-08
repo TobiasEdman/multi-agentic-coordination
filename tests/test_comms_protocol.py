@@ -3390,6 +3390,22 @@ def test_merge_hook_refuses_gh_pr_merge_even_with_a_pass(monkeypatch):
         "{pullRequestId: \"X\"}) { clientMutationId } }'",
         "gh api graphql -f query='mutation {\n  mergePullRequest(input: {pullRequestId: \"X\"})"
         " {\n    clientMutationId\n  }\n}'",
+        # Codex review 6069355929 on head d74221bf; each returned no decision.
+        "gh api -X PUT repos/A/B/pulls/47/merge # -X GET",
+        "gh api -X PUT repos/A/B/pulls/47/merge;echo -X GET",
+        "gh api -iX PUT repos/A/B/pulls/47/merge",
+        "gh api -iXPUT repos/A/B/pulls/47/merge",
+        "gh api graphql>/dev/null -f query='mutation { mergePullRequest(input: "
+        "{pullRequestId: \"X\"}) { clientMutationId } }'",
+        # Further forms the structural parser now reaches.
+        "gh api a#b -X PUT repos/A/B/pulls/47/merge && gh api -X PUT repos/A/B/pulls/47/merge",
+        "echo $(gh api -X PUT repos/A/B/pulls/47/merge) done",
+        "gh api --method=PUT repos/A/B/pulls/47/merge 2>/dev/null",
+        "gh api graphql -f query='mutation M($id: ID!) { m: mergePullRequest(input: "
+        "{pullRequestId: $id}) { clientMutationId } }' -f id=X",
+        "gh api graphql -f query='mutation { ...F } fragment F on Mutation { "
+        "mergePullRequest(input: {pullRequestId: \"X\"}) { clientMutationId } }'",
+        'gh api graphql -f query="$Q"',
     ],
 )
 def test_merge_hook_refuses_gh_api_merges(monkeypatch, command):
@@ -3417,6 +3433,16 @@ def test_merge_hook_refuses_gh_api_merges(monkeypatch, command):
         "gh api graphql -f query='query { viewer { login } }' -f owner=@me",
         # An unparseable command that only reads must not be refused.
         "gh api repos/A/B/pulls/47/merge --jq . <<EOF\nit's a read\nEOF",
+        # Codex review 6069355929 on head d74221bf; each was refused.
+        "gh api -X=GET repos/A/B/pulls/47/merge",
+        "gh api graphql -f query='query { mergePullRequest: viewer { login } }'",
+        "gh api graphql -f query='query { search(query: \"mergePullRequest\", type: ISSUE, "
+        "first: 1) { issueCount } }'",
+        # A mutation that is not a merge, and a read with a redirect.
+        "gh api graphql -f query='mutation { addComment(input: {subjectId: \"X\", body: "
+        "\"y\"}) { clientMutationId } }'",
+        "gh api repos/A/B/pulls/47/merge 2>/dev/null",
+        "gh api -i repos/A/B/pulls/47/merge",
     ],
 )
 def test_merge_hook_leaves_reads_and_mentions_alone(monkeypatch, command):
