@@ -666,6 +666,30 @@ acceptance is supplied by admitting this specification.
         "sha256": "6fd1302e2cfca8a6f50127f416aba0ff79c699f2da704ebc142268f2a615e1b9"
       }
     ]
+  },
+  "reader_transport_network_environment": {
+    "normative_requirement": "The reader must use the existing bounded HTTPS transport with an explicit instance-scoped mode that inherits no caller proxy or CA environment. Add the strictly boolean immutable constructor option inherit_network_environment=True to BoundedGitHubSender and UrllibHTTPTransport. True preserves existing defaults. This reader always passes False for every production HTTP operation, including reviewer/read App identity, installation authentication, token mint, evidence reads, final rechecks and revoke. False launches the same bounded helper using the sole literal private startup flag --no-network-environment, excludes case-insensitive proxy variables and SSL_CERT_FILE/SSL_CERT_DIR from its child environment, and constructs its opener with ProxyHandler({}). Preserve redirect refusal, standard platform TLS certificate/hostname verification, total deadlines, bounded IPC/response bytes and helper retirement. Do not mutate global environment/openers, add an alternative HTTP client, accept an arbitrary child environment, add per-request network-policy selection, expand helper argument grammar beyond the existing form and the sole --no-network-environment form, introduce a route/grant/launcher, or relax TLS verification. Test interleaved default/restricted instances and demonstrate that ambient proxy and CA overrides cannot affect the reader while existing callers retain their defaults. Discriminating proxy tests explicitly clear or override the test suite\u2019s autouse NO_PROXY/no_proxy=* fixture so that the default mode actually uses the synthetic proxy and the restricted mode demonstrably does not.",
+    "constructor_option": "inherit_network_environment",
+    "type": "strict boolean, immutable per instance",
+    "legacy_default": true,
+    "required_reader_value": false,
+    "private_helper_flag": "--no-network-environment",
+    "child_environment_exclusions": "Every case-insensitive *_proxy variable, plus case-insensitive SSL_CERT_FILE and SSL_CERT_DIR; no arbitrary caller child-environment parameter.",
+    "opener": "Explicit per-helper ProxyHandler({}) in restricted mode; retain _NoRedirects and standard platform TLS certificate/hostname verification.",
+    "allowed_helper_argv": [
+      "script fd owner_pid",
+      "script fd owner_pid --no-network-environment"
+    ],
+    "all_other_helper_argv": "Reject duplicates, unknown flags and extra/missing arguments before serving requests.",
+    "preserved_protocol": "No per-request IPC schema or network-policy selector changes; preserve total deadlines, bounded bytes, private helper ownership and retirement.",
+    "coverage": "Every reader production HTTP operation, including App authentication, installation authentication, token mint, evidence, final rechecks and revoke.",
+    "companion_paths": [
+      "src/agentic_task/remote.py",
+      "src/agentic_task/http_worker.py",
+      "tests/test_http_deadlines.py"
+    ],
+    "nonvacuous_tests": "Clear both autouse NO_PROXY/no_proxy wildcards; prove default mode contacts a synthetic local proxy while restricted mode reaches the local target with zero proxy hits. Prove ambient private-CA overrides are honored only by default mode, preserve hostname verification, interleave instances and retain task0058 PID publication and deadline/cleanup regressions.",
+    "trust_boundary": "The proven dependency is caller proxy and SSL_CERT_FILE/SSL_CERT_DIR inheritance. Retain ordinary platform trust roots and certificate/hostname verification; do not add a CA store policy, certificate pinning or OS-trust redesign."
   }
 }
 ```
