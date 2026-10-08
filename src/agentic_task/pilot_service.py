@@ -2315,6 +2315,8 @@ def migrate_database(environment: Mapping[str, str] = os.environ) -> None:
         raise ConfigurationError(
             "AGENTIC_RUNTIME_DB_PASSWORD_FILE must contain UTF-8 text"
         ) from exc
+    from psycopg import sql
+
     with store.transaction() as cursor:
         cursor.execute(
             "SELECT rolname,rolsuper,rolcreaterole,rolcreatedb,rolreplication,"
@@ -2334,16 +2336,17 @@ def migrate_database(environment: Mapping[str, str] = os.environ) -> None:
         )
         if role is None:
             cursor.execute(
-                "CREATE ROLE agentic_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                "NOREPLICATION NOINHERIT PASSWORD %s",
-                (decoded_runtime_password,),
+                sql.SQL(
+                    "CREATE ROLE agentic_runtime LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
+                    "NOREPLICATION NOINHERIT PASSWORD {}"
+                ).format(sql.Literal(decoded_runtime_password)).as_string(cursor)
             )
         elif tuple(role[:6]) != expected[:6] or role[7] is not False:
             raise ConfigurationError("existing runtime database role is not restricted exactly")
         else:
             cursor.execute(
-                "ALTER ROLE agentic_runtime LOGIN NOINHERIT PASSWORD %s",
-                (decoded_runtime_password,),
+                sql.SQL("ALTER ROLE agentic_runtime LOGIN NOINHERIT PASSWORD {}")
+                .format(sql.Literal(decoded_runtime_password)).as_string(cursor)
             )
     store.apply_migrations(_required_path(environment, "AGENTIC_MIGRATION_DIR"))
     require_runtime_database_privileges(store)
