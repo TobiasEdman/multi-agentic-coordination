@@ -102,12 +102,89 @@ PREVIOUS_071_B85 = (
     b'`<?qg4v@yU@ik#Vgw13E?U6cdZ_j<R85^|^!-Z+?)>t12=ssU{=@eV{{!=r`Tz'
 )
 PREVIOUS_071_SHA256 = "64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0"
+# Genuine toolchain-lock.json asset of the published GitHub release v0.7.6
+# (tag 19aba911f597577fb99048aaca3a829f567d5bae), zlib-compressed and base85-encoded.
+PREVIOUS_076_B85 = (
+    b'c-rk;O>Y}XlD+#^G<0s#nUUXfYhW7K!|bhrJuC)9WM-sQ(-cXNlx<<q|9xLll0`}sMarH9dZujnL#(Q-sEEiH?`381pC5ku>'
+    b'1tE1<%VaUWxW}ei>tr<bY-r7?gv&}e&<huPyUG?@xg*``cGFkxAW~V!J)-=D7$m}*=uR@;nVf@+xhsg4Rd+C3O5+qAa%A~F6'
+    b'ZT%hsAVt_i%ML<C@9&equCKDNvGTa!9sSTZo-$#Ru^*rVvXEF;`!saZRa~5=SSk;-^#%UG0Ya<H4@Ad>-TrZo66Du8ZtjSC%'
+    b'(7L$~)zC(fL-ZY~8ELdz*B8<`6mj+C17p}NfSWbRs4%gwM|uJ8Kw*W2xC^OuhwKMmXK+dRd<AAeisfj7U_8(w@oaM%<lJ&kk'
+    b'wc{X2`-)B#cpQU79NO>Qr6)u`g)G38#bFv|akecfMshWI?EwJJsO$5d&N-7;b{$5zsG)(<txV~JA%=eukH(6?hpPrc$*eD;H'
+    b'X12*`)}>{ah>{N}6!zJNMy|q+niArX#Z{lJFUGr=R4Gr7x}OX?kIWuCGTB)+S>2h*V!4nBFYcyauIEoz-pH0KZ~4irN3(J8z'
+    b'kmJhm%sk<+b{RV=4@eSaV=M}&cOgqIpxxjF1m#1a|{Xr_PzwKb55=~{Gh9;e$QBp`#=Bn>#u+7gL>@@MdO*W(OTyqg^bgws8'
+    b'm}hR_mw=1?_Ru7>JRVNt^6E?iIP}{Xy}(>$}-%IV`rD>Gta``79^zbcFwstF<8at*{u86m_M{E^DL&&Wft3+8kSxDf$Mp5E)'
+    b'VX<8PO%*<3!${Bdw^VWqZs_~wfQOIaBctIlFfi<OPFtP0mAO&7A(hf;#BLHW{8d6-P!^66lrGCL~<&Pa~EO|4MV3W?#QL`MO'
+    b'cLN%o76}gZi=2LdYN90YYCPY#Xnfl>j^hdy%^+cJK<?W(Bf!6Ne;C3ytm!3Y0qTt{yHi=Dln2j1iVZl@uRhnuND=F6^PKq&b'
+    b'HId<HIKk7s^RCvo*Ki}V)q2@)zInpDzw-Lau$b`r#@k6*-EFUzi;2;8f9mk<_Ij7dyuF`ld)ZmmQu{HU&#q;@k~I!5Zs+qCZ'
+    b'XFhzEzjpKO?ZH+<+=`wmpACQuXX63;}&(;Y}Z4+?LY2D_~YmOGk4i{pL{s@zk7%JFb|WlEb-6ccG%us{e1k4EpL9m+B@|3!<'
+    b'&5Fu6Z~9-@kplXU5eMPGA7%C694vM`>+%@o67ny&W2t?U7^8;HQr;p{br~#1zqd`1^*-a`Sbj^-Rrn5kG*Ty|MQ4&tux8h@>'
+    b'NpNN3@yO2U7Uh)S7Yt4GF#;#dQ!ldjfU@}^g|>N(KWv%&v(ez&V<36H5<z4H=TvUARGwnQY!Wt#{f0f-i%3cw~zJQK<5C?=T'
+    b'{g&O|6c%1zbv2)3xNzV*ILf@^n%TH@wUEh6Y5cWozI5oxZT^#g;^I+Z+3}rMP9dp|P*bB1(_?Jim=c9gBxXefRgo=oVcTCkB'
+    b'wP~iQAf_sFaWFtsV$cWylQD>P!r%tME>tz(I=KYi5-RF7&Qmc5rL-zQEN;MB&L@L$?~>EeSZ(gga`ox^0`V}&#7xc9zFvlpx'
+    b';*=w3%LTEbtN`{YgVYHsb&)J6qOiBs)NqaX4G9u)<w29kVC-@i7(H85HtlZo1`jf#Z^cJEw(ZEnpZ-Or8bm(6tEIdF%cN89B'
+    b'LV2<yf6``OX7pd3=(A#_PKu;`rJ9SP%aHPC(KvGgBfYf6N&a$GQ#%;5V2ADi-8^C?F<?5V8_}aSqf?j1^*lSh_eMCcy0pg+B'
+    b't8G-@yEs@EQLqa<ZwCjp=;5|H&-0Dzz@-ZU2qPKtJqQ@=MLcV)%vjjX>j7LUUq4C>NJ5Wv~A)gBDQXGjIIMHeGRN01Un8tJY'
+    b'=tRYiFLUu>RUIyR+#VK801at@{mPQglb&3X|1NU?mqXkD|!E~S;$Z1<)jLnr5@D5YZC-@w3e#7T)fzI7OzHGnO+Zdu(;LDxu'
+    b'J=X$72v4SL8aR9fi7#3-lv{0)p$^Fu$VBG|;t})TmWU~#xVS*^a*z*jsWt^ZEGWGZWtTnZrf(UnIU<NbqQLtZ#U5@J2N4oT*'
+    b'BZQNac@=Jm;V0nigo7^I0Rt$EFGZ07(cy6;>w(dn@Ojx%Qd*(<OYMjdhR3pT&^cwG|TI!KC-*XX85#t?WEOmK9sx3Zbjhk94'
+    b'2`<%r^$Pf8|lGiRt`#I1v3K)f}njNHyO>HLtb)z93+LiJEGEIpUkrz-0urjjEX3yh{eq&fuAaLLlXBYZ(j&zOJqxtc<c}bYD'
+    b'q}{$gKePt7S*j*$BTM?u0f+*nj9jlHo|F#=F*mBP-$jJ^&7cBNDWm8$imukT$j()y9skF<WI^&_qS&!P3t{Cx{*x?C^5&*Kk'
+    b'+ps+f+80GPlZ~<$ZkWk7YXMIA^1BbI7bO!hi@35=L>8N7zl{vEq^%Fz`z;ijMC=j4rnkybiChUM?@MQsC^n{Q{!vZMN(%(r4'
+    b'<`%WmNvHzo)gb&vVeKyXp;Br!%$M8AYQ6kC?C$dOsnZ_C#>IN(*o8;s%$Mc*cNrJXM>R95nNiJ*YGzb3qna7j%&2BYH8ZN2Q'
+    b'O%sIX1?&YTmy(sYMBS6@q?wzi%n0fId9u?ee-;?)6I&vLmuYC_HMT2PrDt1&#TP-wl^HS9u~V4dU5Q2&(^Hq6nPwMe<Roa>!'
+    b'Q2OR=P0{+rD0Ie!IW!(A>-$naNivw_DD0nXLs+HGGyC9^(4oZc}Zi5Bz+>ye`+??(+L1YU{`QllnRPCOsc~FWvjbH{gk~wUG'
+    b'kFNha%pido1f$EFsSfCZ|S06@)}jj;)cQ&9%3qp*LM;bt|L{#x&GgW03a`zJkalA8~C4JPpNIdR}4{yaU%wBF(8Q)BGyGX+v'
+    b'*a4$fTt=ggrr{-EkG4^-_s~Ge^Wik!yfV(zP_+6k4eT`rbauCOD#SISk5e8*np7Cr#w`i)dnZU&q5pL>Hiwq9hnj4666H&TJ'
+    b'vH`>aKF+pP6Tm9EYy#Ho+wfTypJxxb*WvB?WVw3b;BTLqqaXIf_;6%49#+MkVK39RZ@GT9qp&W^k+p;uG2LDH@!{kHv!2|Bd'
+    b'IK8EMVhHO7?dFk%xkt9NO%ghDioZgng_$Kkd9FFV82io;9E83J@vT1*zsxDo@w3whU#agfro?3DHH<Mpp(j~RwVQ-zeGj>u3'
+    b'?WvR*`as@ML0bKz+ItlBl#kZrU|(uFte>cj_y~si+A;x24$E92yjLO|cde6*sUV3l~yAu`Wn02r;k&0X<4AI1yFl6~BF3tvW'
+    b'lpx1V2)tkqy*A!mj{HAZJDj)Mg=EKQdPG2>J-2&cD(am;HS3mBuSS#|DnbprceU#q&}#bOC4k~%@+y;$ygjZGXdiEl&9FvO%'
+    b'U2)s!r_MY1X%|+MZQv!E&z#Y(uLO>cwW#}|w3G9sZA-k$|-#HCw2TcQAUkx2lrNcsfP~l<Jq356DQG-ei8aW|-?ZbC^XMF_F'
+    b'<0cfdg|;+4kpM7Nv3;S2h+Jz994B~xJVAK7U2op$)qd%O{8Ycqi1*xCyba8jHB?sSigY%GEp$QaOB~2}-z@YNL>T$L7y(xTi'
+    b'K!`MRWT}^<<5JnPWsb#K~4~njT<zFNqqsZRfR$#QhWnNhK0@=!juDaRY)dZETm}m3F7p)Kg)b5zrW9)yGti=YNvF8JH@xuFw'
+    b'2ZD5xm~IoI2&#q4ssszOdm!%i1Gl#8yxMXbk5}*{$Z~;LmdB&Zv{#bYK$|>?8KR6Syk@!z4GKJ5agOIkk$GC~F0H>o_Kwpf5'
+    b'4GOcyK1z4?y~;9%F1^gfq9T|dDC_>1zi+L)Slm}t4T3@Gq{7=Ufr76Z}Rzy~Nfml~>E1r|4?GhExKa(3#F_P*-ad#g@*HaZr'
+    b'HE_ETCl@Vn__To8H$SDTnSXu2#P&z=^S(vCGLW*+%N<(aU%d?ZsO3Kh48WuL+>*(3xa1&DGrfI4#@O+9<5$F}lv=)IR1)bo&'
+    b';-6aO$X4fuGMSZP)d*41&{|rX1^_IWxaWEP(XNxehgXAS+}bBmtr@R0qQMA$0El7gL8=FDyv65`ksvd!M%3(7m~67@xbJUx{'
+    b'd--0Sxkm4yz)MWKaMdQwjh>0yDv)a1bEB2pj0$*38oTx>mX5U3Pr1+YU~|BWV3HbcLQOY7+eI?+M)>Zxyk)TZik90*74OE?J'
+    b'|(Ks^BzIo8ijrOaT3^z-Er9s@eg>Kqrj?-M~N5xL5pJZ`bp8y0u^0m+~*d;AoZVc_~hNBuMXmN(q>pG!hk}EQx`BfF?_rqn#'
+    b'eL>J&RXQt|+fcqT*8Z(wi;*>Hltpj4=LagjCEwm{TCUlr$CV4tLhWDeGAz(!&KaztH&ck?UWJZSKIpI0ww@cS2amc8lSr+&y'
+    b'+aJav6alw`d{gNZ>DPpn#=s+A)+ci#<TwMfD1~#++zbB_VH-}k<ULojrpSsk3C+t36J)tS7ivR#BBMJFhEwxIZilFROgV;dt'
+    b'1TM;C>-($D>>xG(f3am7BIJqnwO5++Fm`9vX@n)C#fpZ?Vt_3v1MpA4ecT(;AJhf3Ol1%==m?N&)fC8$rV=cHo2BDkT}zX-E'
+    b'K1+<{4U4t4S;+#;UeFnA{k1Id6qoIlDgvbI-q`okr@ll3pEEIz!a>dw_v*1-vN~pFmK_HGZVI3^@d`QK&CIKdji{5fQDQsdr'
+    b'WvJwXV~|fTr2L(r>t1gI`?1;gHkL$t%7c%Jn;)iYq7DO)tw-1A${Poh(6if@?KN6cUaGh#{*&L)I3Ra)`X^=d6@GXnPb2RaD'
+    b'MrdGp??linoX--Bjjr8t`~2jDm{(UUO&UIeKPK-gv~!^hCYF-l)1vXW{DieAgqRo%Rs1oVr0^#_;nQ}>Q-7<+EE8dDz1H54o'
+    b'29Y9oEfBV&3fYb;3fx^7s6_LAglZg3<ls3BWn&1%6C0#p1PeVfNVzxvEg9YW)&<H4%;If39ldDKw{7fpv+6o)wwiFW_xEUxT'
+    b'a^kq7H`g+sV>(~+&HJ3aH^4;WA^H*mP0!EcAf>ey8}JtSq9HIXd}u-EQPx0ya*Ny&XaR&=f`mtH1K<G=p;4oc=OOOSu#?`k>'
+    b'<}_xRWWH)ES?Sc6<D7*1R3&BD{xw6fKbMwuBGB2IwV*l^>y!V?^Z|lBAw;e-K79oWJb7TRi?yV`ildi+N4WgfPvtIy<|j3U|'
+    b'uOXdH`Ik;E&ZM%G99`^Z}`TF6Zi2off_>pkzh~ni3?o)=&pf*$sYGNL=q)=qtymq8gy8L6}2NL@?W8khO}Btco3cXT#ry#qH'
+    b'N`F9@FARnXXU{%_QDP7i<IAn)fr;-s{lJw$!_?b8{}bolo1+b^D@cnE2&n^DyjjuaDFirzQi40V*D3Y_V3Ril1pAW(57c@Pw'
+    b'dNnQLB6yO$IuDL5oh_wurQz1C|*GB;H@LvIz)KqG4gaXs&jOgmPi8Z*f`x9-edy0s$=SM^Zi0uNvVyN8Gyy`yj5@T}xn?g_x'
+    b'N&tr_AcV2m{;eq}!IZ!yoYN_Wiz8B+mJG$Ib4t+CQ18t|)Jw<}%`JjRyS{({t1<)@7>)N3P0;!vEn*UlP3hx)uVeeYUH}#*0'
+    b')?Z9Me+Rk(f7mX<f3t4b4<v4<f(%mg_L0kPr)pKJnT!`u2@~c1i?uFZviD3Nq%v#5RrhqM|oDB7<3E>sFZe4V^O#M^-?x?Ou'
+    b'gm<$~6JM0)^ZvE9G|jbKDCy?gbn7f{hL9{}B!ABTXG?>c1yV9a})g7LZXAjFMoK1fwJvCBfJpGPZ||&F-TT8kNwfghnMaDxp'
+    b'ycjY?=#LZcEImC&e!#zy%+RipeK?e&kP=CyA5mq$<c%hU0G`Q4VaAJi^CUlyJpw#3tUE%70G!?rq9rB)?`q)TYAQ0bu23^-='
+    b'9#(~ZS>x{S1J&}R%D084V&HX>L#M5-MeAcFTq9?u<*L0|$r~$;d=7PH4;Xi{$L4D}xL72sgWQRGEdvCnW;0Gb8$ST;kdg7y2'
+    b'Z}!BKDyaK8fdT@1m2}<H3y-cD&MqLwM2Uha8I>qhFlYl?!4p{v=5hEJ_r%jVJ@K^HJO3k^;(KnMZi%<h@=>Ta@!^vUx<nvW*'
+    b'&1(9&nyW-r%C{sLcB7Vup#fP1~&)v*682g65nk*(Gc$}LtHB0d10Mlj&cT;rerCw(JZ!iZaZWi1QrNpip4i-+Dq!ZuYN~Ee7'
+    b'Ef0kj?GQs~zV7bJR!84(zp3|9UxrJb*Q@4E$EL7%;^>GO}nWLP*4*$&j|n)u7V%_ryQJ&+C2hV9Ca#N@j^o#R|@*W1pld>(C'
+    b'j4OSWkRogOOK4df*6nw6BrtZYGru`hn?iy!;q$G-TnFMjNcAN%6RzWA{(e(Z}M`{KvG_^~g3?28}!;(u6Q{IQpE`p8SUgN+;'
+    b'~BcK}h-5IJAcCNdx612GnlUet~rC<;e9}yTau4YgRP$G&+NrSLcKd@!K3JEg6G4P(G;{X&*6AenhExBe;D*Ag?PY`L&Rg(l7'
+    b'1H}&I&ju}H%lz0f|EFx3KlEp>O7e9pi_QBL+x;-Jr(vKWItpIk=Z0CQQ}NN_X+XPF#7u+e?5kg3KqUta9t<r6febu|=6(x?('
+    b'y>?pLZ2xjx>YCrY-;J+Oq76w+uQ}SM|nUj1C<(GP0~e60!>7!_U~y;ooMv^OGxhg`d1Tt=zsqB@PBngD)R'
+)
+PREVIOUS_076_SHA256 = "86ce4ad210edcff0091b53bbfbcbc844ffff7ccfe3c2767a53bbb60ec0d9a139"
+PREVIOUS_RECEIPTS = {
+    "0.7.1": (PREVIOUS_071_B85, PREVIOUS_071_SHA256),
+    "0.7.6": (PREVIOUS_076_B85, PREVIOUS_076_SHA256),
+}
 
 
-@pytest.fixture
-def previous_bytes() -> bytes:
-    content = zlib.decompress(base64.b85decode(PREVIOUS_071_B85))
-    assert hashlib.sha256(content).hexdigest() == PREVIOUS_071_SHA256
+@pytest.fixture(params=sorted(PREVIOUS_RECEIPTS))
+def previous_bytes(request: pytest.FixtureRequest) -> bytes:
+    encoded, expected = PREVIOUS_RECEIPTS[request.param]
+    content = zlib.decompress(base64.b85decode(encoded))
+    assert hashlib.sha256(content).hexdigest() == expected
     return content
 
 
@@ -187,9 +264,11 @@ def _snapshot(upgrade):
     return result
 
 
-def test_genuine_071_receipt_is_data_not_a_current_runtime_contract(upgrade):
-    with pytest.raises(toolchain.VerificationError, match="install profile is invalid"):
-        toolchain._load_lock(upgrade.previous_bytes)
+def test_genuine_published_receipt_is_data_not_a_current_runtime_contract(upgrade):
+    if hashlib.sha256(upgrade.previous_bytes).hexdigest() == PREVIOUS_071_SHA256:
+        # The 0.7.1 matrix predates the current profile contract; it is admitted as data only.
+        with pytest.raises(toolchain.VerificationError, match="install profile is invalid"):
+            toolchain._load_lock(upgrade.previous_bytes)
     content, _, _ = toolchain._previous_release_receipt(upgrade.previous_root, upgrade.previous)
     assert content == upgrade.previous_bytes
     # Without the explicit old trust, the original fail-closed behavior remains.
@@ -201,7 +280,7 @@ def test_genuine_071_receipt_is_data_not_a_current_runtime_contract(upgrade):
 def test_authenticated_upgrade_preserves_receipt_and_repeats_unchanged(upgrade, monkeypatch):
     environment = _activate(upgrade, monkeypatch)
     assert environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] == "migration-existing"
-    assert environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] == PREVIOUS_071_SHA256
+    assert environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] == hashlib.sha256(upgrade.previous_bytes).hexdigest()
     installer.apply_plan(installer.plan_init(upgrade.repo))
     assert (upgrade.repo / ".agents/toolchain-lock.json").read_bytes() == upgrade.target_bytes
     assert upgrade.receipt.read_bytes() != upgrade.old_installer_receipt
@@ -297,7 +376,10 @@ def test_identical_previous_and_replacement_bytes_are_not_an_upgrade(upgrade):
 
 
 def test_release_order_compares_numeric_components(previous_bytes):
-    for version in ("0.7.2", "0.7.10", "0.10.0", "1.0.0"):
+    major, minor, patch = (int(p) for p in json.loads(previous_bytes)["package"]["version"].split("."))
+    # 'patch + 4' is chosen so that e.g. 0.7.6 -> 0.7.10 is newer numerically but older as a string.
+    for version in (f"{major}.{minor}.{patch + 1}", f"{major}.{minor}.{patch + 4}",
+                    f"{major}.{minor + 3}.0", f"{major + 1}.0.0"):
         toolchain._require_newer_release(previous_bytes, {"package": {"version": version}})
 
 

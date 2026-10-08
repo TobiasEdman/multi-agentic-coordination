@@ -49,11 +49,14 @@ EMBEDDED_LOCK = "agentic_task/resources/toolchain-lock.json"
 # migrate. Bootstrap accepts this one historical byte string exactly, read from
 # the authenticated operator package rather than from the repository.
 LEGACY_INSTALLER_V4_LOCK = "agentic_task/resources/toolchain-lock-installer-v4.json"
-# Immutable detached receipt from the authenticated 0.7.1-ce102a6 release.
+# Immutable detached receipts of authenticated, published previous releases:
+# 0.7.1-ce102a6, and 0.7.6-19aba91 (the toolchain-lock.json asset of GitHub
+# release v0.7.6, tagged at 19aba911f597577fb99048aaca3a829f567d5bae).
 # A directory chosen by the operator cannot admit new historical provenance.
 # Supporting another previous release requires a reviewed digest addition.
 _PUBLISHED_PREVIOUS_RECEIPTS = frozenset({
     "64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0",
+    "86ce4ad210edcff0091b53bbfbcbc844ffff7ccfe3c2767a53bbb60ec0d9a139",
 })
 BUILD_CONSTRAINTS = "build-constraints.txt"
 _RELEASE_REQUIREMENT_INPUTS = (
