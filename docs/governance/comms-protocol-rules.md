@@ -9,12 +9,12 @@ käll-, aktörs- och identitetsbunden med verifiering INUTI
 enforcement-gränsen, referenser och övergångar valideras i replay, och
 kanoniska bärarrader ersätter prosa. Regel 3c är inte längre öppen.
 **Scope-deklaration:** kontraktet mergades i `TobiasEdman/multi-agentic#47`.
-Uppföljningsändringen kopplar nu `run_merge_gate` till båda runtimernas
-`PreToolUse:Bash` för explicita `gh pr merge`-anrop. Hooken kräver
-repo-kvalificerat objekt, full `--match-head-commit`, en kanonisk durabel
-PASS-bärare och en godkänd JIT-grind; tvetydighet, `--auto` och varje
-grindfel nekas fail-closed. Direkt REST/GraphQL-merge ligger utanför denna
-första konsuments scope och får inte beskrivas som skyddad av hooken. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
+Båda runtimernas `PreToolUse:Bash`-hook nekar sedan task 0049 (0.7.9)
+**varje** igenkänd merge genom människans gh-inloggning — `gh pr merge` och
+`gh api`-merge via REST eller GraphQL — även med kanonisk PASS och godkänd
+grind; se regel 3 (d). Merge sker genom `agentic-task integrate`, som kör
+`run_merge_gate` och mergar som Coordinator App. Tvetydighet och
+indirektion nekas fortsatt fail-closed. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
 utan test driftar (consumer-g-lärdomen, governance-doc-drift). De
 exekverbara delarna bor i `src/agentic_task/comms_protocol.py` med
 tester i `tests/test_comms_protocol.py`; detta dokument är den normativa
@@ -413,6 +413,54 @@ Auktoritetens livscykel, exekverbart modellerad i
 **Acceptanstest (exekverbart):** ett testfall per livscykelklass plus
 relay-avvisning — `test_comms_protocol.py::test_authority_*` (initial,
 standing, expired, revoked, conflicting, relay-never).
+
+### (d) Merge sker som Coordinator App, aldrig under människans gh-inloggning
+
+**Incident:** 2026-10-08 mergade en Claude-session
+`TobiasEdman/multi-agentic#163` med `gh pr merge … --match-head-commit`.
+Verdiktet var en kanonisk PASS och grinden godkände, men gh kör under den
+inloggade människans token, så GitHub registrerade `merged_by=TobiasEdman`
+för agentarbete — i strid med global regel 7. Av de 40 senaste mergarna i
+repot var 39 gjorda av Coordinator App via `agentic-task integrate`; den
+enda under människans namn var agentens.
+
+**Regel:** en agentsession mergar endast genom `agentic-task integrate
+<repo> --owner OWNER --repo-name NAME --pull N --reviewer RUNTIME --receipt
+PATH`. Kommandot läser granskat huvud och bas ur den kanoniska PASS:en,
+kör samma grind och mergar med App-installationens token, så att
+`merged_by` blir Coordinator App. Hooken nekar varje igenkänd merge genom
+gh, med orsakskoden `human-token-merge` och `integrate` som nästa steg:
+
+- `gh pr merge`, oavsett PASS, grind eller huvud — även på en senare rad i
+  ett flerradskommando, som POSIX-shlex annars viker ihop till ett enda
+  kommando;
+- `gh api` med annan metod än GET mot `pulls/<n>/merge`, eller mot `merges`,
+  även med påhängd omdirigering eller pipe (`…/merge>/dev/null`);
+- `gh api` mot `graphql` (även som URL) med `mergePullRequest`,
+  `enablePullRequestAutoMerge`, `mergeBranch` eller `enqueuePullRequest`,
+  samt en fråga som läses från fil (`--input`, `-F query=@…`) och därför
+  inte kan granskas. `-f`/`--raw-field` läser aldrig filer, så `-f owner=@me`
+  är ett värde.
+
+Läsningar förblir obeslutade: `GET pulls/<n>/merge`, `merged_by`-frågor och
+kommandon som bara nämner en merge (`echo`, `grep`). Hooken följer
+`gh api` in i `bash -c` (även `-lc`, `-ec`), `sh -c` och `eval`. En människa
+som själv mergar i GitHub påverkas inte.
+
+Kända luckor, som bekvämlighetsgrind (se *Vad hooken INTE är*):
+`$(…)`- och `(…)`-subshells, `timeout`/`xargs` framför `gh`, en separator
+fasthängd vid ett kommandoord (`if true; then …`), en GraphQL-fråga i en
+skalvariabel, `curl` och andra interpretatorer, samt merge genom att flytta
+målgrenens ref (`PATCH git/refs/heads/<bas>`), som GitHub också tillskriver
+tokenägaren. En heredoc-rad som själv är ett merge-kommando nekas, eftersom
+varje rad läses för sig; skriv sådana filer med ett filverktyg.
+
+**Acceptanstest:** `test_comms_protocol.py::test_merge_hook_refuses_gh_pr_merge_even_with_a_pass`,
+`::test_merge_hook_refuses_gh_api_merges`,
+`::test_merge_hook_refuses_gh_pr_merge_on_a_later_line`,
+`::test_merge_hook_leaves_reads_and_mentions_alone` och
+`::test_merge_hook_refuses_every_head_without_reading_a_verdict` — den sista
+säkerställer att hooken nekar utan att läsa verdikt eller grind.
 
 
 ## Vad hooken INTE är

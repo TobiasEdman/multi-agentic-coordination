@@ -5553,9 +5553,16 @@ _GATE_REMEDIES = {
         "Caller: use one supported command with an explicit repository, PR and "
         "reviewed head, without shell composition or automatic merge options."
     ),
+    "human-token-merge": (
+        "Reviewer: integrate with `agentic-task integrate <repo> --owner OWNER "
+        "--repo-name NAME --pull N --reviewer RUNTIME --receipt PATH`, which "
+        "runs this gate and merges as the Coordinator App. gh runs under the "
+        "human's login, so GitHub would record the human as the merger."
+    ),
 }
 _DETAILED_GATE_FAILURES = frozenset({
     "verdict-invalid", "runtime-identity", "durable-verdict", "command-target", "gate-error",
+    "human-token-merge",
 })
 _UNKNOWN_GATE_REMEDY = (
     "Reviewer: inspect the refusal and current authenticated evidence, correct "
@@ -5574,39 +5581,217 @@ def format_gate_refusal(failures: list[str]) -> str:
     return "; ".join(messages)
 
 
-def hook_merge_gate(payload: dict, runtime: str, home: Path | None = None) -> dict | None:
-    """Fail-closed PreToolUse consumer for explicit ``gh pr merge`` calls."""
+# `gh api` endpoints that integrate a pull request or join refs. GET on
+# `pulls/N/merge` only asks whether the PR is merged, so it stays a read. The
+# endpoint may carry an attached redirect or pipe (`…/merge>/dev/null`).
+_API_PULL_MERGE = re.compile(r"(?:^|/)pulls/[^/\s]+/merge(?=$|[/?<>|;&])")
+_API_REF_MERGES = re.compile(r"(?:^|/)merges(?=$|[/?<>|;&])")
+_API_GRAPHQL_ENDPOINT = re.compile(r"(?:^|/)graphql/?(?:\?.*)?$")
+_API_GRAPHQL_MERGE = re.compile(
+    r"\b(?:mergePullRequest|enablePullRequestAutoMerge|mergeBranch|enqueuePullRequest)\b"
+)
+# Only `-F`/`--field` expand `@file`; `-f`/`--raw-field` send `@me` verbatim.
+_API_FILE_FIELD_OPTIONS = frozenset({"-F", "--field"})
+_API_BODY_OPTIONS = frozenset({"-f", "-F", "--field", "--raw-field", "--input"})
+_API_VALUE_OPTIONS = frozenset({
+    "-H", "--header", "-q", "--jq", "-t", "--template", "--hostname", "--cache",
+    "-p", "--preview",
+})
+_API_TRAILING_SEPARATOR = re.compile(r"(?:;|&&|\|\||\||&)$")
+_API_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
+# `-c`, and combined short flags that include it: `-lc`, `-ec`, `-xec`.
+_API_SCRIPT_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
+# Signs that an unparseable `gh api` command is not a plain GET.
+_API_MUTATION_SIGN = re.compile(
+    r"(?:^|\s)(?:-X|--method|-f|-F|--field|--raw-field|--input)\b|\bgraphql\b"
+)
+
+
+def _api_merge_reason(args: list[str]) -> str | None:
+    """Name the merge one ``gh api`` argument list performs, if it performs one."""
+    method = None
+    endpoint = None
+    bodies: list[tuple[str, str]] = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg in ("-X", "--method"):
+            method = args[index + 1] if index + 1 < len(args) else ""
+            index += 2
+            continue
+        if arg.startswith("--method="):
+            method = arg.partition("=")[2]
+        elif arg.startswith("-X") and len(arg) > 2:
+            method = arg[2:]
+        elif arg in _API_BODY_OPTIONS:
+            bodies.append((arg, args[index + 1] if index + 1 < len(args) else ""))
+            index += 2
+            continue
+        elif arg.startswith(("--field=", "--raw-field=", "--input=")):
+            option, _, value = arg.partition("=")
+            bodies.append((option, value))
+        elif arg[:2] in ("-f", "-F") and len(arg) > 2:
+            bodies.append((arg[:2], arg[2:]))
+        elif arg in _API_VALUE_OPTIONS:
+            index += 2
+            continue
+        elif not arg.startswith("-") and endpoint is None:
+            endpoint = arg
+        index += 1
+    if endpoint is None:
+        return None
+    # gh sends GET unless told otherwise or given a body, which turns it into
+    # POST. A method we cannot read (`-X "$M"`) is not GET.
+    effective = method.upper() if method is not None else ("POST" if bodies else "GET")
+    if _API_PULL_MERGE.search(endpoint) and effective != "GET":
+        return f"gh api {effective} {endpoint} merges a pull request"
+    if _API_REF_MERGES.search(endpoint) and effective != "GET":
+        return f"gh api {effective} {endpoint} merges refs"
+    if _API_GRAPHQL_ENDPOINT.search(endpoint):
+        if any(_API_GRAPHQL_MERGE.search(value) for _, value in bodies):
+            return "gh api graphql runs a merge mutation"
+        # A query read from a file cannot be inspected, and a mutation that
+        # cannot be read must not resolve to "not a merge".
+        reads_file = any(
+            option == "--input"
+            or (option in _API_FILE_FIELD_OPTIONS and "=@" in value)
+            for option, value in bodies
+        )
+        if reads_file:
+            return "gh api graphql reads its query from a file; it may merge a pull request"
+    return None
+
+
+def _api_merge_in_words(command: str, depth: int) -> str | None:
     try:
-        target = merge_target_from_hook(payload)
-    except ProtocolError as error:
-        allowed, failures = False, [f"command-target: {error}"]
-    else:
-        if target is None:
-            return None
-        repo, number, matched_head = target
-        work_object = f"{repo}#{number}"
-        try:
-            verdict = latest_pass_verdict(work_object, runtime)
-            _require(
-                matched_head == verdict["head_sha"],
-                "--match-head-commit does not match the durable PASS head",
+        words = shlex.split(command)
+    except ValueError as error:
+        if (
+            re.search(r"\bgh\b.*\bapi\b", command)
+            and (_API_GRAPHQL_MERGE.search(command) or re.search(r"/merges?\b", command))
+            and _API_MUTATION_SIGN.search(command)
+        ):
+            raise ProtocolError(f"cannot parse gh api command: {error}") from error
+        return None
+    literal_separators = _literal_separator_tokens(command, words)
+    for position in sorted(_command_positions(words, literal_separators)):
+        executable = Path(words[position]).name
+        rest = words[position + 1:]
+        if executable == "gh" and rest[:1] == ["api"]:
+            args = []
+            for offset, word in enumerate(rest[1:], start=position + 2):
+                if offset not in literal_separators and word in SEGMENT_SEPARATORS:
+                    break
+                # `gh api … ;next` leaves the separator attached to the last
+                # word. A separator INSIDE a word is usually a quoted URL
+                # query (`?a=1&b=2`) and stays part of the argument.
+                trailing = _API_TRAILING_SEPARATOR.search(word)
+                if offset not in literal_separators and trailing:
+                    if word[:trailing.start()]:
+                        args.append(word[:trailing.start()])
+                    break
+                args.append(word)
+            reason = _api_merge_reason(args)
+            if reason:
+                return reason
+        elif depth < 4 and executable in _API_INTERPRETERS:
+            flag = next(
+                (i for i, word in enumerate(rest) if _API_SCRIPT_FLAG.fullmatch(word)), None
             )
-            allowed, failures = run_merge_gate(verdict, reviewer_credential(runtime, home))
-        except Exception as error:
-            allowed, failures = False, [f"gate-error: {type(error).__name__}: {error}"]
-    output = {
-        "hookEventName": str(payload.get("hook_event_name") or "PreToolUse"),
-    }
-    if not allowed:
-        output["permissionDecision"] = "deny"
-        output["permissionDecisionReason"] = (
-            "comms merge gate failed closed: " + format_gate_refusal(failures)
-        )
+            if flag is not None and flag + 1 < len(rest):
+                reason = _api_merge_in_command(rest[flag + 1], depth + 1)
+                if reason:
+                    return reason
+        elif depth < 4 and executable == "eval" and rest:
+            reason = _api_merge_in_command(" ".join(rest), depth + 1)
+            if reason:
+                return reason
+    return None
+
+
+def _api_merge_in_command(command: str, depth: int = 0) -> str | None:
+    """Find a merging ``gh api`` call in COMMAND position, including inside
+    ``bash -c`` and ``eval`` strings. Arguments that merely mention one are data.
+
+    POSIX shlex folds an unquoted newline into whitespace, so a merge on the
+    second line of a script never reaches command position. Each line is also
+    read on its own; the whole command is still read first so that a quoted
+    multi-line GraphQL query stays one argument.
+    """
+    reason = _api_merge_in_words(command, depth)
+    if reason or "\n" not in command or depth >= 4:
+        return reason
+    for line in command.splitlines():
+        reason = _api_merge_in_command(line, depth + 1)
+        if reason:
+            return reason
+    return None
+
+
+def api_merge_from_hook(payload: dict) -> str | None:
+    """Describe a ``gh api`` merge in a PreToolUse Bash payload, or None."""
+    tool_input = payload.get("tool_input")
+    if not isinstance(tool_input, dict):
+        return None
+    command = tool_input.get("command")
+    if not isinstance(command, str) or not command.strip():
+        return None
+    return _api_merge_in_command(command)
+
+
+def _merge_target_on_a_line(payload: dict) -> tuple[str, int, str] | None:
+    """``merge_target_from_hook`` on each line of a multi-line command.
+
+    POSIX shlex folds an unquoted newline into whitespace, so ``cd x`` on one
+    line and the merge on the next read as one command whose executable is
+    ``cd``, and the merge was never seen.
+    """
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    if not isinstance(command, str) or "\n" not in command:
+        return None
+    for line in command.splitlines():
+        target = merge_target_from_hook({"tool_input": {"command": line}})
+        if target is not None:
+            return target
+    return None
+
+
+def hook_merge_gate(payload: dict, runtime: str, home: Path | None = None) -> dict | None:
+    """Fail-closed PreToolUse refusal of merges run through the human's gh login.
+
+    ``gh pr merge`` and ``gh api`` merges authenticate as whoever is logged in
+    to gh, which in an agent session is the human, so GitHub records the human
+    as the merger of agent work (multi-agentic#163, 2026-10-08). They are
+    refused even with a canonical PASS. ``agentic-task integrate`` runs the
+    same gate and merges as the Coordinator App. ``runtime`` and ``home`` are
+    kept for the installed hook's call signature.
+    """
+    try:
+        target = merge_target_from_hook(payload) or _merge_target_on_a_line(payload)
+        api_merge = None if target is not None else api_merge_from_hook(payload)
+    except ProtocolError as error:
+        failures = [f"command-target: {error}"]
     else:
-        output["additionalContext"] = (
-            f"comms merge gate PASS for {verdict['work_object']} at {verdict['head_sha']}"
-        )
-    return {"hookSpecificOutput": output}
+        if target is not None:
+            repo, number, _ = target
+            failures = [
+                f"human-token-merge: gh pr merge would merge {repo}#{number} "
+                "under the human's gh login"
+            ]
+        elif api_merge is not None:
+            failures = [f"human-token-merge: {api_merge} under the human's gh login"]
+        else:
+            return None
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": str(payload.get("hook_event_name") or "PreToolUse"),
+            "permissionDecision": "deny",
+            "permissionDecisionReason": (
+                "comms merge gate failed closed: " + format_gate_refusal(failures)
+            ),
+        }
+    }
 
 
 def _merge_hook_main(argv: list[str] | None = None) -> int:
