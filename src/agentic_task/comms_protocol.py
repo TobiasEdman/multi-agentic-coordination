@@ -64,6 +64,7 @@ import time
 import unicodedata
 from bisect import bisect_left, bisect_right
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -5597,142 +5598,374 @@ _API_LONG_VALUE = {
     "--preview": "p", "--jq": "q", "--template": "t", "--input": "input",
     "--hostname": "hostname", "--cache": "cache",
 }
-_API_CONTROL_TOKENS = frozenset({";", "&&", "||", "|", "|&", "&", ";;", "(", ")"})
 _API_INTERPRETERS = frozenset({"bash", "sh", "zsh", "dash", "ksh"})
 # `-c`, and combined short flags that include it: `-lc`, `-ec`, `-xec`.
 _API_SCRIPT_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
-_API_COMMENT_BOUNDARY = frozenset(" \t\n;&|()<>")
 # Signs that an unparseable `gh api` command is not a plain GET, including
 # short clusters such as -iX and -fquery=.
 _API_MUTATION_SIGN = re.compile(
     r"(?:^|\s)(?:-[A-Za-z]*[XfF]|--method|--field|--raw-field|--input)|\bgraphql\b"
 )
+_SHELL_OPERATORS = (
+    "&>>", "<<<", "<<-", "&&", "||", ";;", "|&", ">>", "<<", ">&", "<&", ">|", "&>",
+    ";", "&", "|", "<", ">", "(", ")",
+)
+_SHELL_CONTROL = frozenset({";", "&&", "||", ";;", "|&", "&", "|", "(", ")"})
 
 
-def _strip_shell_comments(command: str) -> str:
-    """Remove `#` comments as the shell does: only at the start of a word.
+@dataclass(frozen=True)
+class _ShellWord:
+    """One shell word: its unquoted text, and whether the shell would expand it."""
 
-    shlex's own comment handling also cuts `a#b`, which would hide a later
-    `-X PUT` from the parser while the shell still runs it.
-    """
-    out: list[str] = []
-    quote = ""
-    index = 0
+    text: str
+    expanded: bool = False
+
+
+class _ShellSyntaxError(ValueError):
+    pass
+
+
+def _shell_capture(command: str, start: int, opener: str, closer: str) -> int:
+    """Index just past the `closer` that balances `opener` at `start`."""
+    depth, index, quote = 0, start, ""
     while index < len(command):
         char = command[index]
         if quote:
-            out.append(char)
-            if char == "\\" and quote == '"' and index + 1 < len(command):
-                out.append(command[index + 1])
+            if char == "\\" and quote == '"':
                 index += 1
             elif char == quote:
                 quote = ""
-        elif char == "\\" and index + 1 < len(command):
-            out.append(command[index:index + 2])
+        elif char == "\\":
             index += 1
         elif char in "'\"":
             quote = char
-            out.append(char)
-        elif char == "#" and (index == 0 or command[index - 1] in _API_COMMENT_BOUNDARY):
+        elif char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    raise _ShellSyntaxError("unterminated substitution")
+
+
+def _shell_lex(command: str) -> tuple[list[list[_ShellWord]], list[str]]:
+    """Split a command into simple commands, the way the shell reads it.
+
+    Returns the simple commands (control operators and redirections removed)
+    and the bodies of any command substitutions, which run as commands too.
+    Only an unquoted operator separates commands; `#` starts a comment only at
+    the start of a word; `$`, `${`, `$(` and backticks outside single quotes
+    mark the word as expanded, since its final text is unknown here.
+    """
+    segments: list[list[_ShellWord]] = [[]]
+    nested: list[str] = []
+    text: list[str] = []
+    in_word = expanded = False
+    skip_target = False
+    index = 0
+
+    def finish() -> None:
+        nonlocal in_word, expanded, skip_target
+        if in_word:
+            if skip_target:
+                skip_target = False
+            else:
+                segments[-1].append(_ShellWord("".join(text), expanded))
+        text.clear()
+        in_word = expanded = False
+
+    def dollar(at: int) -> int:
+        nonlocal expanded
+        expanded = True
+        if command.startswith("$(", at):
+            end = _shell_capture(command, at + 1, "(", ")")
+            nested.append(command[at + 2:end - 1])
+            text.append(command[at:end])
+            return end
+        if command.startswith("${", at):
+            end = _shell_capture(command, at + 1, "{", "}")
+            text.append(command[at:end])
+            return end
+        text.append("$")
+        return at + 1
+
+    def backtick(at: int) -> int:
+        nonlocal expanded
+        end = command.find("`", at + 1)
+        if end < 0:
+            raise _ShellSyntaxError("unterminated backtick")
+        expanded = True
+        nested.append(command[at + 1:end])
+        text.append(command[at:end + 1])
+        return end + 1
+
+    while index < len(command):
+        char = command[index]
+        if char in " \t":
+            finish()
+            index += 1
+        elif char == "\n":
+            finish()
+            segments.append([])
+            index += 1
+        elif char == "#" and not in_word:
             while index < len(command) and command[index] != "\n":
                 index += 1
+        elif char == "\\":
+            if index + 1 < len(command) and command[index + 1] == "\n":
+                index += 2  # line continuation
+                continue
+            in_word = True
+            text.append(command[index + 1:index + 2])
+            index += 2
+        elif char == "'":
+            end = command.find("'", index + 1)
+            if end < 0:
+                raise _ShellSyntaxError("unterminated single quote")
+            in_word = True
+            text.append(command[index + 1:end])
+            index = end + 1
+        elif char == '"':
+            in_word = True
+            index += 1
+            while True:
+                if index >= len(command):
+                    raise _ShellSyntaxError("unterminated double quote")
+                inner = command[index]
+                if inner == '"':
+                    index += 1
+                    break
+                if inner == "\\" and index + 1 < len(command) and command[index + 1] in '$`"\\\n':
+                    if command[index + 1] != "\n":
+                        text.append(command[index + 1])
+                    index += 2
+                elif inner == "$":
+                    index = dollar(index)
+                elif inner == "`":
+                    index = backtick(index)
+                else:
+                    text.append(inner)
+                    index += 1
+        elif char == "$":
+            in_word = True
+            index = dollar(index)
+        elif char == "`":
+            in_word = True
+            index = backtick(index)
+        elif char in "<>" and command.startswith("(", index + 1):
+            end = _shell_capture(command, index + 1, "(", ")")  # process substitution
+            nested.append(command[index + 2:end - 1])
+            in_word = True
+            expanded = True
+            text.append(command[index:end])
+            index = end
+        elif char in ";&|<>()":
+            digits = in_word and not expanded and "".join(text).isdigit() and char in "<>"
+            if digits:
+                text.clear()
+                in_word = False
+            finish()
+            operator = next(op for op in _SHELL_OPERATORS if command.startswith(op, index))
+            index += len(operator)
+            if operator in _SHELL_CONTROL:
+                segments.append([])
+            else:
+                skip_target = True  # the redirect target is not an argument
+        else:
+            in_word = True
+            text.append(char)
+            index += 1
+    finish()
+    return [segment for segment in segments if segment], nested
+
+
+_GRAPHQL_TOKEN = re.compile(
+    r'"""(?:\\"""|[^"]|"(?!""))*"""|"(?:\\.|[^"\\\n])*"|#[^\n]*|\.\.\.'
+    r"|[_A-Za-z][_0-9A-Za-z]*|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[!$&()\[\]{}:=@|]|[,\s]+|."
+)
+_GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+
+
+class _GraphQLSyntaxError(ValueError):
+    pass
+
+
+def _graphql_tokens(document: str) -> list[str]:
+    tokens = []
+    for match in _GRAPHQL_TOKEN.finditer(document):
+        token = match.group()
+        if token.startswith('"'):
+            tokens.append('"')  # a string value; its content is never a selection
+        elif token.startswith("#") or not token.strip(", \t\r\n"):
             continue
+        elif len(token) == 1 and not re.match(r"[!$&()\[\]{}:=@|_A-Za-z0-9]", token):
+            raise _GraphQLSyntaxError(f"unexpected character {token!r}")
         else:
-            out.append(char)
-        index += 1
-    return "".join(out)
+            tokens.append(token)
+    return tokens
 
 
-def _shell_segments(command: str) -> list[list[str]]:
-    """Split a command into simple commands at real control operators.
+def _graphql_merge_mutation(document: str, operation_name: str | None = None) -> bool | None:
+    """True if a mutation invokes a merge field; None if not inspectable.
 
-    Attached operators (`merge;echo`, `graphql>/dev/null`) become their own
-    tokens; redirections are dropped with their target, so neither a later
-    command nor a redirect target can be read as a gh option or endpoint.
+    Parses definitions structurally: operation type, optional name, variable
+    definitions and directives are consumed before the selection set, and only
+    field selections (aliases resolved, arguments skipped) are collected, so
+    an operation named `query` or a `$mergePullRequest` variable is not
+    mistaken for anything else. Fragment spreads are resolved. With
+    `operation_name`, only that operation runs, as GitHub executes it.
     """
-    lexer = shlex.shlex(_strip_shell_comments(command), posix=True, punctuation_chars=True)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    segments: list[list[str]] = [[]]
-    tokens = list(lexer)
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if token in _API_CONTROL_TOKENS:
-            segments.append([])
-        elif token and set(token) <= set("<>&") and ("<" in token or ">" in token):
-            if segments[-1] and segments[-1][-1].isdigit():
-                segments[-1].pop()  # the `2` of `2>file`
-            index += 1  # skip the redirect target
-        else:
-            segments[-1].append(token)
-        index += 1
-    return [segment for segment in segments if segment]
-
-
-def _graphql_merge_mutation(document: str) -> bool | None:
-    """True if a mutation (or a fragment on Mutation) invokes a merge field.
-
-    Strings and comments are removed first, so a search for the word is a
-    read; an alias (`mergePullRequest: viewer`) is not a field. None means
-    the text is not an inspectable GraphQL document.
-    """
-    text = re.sub(r'"""(?:\\"""|[^"]|"(?!""))*"""', " ", document)
-    text = re.sub(r'"(?:\\.|[^"\\\n])*"', " ", text)
-    text = re.sub(r"#[^\n]*", " ", text)
-    if "{" not in text or text.count("{") != text.count("}") or '"' in text:
+    try:
+        tokens = _graphql_tokens(document)
+    except _GraphQLSyntaxError:
         return None
-    tokens = re.findall(r"[_A-Za-z][_0-9A-Za-z]*|\.\.\.|[^\s,]", text)
-    depth = 0
-    mutating = False
-    found = False
-    index = 0
-    while index < len(tokens):
-        token = tokens[index]
-        if depth == 0:
-            if token in ("query", "subscription"):
-                mutating = False
-            elif token == "mutation":
-                mutating = True
-            elif token == "fragment":
-                mutating = index + 3 < len(tokens) and tokens[index + 2] == "on" \
-                    and tokens[index + 3] == "Mutation"
-            elif token == "{" and (index == 0 or tokens[index - 1] == "}"):
-                mutating = False  # query shorthand
-        if token == "{":
-            depth += 1
-        elif token == "}":
-            depth -= 1
-            if depth < 0:
-                return None
-        elif (
-            depth > 0 and mutating and token in _API_GRAPHQL_MERGE_FIELDS
-            and (index + 1 >= len(tokens) or tokens[index + 1] != ":")
-        ):
-            found = True
-        index += 1
-    return None if depth else found
+    position = 0
+
+    def peek() -> str | None:
+        return tokens[position] if position < len(tokens) else None
+
+    def take(expected: str | None = None) -> str:
+        nonlocal position
+        token = peek()
+        if token is None or (expected is not None and token != expected):
+            raise _GraphQLSyntaxError(f"expected {expected!r}, found {token!r}")
+        position += 1
+        return token
+
+    def name() -> str:
+        token = take()
+        if not _GRAPHQL_NAME.fullmatch(token):
+            raise _GraphQLSyntaxError(f"expected a name, found {token!r}")
+        return token
+
+    def balanced(opener: str, closer: str) -> None:
+        depth = 0
+        while True:
+            token = take()
+            depth += token == opener
+            depth -= token == closer
+            if depth == 0:
+                return
+
+    def directives() -> None:
+        while peek() == "@":
+            take("@")
+            name()
+            if peek() == "(":
+                balanced("(", ")")
+
+    def selection_set() -> tuple[list[str], list[str]]:
+        fields: list[str] = []
+        spreads: list[str] = []
+        take("{")
+        while peek() != "}":
+            if peek() == "...":
+                take("...")
+                if peek() == "on":
+                    take("on")
+                    name()
+                if peek() in ("@", "{"):
+                    directives()
+                    inner_fields, inner_spreads = selection_set()
+                    fields += inner_fields
+                    spreads += inner_spreads
+                else:
+                    spreads.append(name())
+                    directives()
+                continue
+            field = name()
+            if peek() == ":":
+                take(":")
+                field = name()
+            fields.append(field)
+            if peek() == "(":
+                balanced("(", ")")
+            directives()
+            if peek() == "{":
+                inner_fields, inner_spreads = selection_set()
+                fields += inner_fields
+                spreads += inner_spreads
+        take("}")
+        return fields, spreads
+
+    try:
+        operations: list[tuple[str, str | None, list[str], list[str]]] = []
+        fragments: dict[str, tuple[str, list[str], list[str]]] = {}
+        while peek() is not None:
+            if peek() == "{":
+                operations.append(("query", None, *selection_set()))
+            elif peek() in ("query", "mutation", "subscription"):
+                kind = take()
+                operation = None
+                if peek() not in ("(", "@", "{"):
+                    operation = name()
+                if peek() == "(":
+                    balanced("(", ")")
+                directives()
+                operations.append((kind, operation, *selection_set()))
+            elif peek() == "fragment":
+                take("fragment")
+                fragment = name()
+                take("on")
+                type_name = name()
+                directives()
+                fragments[fragment] = (type_name, *selection_set())
+            else:
+                raise _GraphQLSyntaxError(f"unexpected definition {peek()!r}")
+    except _GraphQLSyntaxError:
+        return None
+    if operation_name is not None:
+        operations = [op for op in operations if op[1] == operation_name]
+    if not operations:
+        return None
+
+    def reached(fields: list[str], spreads: list[str], seen: set[str]) -> list[str]:
+        out = list(fields)
+        for spread in spreads:
+            if spread in seen:
+                continue
+            seen.add(spread)
+            if spread not in fragments:
+                return out + ["<unknown fragment>"]
+            out += reached(fragments[spread][1], fragments[spread][2], seen)
+        return out
+
+    mutating: list[str] = []
+    for kind, _operation, fields, spreads in operations:
+        if kind == "mutation":
+            mutating += reached(fields, spreads, set())
+    if operation_name is None:
+        for type_name, fields, spreads in fragments.values():
+            if type_name == "Mutation":
+                mutating += reached(fields, spreads, set())
+    if "<unknown fragment>" in mutating:
+        return None
+    return any(field in _API_GRAPHQL_MERGE_FIELDS for field in mutating)
 
 
-def _api_merge_reason(args: list[str]) -> str | None:
+def _api_merge_reason(args: list[_ShellWord]) -> str | None:
     """Name the merge one ``gh api`` argument list performs, if it performs one."""
     method = None
     endpoint = None
-    fields: list[tuple[str, str]] = []  # (option letter, "key=value")
+    fields: list[tuple[str, str, bool]] = []  # (option letter, "key=value", expanded)
     reads_input = False
     index = 0
     while index < len(args):
-        arg = args[index]
+        word = args[index]
+        arg = word.text
         if arg.startswith("--"):
             name, has_value, value = arg.partition("=")
             option = _API_LONG_VALUE.get(name)
+            expanded = word.expanded
             if option is not None and not has_value:
-                value = args[index + 1] if index + 1 < len(args) else ""
+                value = args[index + 1].text if index + 1 < len(args) else ""
+                expanded = index + 1 < len(args) and args[index + 1].expanded
                 index += 1
             if option == "X":
                 method = value
             elif option in ("f", "F"):
-                fields.append((option, value))
+                fields.append((option, value, expanded))
             elif option == "input":
                 reads_input = True
         elif arg.startswith("-") and len(arg) > 1:
@@ -5740,15 +5973,17 @@ def _api_merge_reason(args: list[str]) -> str | None:
                 if letter not in _API_SHORT_VALUE:
                     continue  # boolean cluster member such as -i
                 value = arg[position + 1:]
+                expanded = word.expanded
                 if value.startswith("="):
                     value = value[1:]
                 if not value:
-                    value = args[index + 1] if index + 1 < len(args) else ""
+                    value = args[index + 1].text if index + 1 < len(args) else ""
+                    expanded = index + 1 < len(args) and args[index + 1].expanded
                     index += 1
                 if letter == "X":
                     method = value
                 elif letter in "fF":
-                    fields.append((letter, value))
+                    fields.append((letter, value, expanded))
                 break
         elif endpoint is None:
             endpoint = arg
@@ -5766,13 +6001,20 @@ def _api_merge_reason(args: list[str]) -> str | None:
     if _API_GRAPHQL_ENDPOINT.search(endpoint):
         if reads_input:
             return "gh api graphql reads its request from a file; it may merge a pull request"
-        for option, field in fields:
+        operation_name = None
+        for _option, field, expanded in fields:
+            key, _, value = field.partition("=")
+            if key == "operationName" and not expanded:
+                operation_name = value
+        for option, field, expanded in fields:
             key, _, value = field.partition("=")
             if key != "query":
                 continue
             if option == "F" and value.startswith("@"):
                 return "gh api graphql reads its query from a file; it may merge a pull request"
-            verdict = _graphql_merge_mutation(value)
+            if expanded:
+                return "gh api graphql query contains shell expansion; it may merge a pull request"
+            verdict = _graphql_merge_mutation(value, operation_name)
             if verdict is None:
                 return "gh api graphql query cannot be inspected; it may merge a pull request"
             if verdict:
@@ -5782,8 +6024,8 @@ def _api_merge_reason(args: list[str]) -> str | None:
 
 def _api_merge_in_words(command: str, depth: int) -> str | None:
     try:
-        segments = _shell_segments(command)
-    except ValueError as error:
+        segments, nested = _shell_lex(command)
+    except _ShellSyntaxError as error:
         # Unparseable text that only reads (a GET with a heredoc body that
         # has an apostrophe) must not be refused; one that may write is.
         if (
@@ -5794,35 +6036,44 @@ def _api_merge_in_words(command: str, depth: int) -> str | None:
             raise ProtocolError(f"cannot parse gh api command: {error}") from error
         return None
     for words in segments:
-        for position in sorted(_command_positions(words)):
-            executable = Path(words[position]).name
+        texts = [word.text for word in words]
+        # The lexer already split at real, unquoted operators; a word that
+        # merely contains `;` (quoted or escaped) is data, not a separator.
+        for position in sorted(_command_positions(texts, frozenset(range(len(texts))))):
+            executable = Path(texts[position]).name
             rest = words[position + 1:]
-            if executable == "gh" and rest[:1] == ["api"]:
+            if executable == "gh" and rest[:1] and rest[0].text == "api":
                 reason = _api_merge_reason(rest[1:])
                 if reason:
                     return reason
             elif depth < 4 and executable in _API_INTERPRETERS:
                 flag = next(
-                    (i for i, word in enumerate(rest) if _API_SCRIPT_FLAG.fullmatch(word)), None
+                    (i for i, word in enumerate(rest) if _API_SCRIPT_FLAG.fullmatch(word.text)),
+                    None,
                 )
                 if flag is not None and flag + 1 < len(rest):
-                    reason = _api_merge_in_command(rest[flag + 1], depth + 1)
+                    reason = _api_merge_in_command(rest[flag + 1].text, depth + 1)
                     if reason:
                         return reason
             elif depth < 4 and executable == "eval" and rest:
-                reason = _api_merge_in_command(" ".join(rest), depth + 1)
+                reason = _api_merge_in_command(" ".join(word.text for word in rest), depth + 1)
                 if reason:
                     return reason
+    if depth < 4:
+        for body in nested:
+            reason = _api_merge_in_command(body, depth + 1)
+            if reason:
+                return reason
     return None
 
 
 def _api_merge_in_command(command: str, depth: int = 0) -> str | None:
     """Find a merging ``gh api`` call in COMMAND position, including inside
-    ``bash -c`` and ``eval`` strings. Arguments that merely mention one are data.
+    ``bash -c``, ``eval`` and command substitutions. Arguments that merely
+    mention one are data.
 
-    The whole command is read first so that a quoted multi-line GraphQL query
-    stays one argument; each line is then also read on its own, since an
-    unquoted newline separates commands.
+    The whole command is read first; if it cannot be lexed (a heredoc body with
+    an apostrophe), each line is read on its own.
     """
     reason = _api_merge_in_words(command, depth)
     if reason or "\n" not in command or depth >= 4:

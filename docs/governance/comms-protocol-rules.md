@@ -441,14 +441,20 @@ gh, med orsakskoden `human-token-merge` och `integrate` som nästa steg:
   samt en fråga som inte kan granskas: läst från fil (`--input`,
   `-F query=@…`) eller utan GraphQL-dokument (`-f query="$Q"`).
 
-`gh api` läses som skalet och CLI:t läser det, inte som text (varv på #171,
-Codex-granskning 6069355929): kommentarer (`#` först i ett ord) och
-kommandoseparatorer — även fasthängda (`merge;echo`) — avgränsar kommandon,
-så ett senare `-X GET` ändrar inte metoden; omdirigeringar (`graphql>/dev/null`)
-skiljs från endpointen; korta flaggkluster och `=`-former tolkas som i gh
-(`-iX PUT`, `-iXPUT`, `-X=GET`, `--method=PUT`). GraphQL klassas per
-operation efter att strängar och kommentarer tagits bort, så ett alias
-(`mergePullRequest: viewer`) eller ordet i en sökning är en läsning.
+`gh api` läses som skalet och CLI:t läser det, inte som text (två varv på
+#171, Codex-granskningar 6069355929 och 6070447449). En egen lexer följer
+citattecken och escape: bara en ociterad operator — även fasthängd
+(`merge;echo`) — avgränsar kommandon, medan `';'` och `\;` är data; `#`
+inleder en kommentar bara i början av ett ord, så `X-Note:\ #tag` är ett ord;
+omdirigeringar (`graphql>/dev/null`) skiljs från endpointen; `$(…)`,
+backticks och `<(…)` — även inom dubbla citattecken — läses som egna
+kommandon. Korta flaggkluster och `=`-former tolkas som i gh (`-iX PUT`,
+`-iXPUT`, `-X=GET`, `--method=PUT`). GraphQL tolkas strukturellt:
+operationstyp, valfritt namn, variabeldefinitioner och direktiv konsumeras
+innan urvalet, och bara fältval räknas — alias, argument, strängar och
+`$variabler` gör det inte; fragment följs; `operationName` väljer den operation
+GitHub kör. En fråga med skalexpansion (`"$Q"`, `"mutation { $FIELD … }"`)
+eller syntaxfel kan inte granskas och nekas.
 
 Läsningar förblir obeslutade: `GET pulls/<n>/merge` (även `-X=GET`),
 `merged_by`-frågor, mutationer som inte mergar och kommandon som bara nämner
