@@ -116,11 +116,14 @@ def test_real_postgres_constitutional_provisioning_is_idempotent(
     tmp_path: Path,
 ) -> None:
     assert DSN is not None
+    _exercise_constitutional_provisioning(PostgresStore(DSN), tmp_path)
+
+
+def _exercise_constitutional_provisioning(store, tmp_path, *, migration_checkpoint=None):
     root = Path(__file__).parents[1]
     # The script became a thin shim; the provisioning API lives in the package.
     import agentic_task.pilot_provisioning as provisioner
 
-    store = PostgresStore(DSN)
     store.apply_migrations(root / "migrations")
     manifest = provisioner.load_manifest(root / "deploy" / "provisioning.example.json")
 
@@ -384,6 +387,8 @@ def test_real_postgres_constitutional_provisioning_is_idempotent(
         clone["canonical_remote"] == payload["canonical_remote"]
         for clone in rebound_catalog["clones"]
     )
+    if migration_checkpoint is not None:
+        migration_checkpoint("disabled_rebound")
     activated = provisioner.activate_registration(
         store,
         authorization=_authorize(
@@ -401,6 +406,8 @@ def test_real_postgres_constitutional_provisioning_is_idempotent(
     )
     assert activated["policy_commit"] == commit
     assert store.registered_repository("example-consumer-pilot")["enabled"] is True
+    if migration_checkpoint is not None:
+        migration_checkpoint("active_rebound")
     refreshed_payload = {
         **payload,
         "expires_at": now_epoch + 299,
@@ -645,3 +652,115 @@ def test_both_inserters_wait_on_immutable_repository_lock(isolated_deployment_st
         result = future.result(timeout=10)
     assert blocked, "inserter bypassed the shared immutable-repository lock"
     assert result
+
+
+@pytest.mark.parametrize("state", ["active_original", "disabled_rebound", "active_rebound"])
+def test_migrate_preserves_existing_pilot_binding(
+    isolated_deployment_store, tmp_path, monkeypatch, state,
+):
+    """Redeployment preserves activated and constitutionally rebound bindings."""
+    from urllib.parse import urlsplit
+    import psycopg
+    from agentic_task import pilot_service as service
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import registration_template
+
+    store = isolated_deployment_store
+    dsn = urlsplit(store._dsn)
+    password = tmp_path / "synthetic-migrator-password"
+    password.write_text(dsn.password)
+    runtime_password = tmp_path / "synthetic-runtime-password"
+    runtime_password.write_text("synthetic-runtime-password-at-least-32-bytes")
+    registration_file = tmp_path / "registration.json"
+    registration_file.write_text(json.dumps(registration_template(PILOT_BOOTSTRAP)))
+    environment = {
+        "AGENTIC_DB_USER": "agentic_migrator",
+        "AGENTIC_DB_HOST": dsn.hostname,
+        "AGENTIC_DB_PORT": str(dsn.port or 5432),
+        "AGENTIC_DB_NAME": dsn.path.removeprefix("/"),
+        "AGENTIC_DB_PASSWORD_FILE": str(password),
+        "AGENTIC_DB_SSLMODE": "disable",
+        "AGENTIC_RUNTIME_DB_PASSWORD_FILE": str(runtime_password),
+        "AGENTIC_REGISTRATION_FILE": str(registration_file),
+        "AGENTIC_MIGRATION_DIR": str(Path(__file__).parents[1] / "migrations"),
+    }
+    # Existing role DDL binds PASSWORD as a parameter. PostgreSQL requires
+    # client-side binding for that SQL. Keep all migrate_database SQL real,
+    # while isolating this regression from the pre-existing driver-DDL issue.
+    # Map the reserved migration role to this disposable fixture's administrator.
+    def migration_store(selected_dsn):
+        assert urlsplit(selected_dsn).path == dsn.path
+        return PostgresStore(store._dsn, connect=lambda value: psycopg.connect(
+            value, cursor_factory=psycopg.ClientCursor,
+        ))
+
+    monkeypatch.setattr(service, "PostgresStore", migration_store)
+    migrated = []
+
+    def checkpoint(observed_state):
+        if observed_state != state:
+            return
+        before = _database_bytes(store)
+        for _ in range(2):
+            service.migrate_database(environment)
+            assert _database_bytes(store) == before
+        migrated.append(observed_state)
+
+    if state == "active_original":
+        service.ensure_disabled_registration(store, registration_template(PILOT_BOOTSTRAP))
+        with store.transaction() as cursor:
+            cursor.execute(
+                "UPDATE repositories SET enabled=true,active_policy_commit=%s,"
+                "active_policy_hash=%s,policy_version=%s WHERE project_id=%s",
+                ("a" * 40, "b" * 64, "synthetic-active-policy", PILOT_BOOTSTRAP.project_id),
+            )
+        checkpoint(state)
+    else:
+        # This performs real signed provision, rotation, owner rebind, activation
+        # and activation replay. Migration must preserve every public-table row.
+        _exercise_constitutional_provisioning(store, tmp_path, migration_checkpoint=checkpoint)
+    assert migrated == [state]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("project_id", "foreign-project"),
+    ("organization_id", "foreign-organization"),
+    ("git_host_repository_id", "900000000099"),
+    ("service_identity", "github-app:foreign-service"),
+    ("target_branch", "foreign-branch"),
+    ("canonical_remote", "https://github.com/ApprovedPilotOwner/foreign-repository.git"),
+])
+def test_default_registration_rejects_foreign_pilot_scope(isolated_deployment_store, field, value):
+    from psycopg import sql
+    from agentic_task import pilot_service as service
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import registration_template
+    store = isolated_deployment_store
+    template = registration_template(PILOT_BOOTSTRAP)
+    service.ensure_disabled_registration(store, template)
+    with store.transaction() as cursor:
+        if field == "organization_id":
+            cursor.execute("INSERT INTO organizations(id,name) VALUES (%s,%s)",
+                           (value, "Synthetic foreign organization"))
+        cursor.execute(sql.SQL("UPDATE repositories SET {}=%s WHERE project_id=%s").format(
+            sql.Identifier(field)), (value, PILOT_BOOTSTRAP.project_id))
+    before = _database_bytes(store)
+    with pytest.raises(service.ConfigurationError, match="(outside|identity fields|already registered)"):
+        service.ensure_disabled_registration(store, template)
+    assert _database_bytes(store) == before
+
+
+def test_explicit_pilot_context_still_requires_inactive_registration(isolated_deployment_store):
+    from agentic_task import pilot_service as service
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import registration_template
+    store = isolated_deployment_store
+    template = registration_template(PILOT_BOOTSTRAP)
+    service.ensure_disabled_registration(store, template)
+    with store.transaction() as cursor:
+        cursor.execute("UPDATE repositories SET enabled=true WHERE project_id=%s",
+                       (PILOT_BOOTSTRAP.project_id,))
+    before = _database_bytes(store)
+    with pytest.raises(service.ConfigurationError, match="disabled with null active policy fields"):
+        service.ensure_disabled_registration(store, template, context=PILOT_BOOTSTRAP)
+    assert _database_bytes(store) == before

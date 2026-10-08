@@ -18,18 +18,23 @@ classic-protection evidence checks.
 
 Lower-level callers may pass an explicit context for pure manifest/catalog
 validation, and synthetic provision-operation signing and verification.
-`ensure_disabled_registration` can insert or verify exactly one disabled
-repository row, with null active-policy fields. It creates the required logical
-organization row if absent; it creates no people, devices, clones, catalog
+With an explicit context, `ensure_disabled_registration` can insert or verify
+exactly one disabled repository row, with null active-policy fields. It creates
+the required logical organization row if absent; it creates no people, devices, clones, catalog
 records, sessions, bearer credentials, or authorization nonces.
 
 Both disabled registration and pilot identity provisioning acquire the
 immutable GitHub repository-ID advisory lock first, then the project lock,
 inside the same transaction. They inspect repository-ID aliases across all
 projects before inserting or doing dependent work. Disabled registration
-compares the complete identity and inactive state inside that transaction;
-conflicts roll back without changing any row. Pilot provisioning retains
+with an explicit context compares the complete identity and inactive state
+inside that transaction. Conflicts roll back without changing any row. Pilot provisioning retains
 its separate existing idempotence behavior, including credential replay.
+The default pilot migration seeds a disabled bootstrap row when absent. On
+redeployment it validates an existing row against its stored pilot owner and
+immutable scope, preserving its activation, policy and emergency-stop state.
+This allows migration after a signed owner rebind or activation. Explicit
+contexts, including an explicit pilot context, remain strictly disabled-only.
 There is no new database uniqueness migration: the two supported insertion
 paths enforce this invariant together. Direct SQL by an owner remains outside
 that API contract.

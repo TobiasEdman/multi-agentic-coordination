@@ -258,42 +258,47 @@ REGISTRATION_FIELDS = (
 
 def ensure_disabled_registration(
     store: PostgresStore, template: Mapping[str, Any], *,
-    context: DeploymentProfile = PILOT_BOOTSTRAP,
+    context: DeploymentProfile | None = None,
 ) -> dict[str, Any]:
-    """Atomically insert/verify exactly one disabled binding; no principals."""
-    _validate_registration_template(template, context)
+    """Seed a disabled binding; default pilot migration preserves existing state."""
+    selected_context = PILOT_BOOTSTRAP if context is None else context
+    _validate_registration_template(template, selected_context)
     with store.transaction() as cursor:
         try:
-            lock_repository_registration(cursor, context)
+            lock_repository_registration(cursor, selected_context)
         except DeploymentProfileError as exc:
             raise ConfigurationError(str(exc)) from exc
         cursor.execute("SELECT " + ",".join(REGISTRATION_FIELDS) +
-                       " FROM repositories WHERE project_id=%s FOR UPDATE", (context.project_id,))
+                       " FROM repositories WHERE project_id=%s FOR UPDATE", (selected_context.project_id,))
         row = cursor.fetchone()
         if row is not None:
             registration = dict(zip(REGISTRATION_FIELDS, row, strict=True))
             _require_database_registration_scope(registration, context=context)
+            if context is None:
+                # Redeployment retains the stored pilot owner and policy state.
+                # Explicit contexts still require the exact inactive binding below.
+                return registration
             if registration["enabled"] is not False or any(registration[key] is not None for key in (
                     "active_policy_commit", "active_policy_hash", "policy_version", "emergency_stopped_at")):
                 raise ConfigurationError("registration must be disabled with null active policy fields")
             return registration
         cursor.execute(
             "INSERT INTO organizations(id,name) VALUES (%s,%s) ON CONFLICT (id) DO NOTHING",
-            (context.organization_id, template["organization_name"]),
+            (selected_context.organization_id, template["organization_name"]),
         )
         cursor.execute(
             "INSERT INTO repositories(project_id,organization_id,canonical_remote,git_host_repository_id,"
             "service_identity,target_branch,enabled) VALUES (%s,%s,%s,%s,%s,%s,false)",
-            (context.project_id, context.organization_id, context.canonical_remote,
-             context.git_host_repository_id, context.service_identity, context.target_branch),
+            (selected_context.project_id, selected_context.organization_id, selected_context.canonical_remote,
+             selected_context.git_host_repository_id, selected_context.service_identity, selected_context.target_branch),
         )
         cursor.execute("SELECT " + ",".join(REGISTRATION_FIELDS) +
-                       " FROM repositories WHERE project_id=%s", (context.project_id,))
+                       " FROM repositories WHERE project_id=%s", (selected_context.project_id,))
         row = cursor.fetchone()
         if row is None:
             raise ConfigurationError("registration could not be provisioned")
         registration = dict(zip(REGISTRATION_FIELDS, row, strict=True))
-        _require_database_registration_scope(registration, context=context)
+        _require_database_registration_scope(registration, context=selected_context)
         return registration
 
 
