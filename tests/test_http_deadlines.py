@@ -640,17 +640,26 @@ def test_request_method_indicator_is_kept_for_urllib_proxy_guard(monkeypatch: An
 @pytest.mark.parametrize("active", [False, True])
 def test_helper_exits_if_owner_is_killed(tmp_path: Path, monkeypatch: Any, active: bool) -> None:
     marker = tmp_path / "helper.pid"
-    setup = ""
+    # Publish only a complete PID: existence must not race write_text's open.
+    pending_marker = marker.with_name(marker.name + ".pending")
+    publish_pid = (
+        "def publish_pid(pid):\n"
+        + f" pending=Path({str(pending_marker)!r})\n"
+        " pending.write_text(str(pid))\n"
+        + f" pending.replace({str(marker)!r})\n"
+    )
+    setup = publish_pid
     if active:
-        setup = f"def blocked(*args, **kwargs):\n Path({str(marker)!r}).write_text(str(os.getpid()))\n time.sleep(30)\nsocket.getaddrinfo = blocked\n"
+        setup += "def blocked(*args, **kwargs):\n publish_pid(os.getpid())\n time.sleep(30)\nsocket.getaddrinfo = blocked\n"
     wrapper = fault_worker(tmp_path, monkeypatch, setup)
     with server() as (_, url):
         script = (
             "import time\nfrom pathlib import Path\nfrom agentic_task import remote\n"
+            + publish_pid
             + f"remote._HTTP_WORKER_PATH=Path({str(wrapper)!r})\n"
             "t=remote.UrllibHTTPTransport()\n"
             + f"t.send(remote.HTTPRequest('GET',{url!r},{{}},None,30))\n"
-            + f"Path({str(marker)!r}).write_text(str(t._state.process.pid))\n"
+            "publish_pid(t._state.process.pid)\n"
             "time.sleep(30)\n"
         )
         owner = subprocess.Popen(
