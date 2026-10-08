@@ -1282,7 +1282,15 @@ def candidate_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     spec = importlib.util.spec_from_file_location(name, package / "verified_toolchain.py")
     candidate = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, candidate)
-    spec.loader.exec_module(candidate)
+    # Loading the verifier is fixture setup, before its real -B bootstrap.
+    # Keep that import from contaminating the wheel inventory with bytecode
+    # even when pytest itself runs with ordinary bytecode-writing enabled.
+    prior_bytecode_setting = sys.dont_write_bytecode
+    with monkeypatch.context() as setup:
+        setup.setattr(sys, "dont_write_bytecode", True)
+        spec.loader.exec_module(candidate)
+    assert sys.dont_write_bytecode is prior_bytecode_setting
+    assert not (package / "__pycache__").exists()
     assert candidate._CHILD_BOOTSTRAP_CODE == toolchain._CHILD_BOOTSTRAP_CODE
     for relative in ("verified_context.py", "verified_toolchain.py", "cli.py", "installer.py"):
         assert (package / relative).read_bytes() == (source / relative).read_bytes()
