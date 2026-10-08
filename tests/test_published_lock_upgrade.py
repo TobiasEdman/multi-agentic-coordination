@@ -426,25 +426,66 @@ def test_child_root_identity_recheck_detects_safe_mode_change_without_receipt_dr
     assert _snapshot(upgrade) == before
 
 
-def test_mid_transaction_trust_change_restores_files_and_installer_receipt(upgrade, monkeypatch):
+@pytest.mark.parametrize("fault_after", ["lock", "manifest", "receipt"])
+def test_mid_transaction_trust_change_restores_files_and_installer_receipt(upgrade, monkeypatch, fault_after):
     _activate(upgrade, monkeypatch)
     plan = installer.plan_init(upgrade.repo)
     before = _snapshot(upgrade)
     replace = installer._replace_at
     changed = False
+    forward_after_drift = []
+    target = {
+        "lock": Path(".agents/toolchain-lock.json"),
+        "manifest": installer.MANIFEST_PATH,
+        "receipt": installer._receipt_path(upgrade.repo),
+    }[fault_after]
+    original_binding = context._previous_release_values()
+    original_lock = os.open(upgrade.repo / ".agents/toolchain-lock.json", os.O_RDONLY | os.O_NOFOLLOW)
+    old_identity = os.fstat(original_lock)
+    recovery_scopes = []
+    activate = installer._activate_init_recovery
+
+    def capture(scope, journal):
+        activate(scope, journal)
+        recovery_scopes.append((scope, journal))
+        # Public callers remain strict even inside the private scope.
+        with pytest.raises(context.VerifiedContextError, match="previous release receipt data changed"):
+            context.require_verified_repo(upgrade.repo)
+
+    monkeypatch.setattr(installer, "_activate_init_recovery", capture)
 
     def disturb(root, relative, *args, **kwargs):
         nonlocal changed
+        if changed and args[0] == next((c.after for c in plan.changes if c.path == relative), None):
+            forward_after_drift.append(relative)
         result = replace(root, relative, *args, **kwargs)
-        if not changed and relative == Path(".agents/toolchain-lock.json"):
+        if not changed and relative == target:
             changed = True
             upgrade.previous.write_bytes(upgrade.previous_bytes + b" ")
         return result
 
     monkeypatch.setattr(installer, "_replace_at", disturb)
-    with pytest.raises(installer.InstallerError):
-        installer.apply_plan(plan)
-    assert changed and _snapshot(upgrade) == before
+    try:
+        with pytest.raises(installer.InstallerError, match="previous release receipt data changed") as error:
+            installer.apply_plan(plan)
+        assert changed and _snapshot(upgrade) == before
+        assert "installer-owned state restored" in str(error.value)
+        assert "ordinary verification failed" in str(error.value)
+        assert "rollback incomplete" not in str(error.value)
+        assert upgrade.previous.read_bytes() == upgrade.previous_bytes + b" "
+        assert context._previous_release_values() == original_binding
+        assert forward_after_drift == []
+        lock = upgrade.repo / ".agents/toolchain-lock.json"
+        assert lock.stat().st_ino != old_identity.st_ino
+        assert os.environ["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] == context._file_marker(lock.stat())
+        with pytest.raises(context.VerifiedContextError, match="previous release receipt data changed"):
+            context.require_verified_repo(upgrade.repo)
+        scope, journal = recovery_scopes[0]
+        assert not scope.active and not scope.journal and context._init_recovery is None
+        with pytest.raises(context.VerifiedContextError, match="changed or expired"):
+            context._require_verified_repo_for_recovery(upgrade.repo, scope, plan, scope.roots, journal[0])
+    finally:
+        os.close(original_lock)
 
 
 def test_failure_after_receipt_update_restores_the_complete_prior_install(upgrade, monkeypatch):
@@ -472,6 +513,8 @@ def test_failure_after_receipt_update_restores_the_complete_prior_install(upgrad
     with pytest.raises(installer.InstallerError, match="injected failure"):
         installer.apply_plan(plan)
     assert receipt_changed and _snapshot(upgrade) == before
+    assert context.require_verified_repo(upgrade.repo) == upgrade.repo
+    assert context._init_recovery is None
 
 
 def test_installer_still_refuses_drift_and_profile_conversion(upgrade, monkeypatch):
@@ -530,3 +573,180 @@ def test_exact_cli_request_forwards_both_previous_receipt_bindings(upgrade, monk
     assert observed == [{"bootstrap": True, "install_profile": "coordination",
                          "previous_trust_root": upgrade.previous_root,
                          "previous_release_lock": upgrade.previous}]
+
+
+@pytest.mark.parametrize("binding", [
+    "runtime", "python", "git", "config", "head", "release", "root", "parent", "target", "target-identity",
+    "previous-root", "previous-inode", "previous-mode", "previous-hardlink", "expected-tuple",
+])
+def test_receipt_data_drift_never_bypasses_recovery_critical_binding(
+    upgrade, monkeypatch, tmp_path, binding,
+):
+    _activate(upgrade, monkeypatch)
+    plan = installer.plan_init(upgrade.repo)
+    original = installer._replace_at
+    at_failure = None
+    reverse_calls = []
+    external = b"external concurrent bytes\n"
+    lock = upgrade.repo / ".agents/toolchain-lock.json"
+    structural = {}
+    root_saved = None
+    target = plan.changes[-1] if binding in {"target", "target-identity"} else next(
+        change for change in plan.changes if change.path == Path(".agents/toolchain-lock.json")
+    )
+    # The late target case owns several entries; only the replaced artifact
+    # is unowned. Earlier entries may restore through their still-valid roots.
+    diagnostic = {
+        "runtime": "verified Git configuration changed",
+        "python": "verified operator Python changed",
+        "git": "verified Git executable changed",
+        "config": "verified Git configuration changed",
+        "head": "repository HEAD changed after planning",
+        "release": "verified Git configuration changed",
+        "root": "command repository differs",
+        "parent": "verified repository lock parent changed",
+        "target": "managed artifact changed before rollback|target changed after planning",
+        "target-identity": "managed artifact changed before rollback",
+        "previous-root": "previous release trust root changed",
+        "previous-inode": "previous release receipt identity changed",
+        "previous-mode": "previous release receipt identity changed",
+        "previous-hardlink": "previous release trust root changed|previous release receipt identity changed",
+        "expected-tuple": "recovery binding changed or expired",
+    }[binding]
+
+    def disturb(root, relative, content, metadata, **kwargs):
+        nonlocal at_failure, root_saved
+        if at_failure is not None:
+            reverse_calls.append(relative)
+        marker = original(root, relative, content, metadata, **kwargs)
+        if relative != target.path or at_failure is not None:
+            return marker
+        upgrade.previous.write_bytes(upgrade.previous_bytes + b" ")
+        if binding in {"runtime", "config", "release"}:
+            path = {
+                "runtime": Path(os.environ["AGENTIC_VERIFIED_RUNTIME_LIBRARY_PATH"]),
+                "config": upgrade.repo / ".git/config",
+                "release": upgrade.release,
+            }[binding]
+            path.write_bytes(path.read_bytes() + external)
+            structural[path] = path.read_bytes()
+        elif binding in {"python", "git"}:
+            # Mutate this disposable fixture's bound expected executable
+            # identity, never the host executable itself.
+            name = "AGENTIC_VERIFIED_PYTHON_IDENTITY" if binding == "python" else "AGENTIC_VERIFIED_GIT_EXECUTABLE_IDENTITY"
+            monkeypatch.setenv(name, os.environ[name] + ":changed")
+        elif binding == "head":
+            tree = _git(upgrade.repo, "rev-parse", "HEAD^{tree}").stdout.strip()
+            other = _git(upgrade.repo, "commit-tree", tree, "-m", "concurrent head").stdout.strip()
+            _git(upgrade.repo, "update-ref", "HEAD", other)
+        elif binding == "root":
+            root_saved = upgrade.repo.with_name("displaced-repo")
+            upgrade.repo.rename(root_saved)
+            upgrade.repo.mkdir()
+        elif binding == "parent":
+            (upgrade.repo / ".agents").chmod(0o700)
+        elif binding in {"target", "target-identity"}:
+            # Distinguish changed bytes from an independently replaced inode
+            # whose bytes and required metadata still match the applied file.
+            replacement = tmp_path / "external-receipt"
+            replacement.write_bytes(external if binding == "target" else content)
+            installer._write_extended_attributes(replacement, metadata.xattrs)
+            replacement.chmod(metadata.mode)
+            os.utime(replacement, ns=(metadata.atime_ns, metadata.mtime_ns))
+            os.replace(replacement, upgrade.receipt)
+        elif binding == "previous-root":
+            upgrade.previous_root.chmod(0o750)
+        elif binding == "previous-inode":
+            upgrade.previous.rename(tmp_path / "old-receipt")
+            upgrade.previous.write_bytes(upgrade.previous_bytes + b" ")
+        elif binding == "previous-mode":
+            upgrade.previous.chmod(0o600)
+        elif binding == "previous-hardlink":
+            os.link(upgrade.previous, tmp_path / "receipt-alias")
+        else:
+            monkeypatch.setenv("AGENTIC_VERIFIED_PREVIOUS_RELEASE_LOCK_SHA256", "0" * 64)
+        at_failure = _snapshot(upgrade) if binding != "root" else True
+        return marker
+
+    monkeypatch.setattr(installer, "_replace_at", disturb)
+    try:
+        with pytest.raises(installer.InstallerError, match=diagnostic) as error:
+            installer.apply_plan(plan)
+        assert "rollback incomplete or uncertain" in str(error.value)
+        assert "installer-owned state restored" not in str(error.value)
+        assert at_failure is not None
+        if binding in {"target", "target-identity"}:
+            assert upgrade.receipt.read_bytes() == (external if binding == "target" else target.after)
+            assert set(reverse_calls) == {change.path for change in plan.changes[:-1]}
+            assert lock.read_bytes() == upgrade.previous_bytes
+        elif binding != "root":
+            assert _snapshot(upgrade) == at_failure
+            assert reverse_calls == []
+        else:
+            assert list(upgrade.repo.iterdir()) == [] and reverse_calls == []
+            assert (root_saved / ".agents/toolchain-lock.json").read_bytes() == upgrade.target_bytes
+        for path, content in structural.items():
+            assert path.read_bytes() == content
+        assert upgrade.previous.read_bytes() == upgrade.previous_bytes + b" "
+        assert context._init_recovery is None
+        with pytest.raises(context.VerifiedContextError):
+            context.require_verified_repo(upgrade.repo)
+    finally:
+        if root_saved is not None:
+            upgrade.repo.rmdir()
+            root_saved.rename(upgrade.repo)
+
+
+def test_one_shot_post_receipt_installer_error_restores_and_reverifies(upgrade, monkeypatch):
+    _activate(upgrade, monkeypatch)
+    plan = installer.plan_init(upgrade.repo)
+    before = _snapshot(upgrade)
+    original = installer._write_extended_attributes_fd
+    count = 0
+
+    def fail(descriptor, display, attributes):
+        nonlocal count
+        original(descriptor, display, attributes)
+        if display == upgrade.receipt:
+            count += 1
+            if count == 2:
+                raise installer.InstallerError("one-shot post-receipt metadata failure")
+
+    monkeypatch.setattr(installer, "_write_extended_attributes_fd", fail)
+    with pytest.raises(installer.InstallerError, match="one-shot post-receipt metadata failure") as error:
+        installer.apply_plan(plan)
+    assert count == 4
+    assert "installer-owned state restored" in str(error.value)
+    assert "ordinary verification failed" not in str(error.value)
+    assert _snapshot(upgrade) == before
+    assert context.require_verified_repo(upgrade.repo) == upgrade.repo
+
+
+def test_forged_or_replayed_init_plan_has_no_receipt_recovery_authority(upgrade, monkeypatch):
+    from dataclasses import replace
+
+    _activate(upgrade, monkeypatch)
+    plan = installer.plan_init(upgrade.repo)
+    before = _snapshot(upgrade)
+    with pytest.raises(installer.InstallerError, match="initialization requires its authenticated plan"):
+        installer.apply_plan(replace(plan))
+    assert _snapshot(upgrade) == before
+    # Actual plan remains independent of the forged object.
+    original = installer._replace_at
+    fired = False
+
+    def fail(root, relative, *args, **kwargs):
+        nonlocal fired
+        result = original(root, relative, *args, **kwargs)
+        if not fired and relative == Path(".agents/toolchain-lock.json"):
+            fired = True
+            raise installer._MutationAppliedError("actual failed apply", result)
+        return result
+
+    monkeypatch.setattr(installer, "_replace_at", fail)
+    with pytest.raises(installer.InstallerError, match="actual failed apply"):
+        installer.apply_plan(plan)
+    assert _snapshot(upgrade) == before
+    with pytest.raises(installer.InstallerError, match="initialization requires its authenticated plan"):
+        installer.apply_plan(plan)
+    assert _snapshot(upgrade) == before

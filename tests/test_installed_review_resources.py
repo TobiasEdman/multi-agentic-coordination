@@ -2,21 +2,26 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import platform
 import pwd
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tomllib
 import zipfile
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from importlib.resources import files
+from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import typer
@@ -1129,14 +1134,15 @@ def _synthetic_wheel(
     extra: dict[str, bytes] | None = None,
     entry_points: bytes | None = None,
 ) -> None:
-    dist_info = "multi_agentic-0.7.2.dist-info"
+    version = path.name.removeprefix("multi_agentic-").removesuffix("-py3-none-any.whl")
+    dist_info = f"multi_agentic-{version}.dist-info"
     record_name = f"{dist_info}/RECORD"
     payload = {
         "agentic_task/__init__.py": b"\n",
         toolchain.EMBEDDED_LOCK: b"{}\n",
         "agentic_task/verified_toolchain.py": b"# preflight\n",
         f"{dist_info}/METADATA": (
-            b"Name: multi-agentic\nVersion: 0.7.2\nRequires-Python: >=3.11\n"
+            f"Name: multi-agentic\nVersion: {version}\nRequires-Python: >=3.11\n".encode()
         ),
         f"{dist_info}/WHEEL": (
             b"Wheel-Version: 1.0\nGenerator: test (1)\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
@@ -1162,6 +1168,387 @@ def _synthetic_wheel(
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, content in sorted(payload.items()):
             archive.writestr(name, content)
+
+
+@pytest.fixture
+def candidate_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Run candidate verification/dispatch against a private candidate wheel/site.
+
+    This is source integration, not acceptance of a published native runtime.
+    Only host startup/stdlib/library/bin/profile setup is synthetic. Package
+    inventory, selected-site binding, wheel and RECORD verification, Git,
+    verified_context, child bootstrap, CLI and installer transactions stay real.
+    No installed agentic_task package or shared environment is modified.
+    """
+    repo = _repository(tmp_path / "repo")
+    runtime = _verified_environment(repo)
+    prefix = Path(runtime["AGENTIC_VERIFIED_OPERATOR_PREFIX"])
+    site = (
+        prefix
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    site.mkdir(parents=True)
+    package = site / "agentic_task"
+    source = REPO_ROOT / "src/agentic_task"
+    shutil.copytree(source, package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+    lock = _synthetic_published_lock()
+    profile = deepcopy(next(iter(lock["runtime_profiles"].values())))
+    dependency_names = set(profile["distributions"]) - {"multi-agentic"}
+    # Python 3.12 versions of the dependency closure can need this backport.
+    try:
+        metadata.distribution("typing-extensions")
+    except metadata.PackageNotFoundError:
+        pass
+    else:
+        dependency_names.add("typing-extensions")
+    specifications = {}
+    for name in sorted(dependency_names):
+        distribution = metadata.distribution(name)
+        copied = {}
+        for entry in distribution.files or ():
+            relative = toolchain._distribution_relative_path(site, str(entry))
+            if (
+                relative is None
+                or "__pycache__" in Path(relative).parts
+                or relative.endswith(".pyc")
+            ):
+                continue
+            original = Path(distribution.locate_file(entry))
+            if not original.is_file():
+                continue
+            destination = site / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            copied[relative] = original.read_bytes()
+            destination.write_bytes(copied[relative])
+        record = next(key for key in copied if key.endswith(".dist-info/RECORD"))
+        rows = []
+        for relative, content in sorted(copied.items()):
+            if relative == record:
+                continue
+            digest = (
+                base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+            )
+            rows.append(f"{relative},sha256={digest},{len(content)}")
+        (site / record).write_text("\n".join([*rows, f"{record},,"]) + "\n")
+        wheel_tag = next(
+            line.removeprefix("Tag: ")
+            for line in distribution.read_text("WHEEL").splitlines()
+            if line.startswith("Tag: ")
+        )
+        specifications[name] = {
+            "version": distribution.version,
+            "artifact": {
+                "filename": f"{name.replace('-', '_')}-{distribution.version}-{wheel_tag}.whl",
+                "sha256": "b" * 64,
+            },
+            "tree_sha256": "b" * 64,
+        }
+
+    trust = Path(runtime["AGENTIC_VERIFIED_RELEASE_ROOT"])
+    wheel = trust / lock["package"]["wheel"]["filename"]
+    package_files = toolchain._package_files(package)
+    lock["package_file_count"] = len(package_files) - 1
+    lock["package_tree_sha256"] = toolchain._tree_digest(package_files)
+    lock["package"]["preflight"]["sha256"] = hashlib.sha256(
+        package_files["agentic_task/verified_toolchain.py"]
+    ).hexdigest()
+    # First obtain canonical wheel metadata, then freeze its digest in the
+    # embedded contract before computing the final detached wheel digest.
+    _synthetic_wheel(wheel, extra=package_files)
+    lock["package"]["wheel"]["metadata_sha256"] = toolchain._wheel_release_inventory(wheel)[1]
+    embedded = toolchain._canonical_lock_bytes(toolchain._lock_contract(lock))
+    package_files[toolchain.EMBEDDED_LOCK] = embedded
+    _synthetic_wheel(wheel, extra=package_files)
+    lock["package"]["wheel"]["sha256"] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    lock["package"]["wheel"]["embedded_lock_sha256"] = hashlib.sha256(embedded).hexdigest()
+    for declared in lock["runtime_profiles"].values():
+        declared["distributions"]["multi-agentic"]["artifact"]["sha256"] = lock["package"]["wheel"][
+            "sha256"
+        ]
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(site)
+    release = trust / "toolchain-lock.json"
+    release.write_bytes(toolchain._canonical_lock_bytes(lock))
+    specifications["multi-agentic"] = {
+        "version": lock["package"]["version"],
+        "artifact": {"filename": wheel.name, "sha256": lock["package"]["wheel"]["sha256"]},
+        "tree_sha256": "b" * 64,
+    }
+
+    name = "_candidate_verified_toolchain"
+    spec = importlib.util.spec_from_file_location(name, package / "verified_toolchain.py")
+    candidate = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, candidate)
+    spec.loader.exec_module(candidate)
+    assert candidate._CHILD_BOOTSTRAP_CODE == toolchain._CHILD_BOOTSTRAP_CODE
+    for relative in ("verified_context.py", "verified_toolchain.py", "cli.py", "installer.py"):
+        assert (package / relative).read_bytes() == (source / relative).read_bytes()
+    assert candidate._wheel_package_files(wheel) == candidate._package_files(package)
+    candidate._verify_wheel(wheel, lock)
+
+    # Adapt only physical host-runtime prerequisites. The production
+    # _verify_runtime body still checks selected-site identity, package digest,
+    # every distribution byte/RECORD and all returned context bindings.
+    python = Path(sys.executable).resolve()
+    stdlib = Path(sysconfig.get_path("stdlib"))
+    stdlib_fixture = {"fixture.py": b"# synthetic host stdlib inventory\n"}
+    python_profile = profile["python"]
+    python_profile.update(
+        {
+            "version": platform.python_version(),
+            "implementation": platform.python_implementation().lower(),
+            "base_executable_sha256": hashlib.sha256(python.read_bytes()).hexdigest(),
+            "stdlib_file_count": len(stdlib_fixture),
+            "stdlib_tree_sha256": candidate._tree_digest(stdlib_fixture),
+        }
+    )
+    profile["platform"].update(
+        {
+            "system": platform.system(),
+            "machine": platform.machine(),
+            "python_cache_tag": sys.implementation.cache_tag,
+        }
+    )
+    profile["distributions"] = specifications
+    profile["install_profiles"]["coordination"]["additional_distributions"] = {}
+    monkeypatch.setattr(candidate, "_runtime_profile", lambda _lock: profile)
+    observed = candidate._verify_distributions(
+        lock, site, candidate._site_files(site), installed_wheel=wheel, verify_tree_digests=False
+    )
+    for distribution_name, digest in observed.items():
+        specifications[distribution_name]["tree_sha256"] = digest
+    isolated_sys = SimpleNamespace(**vars(sys))
+    isolated_sys.executable = str(python)
+    isolated_sys._base_executable = str(python)
+    isolated_sys.path = [
+        str(
+            Path(sys.base_prefix)
+            / f"lib/python{sys.version_info.major}{sys.version_info.minor}.zip"
+        ),
+        str(stdlib),
+        str(stdlib / "lib-dynload"),
+    ]
+    monkeypatch.setattr(candidate, "sys", isolated_sys)
+    monkeypatch.setattr(candidate, "_verified_startup_problem", lambda: None)
+    monkeypatch.setattr(candidate, "_runtime_root_path", lambda *_args: python)
+    monkeypatch.setattr(candidate, "_runtime_stdlib_files", lambda _root: stdlib_fixture)
+    (prefix / "pyvenv.cfg").write_text("synthetic host startup fixture\n")
+    monkeypatch.setattr(
+        candidate,
+        "_verified_pyvenv_snapshot",
+        lambda root, _python: candidate._config_snapshot(root, "pyvenv.cfg", optional=False),
+    )
+    library = Path(runtime["AGENTIC_VERIFIED_RUNTIME_LIBRARY_PATH"])
+    monkeypatch.setattr(
+        candidate,
+        "_profile_runtime_library",
+        lambda *_args: (
+            library,
+            candidate._config_snapshot(library.parent, library.name, optional=False),
+        ),
+    )
+    monkeypatch.setattr(candidate, "_verify_operator_bin", lambda *_args: None)
+    monkeypatch.setattr(candidate, "_smoke_install_profile", lambda *_args: None)
+    monkeypatch.setattr(candidate, "_profile_tool", lambda *_args: Path("/usr/bin/git"))
+    kwargs = dict(
+        repo=repo,
+        operator_prefix=prefix,
+        runtime_root=Path(runtime["AGENTIC_VERIFIED_RUNTIME_ROOT"]),
+        git=Path("/usr/bin/git"),
+        author_name="Toolchain Test",
+        author_email="toolchain@example.invalid",
+        wheel=wheel,
+        trust_root=trust,
+        release_lock=release,
+        bootstrap=True,
+        install_profile="coordination",
+    )
+    options = [
+        part
+        for key, value in kwargs.items()
+        if key != "bootstrap"
+        for part in ("--" + key.replace("_", "-"), str(value))
+    ]
+
+    def invoke(arguments):
+        isolated_sys.stdout, isolated_sys.stderr = sys.stdout, sys.stderr
+        return candidate.main([*options, "agentic-task", "--", *arguments])
+
+    return SimpleNamespace(
+        repo=repo,
+        site=site,
+        package=package,
+        wheel=wheel,
+        lock=lock,
+        candidate=candidate,
+        kwargs=kwargs,
+        invoke=invoke,
+    )
+
+
+def _candidate_owned_snapshot(repo: Path):
+    """Include trusted Git receipts, not only working-tree artifacts."""
+    roots = (repo, installer._git_common_dir(repo) / "agentic-task")
+    return {
+        str(path): (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+        for root in roots
+        if root.exists()
+        for path in root.rglob("*")
+        if path.is_file() and (root != repo or ".git" not in path.relative_to(repo).parts)
+    }
+
+
+def test_candidate_bootstrap_runs_real_cli_install_and_exact_uninstall(candidate_launcher, capsys):
+    fixture = candidate_launcher
+    before = _candidate_owned_snapshot(fixture.repo)
+    assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 0
+    initialized = json.loads(capsys.readouterr().out)
+    assert initialized["status"] == "applied"
+    assert (
+        fixture.repo / ".agents/toolchain-lock.json"
+    ).read_bytes() == toolchain._canonical_lock_bytes(fixture.lock)
+    receipt = installer._git_common_dir(fixture.repo) / installer._receipt_path(fixture.repo)
+    assert receipt.is_file()
+    assert fixture.invoke(["uninit", str(fixture.repo), "--apply", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "applied"
+    assert not receipt.exists()
+    assert _candidate_owned_snapshot(fixture.repo) == before
+
+
+def test_candidate_nonexact_uninstall_is_refused_before_lifecycle_writes(
+    candidate_launcher, capsys
+):
+    fixture = candidate_launcher
+    assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 0
+    capsys.readouterr()
+    before = _candidate_owned_snapshot(fixture.repo)
+    # Typer accepts --apply before the positional path. verified_dispatch
+    # deliberately gives lifecycle authority only to its exact supported argv.
+    environment = fixture.candidate.verify(**fixture.kwargs)[1]
+    environment["AGENTIC_VERIFIED_TOOLCHAIN_LOCK_B64"] = base64.b64encode(
+        toolchain._canonical_lock_bytes(fixture.lock)
+    ).decode()
+    result = subprocess.run(
+        [
+            str(Path(sys.executable).resolve()),
+            *toolchain._OPERATOR_LAUNCHER_FLAGS,
+            "-c",
+            fixture.candidate._CHILD_BOOTSTRAP_CODE,
+            str(fixture.site),
+            "agentic_task.cli",
+            "uninit",
+            "--apply",
+            str(fixture.repo),
+            "--json",
+        ],
+        cwd=fixture.repo,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "verified uninstall requires its authenticated dispatch plan" in " ".join(
+        result.stderr.split()
+    )
+    assert _candidate_owned_snapshot(fixture.repo) == before
+
+
+@pytest.mark.parametrize(
+    "module,arguments",
+    [
+        ("agentic_task.pilot_worker", ["--delivery-stdin"]),
+        ("agentic_task.pilot_watcher", []),
+    ],
+)
+def test_production_daemon_dispatch_cannot_apply_an_uninstall(
+    candidate_launcher, monkeypatch, capsys, module, arguments
+):
+    fixture = candidate_launcher
+    assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 0
+    capsys.readouterr()
+    environment = fixture.candidate.verify(**fixture.kwargs)[1]
+    _activate_verified_environment(monkeypatch, environment)
+    before = _candidate_owned_snapshot(fixture.repo)
+    assert (
+        Path(verified_context.__file__).read_bytes()
+        == (fixture.package / "verified_context.py").read_bytes()
+    )
+    with verified_context.verified_dispatch(module, arguments):
+        assert verified_context._installer_dispatch is None
+        assert verified_context._init_recovery is None
+        plan = installer.plan_uninit(fixture.repo)
+        with pytest.raises(
+            VerifiedContextError,
+            match="verified uninstall requires its authenticated dispatch plan",
+        ):
+            installer.apply_plan(plan)
+    assert _candidate_owned_snapshot(fixture.repo) == before
+    assert verified_context._installer_dispatch is None
+    assert verified_context._init_recovery is None
+
+
+@pytest.mark.parametrize(
+    "tamper,diagnostic",
+    [
+        ("stale-context", "operator package tree differs from the reviewed digest"),
+        ("changed-wheel", "operator wheel differs from the reviewed artifact digest"),
+        ("wrong-tree", "verified_toolchain was not loaded from selected site-packages"),
+    ],
+)
+def test_candidate_launcher_refuses_mixed_package_before_cli_writes(
+    candidate_launcher, capsys, tamper, diagnostic
+):
+    fixture = candidate_launcher
+    before = _candidate_owned_snapshot(fixture.repo)
+    if tamper == "stale-context":
+        (fixture.package / "verified_context.py").write_text(
+            "def require_verified_repo(repo): pass\n"
+        )
+    elif tamper == "changed-wheel":
+        fixture.wheel.write_bytes(fixture.wheel.read_bytes() + b"changed wheel\n")
+    else:
+        wrong = fixture.site.parent / "other-site/agentic_task"
+        shutil.copytree(fixture.package, wrong)
+        fixture.candidate.__file__ = str(wrong / "verified_toolchain.py")
+    assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert _candidate_owned_snapshot(fixture.repo) == before
+    assert not (fixture.repo / ".agents").exists()
+
+
+def test_production_verify_keeps_existing_agents_binding_when_children_change(
+    candidate_launcher, monkeypatch
+):
+    fixture = candidate_launcher
+    agents = fixture.repo / ".agents"
+    agents.mkdir()
+    (agents / "unmanaged.txt").write_text("preserved unmanaged content\n")
+    # Capture via production verify: using the context's marker helper to
+    # fabricate both sides would not detect a regression in verify itself.
+    _, environment = fixture.candidate.verify(**fixture.kwargs)
+    _activate_verified_environment(monkeypatch, environment)
+    assert require_verified_repo(fixture.repo) == fixture.repo
+    before = agents.stat()
+    (agents / "new-child").mkdir()
+    (agents / "new-child/data").write_bytes(b"new child data\n")
+    after = agents.stat()
+    assert (before.st_dev, before.st_ino, before.st_mode, before.st_uid) == (
+        after.st_dev,
+        after.st_ino,
+        after.st_mode,
+        after.st_uid,
+    )
+    assert before.st_mtime_ns != after.st_mtime_ns or before.st_nlink != after.st_nlink
+    assert require_verified_repo(fixture.repo) == fixture.repo
+    assert (agents / "unmanaged.txt").read_text() == "preserved unmanaged content\n"
+    # The same captured context still binds structural security metadata.
+    agents.chmod(0o755 if stat.S_IMODE(after.st_mode) == 0o700 else 0o700)
+    with pytest.raises(VerifiedContextError, match="verified repository lock parent changed"):
+        require_verified_repo(fixture.repo)
 
 
 def test_wheel_inventory_rejects_dependency_shadowing_payload(tmp_path: Path) -> None:
@@ -1385,7 +1772,7 @@ def test_verified_context_binds_existing_placeholder_during_migration(
     repository_lock.write_bytes(placeholder)
     environment = _verified_environment(repo)
     environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
-    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._directory_marker(agents)
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._mutable_directory_identity(agents, "repository lock parent")
     environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
     environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(placeholder).hexdigest()
     environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = toolchain._config_marker(
@@ -1445,7 +1832,7 @@ def test_verified_placeholder_migration_survives_installer_postchecks(
     repository_lock = agents / "toolchain-lock.json"
     environment = _verified_environment(repo)
     environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
-    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._directory_marker(agents)
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._mutable_directory_identity(agents, "repository lock parent")
     environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
     environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(old_lock).hexdigest()
     environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = toolchain._config_marker(
