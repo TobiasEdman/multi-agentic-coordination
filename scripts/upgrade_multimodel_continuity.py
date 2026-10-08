@@ -55,7 +55,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/docs-reviewer-installer-v4.md": "a0bfbf91727d39d31ec1af42c4804390986fd0d02d43bb4ac178abee73e6ade9",
     "agentic_task/resources/docs-reviewer.md": "8740a21a7a421b88fb3d4341dc9ecd3d64d2a69b3a1552aca2fad3143ccf1ff4",
     "agentic_task/resources/handoff-schema-installer-v3.json": "4b04d30517d769c67039b2ae006dc9ec16c2dc186334f6525a8ce946f115eb43",
-    "agentic_task/resources/handoff-schema.json": "ade890d5bd6fea4f9b99f90f1a6b14071b127d19249406de19476bb294819242",
+    "agentic_task/resources/handoff-schema.json": "66ed198278b4ed76ccf9c54f5d32b00002ef36a10e88939b0da32815a3ca946f",
     "agentic_task/resources/handoffs.gitkeep": "01ba4719c80b6fe911b091a7c05124b64eeece964e09c058ef8f9805daca546b",
     "agentic_task/resources/pragmatic-reviewer-installer-v3.md": "6eb2c392a1a61d3bc02b8e9090fcf4ebed3a529231832fe76113ab55d925f968",
     "agentic_task/resources/pragmatic-reviewer-installer-v4.md": "e72aac13fc7669c4f07a9b211ee42686e70af22244460b616bbc4dc7aa89101d",
