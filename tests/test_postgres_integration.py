@@ -437,3 +437,211 @@ def test_real_postgres_constitutional_provisioning_is_idempotent(
             "SELECT count(*) FROM audit_events WHERE event_type='pilot.repository_rebound'"
         )
         assert cursor.fetchone()[0] == 1
+
+
+@pytest.fixture
+def isolated_deployment_store():
+    """One owned disposable database per context test; never a live service DB."""
+    import uuid
+    import psycopg
+    from psycopg import sql
+    from urllib.parse import urlsplit
+
+    assert DSN is not None
+    name = "task0056_case_" + uuid.uuid4().hex
+    with psycopg.connect(DSN, autocommit=True) as connection:
+        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    try:
+        store = PostgresStore(urlsplit(DSN)._replace(path="/" + name).geturl())
+        store.apply_migrations(Path(__file__).parents[1] / "migrations")
+        yield store
+    finally:
+        with psycopg.connect(DSN, autocommit=True) as connection:
+            connection.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+
+
+def _database_bytes(store):
+    """Snapshot every public table, including nonce/audit/principal rows."""
+    from psycopg import sql
+    tables = {}
+    with store.transaction() as cursor:
+        cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname='public' ORDER BY tablename")
+        names = [row[0] for row in cursor.fetchall()]
+        for name in names:
+            cursor.execute(sql.SQL("SELECT row_to_json(t)::text FROM {} t ORDER BY row_to_json(t)::text").format(sql.Identifier(name)))
+            tables[name] = [row[0] for row in cursor.fetchall()]
+    return json.dumps(tables, sort_keys=True).encode()
+
+
+def test_disabled_synthetic_registration_is_atomic_isolated_and_idempotent(isolated_deployment_store):
+    from agentic_task import pilot_service as service
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import synthetic_business_app, registration_template
+    store = isolated_deployment_store
+    pilot = service.ensure_disabled_registration(store, registration_template(PILOT_BOOTSTRAP))
+    context = synthetic_business_app()
+    first = service.ensure_disabled_registration(store, registration_template(context), context=context)
+    before = _database_bytes(store)
+    assert service.ensure_disabled_registration(store, registration_template(context), context=context) == first
+    assert _database_bytes(store) == before
+    assert store.registered_repository(PILOT_BOOTSTRAP.project_id) == pilot
+    assert first["enabled"] is False
+    assert all(first[name] is None for name in ("active_policy_commit", "active_policy_hash", "policy_version"))
+    with store.transaction() as cursor:
+        for table in ("human_principals", "devices", "repository_clones", "agent_principals", "credentials", "sessions", "operator_authorizations", "audit_events"):
+            cursor.execute(f"SELECT count(*) FROM {table}")
+            assert cursor.fetchone() == (0,)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("enabled", True), ("active_policy_commit", "a" * 40), ("active_policy_hash", "b" * 64),
+    ("policy_version", "synthetic-policy"), ("emergency_stopped_at", "2026-01-01T00:00:00Z"),
+    ("canonical_remote", "https://github.com/OtherPerson/synthetic-business-app.git"),
+    ("git_host_repository_id", "900000000002"), ("service_identity", "github-app:other"),
+    ("target_branch", "another-main"),
+])
+def test_disabled_registration_refusal_preserves_all_rows(isolated_deployment_store, field, value):
+    from psycopg import sql
+    from agentic_task import pilot_service as service
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import synthetic_business_app, registration_template
+    store = isolated_deployment_store
+    context = synthetic_business_app()
+    service.ensure_disabled_registration(store, registration_template(PILOT_BOOTSTRAP))
+    service.ensure_disabled_registration(store, registration_template(context), context=context)
+    with store.transaction() as cursor:
+        cursor.execute(sql.SQL("UPDATE repositories SET {}=%s WHERE project_id=%s").format(sql.Identifier(field)), (value, context.project_id))
+    before = _database_bytes(store)
+    with pytest.raises(service.ConfigurationError):
+        service.ensure_disabled_registration(store, registration_template(context), context=context)
+    assert _database_bytes(store) == before
+
+
+@pytest.mark.parametrize("provision_pilot", [False, True])
+def test_repository_identity_serializes_both_inserters_across_projects(isolated_deployment_store, provision_pilot):
+    from concurrent.futures import ThreadPoolExecutor
+    from dataclasses import replace
+    from threading import Barrier
+    from agentic_task import pilot_service as service, pilot_provisioning as provisioner
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import synthetic_business_app, registration_template
+    from test_provision_pilot_identity import _operator_manifest
+
+    store = isolated_deployment_store
+    first = PILOT_BOOTSTRAP if provision_pilot else synthetic_business_app()
+    second = replace(first, project_id="synthetic-alias-project", organization_id="synthetic-alias-domain")
+    barrier = Barrier(2)
+    key = Ed25519PrivateKey.generate()
+    manifest = _operator_manifest(key)
+    epoch = int(datetime.now(timezone.utc).timestamp())
+    authorization = _authorize(provisioner, manifest, key, operation="pilot.identity.provision",
+                             now_epoch=epoch, nonce="concurrent-pilot-provision-nonce")
+
+    def register(context):
+        barrier.wait(timeout=10)
+        try:
+            if provision_pilot and context == first:
+                provisioner.provision(store, manifest, b"s" * 32, authorization,
+                                      ttl_seconds=300, now_epoch=epoch, context=context)
+            else:
+                service.ensure_disabled_registration(store, registration_template(context), context=context)
+            return context.project_id, "ok"
+        except (service.ConfigurationError, provisioner.ProvisioningError) as exc:
+            assert "already registered to another project" in str(exc)
+            return context.project_id, "refused"
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(register, (first, second)))
+    assert sorted(status for _, status in outcomes) == ["ok", "refused"]
+    winner = next(project for project, status in outcomes if status == "ok")
+    with store.transaction() as cursor:
+        cursor.execute("SELECT project_id FROM repositories WHERE git_host_repository_id=%s", (first.git_host_repository_id,))
+        assert cursor.fetchall() == [(winner,)]
+        cursor.execute("SELECT id FROM organizations ORDER BY id")
+        assert cursor.fetchall() == [(first.organization_id if winner == first.project_id else second.organization_id,)]
+        cursor.execute("SELECT count(*) FROM operator_authorizations")
+        assert cursor.fetchone() == ((1 if provision_pilot and winner == first.project_id else 0),)
+    # Repeating the refused insertion preserves every winner row byte-for-byte.
+    before = _database_bytes(store)
+    loser = second if winner == first.project_id else first
+    with pytest.raises(service.ConfigurationError, match="already registered"):
+        service.ensure_disabled_registration(store, registration_template(loser), context=loser)
+    assert _database_bytes(store) == before
+
+
+def test_authorization_consumers_preserve_rows_on_cross_binding(isolated_deployment_store):
+    from dataclasses import replace
+    from agentic_task import pilot_provisioning as provisioner
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_provision_pilot_identity import _operator_manifest
+    store = isolated_deployment_store
+    key = Ed25519PrivateKey.generate()
+    manifest = _operator_manifest(key)
+    now = int(datetime.now(timezone.utc).timestamp())
+    good = _authorize(provisioner, manifest, key, operation="pilot.identity.provision",
+                      now_epoch=now, nonce="preservation-initial-provision-nonce")
+    provisioner.provision(store, manifest, b"s" * 32, good, ttl_seconds=300, now_epoch=now)
+    before = _database_bytes(store)
+    for operation in ("pilot.identity.provision", "pilot.credentials.rotate", "pilot.policy.activate", "pilot.repository.rebind"):
+        good = _authorize(provisioner, manifest, key, operation=operation,
+                          now_epoch=now, nonce="preservation-substitution-" + operation.replace(".", "-"))
+        for field, value in (("project_id", "other-project"), ("manifest_identity", ("other",) * 6),
+                             ("manifest_hash", "f" * 64), ("operation", "pilot.other")):
+            wrong = replace(good, **{field: value})
+            kwargs = dict(bundle_path=Path("/unused"), policy_evidence_key=b"p" * 32,
+                          integration_app_id=4242, context=PILOT_BOOTSTRAP)
+            with pytest.raises(provisioner.ProvisioningError):
+                if operation == "pilot.identity.provision":
+                    provisioner.provision(store, manifest, b"s" * 32, wrong, ttl_seconds=300, now_epoch=now)
+                elif operation == "pilot.credentials.rotate":
+                    provisioner.rotate_credentials(store, manifest, b"s" * 32, wrong, ttl_seconds=300)
+                elif operation == "pilot.policy.activate":
+                    provisioner.activate_registration(store, authorization=wrong, manifest_hash=provisioner._canonical_hash(manifest), **kwargs)
+                else:
+                    provisioner.rebind_repository(store, manifest, wrong, **kwargs)
+            assert _database_bytes(store) == before
+
+
+@pytest.mark.parametrize("provision_pilot", [False, True])
+def test_both_inserters_wait_on_immutable_repository_lock(isolated_deployment_store, provision_pilot):
+    """An externally held repository lock must block either insertion path."""
+    from concurrent.futures import ThreadPoolExecutor
+    import time
+    from agentic_task import pilot_service as service, pilot_provisioning as provisioner
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import synthetic_business_app, registration_template
+    from test_provision_pilot_identity import _operator_manifest
+    store = isolated_deployment_store
+    context = PILOT_BOOTSTRAP if provision_pilot else synthetic_business_app()
+    key = Ed25519PrivateKey.generate()
+    manifest = _operator_manifest(key)
+    epoch = int(datetime.now(timezone.utc).timestamp())
+    authorization = _authorize(provisioner, manifest, key, operation="pilot.identity.provision",
+                              now_epoch=epoch, nonce="lock-order-provision-authorization-nonce")
+
+    def insert():
+        if provision_pilot:
+            return provisioner.provision(store, manifest, b"s" * 32, authorization,
+                                         ttl_seconds=300, now_epoch=epoch)
+        return service.ensure_disabled_registration(store, registration_template(context), context=context)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with store.transaction() as holder:
+            holder.execute("SELECT pg_advisory_xact_lock(hashtext(%s))",
+                           (f"repository:github.com:{context.git_host_repository_id}",))
+            future = executor.submit(insert)
+            deadline = time.monotonic() + 5
+            blocked = False
+            while time.monotonic() < deadline and not future.done():
+                # Fresh transaction avoids a cached pg_stat_activity snapshot.
+                with store.transaction() as cursor:
+                    cursor.execute("SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() "
+                                   "AND wait_event_type='Lock' AND wait_event='advisory'")
+                    blocked = cursor.fetchone()[0] >= 1
+                if blocked:
+                    break
+                time.sleep(0.01)
+        # Release holder before executor shutdown even if the assertion fails.
+        result = future.result(timeout=10)
+    assert blocked, "inserter bypassed the shared immutable-repository lock"
+    assert result
