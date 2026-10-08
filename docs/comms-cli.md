@@ -9,6 +9,36 @@ coordinating so the participant/channel inventory is visible.
 agentic-task comms status /absolute/path/to/repo
 ```
 
+For an installed coordination profile, use the profile-bound base Python and
+external verifier. With the authenticated paths from the installed README:
+
+```sh
+"$OPERATOR_PYTHON" -I -S -B \
+  -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled \
+  "$OPERATOR_VERIFIER" \
+  --repo "$REPOSITORY" --operator-prefix "$OPERATOR_PREFIX" \
+  --install-profile coordination \
+  --runtime-root "$OPERATOR_RUNTIME_ROOT" --git "$OPERATOR_GIT" \
+  --trust-root "$OPERATOR_RELEASE_ROOT" \
+  --wheel "$OPERATOR_WHEEL" --release-lock "$RELEASE_LOCK" \
+  --author-name "${AGENT_AUTHOR_NAME:?this runtime's agent author}" \
+  --author-email "${AGENT_AUTHOR_EMAIL:?this runtime's vendor noreply address}" \
+  agentic-task -- comms status "$REPOSITORY"
+```
+
+The forwarded command must contain exactly `comms`, `status`, and the verified
+absolute repository path. Extra arguments or options, relative paths, other
+repositories, `comms record`, all consumer commands, `author`, and `integrate`
+remain outside this admission. Status uses no governance or publisher
+credentials. It reads `Path.home()/.agents/continuity/comms-protocol/`;
+the existing comms reader does not honor `AGENT_CONTINUITY_HOME`. It neither
+creates missing state nor changes authority. GitHub remains the source for
+durable reviews, checks and integration outcomes.
+
+This command requires a released operator containing the admission change.
+Source tests alone do not update an installed runtime. Mutation dispatch,
+release and native installation acceptance remain separate requirements.
+
 The JSON includes the source path, observation time, content watermark,
 record count, addressed expectations, next responsible runtime and protocol
 step, pending actionability flips, and missed rearm deadlines. This is a
