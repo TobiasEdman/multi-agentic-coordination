@@ -540,3 +540,19 @@ agentic_task.verified_toolchain enforces it without loading executable code
 from the repository. Personal checkpoints, mechanical snapshots, the live
 inbox, active-session state, and active-job locks remain outside Git under
 ~/.agents/continuity/.
+
+Verified uninstall requires the exact forwarded command
+`agentic-task -- uninit ABSOLUTE_REPO --apply [--json]`. The bootstrap issues a
+single-use, process-local capability bound to the authenticated installer plan;
+ordinary commands and environment flags never authorize a missing lock.
+Existing `.agents` children may change while its directory identity, ownership,
+mode and access controls stay bound. Uninstall retains unmanaged content,
+adopted files, nonempty directories and other worktree receipts.
+
+The installer rechecks repository, Git, HEAD, runtime and release bindings
+around every mutation. In-process recovery restores authenticated bytes and
+metadata, rebinding only identities it recreated. It preserves concurrent
+changes and reports incomplete or uncertain restoration; it does not promise
+process-crash atomicity. Source lifecycle tests do not establish installed
+APFS/Linux acceptance: consumer migration requires a separately reviewed
+immutable release and native installation evidence.

@@ -339,6 +339,38 @@ Rollback removes only installer-owned files and exact managed blocks. Adopted
 files remain. If any managed artifact has drifted from its manifest hash,
 rollback aborts without modifying it.
 
+Through the verified launcher, apply uses the exact forwarded form
+`agentic-task -- uninit ABSOLUTE_REPO --apply [--json]`. The wheel bootstrap
+issues one process-local capability and the installer binds it to the actual
+plan only after authenticating the manifest, local Git receipt, and all
+preconditions. Planned lock absence and removal of an empty, installer-created
+`.agents` directory apply only inside that transaction. Dry runs, other
+commands, reordered or duplicate arguments, environment flags, and constructed
+plan objects do not grant that permission. The capability is revoked on exit.
+
+An existing `.agents` directory may gain children during init without changing
+its identity. Its device, inode, mode, owner, no-follow and access-control
+checks remain enforced; immutable runtime/release directory markers and
+single-link file checks remain unchanged. Uninit preserves preexisting
+unmanaged content, adopted files, nonempty directories, and other worktrees'
+receipts in the shared Git common directory.
+
+Each mutation remains followed by repository, Git, HEAD, runtime, and release
+checks. The journal records applied or uncertain outcomes even when later
+xattr or fsync operations fail. Recovery restores authenticated prior bytes
+and required file/directory metadata and rebinds only identities recreated by
+that recovery. Concurrent replacements, new contents, or metadata changes are
+preserved. An uncertain mutation or failed recovery is reported as incomplete;
+this is in-process recovery, not process-crash atomicity.
+
+The lifecycle tests combine production verified-context checks with the
+installer in disposable normal and linked Git worktrees. Their snapshots cover
+repository artifacts **and trusted Git receipts**, including injected failures
+before and after mutations. Source tests, including simulated APFS child-count
+variation, are not immutable-release acceptance. A separately reviewed release
+and native installed APFS/Linux round-trip and refusal evidence are required
+before consumer migration.
+
 ## Safety contract
 
 - One writing session per worktree is mandatory.
@@ -346,8 +378,9 @@ rollback aborts without modifying it.
   changes.
 - A repeated init or rollback may see only exact manifest-known installer
   changes; any unrelated dirtiness aborts.
-- Apply is prepared before the first write and restores prior bytes if a later
-  write fails.
+- Apply is prepared before the first write and attempts authenticated recovery
+  if a later write fails; concurrent changes are preserved and incomplete or
+  uncertain recovery is reported explicitly.
 - Manifest paths and shapes are profile-allowlisted and cannot address `.git`,
   parent directories, or absolute paths. A machine-local receipt under the
   repository's Git common directory authenticates the manifest before repeated

@@ -1385,7 +1385,7 @@ def test_verified_context_binds_existing_placeholder_during_migration(
     repository_lock.write_bytes(placeholder)
     environment = _verified_environment(repo)
     environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
-    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._directory_marker(agents)
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._mutable_directory_identity(agents, "repository lock parent")
     environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
     environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(placeholder).hexdigest()
     environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = toolchain._config_marker(
@@ -1445,7 +1445,7 @@ def test_verified_placeholder_migration_survives_installer_postchecks(
     repository_lock = agents / "toolchain-lock.json"
     environment = _verified_environment(repo)
     environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
-    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._directory_marker(agents)
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._mutable_directory_identity(agents, "repository lock parent")
     environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
     environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(old_lock).hexdigest()
     environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = toolchain._config_marker(
