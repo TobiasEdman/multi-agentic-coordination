@@ -455,9 +455,12 @@ läsas (en heredoc-kropp med apostrof) läses rad för rad. Korta flaggkluster o
 operationstyp, valfritt namn, variabeldefinitioner och direktiv konsumeras
 innan urvalet, och bara fältval räknas — alias, argument, strängar och
 `$variabler` gör det inte; fragment följs; `operationName` väljer den operation
-GitHub kör. Argument, värden, variabeldefinitioner och typer prövas mot
-GraphQL-grammatiken (inte mot schemat). En fråga med skalexpansion (`"$Q"`,
-`"mutation { $FIELD … }"`) eller grammatikfel kan inte granskas och nekas.
+GitHub kör. Argumentlistor, värdenästling, variabeldefinitioner (konstanta
+standardvärden, inga `$variabler`) och typreferenser prövas strukturellt;
+lexikala tal- och strängformer prövas inte, och inte heller schemat. En fråga
+med skalexpansion (`"$Q"`, `"mutation { $FIELD … }"`) eller strukturfel kan
+inte granskas och nekas. Ordet i `${X:-…}` läses i sin egen citatkontext: inom
+dubbla citattecken är `'` ett vanligt tecken, och `#` inleder aldrig en kommentar.
 
 Läsningar förblir obeslutade: `GET pulls/<n>/merge` (även `-X=GET`),
 `merged_by`-frågor, mutationer som inte mergar och kommandon som bara nämner

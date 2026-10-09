@@ -5649,6 +5649,42 @@ def _shell_capture(command: str, start: int, opener: str, closer: str) -> int:
     raise _ShellSyntaxError("unterminated substitution")
 
 
+def _expansion_substitutions(text: str, double_quoted: bool) -> list[str]:
+    """Command substitutions in the word part of a `${...}` expansion.
+
+    The shell runs them. Inside double quotes a single quote is an ordinary
+    character there, and `#` never starts a comment in an expansion word.
+    """
+    found: list[str] = []
+    index = 0
+    while index < len(text):
+        char = text[index]
+        if char == "\\":
+            index += 2
+        elif char == "'" and not double_quoted:
+            end = text.find("'", index + 1)
+            if end < 0:
+                raise _ShellSyntaxError("unterminated single quote")
+            index = end + 1
+        elif text.startswith("$(", index):
+            end = _shell_capture(text, index + 1, "(", ")")
+            found.append(text[index + 2:end - 1])
+            index = end
+        elif text.startswith("${", index):
+            end = _shell_capture(text, index + 1, "{", "}")
+            found += _expansion_substitutions(text[index + 2:end - 1], double_quoted)
+            index = end
+        elif char == "`":
+            end = text.find("`", index + 1)
+            if end < 0:
+                raise _ShellSyntaxError("unterminated backtick")
+            found.append(text[index + 1:end])
+            index = end + 1
+        else:
+            index += 1
+    return found
+
+
 def _shell_lex(command: str) -> tuple[list[list[_ShellWord]], list[str]]:
     """Split a command into simple commands, the way the shell reads it.
 
@@ -5675,7 +5711,7 @@ def _shell_lex(command: str) -> tuple[list[list[_ShellWord]], list[str]]:
         text.clear()
         in_word = expanded = False
 
-    def dollar(at: int) -> int:
+    def dollar(at: int, double_quoted: bool = False) -> int:
         nonlocal expanded
         expanded = True
         if command.startswith("$(", at):
@@ -5685,8 +5721,9 @@ def _shell_lex(command: str) -> tuple[list[list[_ShellWord]], list[str]]:
             return end
         if command.startswith("${", at):
             end = _shell_capture(command, at + 1, "{", "}")
-            # `${X:-$(cmd)}` and `${X:+$(cmd)}` run cmd: scan the word part too.
-            nested.extend(_shell_lex(command[at + 2:end - 1])[1])
+            # `${X:-$(cmd)}` and `${X:+$(cmd)}` run cmd: scan the word part too,
+            # in its own quoting context rather than as a separate command.
+            nested.extend(_expansion_substitutions(command[at + 2:end - 1], double_quoted))
             text.append(command[at:end])
             return end
         text.append("$")
@@ -5743,7 +5780,7 @@ def _shell_lex(command: str) -> tuple[list[list[_ShellWord]], list[str]]:
                         text.append(command[index + 1])
                     index += 2
                 elif inner == "$":
-                    index = dollar(index)
+                    index = dollar(index, double_quoted=True)
                 elif inner == "`":
                     index = backtick(index)
                 else:
@@ -5815,8 +5852,9 @@ def _graphql_merge_mutation(document: str, operation_name: str | None = None) ->
     definitions and directives are consumed before the selection set, and only
     field selections (aliases resolved, arguments skipped) are collected, so
     an operation named `query` or a `$mergePullRequest` variable is not
-    mistaken for anything else. Arguments, values, variable definitions
-    and types are checked against the GraphQL grammar, not schema.
+    mistaken for anything else. Argument lists, value nesting, variable
+    definitions (constant defaults) and type references are checked
+    structurally; lexical number and string forms and the schema are not.
     Fragment spreads are resolved. With
     `operation_name`, only that operation runs, as GitHub executes it.
     """
@@ -5843,9 +5881,11 @@ def _graphql_merge_mutation(document: str, operation_name: str | None = None) ->
             raise _GraphQLSyntaxError(f"expected a name, found {token!r}")
         return token
 
-    def value() -> None:
+    def value(const: bool = False) -> None:
         token = peek()
         if token == "$":
+            if const:
+                raise _GraphQLSyntaxError("variable in a constant value")
             take("$")
             name()
         elif token == '"':
@@ -5853,28 +5893,28 @@ def _graphql_merge_mutation(document: str, operation_name: str | None = None) ->
         elif token == "[":
             take("[")
             while peek() != "]":
-                value()
+                value(const)
             take("]")
         elif token == "{":
             take("{")
             while peek() != "}":
                 name()
                 take(":")
-                value()
+                value(const)
             take("}")
         elif token is not None and re.fullmatch(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", token):
             take()
         else:
             name()  # true, false, null or an enum value
 
-    def arguments() -> None:
+    def arguments(const: bool = False) -> None:
         take("(")
         if peek() == ")":
             raise _GraphQLSyntaxError("empty argument list")
         while peek() != ")":
             name()
             take(":")
-            value()
+            value(const)
         take(")")
 
     def type_reference() -> None:
@@ -5898,16 +5938,16 @@ def _graphql_merge_mutation(document: str, operation_name: str | None = None) ->
             type_reference()
             if peek() == "=":
                 take("=")
-                value()
-            directives()
+                value(const=True)
+            directives(const=True)
         take(")")
 
-    def directives() -> None:
+    def directives(const: bool = False) -> None:
         while peek() == "@":
             take("@")
             name()
             if peek() == "(":
-                arguments()
+                arguments(const)
 
     def selection_set() -> tuple[list[str], list[str]]:
         fields: list[str] = []
@@ -6161,7 +6201,16 @@ def _merge_target_on_a_line(payload: dict) -> tuple[str, int, str] | None:
     command = tool_input.get("command") if isinstance(tool_input, dict) else None
     if not isinstance(command, str) or "\n" not in command:
         return None
-    for line in command.splitlines():
+    # Read real command boundaries first, so a quoted multi-line argument that
+    # merely shows an example stays data; fall back to raw lines only when the
+    # command cannot be lexed.
+    try:
+        segments, nested = _shell_lex(command)
+    except _ShellSyntaxError:
+        lines = command.splitlines()
+    else:
+        lines = [shlex.join(word.text for word in words) for words in segments] + nested
+    for line in lines:
         target = merge_target_from_hook({"tool_input": {"command": line}})
         if target is not None:
             return target

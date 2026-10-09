@@ -3426,6 +3426,12 @@ def test_merge_hook_refuses_gh_pr_merge_even_with_a_pass(monkeypatch):
         "gh api graphql -f query='query { repository(owner:, name: \"B\") { name } }'",
         # A real merge on a later line of a script must still be refused.
         "echo start\ngh api -X PUT repos/A/B/pulls/47/merge\necho end",
+        # Codex review 6075594206 on head 315a94ae; each returned no decision.
+        "echo \"${MISSING:-'$(gh api -X PUT repos/A/B/pulls/47/merge)'}\"",
+        "echo \"${SET:+'$(gh api -X PUT repos/A/B/pulls/47/merge)'}\"",
+        "echo \"${MISSING:- #$(gh api -X PUT repos/A/B/pulls/47/merge)}\"",
+        "gh api graphql -f query='query Read($x: Int = $y) { viewer { login } }'",
+        "gh api graphql -f query='query Read($x: Input = {a: [$y]}) { viewer { login } }'",
     ],
 )
 def test_merge_hook_refuses_gh_api_merges(monkeypatch, command):
@@ -3488,6 +3494,8 @@ def test_merge_hook_refuses_gh_api_merges(monkeypatch, command):
         # Inert parameter-expansion controls.
         "echo \"${MISSING:-gh api -X PUT repos/A/B/pulls/47/merge}\"",
         "echo ${SET:+'$(gh api -X PUT repos/A/B/pulls/47/merge)'}",
+        # Codex review 6075594206 on head 315a94ae: refused there, inert data.
+        "echo 'example:\ngh pr merge 47 --repo A/B --match-head-commit " + "a" * 40 + "\nend'",
     ],
 )
 def test_merge_hook_leaves_reads_and_mentions_alone(monkeypatch, command):
