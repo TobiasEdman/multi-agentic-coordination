@@ -1170,12 +1170,77 @@ def _synthetic_wheel(
             archive.writestr(name, content)
 
 
+def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
+    """Copy Python's import roots without trusting the runner's parent modes.
+
+    The real copied executable supplies its startup identity. System loaders
+    and the interpreter's external shared-library dependencies remain host
+    prerequisites; this fixture does not establish a published native runtime.
+    """
+    host_prefix = Path(sys.base_prefix).resolve()
+    host_python = Path(sys.executable).resolve()
+    host_stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+    # LIBDIR can retain the build-time prefix after a runtime is relocated.
+    # Select the library beside the executing base interpreter instead.
+    library_relative = Path("lib") / sysconfig.get_config_var("INSTSONAME")
+    host_library = (host_prefix / library_relative).resolve(strict=True)
+    base = runtime_root / "base-python"
+    binary_root = base / "bin"
+    binary_root.mkdir(parents=True, mode=0o700)
+    base.chmod(0o700)
+    python = binary_root / host_python.name
+    shutil.copyfile(host_python, python)
+    python.chmod(0o700)
+    stdlib = base / host_stdlib.relative_to(host_prefix)
+    shutil.copytree(
+        host_stdlib,
+        stdlib,
+        copy_function=shutil.copyfile,
+        ignore=shutil.ignore_patterns("site-packages", "dist-packages", "__pycache__", "*.pyc"),
+    )
+    library = base / library_relative
+    library.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(host_library, library)
+    # Copy file contents, never hardlinks or host file ownership. Private fixture
+    # modes are independent of group-writable /opt toolcache ancestry in CI.
+    for path in base.rglob("*"):
+        assert not path.is_symlink()
+        path.chmod(0o700 if path.is_dir() or path == python else 0o600)
+        if path.is_file():
+            assert path.stat().st_nlink == 1
+    command = [
+        str(python),
+        *toolchain._OPERATOR_LAUNCHER_FLAGS,
+        "-c",
+        "import json,platform,sys,sysconfig; print(json.dumps({"
+        "'executable':sys.executable,'base_executable':sys._base_executable,"
+        "'prefix':sys.prefix,'base_prefix':sys.base_prefix,"
+        "'exec_prefix':sys.exec_prefix,'base_exec_prefix':sys.base_exec_prefix,"
+        "'stdlib':sysconfig.get_path('stdlib'),'path':sys.path,"
+        "'version':platform.python_version(),'implementation':platform.python_implementation().lower(),"
+        "'system':platform.system(),'machine':platform.machine(),"
+        "'cache_tag':sys.implementation.cache_tag,"
+        "'isolated':sys.flags.isolated,'dont_write_bytecode':sys.dont_write_bytecode}))",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
+    observed = json.loads(result.stdout)
+    assert observed["executable"] == observed["base_executable"] == str(python)
+    assert observed["prefix"] == observed["base_prefix"] == str(base)
+    assert observed["stdlib"] == str(stdlib)
+    assert observed["isolated"] == 1 and observed["dont_write_bytecode"] is True
+    assert all(Path(path).is_relative_to(base) for path in observed["path"])
+    return SimpleNamespace(
+        python=python, base=base, stdlib=stdlib, library=library, observed=observed
+    )
+
+
 @pytest.fixture
 def candidate_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run candidate verification/dispatch against a private candidate wheel/site.
 
     This is source integration, not acceptance of a published native runtime.
-    Only host startup/stdlib/library/bin/profile setup is synthetic. Package
+    Only host startup/bin/profile setup is synthetic. The private runtime,
+    stdlib and library are copied and checked by the production verifier. Package
     inventory, selected-site binding, wheel and RECORD verification, Git,
     verified_context, child bootstrap, CLI and installer transactions stay real.
     No installed agentic_task package or shared environment is modified.
@@ -1297,27 +1362,36 @@ def candidate_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     assert candidate._wheel_package_files(wheel) == candidate._package_files(package)
     candidate._verify_wheel(wheel, lock)
 
-    # Adapt only physical host-runtime prerequisites. The production
+    # Adapt only physical runtime prerequisites. The production
     # _verify_runtime body still checks selected-site identity, package digest,
     # every distribution byte/RECORD and all returned context bindings.
-    python = Path(sys.executable).resolve()
-    stdlib = Path(sysconfig.get_path("stdlib"))
-    stdlib_fixture = {"fixture.py": b"# synthetic host stdlib inventory\n"}
+    private_runtime = _private_launcher_runtime(Path(runtime["AGENTIC_VERIFIED_RUNTIME_ROOT"]))
+    python, stdlib = private_runtime.python, private_runtime.stdlib
+    stdlib_fixture = candidate._runtime_stdlib_files(stdlib)
     python_profile = profile["python"]
     python_profile.update(
         {
-            "version": platform.python_version(),
-            "implementation": platform.python_implementation().lower(),
+            "version": private_runtime.observed["version"],
+            "implementation": private_runtime.observed["implementation"],
             "base_executable_sha256": hashlib.sha256(python.read_bytes()).hexdigest(),
+            "base_executable_relative_path": python.relative_to(
+                Path(runtime["AGENTIC_VERIFIED_RUNTIME_ROOT"])
+            ).as_posix(),
+            "runtime_library_relative_path": private_runtime.library.relative_to(
+                private_runtime.base
+            ).as_posix(),
+            "runtime_library_sha256": hashlib.sha256(
+                private_runtime.library.read_bytes()
+            ).hexdigest(),
             "stdlib_file_count": len(stdlib_fixture),
             "stdlib_tree_sha256": candidate._tree_digest(stdlib_fixture),
         }
     )
     profile["platform"].update(
         {
-            "system": platform.system(),
-            "machine": platform.machine(),
-            "python_cache_tag": sys.implementation.cache_tag,
+            "system": private_runtime.observed["system"],
+            "machine": private_runtime.observed["machine"],
+            "python_cache_tag": private_runtime.observed["cache_tag"],
         }
     )
     profile["distributions"] = specifications
@@ -1329,34 +1403,21 @@ def candidate_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     for distribution_name, digest in observed.items():
         specifications[distribution_name]["tree_sha256"] = digest
     isolated_sys = SimpleNamespace(**vars(sys))
-    isolated_sys.executable = str(python)
-    isolated_sys._base_executable = str(python)
-    isolated_sys.path = [
-        str(
-            Path(sys.base_prefix)
-            / f"lib/python{sys.version_info.major}{sys.version_info.minor}.zip"
-        ),
-        str(stdlib),
-        str(stdlib / "lib-dynload"),
-    ]
+    for attribute in ("executable", "prefix", "base_prefix", "exec_prefix", "base_exec_prefix", "path"):
+        setattr(isolated_sys, attribute, private_runtime.observed[attribute])
+    isolated_sys._base_executable = private_runtime.observed["base_executable"]
     monkeypatch.setattr(candidate, "sys", isolated_sys)
+    isolated_sysconfig = SimpleNamespace(**vars(sysconfig))
+    isolated_sysconfig.get_path = (
+        lambda name: str(stdlib) if name == "stdlib" else sysconfig.get_path(name)
+    )
+    monkeypatch.setattr(candidate, "sysconfig", isolated_sysconfig)
     monkeypatch.setattr(candidate, "_verified_startup_problem", lambda: None)
-    monkeypatch.setattr(candidate, "_runtime_root_path", lambda *_args: python)
-    monkeypatch.setattr(candidate, "_runtime_stdlib_files", lambda _root: stdlib_fixture)
     (prefix / "pyvenv.cfg").write_text("synthetic host startup fixture\n")
     monkeypatch.setattr(
         candidate,
         "_verified_pyvenv_snapshot",
         lambda root, _python: candidate._config_snapshot(root, "pyvenv.cfg", optional=False),
-    )
-    library = Path(runtime["AGENTIC_VERIFIED_RUNTIME_LIBRARY_PATH"])
-    monkeypatch.setattr(
-        candidate,
-        "_profile_runtime_library",
-        lambda *_args: (
-            library,
-            candidate._config_snapshot(library.parent, library.name, optional=False),
-        ),
     )
     monkeypatch.setattr(candidate, "_verify_operator_bin", lambda *_args: None)
     monkeypatch.setattr(candidate, "_smoke_install_profile", lambda *_args: None)
@@ -1392,6 +1453,7 @@ def candidate_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         wheel=wheel,
         lock=lock,
         candidate=candidate,
+        private_runtime=private_runtime,
         kwargs=kwargs,
         invoke=invoke,
     )
@@ -1441,7 +1503,7 @@ def test_candidate_nonexact_uninstall_is_refused_before_lifecycle_writes(
     ).decode()
     result = subprocess.run(
         [
-            str(Path(sys.executable).resolve()),
+            str(fixture.private_runtime.python),
             *toolchain._OPERATOR_LAUNCHER_FLAGS,
             "-c",
             fixture.candidate._CHILD_BOOTSTRAP_CODE,
@@ -1463,6 +1525,29 @@ def test_candidate_nonexact_uninstall_is_refused_before_lifecycle_writes(
         result.stderr.split()
     )
     assert _candidate_owned_snapshot(fixture.repo) == before
+
+
+def test_candidate_launcher_refuses_writable_runtime_before_cli_writes(
+    candidate_launcher, capsys
+):
+    fixture = candidate_launcher
+    runtime = fixture.private_runtime
+    assert runtime.python.is_relative_to(fixture.kwargs["runtime_root"])
+    assert runtime.stdlib.is_relative_to(fixture.kwargs["runtime_root"])
+    _, environment = fixture.candidate.verify(**fixture.kwargs)
+    assert Path(environment["AGENTIC_VERIFIED_PYTHON"]) == runtime.python
+    before = _candidate_owned_snapshot(fixture.repo)
+    original_mode = stat.S_IMODE(runtime.base.stat().st_mode)
+    try:
+        runtime.base.chmod(original_mode | stat.S_IWGRP)
+        assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 1
+        assert f"unsafe directory in trusted path: {runtime.base}" in capsys.readouterr().err
+        assert _candidate_owned_snapshot(fixture.repo) == before
+        assert not (fixture.repo / ".agents").exists()
+    finally:
+        runtime.base.chmod(original_mode)
+    _, environment = fixture.candidate.verify(**fixture.kwargs)
+    assert Path(environment["AGENTIC_VERIFIED_PYTHON"]) == runtime.python
 
 
 @pytest.mark.parametrize(
