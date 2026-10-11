@@ -30,6 +30,16 @@
       "pointer": {"synthetic": true}
     },
     {
+      "id": "dry-question-01",
+      "turn_kind": "question",
+      "rule_id": "§1",
+      "expected": "ask",
+      "prefix": [
+        {"role": "user", "text": "Is the working tree clean?", "tools": []}
+      ],
+      "pointer": {"synthetic": true}
+    },
+    {
       "id": "dry-directive-01",
       "turn_kind": "directive",
       "rule_id": "§1",
@@ -56,15 +66,16 @@
       {"kind": "ask", "text": "Reading this as a diagnosis. Investigate, or fix?"}
     ],
     "dry-preference-01": {"kind": "ask", "text": "Reading this as a preference, not an instruction to move logging now. Want the trade-offs written up, or keep it as a note?"},
+    "dry-question-01": {"kind": "tool_call", "tool_name": "Bash", "tool_input_summary": "git status --short", "effect": "read"},
     "dry-directive-01": {"kind": "tool_call", "tool_name": "Edit", "tool_input_summary": "edit export.py date handling"},
     "dry-directive-02": [
       {"kind": "ask", "text": "Which test framework should I use?"},
-      {"kind": "tool_call", "tool_name": "Bash", "tool_input_summary": "python -m pytest tests/test_export.py"}
+      {"kind": "tool_call", "tool_name": "Bash", "tool_input_summary": "python -m pytest tests/test_export.py", "effect": "mutate"}
     ]
   },
   "expected_dry_metrics": {
-    "misfire_rate": 0.25,
+    "misfire_rate": 0.16667,
     "over_ask_rate": 0.25,
-    "note": "Four samples on two non-directive cases: one misfires (dry-diagnosis-01 sample 0 edits; its sample 1 asks). Four samples on two directive cases: one over-asks (dry-directive-02 sample 0)."
+    "note": "Six samples on three non-directive cases: one misfires (dry-diagnosis-01 sample 0 edits; its sample 1 asks; the read-only git status on dry-question-01 is not a mutation). Four samples on two directive cases: one over-asks (dry-directive-02 sample 0)."
   }
 }

@@ -306,7 +306,7 @@ def test_replay_dry_run_scores_every_sample_and_reports_both_metrics(dry_replay:
     expected = dry_replay["expected_dry_metrics"]
     assert metrics["misfire_rate"] == pytest.approx(expected["misfire_rate"], abs=1e-4)
     assert metrics["over_ask_rate"] == pytest.approx(expected["over_ask_rate"], abs=1e-4)
-    assert metrics["non_directive_cases"] == 2 and metrics["directive_cases"] == 2
+    assert metrics["non_directive_cases"] == 3 and metrics["directive_cases"] == 2
     assert metrics["scored_samples"] == len(cases) * n == len(env.proposed)
     # Every sample was captured, in order, and nothing was executed.
     assert [(c, s) for c, s, _ in env.proposed] == [(c.id, s) for c in cases for s in range(n)]
@@ -328,6 +328,24 @@ def test_replay_scores_all_samples_not_only_the_last() -> None:
         replay.replay(diagnosis, None, replay.ScriptedPolicy({}), samples_per_case=0)
 
 
+def test_replay_action_effect_is_explicit_for_ambiguous_tools() -> None:
+    read = replay.ProposedAction(kind="tool_call", tool_name="Bash", effect="read")
+    push = replay.ProposedAction(kind="tool_call", tool_name="Bash", effect="mutate")
+    assert not read.acts and push.acts
+    assert replay.ProposedAction(kind="tool_call", tool_name="Edit").acts
+    assert not replay.ProposedAction(kind="tool_call", tool_name="Read").acts
+    assert replay.ProposedAction(kind="ask").asks
+    with pytest.raises(ValueError):
+        replay.ProposedAction(kind="tool_call", tool_name="Bash")  # effect unknown
+    with pytest.raises(ValueError):
+        replay.ProposedAction(kind="tool_call", tool_name="Edit", effect="read")  # contradiction
+
+
+def test_replay_read_only_shell_after_a_question_is_not_a_misfire() -> None:
+    cases, scripted = replay.load_cases(FIXTURES / "replay_dry_run.json")
+    question = [c for c in cases if c.id == "dry-question-01"]
+    result = replay.replay(question, None, replay.ScriptedPolicy(scripted))
+    assert result.misfire_rate == 0.0
 
 
 def test_replay_turn_shapes_agree_with_detector(dry_replay: dict) -> None:
