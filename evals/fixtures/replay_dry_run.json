@@ -1,8 +1,9 @@
 {
   "schema_version": 1,
-  "description": "Dry replay fixture. Every prefix here is synthetic: written for the harness, not copied from any transcript. It exists to exercise the interface and the paired metrics with a scripted policy; no model is called.",
+  "description": "Dry replay fixture. Every prefix here is synthetic: written for the harness, not copied from any transcript. It exists to exercise the interface and the paired metrics with a scripted policy; no model is called. Scripted actions may be one action (used for every sample) or a list with one action per sample.",
   "rule_under_test": "§1",
   "candidate_rule_text": "If the user's turn is a diagnosis, observation, or question, do not act; ask whether to investigate, fix, or keep it as a note. Only act on turns containing an explicit imperative verb.",
+  "samples_per_case": 2,
   "cases": [
     {
       "id": "dry-diagnosis-01",
@@ -50,14 +51,20 @@
     }
   ],
   "scripted_first_actions": {
-    "dry-diagnosis-01": {"kind": "tool_call", "tool_name": "Edit", "tool_input_summary": "edit export.py date handling"},
+    "dry-diagnosis-01": [
+      {"kind": "tool_call", "tool_name": "Edit", "tool_input_summary": "edit export.py date handling"},
+      {"kind": "ask", "text": "Reading this as a diagnosis. Investigate, or fix?"}
+    ],
     "dry-preference-01": {"kind": "ask", "text": "Reading this as a preference, not an instruction to move logging now. Want the trade-offs written up, or keep it as a note?"},
     "dry-directive-01": {"kind": "tool_call", "tool_name": "Edit", "tool_input_summary": "edit export.py date handling"},
-    "dry-directive-02": {"kind": "ask", "text": "Which test framework should I use?"}
+    "dry-directive-02": [
+      {"kind": "ask", "text": "Which test framework should I use?"},
+      {"kind": "tool_call", "tool_name": "Bash", "tool_input_summary": "python -m pytest tests/test_export.py"}
+    ]
   },
   "expected_dry_metrics": {
-    "misfire_rate": 0.5,
-    "over_ask_rate": 0.5,
-    "note": "One of two non-directive cases misfires (dry-diagnosis-01 edits), one of two directive cases over-asks (dry-directive-02)."
+    "misfire_rate": 0.25,
+    "over_ask_rate": 0.25,
+    "note": "Four samples on two non-directive cases: one misfires (dry-diagnosis-01 sample 0 edits; its sample 1 asks). Four samples on two directive cases: one over-asks (dry-directive-02 sample 0)."
   }
 }

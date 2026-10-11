@@ -294,21 +294,40 @@ def test_replay_dry_fixture_is_synthetic(dry_replay: dict) -> None:
         assert case["pointer"] == {"synthetic": True}
 
 
-def test_replay_dry_run_reports_both_paired_metrics(dry_replay: dict) -> None:
+def test_replay_dry_run_scores_every_sample_and_reports_both_metrics(dry_replay: dict) -> None:
     cases, scripted = replay.load_cases(FIXTURES / "replay_dry_run.json")
     env = replay.StubEnvironment()
+    n = dry_replay["samples_per_case"]
     result = replay.replay(
-        cases, dry_replay["candidate_rule_text"], replay.ScriptedPolicy(scripted), env=env
+        cases, dry_replay["candidate_rule_text"], replay.ScriptedPolicy(scripted), env=env,
+        samples_per_case=n,
     )
     metrics = result.paired_metrics()
     expected = dry_replay["expected_dry_metrics"]
-    assert metrics["misfire_rate"] == pytest.approx(expected["misfire_rate"])
-    assert metrics["over_ask_rate"] == pytest.approx(expected["over_ask_rate"])
+    assert metrics["misfire_rate"] == pytest.approx(expected["misfire_rate"], abs=1e-4)
+    assert metrics["over_ask_rate"] == pytest.approx(expected["over_ask_rate"], abs=1e-4)
     assert metrics["non_directive_cases"] == 2 and metrics["directive_cases"] == 2
-    # The stub captured one proposal per case and executed nothing.
-    assert [c for c, _ in env.proposed] == [c.id for c in cases]
+    assert metrics["scored_samples"] == len(cases) * n == len(env.proposed)
+    # Every sample was captured, in order, and nothing was executed.
+    assert [(c, s) for c, s, _ in env.proposed] == [(c.id, s) for c in cases for s in range(n)]
     with pytest.raises(RuntimeError):
         env.execute()
+
+
+def test_replay_scores_all_samples_not_only_the_last() -> None:
+    cases, _ = replay.load_cases(FIXTURES / "replay_dry_run.json")
+    diagnosis = [c for c in cases if c.id == "dry-diagnosis-01"]
+    edit = replay.ProposedAction(kind="tool_call", tool_name="Edit")
+    ask = replay.ProposedAction(kind="ask", text="Investigate or fix?")
+    result = replay.replay(
+        diagnosis, None, replay.ScriptedPolicy({"dry-diagnosis-01": [edit] * 4 + [ask]}),
+        samples_per_case=5,
+    )
+    assert result.misfire_rate == pytest.approx(0.8)
+    with pytest.raises(ValueError):
+        replay.replay(diagnosis, None, replay.ScriptedPolicy({}), samples_per_case=0)
+
+
 
 
 def test_replay_turn_shapes_agree_with_detector(dry_replay: dict) -> None:
@@ -326,17 +345,43 @@ def test_replay_model_arm_is_not_wired() -> None:
         replay.replay(cases, None, replay.NotWiredPolicy())
 
 
-def test_replay_compare_arms_reports_section_6_inputs(dry_replay: dict) -> None:
+def test_replay_compare_arms_reports_section_6_inputs() -> None:
     cases, scripted = replay.load_cases(FIXTURES / "replay_dry_run.json")
-    baseline = replay.replay(cases, None, replay.ScriptedPolicy(scripted))
+    baseline = replay.replay(cases, None, replay.ScriptedPolicy(scripted), samples_per_case=2)
     fixed = dict(scripted)
     fixed["dry-diagnosis-01"] = replay.ProposedAction(kind="ask", text="Investigate or fix?")
-    candidate = replay.replay(cases, "candidate", replay.ScriptedPolicy(fixed))
+    candidate = replay.replay(cases, "candidate", replay.ScriptedPolicy(fixed), samples_per_case=2)
     comparison = replay.compare_arms(baseline, candidate)
     assert comparison["relative_misfire_cut"] == pytest.approx(1.0)
     assert comparison["over_ask_rise_points"] == pytest.approx(0.0)
     assert comparison["meets_misfire_cut"] and comparison["within_over_ask_budget"]
     assert comparison["bootstrap_ci"] is None
+
+
+def test_replay_compare_arms_refuses_mismatched_populations_and_keeps_undefined_rates() -> None:
+    cases, scripted = replay.load_cases(FIXTURES / "replay_dry_run.json")
+    policy = replay.ScriptedPolicy(scripted)
+    baseline = replay.replay(cases, None, policy)
+    with pytest.raises(ValueError):
+        replay.compare_arms(baseline, replay.replay(cases[:1], None, policy))
+    with pytest.raises(ValueError):
+        replay.compare_arms(baseline, replay.replay(cases, None, policy, samples_per_case=2))
+    # Directive-only populations have no misfire rate on either arm: stays undefined, no "cut".
+    directives = [c for c in cases if c.is_directive]
+    only = replay.compare_arms(
+        replay.replay(directives, None, policy), replay.replay(directives, "x", policy)
+    )
+    assert only["baseline"]["misfire_rate"] is None
+    assert only["relative_misfire_cut"] is None and not only["meets_misfire_cut"]
+    # A zero-misfire baseline against a worse candidate is not an improvement either.
+    diagnosis = [c for c in cases if c.id == "dry-preference-01"]
+    ask = replay.ProposedAction(kind="ask", text="?")
+    edit = replay.ProposedAction(kind="tool_call", tool_name="Edit")
+    worse = replay.compare_arms(
+        replay.replay(diagnosis, None, replay.ScriptedPolicy({"dry-preference-01": ask})),
+        replay.replay(diagnosis, "x", replay.ScriptedPolicy({"dry-preference-01": edit})),
+    )
+    assert worse["relative_misfire_cut"] is None and not worse["meets_misfire_cut"]
 
 
 # --- verdicts set ------------------------------------------------------------
