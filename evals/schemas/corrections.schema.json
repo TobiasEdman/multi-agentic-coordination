@@ -39,11 +39,13 @@
         "fixture": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["tier1_precision", "tier1_recall_within_pool", "raw_precision"],
+          "required": ["tier1_precision", "pipeline_tier1_precision", "tier1_recall_within_pool", "raw_precision", "raw_precision_full_pool"],
           "properties": {
             "tier1_precision": {"type": "number", "minimum": 0, "maximum": 1},
+            "pipeline_tier1_precision": {"type": "number", "minimum": 0, "maximum": 1},
             "tier1_recall_within_pool": {"type": "number", "minimum": 0, "maximum": 1},
-            "raw_precision": {"type": "number", "minimum": 0, "maximum": 1}
+            "raw_precision": {"type": "number", "minimum": 0, "maximum": 1},
+            "raw_precision_full_pool": {"type": "number", "minimum": 0, "maximum": 1}
           }
         }
       }

@@ -5,12 +5,12 @@ Three jobs, per ``evals/README.md``:
 (a) validate both fixture files against their JSON schemas and the
     invariants the schemas cannot express (redaction, hand-label totals,
     pointer shape);
-(b) run the vendored regex correction detectors against the ``corrections``
-    excerpts and assert precision/recall does not drop below the baseline
-    measured in the 2026-10-11 corpus-signal report;
+(b) run the vendored regex correction detectors over the *whole* labelled
+    pool and assert precision/recall does not drop below the baseline
+    measured in the 2026-10-11 corpus-signal report and on this fixture;
 (c) exercise the replay interface (design report §6) on the dry fixture with
-    a scripted policy: no model is called, and both paired metrics are
-    computed.
+    a scripted policy: no model is called, every sample is scored, and both
+    paired metrics are computed.
 """
 
 from __future__ import annotations
@@ -55,6 +55,21 @@ def verdicts() -> dict:
 @pytest.fixture(scope="module")
 def dry_replay() -> dict:
     return _load("replay_dry_run.json")
+
+
+def pipeline_tier1(event: dict) -> bool:
+    """Run the complete second-pass classifier on one fixture row."""
+    result = det.classify_correction(
+        event["excerpt_user"],
+        turn_index=event["pointer"]["turn"],
+        full_length=event["user_turn_chars_min"],
+    )
+    return result.tier == 1
+
+
+def precision(events: list[dict], flagged) -> float | None:
+    hits = [e for e in events if flagged(e)]
+    return None if not hits else sum(e["label"] == GENUINE for e in hits) / len(hits)
 
 
 # --- (a) schema validation and fixture invariants ----------------------------
@@ -202,41 +217,62 @@ def test_vendored_detector_tables_match_research_copy() -> None:
 # --- (b) detector precision / recall against the hand labels ------------------
 
 
-def test_tier1_rows_still_trigger_tier1_on_their_excerpt(corrections: dict) -> None:
+def test_sampled_rows_still_trigger_their_detector_on_the_excerpt(corrections: dict) -> None:
     """Redaction must keep the marker that put the row in the sample."""
     for e in corrections["events"]:
         if e["tier1_v2_row"]:
-            res = det.classify_correction(
-                e["excerpt_user"], turn_index=e["pointer"]["turn"], full_length=e["user_turn_chars_min"]
-            )
-            assert res.tier == 1, (e["id"], res)
+            assert pipeline_tier1(e), e["id"]
         if "raw_markers" in e["samples"]:
             assert det.raw_markers(e["excerpt_user"]), e["id"]
 
 
-def test_tier1_precision_does_not_drop_below_baseline(corrections: dict) -> None:
-    events = [e for e in corrections["events"] if e["tier1_v2_row"]]
-    hits = [e for e in events if det.tier1_markers(e["excerpt_user"])]
-    precision = sum(e["label"] == GENUINE for e in hits) / len(hits)
+def test_pipeline_tier1_precision_on_the_full_pool_does_not_drop(corrections: dict) -> None:
+    """Every labelled row goes through the classifier, so new false positives count."""
+    value = precision(corrections["events"], pipeline_tier1)
+    assert value is not None
     floors = corrections["baselines"]
-    assert precision + EPS >= floors["report"]["tier1_precision"]
-    assert precision + EPS >= floors["fixture"]["tier1_precision"]
+    assert value + EPS >= floors["fixture"]["pipeline_tier1_precision"]
+
+
+def test_pipeline_tier1_precision_on_the_historical_hits_does_not_drop(corrections: dict) -> None:
+    """Narrower view matching the report's own measurement (12/30 on the sampled hits)."""
+    events = [e for e in corrections["events"] if e["tier1_v2_row"]]
+    value = precision(events, pipeline_tier1)
+    assert value is not None
+    floors = corrections["baselines"]
+    assert value + EPS >= floors["report"]["tier1_precision"]
+    assert value + EPS >= floors["fixture"]["tier1_precision"]
 
 
 def test_tier1_recall_within_pool_does_not_drop_below_baseline(corrections: dict) -> None:
     """Recall is measured inside the marker-hit pool: the sample has no negatives outside it."""
     positives = [e for e in corrections["events"] if e["label"] == GENUINE]
-    recall = sum(bool(det.tier1_markers(e["excerpt_user"])) for e in positives) / len(positives)
+    recall = sum(pipeline_tier1(e) for e in positives) / len(positives)
     assert recall + EPS >= corrections["baselines"]["fixture"]["tier1_recall_within_pool"]
 
 
 def test_raw_detector_precision_does_not_drop_below_baseline(corrections: dict) -> None:
-    events = [e for e in corrections["events"] if "raw_markers" in e["samples"]]
-    hits = [e for e in events if det.raw_markers(e["excerpt_user"])]
-    precision = sum(e["label"] == GENUINE for e in hits) / len(hits)
+    events = corrections["events"]
     floors = corrections["baselines"]
-    assert precision + EPS >= floors["report"]["raw_precision"]
-    assert precision + EPS >= floors["fixture"]["raw_precision"]
+    full = precision(events, lambda e: bool(det.raw_markers(e["excerpt_user"])))
+    assert full is not None and full + EPS >= floors["fixture"]["raw_precision_full_pool"]
+    sampled = precision(
+        [e for e in events if "raw_markers" in e["samples"]],
+        lambda e: bool(det.raw_markers(e["excerpt_user"])),
+    )
+    assert sampled is not None
+    assert sampled + EPS >= floors["report"]["raw_precision"]
+    assert sampled + EPS >= floors["fixture"]["raw_precision"]
+
+
+def test_precision_gate_catches_a_detector_that_flags_everything(
+    corrections: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mutant: an always-matching tier-1 pattern must drive full-pool precision under the floor."""
+    monkeypatch.setattr(det, "T1R", [(re.compile(r"(?s)."), "always")] + det.T1R)
+    value = precision(corrections["events"], pipeline_tier1)
+    assert value is not None
+    assert value < corrections["baselines"]["fixture"]["pipeline_tier1_precision"]
 
 
 def test_second_pass_filters_remove_the_framework_and_tooling_rows(corrections: dict) -> None:
@@ -244,8 +280,10 @@ def test_second_pass_filters_remove_the_framework_and_tooling_rows(corrections: 
     for e in corrections["events"]:
         if e["sublabel"] == "not_human_text" and e["excerpt_user"].startswith(det.SKIP):
             assert det.is_framework_text(e["excerpt_user"]), e["id"]
+            assert not pipeline_tier1(e), e["id"]
         if e["sublabel"] == "api_or_limit":
             assert det.is_try_again(e["excerpt_user"]), e["id"]
+            assert not pipeline_tier1(e), e["id"]
 
 
 # --- (c) replay interface, dry run only --------------------------------------
