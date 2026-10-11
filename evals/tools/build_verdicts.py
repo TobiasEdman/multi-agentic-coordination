@@ -211,30 +211,30 @@ def main() -> int:
 
     verdicts.sort(key=lambda r: (r["pr"], r["at"]))
 
-    # BLOCK -> PASS pairs: for every BLOCK, the first later PASS on the same PR.
+    # BLOCK -> PASS pairs: every BLOCK maps to the first later PASS on the same PR,
+    # so consecutive BLOCK rounds that one PASS closed each appear once.
     by_pr: dict[int, list[dict]] = defaultdict(list)
     for v in verdicts:
         by_pr[v["pr"]].append(v)
     pairs = []
     for pr_number, rows in sorted(by_pr.items()):
-        pending_block = None
-        for v in rows:
-            if v["verdict"] == "BLOCK" and pending_block is None:
-                pending_block = v
-            elif v["verdict"] == "PASS" and pending_block is not None:
-                pairs.append(
-                    {
-                        "pr": pr_number,
-                        "block": {"at": pending_block["at"], "head": pending_block["head"]},
-                        "pass": {"at": v["at"], "head": v["head"]},
-                        "head_changed": (
-                            None
-                            if not (pending_block["head"] and v["head"])
-                            else pending_block["head"] != v["head"]
-                        ),
-                    }
-                )
-                pending_block = None
+        for i, block in enumerate(rows):
+            if block["verdict"] != "BLOCK":
+                continue
+            later = [r for r in rows[i + 1 :] if r["verdict"] == "PASS"]
+            if not later:
+                continue
+            passed = later[0]
+            pairs.append(
+                {
+                    "pr": pr_number,
+                    "block": {"at": block["at"], "head": block["head"]},
+                    "pass": {"at": passed["at"], "head": passed["head"]},
+                    "head_changed": (
+                        None if not (block["head"] and passed["head"]) else block["head"] != passed["head"]
+                    ),
+                }
+            )
 
     counts = {"PASS": 0, "BLOCK": 0, "NEEDS_CHANGES": 0, "FAIL": 0}
     for v in verdicts:

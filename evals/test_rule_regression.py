@@ -413,20 +413,30 @@ def test_verdict_totals_match_report(verdicts: dict) -> None:
     assert len(verdicts["verdicts"]) == 268
 
 
-def test_verdict_block_then_pass_pairs_are_ordered_and_explicit(verdicts: dict) -> None:
+def test_verdict_block_then_pass_maps_every_block_once(verdicts: dict) -> None:
     by_pr: dict[int, list[dict]] = defaultdict(list)
     for v in verdicts["verdicts"]:
         by_pr[v["pr"]].append(v)
     for rows in by_pr.values():
         assert rows == sorted(rows, key=lambda r: r["at"])
-    for pair in verdicts["block_then_pass"]:
-        assert pair["block"]["at"] < pair["pass"]["at"]
-        kinds = {(v["at"], v["verdict"]) for v in by_pr[pair["pr"]]}
-        assert (pair["block"]["at"], "BLOCK") in kinds and (pair["pass"]["at"], "PASS") in kinds
-    # The report counted 44 PRs with both verdicts; one (#172) is PASS then BLOCK, so 43 pairs.
+    pairs = verdicts["block_then_pass"]
+    assert len(pairs) == verdicts["summary"]["block_then_pass_pairs"]
+    # Expected mapping: each BLOCK -> the first later PASS on the same PR.
+    expected = []
+    for pr, rows in sorted(by_pr.items()):
+        for i, v in enumerate(rows):
+            if v["verdict"] != "BLOCK":
+                continue
+            later = [r for r in rows[i + 1 :] if r["verdict"] == "PASS"]
+            if later:
+                expected.append((pr, v["at"], later[0]["at"]))
+    assert [(p["pr"], p["block"]["at"], p["pass"]["at"]) for p in pairs] == expected
+    blocks = [(p["pr"], p["block"]["at"]) for p in pairs]
+    assert len(blocks) == len(set(blocks))
+    # The report counted 44 PRs with both verdicts; one (#172) is PASS then BLOCK, so 43.
     both = {pr for pr, rows in by_pr.items() if {r["verdict"] for r in rows} >= {"PASS", "BLOCK"}}
     assert len(both) == 44
-    assert {p["pr"] for p in verdicts["block_then_pass"]} == both - {172}
+    assert {p["pr"] for p in pairs} == both - {172}
 
 
 def test_verdict_rows_carry_no_bodies_or_diffs(verdicts: dict) -> None:
