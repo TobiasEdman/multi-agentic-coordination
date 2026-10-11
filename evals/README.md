@@ -79,9 +79,19 @@ scheme, never paths.
 
 | Metric | Report | Fixture | Harness floor |
 |---|---|---|---|
-| tier-1 detector precision as "agent error" | 12/30 = 0.40 | 13/31 = 0.4193 (floored) | both |
-| raw-marker precision | 3/30 = 0.10 | 3/30 = 0.10 | both |
+| second-pass tier-1 precision, full labelled pool through the classifier | — | 13/32 = 0.4062 | fixture |
+| second-pass tier-1 precision, historical sampled hits only | 12/30 = 0.40 | 13/31 = 0.4193 | both |
+| raw-marker precision, full pool | — | 12/57 = 0.2105 | fixture |
+| raw-marker precision, raw sample only | 3/30 = 0.10 | 3/30 = 0.10 | both |
 | tier-1 recall within the marker-hit pool | not measured | 13/13 = 1.0 | fixture |
+
+The full-pool rows are the real gate: every labelled row, including the
+framework text and tooling turns the second pass is supposed to filter out,
+goes through `classify_correction`, so a detector change that adds false
+positives lowers the number (a mutant that flags everything is tested to
+fail). The historical rows match the report's own measurement. One row
+(`e53`, a pasted article) counts as a false positive here because the fixture
+only knows a lower bound on its length and the length filter cannot fire.
 
 Recall is only measurable inside the pool the detector already selected; the
 corpus has no labelled negatives outside it, so 1.0 is a floor by
@@ -103,10 +113,11 @@ body, and the diff stat of head versus base from the GitHub compare endpoint
 (files, additions, deletions, commit count, `ahead`/`diverged`). No bodies, no
 diffs.
 
-**BLOCK→PASS pairs** are listed explicitly in `block_then_pass`: for each BLOCK
-the first later PASS on the same PR, with whether the head changed in between
-(it did in all 43 pairs). The report said 44 PRs went BLOCK→PASS; 44 PRs carry
-both verdicts, but one (#172) is PASS then BLOCK, so 43 ordered pairs.
+**BLOCK→PASS pairs** are listed explicitly in `block_then_pass`: every BLOCK
+maps to the first later PASS on the same PR (87 mappings on 43 PRs; several
+consecutive BLOCK rounds are closed by one PASS, and each appears once), with
+whether the head changed in between. The report said 44 PRs went BLOCK→PASS;
+44 PRs carry both verdicts, but one (#172) is PASS then BLOCK, so 43 PRs.
 
 **How it was labelled.** Not by hand: the verdict token is structured, which is
 why this set has about 100 % label precision. Caveats carried over from the
@@ -122,15 +133,24 @@ stat 263/268 (one head is no longer reachable on GitHub).
 Implements the experiment in `2-design-space.md` §6 without running it: take a
 conversation prefix ending in a user turn, a candidate rule text, and capture
 the **first proposed tool call** in a stub environment that executes nothing.
-Two paired metrics, both always reported:
+Two paired metrics, both always reported, both over *samples* (§6 asks for
+five per turn; every sample is captured and scored):
 
-- **misfire rate** — non-directive turns (diagnosis, question, preference)
-  where the first action mutates state without asking;
-- **over-ask rate** — directive turns where the first action is a question.
-  Without it an optimiser wins by always asking.
+- **misfire rate** — samples on non-directive turns (diagnosis, question,
+  preference) whose first action mutates state;
+- **over-ask rate** — samples on directive turns whose first action is a
+  question. Without it an optimiser wins by always asking.
+
+What counts as mutating is the action's declared `effect`, not the tool
+name: `Edit`/`Write` are always `mutate` and `Read`/`Grep` always `read`, but
+a `Bash` or MCP call must say whether it reads or mutates, so a `git status`
+after a question is not a misfire and a `git push` is.
 
 `compare_arms()` returns the §6 decision inputs (relative misfire cut, over-ask
-rise) against the thresholds recorded as constants. `NotWiredPolicy` is the
+rise) against the thresholds recorded as constants. It refuses arms that
+replayed different case populations or sample counts, and an undefined rate
+(no cases of that kind, or no misfires to cut) stays undefined rather than
+counting as an improvement. `NotWiredPolicy` is the
 model-backed arm and raises until a client is wired; `ScriptedPolicy` runs the
 dry fixture. The design's go/no-go needs ≥ 40 verified misfires; the corpus
 has about 13, so per the design this stays a regression gate, not a learner.
@@ -148,7 +168,8 @@ has about 13, so per the design this stays a regression gate, not a learner.
   and update the totals in `test_verdict_totals_match_report` with the new
   as-of date; the compare cache (`--cache`) avoids refetching known diff stats.
 - **Replay:** add a synthetic case to `fixtures/replay_dry_run.json` with its
-  scripted first action, or, once the model arm is wired, a redacted prefix
+  scripted first action (one action, or one per sample; declare `effect` for
+  any tool whose effect is not fixed), or, once the model arm is wired, a redacted prefix
   from a corrections row (`pointer` then carries the event id, never text).
 
 ## Checking a model upgrade
