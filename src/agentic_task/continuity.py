@@ -3007,14 +3007,14 @@ def list_corrections(
     malformed = 0
     for path in files:
         try:
-            lines = path.read_text(encoding="utf-8").splitlines()
+            data = path.read_bytes()
         except FileNotFoundError:
             continue
-        for line in lines:
-            if not line.strip():
+        for raw in data.split(b"\n"):
+            if not raw.strip():
                 continue
             try:
-                value = json.loads(line)
+                value = json.loads(raw.decode("utf-8"))
                 if not isinstance(value, dict):
                     raise ContinuityError("not an object")
                 record = validate_correction(value)

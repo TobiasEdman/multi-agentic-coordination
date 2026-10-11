@@ -442,3 +442,20 @@ def test_truncated_tail_is_terminated_not_extended(repo: Path, tmp_path: Path) -
         second["correction"]["id"],
     ]
     assert listing["malformed"] == 1
+
+
+def test_invalid_utf8_line_is_counted_not_fatal(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    first = _add(repo, root, what="before the bad byte")
+    path = Path(first["path"])
+    with path.open("ab") as handle:
+        handle.write(b'{"what": "\xff"}\n')
+    second = _add(repo, root, what="after the bad byte")
+
+    listing = list_corrections(repo, root=root)
+    assert [item["what"] for item in listing["corrections"]] == [
+        "before the bad byte",
+        "after the bad byte",
+    ]
+    assert listing["malformed"] == 1
+    assert second["correction"]["id"] == listing["corrections"][1]["id"]
