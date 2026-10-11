@@ -41,14 +41,19 @@ agentic-coordinator-comment publish --repo /absolute/checkout \
 
 # 3. Reviewer runtime. Runs the gate's verify_durable_verdict on the comment.
 #    Exit 0 = valid carrier on the current head; 3 = valid but the head moved.
+#    Output also reports base_current. This checks the carrier only; it does
+#    not predict the gate (later BLOCKs, required checks are scored there).
 agentic-task verdict check https://github.com/owner/repo/pull/13#issuecomment-<id>
 ```
 
 The author runtime is read from commit author e-mails and `Co-Authored-By`
 domains (`anthropic.com` → claude, `openai.com` → codex, `mistral.ai` →
-mistral). Commits without agent attribution do not count. If several agent
-vendors authored the PR, pass `--author`; the reviewer must still differ
-from all of them.
+mistral). Commits without agent attribution do not count; a PR with no
+attributed commit at all is refused (use the human approval path). If several
+agent vendors authored the PR, pass `--author`; the reviewer must still differ
+from all of them. This check catches mistakes, not adversaries: attribution
+is text the commit author writes, so omitted or forged attribution is not
+detected. PRs over 250 commits are refused (GitHub's commit-list limit).
 
 The **reviewer** runtime then runs `agentic-task integrate --reviewer codex`.
 The gate authenticates that runtime's own reviewer App key and requires it to

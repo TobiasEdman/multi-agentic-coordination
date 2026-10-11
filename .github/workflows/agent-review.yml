@@ -415,6 +415,9 @@ jobs:
           sandbox: read-only
           safety-strategy: drop-sudo
           # Coordination PRs are opened by the Coordinator App. Named, not '*'.
+          # Checked at the pinned SHA: this is a declared action input, and
+          # the action always passes --skip-git-repo-check (runCodexExec.ts),
+          # so the non-repository working directory is accepted.
           allow-bot-users: multi-agentic-coordinator
           prompt: |
             REPO: ${{ github.repository }}

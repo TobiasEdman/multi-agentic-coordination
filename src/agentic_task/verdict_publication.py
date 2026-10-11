@@ -25,6 +25,7 @@ import json
 from pathlib import Path
 import re
 from typing import Any, Iterable
+from urllib.parse import quote
 
 import typer
 
@@ -42,6 +43,7 @@ VENDOR_DOMAINS = {
 _TRAILER_RE = re.compile(r"^co-authored-by:.*<[^@>\s]+@([^>\s]+)>\s*$", re.IGNORECASE | re.MULTILINE)
 _EMAIL_RE = re.compile(r"@([^>\s]+)$")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+MAX_PR_COMMITS = 250
 
 verdict_app = typer.Typer(
     name="verdict",
@@ -85,14 +87,24 @@ def commit_runtimes(commits: Iterable[dict]) -> set[str]:
 
 
 def select_author(runtimes: set[str], reviewer: str, requested: str | None) -> str:
-    """The cross-vendor rule: the reviewer differs from every agent author."""
+    """The cross-vendor rule: the reviewer differs from every agent author.
+
+    Hygiene, not an adversarial control: attribution is text the commit
+    author writes, so an author who omits or forges it is not caught here.
+    Without any vendor evidence nothing can be checked, so this refuses.
+    """
     if reviewer in runtimes:
         raise VerdictError(
             f"reviewer {reviewer!r} also authored commits on this PR "
             f"(authors: {sorted(runtimes)}); cross-vendor review is required"
         )
+    if not runtimes:
+        raise VerdictError(
+            "no agent-attributed commits on this PR, so independence cannot be "
+            "checked; human-authored work uses the human approval path instead"
+        )
     if requested is not None:
-        if runtimes and requested not in runtimes:
+        if requested not in runtimes:
             raise VerdictError(
                 f"--author {requested!r} has no authorship evidence on this PR "
                 f"(authors: {sorted(runtimes)})"
@@ -100,11 +112,6 @@ def select_author(runtimes: set[str], reviewer: str, requested: str | None) -> s
         return requested
     if len(runtimes) == 1:
         return next(iter(runtimes))
-    if not runtimes:
-        raise VerdictError(
-            "no agent-attributed commits on this PR; name the author with --author "
-            "(human-authored work uses the human approval path instead)"
-        )
     raise VerdictError(f"several agent authors {sorted(runtimes)}; choose one with --author")
 
 
@@ -132,6 +139,23 @@ def verdict_body(verdict: dict) -> str:
 
 def _bot_login(slug: str) -> str:
     return f"{slug}[bot]"
+
+
+def _live_base(repo: str, base_ref: str) -> str:
+    """The live tip of the base branch, read as strictly as the gate does."""
+    if not base_ref:
+        raise VerdictError("unreadable base branch name")
+    live = cp._gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(base_ref, safe='')}"])
+    target = live.get("object") if isinstance(live, dict) else None
+    if (
+        not isinstance(target, dict)
+        or live.get("ref") != f"refs/heads/{base_ref}"
+        or target.get("type") != "commit"
+        or not isinstance(target.get("sha"), str)
+        or not _SHA_RE.fullmatch(target["sha"])
+    ):
+        raise VerdictError("unreadable live base")
+    return target["sha"]
 
 
 def _read_pull(repo: str, number: int) -> dict:
@@ -170,10 +194,11 @@ def prepare(
         )
     base_ref = str(base.get("ref", ""))
     # The publisher checks the LIVE base, not the PR's recorded base OID.
-    live = cp._gh_json(["api", f"repos/{repo}/git/ref/heads/{base_ref}"])
-    base_sha = (live.get("object") or {}).get("sha") if isinstance(live, dict) else None
-    if not isinstance(base_sha, str) or not _SHA_RE.fullmatch(base_sha):
-        raise VerdictError("unreadable live base")
+    base_sha = _live_base(repo, base_ref)
+    # GitHub's PR commit list stops at 250; beyond that, authorship
+    # evidence would be silently incomplete.
+    if not isinstance(pull.get("commits"), int) or pull["commits"] > MAX_PR_COMMITS:
+        raise VerdictError(f"PR commit count unreadable or above {MAX_PR_COMMITS}")
     commits = cp._gh_json_all(f"repos/{repo}/pulls/{number}/commits")
     author_runtime = select_author(commit_runtimes(commits), reviewer, author)
     verdict = {
@@ -223,7 +248,13 @@ def check(comment_url: str) -> dict:
     verdict.update(durable_ref=comment_url, durable_ts=comment.get("created_at"))
     cp.verify_durable_verdict(verdict)
     live_head = ((_read_pull(repo, int(number)).get("head") or {}).get("sha"))
-    return {**verdict, "carrier": "verified", "head_current": live_head == verdict["head_sha"]}
+    # Carrier validity only. The gate also scores later BLOCKs, required
+    # checks and base movement at integration time; this is not a preview.
+    return {
+        **verdict, "carrier": "verified", "carrier_only": True,
+        "head_current": live_head == verdict["head_sha"],
+        "base_current": _live_base(repo, verdict["base_ref_name"]) == verdict["base_sha"],
+    }
 
 
 def _emit(payload: dict[str, Any], code: int = 0) -> None:

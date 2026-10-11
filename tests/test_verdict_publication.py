@@ -35,6 +35,7 @@ class FakeGitHub:
     def __init__(self, commits=None, *, head=HEAD, fork=False, state="open"):
         self.commits = [CLAUDE_COMMIT] if commits is None else commits
         self.head, self.fork, self.state = head, fork, state
+        self.count, self.live_base = len(self.commits), BASE
         self.comment: dict | None = None
 
     def json(self, args):
@@ -42,7 +43,7 @@ class FakeGitHub:
         path = args[-1]
         if path == f"repos/{REPO}/pulls/7":
             return {
-                "state": self.state, "node_id": "PR_kwDOAAAA",
+                "state": self.state, "node_id": "PR_kwDOAAAA", "commits": self.count,
                 "head": {"sha": self.head, "ref": "agent/te/claude/x",
                          "repo": {"full_name": "fork/widget" if self.fork else REPO}},
                 # The recorded base OID is historical; the live ref wins.
@@ -50,7 +51,7 @@ class FakeGitHub:
                          "repo": {"full_name": REPO, "id": 4242, "node_id": "R_kgDOAAAA"}},
             }
         if path == f"repos/{REPO}/git/ref/heads/main":
-            return {"object": {"sha": BASE}}
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.live_base}}
         if path == f"apps/{vp.COORDINATOR_APP_SLUG}":
             return {"id": 1001, "node_id": "A_kwHOAAAA", "slug": vp.COORDINATOR_APP_SLUG}
         if path == f"users/{vp.COORDINATOR_APP_SLUG}[bot]":
@@ -96,6 +97,7 @@ def test_codex_pass_on_claude_pr_is_accepted_by_the_gate_verifier(github):
     github.publish(body)
     result = vp.check(COMMENT_URL)
     assert result["carrier"] == "verified" and result["head_current"] is True
+    assert result["carrier_only"] is True and result["base_current"] is True
     assert (result["reviewer_runtime"], result["author_runtime"]) == ("codex", "claude")
     assert intent["body_sha256"] == hashlib.sha256(body.encode()).hexdigest()
     assert intent["base_sha"] == BASE and intent["head_sha"] == HEAD
@@ -154,10 +156,31 @@ def test_human_commits_do_not_count_as_agent_authors(github):
     assert body.splitlines()[0].endswith("reviewer=codex author=claude")
 
 
-def test_no_agent_author_needs_an_explicit_author(github):
+@pytest.mark.parametrize("author", [None, "claude"])
+def test_no_agent_evidence_is_refused_even_with_an_explicit_author(github, author):
+    """An author who omits attribution cannot be checked; never trust --author."""
     github.commits = [HUMAN_COMMIT]
-    with pytest.raises(vp.VerdictError, match="--author"):
+    with pytest.raises(vp.VerdictError, match="independence cannot be checked"):
+        _prepare(author=author)
+
+
+def test_commit_list_beyond_the_api_limit_is_refused(github):
+    github.count = 251
+    with pytest.raises(vp.VerdictError, match="250"):
         _prepare()
+
+
+def test_moved_base_is_reported_by_check(github):
+    _intent, body = _prepare()
+    github.publish(body)
+    github.live_base = "e" * 40
+    result = vp.check(COMMENT_URL)
+    assert result["base_current"] is False and result["head_current"] is True
+
+
+@pytest.mark.parametrize("email", ["a@evilanthropic.com", "x@evil.com@anthropic.com"])
+def test_lookalike_domains_are_not_vendors(email):
+    assert vp.commit_runtimes([_commit(email)]) == set()
 
 
 def test_trailer_domain_identifies_the_vendor():
