@@ -11,7 +11,8 @@
 # Output (one key=value per line, suitable for `>> $GITHUB_OUTPUT`):
 #   tier=trivial|lite|full
 #   lenses=["..."]                # JSON array of {quality,security,docs}
-#   models=["claude"]             # JSON array; MVP = ["claude"]
+#   models=["claude"]             # JSON array; ["claude","codex"] when
+#                                 # CODEX_REVIEW_ENABLED=true (repo variable)
 #
 # Tiers:
 #   - security, governance, CI, or supply-chain paths → full (any size)
@@ -49,8 +50,15 @@ case "$TIER" in
   full)    LENSES='["quality","security","docs"]';;
 esac
 
-# MVP: claude only. v2 will route per tier (e.g. full → all three models).
-MODELS='["claude"]'
+# Claude always; Codex only where the consumer opted in with the repository
+# variable CODEX_REVIEW_ENABLED=true (the workflow passes it through). Off by
+# default: a repository without OPENAI_API_KEY would otherwise bill a runner
+# per lens only to report a missing credential.
+if [ "${CODEX_REVIEW_ENABLED:-}" = "true" ]; then
+  MODELS='["claude","codex"]'
+else
+  MODELS='["claude"]'
+fi
 
 printf 'tier=%s\n' "$TIER"
 printf 'lenses=%s\n' "$LENSES"
