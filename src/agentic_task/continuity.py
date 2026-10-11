@@ -2903,17 +2903,32 @@ def _active_session_pointer(
 
 
 def _append_correction(path: Path, record: Mapping[str, Any]) -> None:
-    """Append one line to the log; call under the log lock.
+    """Append one line to a private regular file; call under the log lock.
 
-    A damaged tail (a previous line that never received its newline) is
-    terminated first so the new record can never be concatenated onto it;
-    the prior bytes are preserved as they are and surface as one malformed
-    line when listed.
+    The destination is opened without following symlinks and must be a
+    regular file owned by this user; its mode is forced to 0600 even when an
+    older log was created more permissively. A damaged tail (a previous line
+    that never received its newline) is terminated first so the new record
+    can never be concatenated onto it; the prior bytes are preserved as they
+    are and surface as one malformed line when listed.
     """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        size = os.fstat(descriptor).st_size
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise ContinuityError(f"refuse symlinked or unopenable correction log: {path}") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ContinuityError(f"correction log is not a regular file: {path}")
+        if info.st_uid != os.getuid():
+            raise ContinuityError(f"correction log is not owned by this user: {path}")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(descriptor, 0o600)
+        size = info.st_size
         line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode()
         if size > 0 and os.pread(descriptor, 1, size - 1) != b"\n":
             line = b"\n" + line

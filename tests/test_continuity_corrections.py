@@ -473,3 +473,29 @@ def test_quote_and_transcript_keep_their_bytes(repo: Path, tmp_path: Path) -> No
     assert stored["quote"] == quote and stored["transcript"] == transcript
     assert list_corrections(repo, root=root)["corrections"][0]["quote"] == quote
     assert _add(repo, root, quote="", transcript="")["correction"]["quote"] is None
+
+
+def test_existing_permissive_log_is_made_private_before_write(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    path = Path(_add(repo, root)["path"])
+    os.chmod(path, 0o644)
+
+    _add(repo, root, quote="private words")
+
+    assert os.stat(path).st_mode & 0o777 == 0o600
+    assert len(list_corrections(repo, root=root)["corrections"]) == 2
+
+
+def test_symlinked_log_destination_is_refused(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    target = tmp_path / "unrelated.txt"
+    target.write_text("untouched\n")
+    link = root / "corrections" / f"{repository_identity(repo)['key']}.jsonl"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(target)
+
+    with pytest.raises(ContinuityError, match="symlinked"):
+        _add(repo, root)
+
+    assert target.read_text() == "untouched\n"
+    assert link.is_symlink()
