@@ -2811,13 +2811,8 @@ _CORRECTION_SCHEMA: dict[str, Any] = {
         },
         "turn": {"type": ["integer", "null"], "minimum": 0},
         "turn_source": {"enum": ["explicit", "active-session", None]},
-        "transcript": {"type": ["string", "null"], "minLength": 1},
-        "quote": {
-            "type": ["string", "null"],
-            "minLength": 1,
-            "maxLength": CORRECTION_QUOTE_MAX,
-            "pattern": r"^[^\n\r]+$",
-        },
+        "transcript": {"type": ["string", "null"], "minLength": 1, "maxLength": 4096},
+        "quote": {"type": ["string", "null"], "minLength": 1, "maxLength": CORRECTION_QUOTE_MAX},
     },
 }
 _CORRECTION_VALIDATOR = Draft202012Validator(_CORRECTION_SCHEMA)
@@ -2837,15 +2832,23 @@ def normalize_correction_rule(value: str | None) -> str:
     return rule
 
 
-def _correction_line(value: str | None, *, field: str, maximum: int, required: bool) -> str | None:
+def _correction_line(value: str | None, *, field: str, maximum: int) -> str:
+    """Descriptive text only: collapse whitespace onto one line."""
     text = " ".join((value or "").split())
     if not text:
-        if required:
-            raise ContinuityError(f"{field} must not be empty")
-        return None
+        raise ContinuityError(f"{field} must not be empty")
     if len(text) > maximum:
         raise ContinuityError(f"{field} exceeds {maximum} characters")
     return text
+
+
+def _correction_verbatim(value: str | None, *, field: str, maximum: int) -> str | None:
+    """Evidence keeps its bytes exactly; only an empty value becomes null."""
+    if value is None or value == "":
+        return None
+    if len(value) > maximum:
+        raise ContinuityError(f"{field} exceeds {maximum} characters")
+    return value
 
 
 def validate_correction(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -2951,7 +2954,7 @@ def record_correction(
         turn, turn_source = derived_turn, "active-session"
     if transcript is None:
         transcript = derived_transcript
-    transcript = _correction_line(transcript, field="transcript", maximum=4096, required=False)
+    transcript = _correction_verbatim(transcript, field="transcript", maximum=4096)
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     record = validate_correction(
         {
@@ -2965,11 +2968,11 @@ def record_correction(
             "repository_key": identity["key"],
             "rule": normalize_correction_rule(rule),
             "severity": severity,
-            "what": _correction_line(what, field="what", maximum=CORRECTION_WHAT_MAX, required=True),
+            "what": _correction_line(what, field="what", maximum=CORRECTION_WHAT_MAX),
             "turn": turn,
             "turn_source": turn_source,
             "transcript": transcript,
-            "quote": _correction_line(quote, field="quote", maximum=CORRECTION_QUOTE_MAX, required=False),
+            "quote": _correction_verbatim(quote, field="quote", maximum=CORRECTION_QUOTE_MAX),
         }
     )
     path = corrections_path(base, identity["key"])

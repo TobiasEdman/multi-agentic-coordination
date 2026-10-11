@@ -51,7 +51,7 @@ def test_correction_is_typed_real_utc_and_private(repo: Path, tmp_path: Path) ->
     root = tmp_path / "continuity"
     before = datetime.now(timezone.utc).replace(microsecond=0)
 
-    receipt = _add(repo, root, rule="1", quote="nej, det var bara en fråga ")
+    receipt = _add(repo, root, rule="1", quote="nej, det var bara en fråga")
 
     record = receipt["correction"]
     assert record["kind"] == CORRECTION_KIND
@@ -459,3 +459,17 @@ def test_invalid_utf8_line_is_counted_not_fatal(repo: Path, tmp_path: Path) -> N
     ]
     assert listing["malformed"] == 1
     assert second["correction"]["id"] == listing["corrections"][1]["id"]
+
+
+def test_quote_and_transcript_keep_their_bytes(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    quote = 'No: "a  b"\tthird line follows\nsecond line '
+    transcript = "/tmp/a  b/session.jsonl"
+    record = _add(repo, root, turn=1, quote=quote, transcript=transcript)["correction"]
+    assert record["quote"] == quote
+    assert record["transcript"] == transcript
+    assert record["what"] == "Edited running fetch code while the user asked a status question"
+    stored = json.loads(Path(root / "corrections").glob("*.jsonl").__next__().read_text())
+    assert stored["quote"] == quote and stored["transcript"] == transcript
+    assert list_corrections(repo, root=root)["corrections"][0]["quote"] == quote
+    assert _add(repo, root, quote="", transcript="")["correction"]["quote"] is None
