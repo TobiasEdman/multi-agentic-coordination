@@ -422,3 +422,23 @@ def test_cli_subprocess_honours_continuity_home(repo: Path, tmp_path: Path) -> N
     )
     assert listing.returncode == 0, listing.stderr
     assert "subprocess round trip" in listing.stdout
+
+
+def test_truncated_tail_is_terminated_not_extended(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    first = _add(repo, root, what="first")
+    path = Path(first["path"])
+    with path.open("ab") as handle:
+        handle.write(b'{"kind":')  # a crashed writer left no newline
+
+    second = _add(repo, root, what="second")
+
+    raw = path.read_bytes()
+    assert raw.startswith(json.dumps(first["correction"], ensure_ascii=False, sort_keys=True).encode())
+    assert b'{"kind":\n{' in raw
+    listing = list_corrections(repo, root=root)
+    assert [item["id"] for item in listing["corrections"]] == [
+        first["correction"]["id"],
+        second["correction"]["id"],
+    ]
+    assert listing["malformed"] == 1

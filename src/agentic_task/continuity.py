@@ -2899,6 +2899,27 @@ def _active_session_pointer(
     return turn, transcript
 
 
+def _append_correction(path: Path, record: Mapping[str, Any]) -> None:
+    """Append one line to the log; call under the log lock.
+
+    A damaged tail (a previous line that never received its newline) is
+    terminated first so the new record can never be concatenated onto it;
+    the prior bytes are preserved as they are and surface as one malformed
+    line when listed.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+    try:
+        size = os.fstat(descriptor).st_size
+        line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode()
+        if size > 0 and os.pread(descriptor, 1, size - 1) != b"\n":
+            line = b"\n" + line
+        os.write(descriptor, line)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def record_correction(
     repo: Path,
     runtime: str,
@@ -2953,7 +2974,7 @@ def record_correction(
     )
     path = corrections_path(base, identity["key"])
     with _locked(path.parent / f"{path.name}.lock"):
-        _append_jsonl(path, record)
+        _append_correction(path, record)
     return {"path": str(path), "correction": record}
 
 
