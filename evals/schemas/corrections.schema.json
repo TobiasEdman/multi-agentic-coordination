@@ -1,0 +1,120 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "evals corrections fixture",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source", "baselines", "events"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["research_dir", "report", "samples", "redaction"],
+      "properties": {
+        "research_dir": {"type": "string"},
+        "report": {"type": "string"},
+        "samples": {
+          "type": "object",
+          "additionalProperties": {"type": "string"}
+        },
+        "redaction": {"type": "string"}
+      }
+    },
+    "baselines": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["report", "fixture"],
+      "properties": {
+        "report": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tier1_precision", "raw_precision", "tier1_sample_classes", "raw_sample_classes"],
+          "properties": {
+            "tier1_precision": {"type": "number", "minimum": 0, "maximum": 1},
+            "raw_precision": {"type": "number", "minimum": 0, "maximum": 1},
+            "tier1_sample_classes": {"type": "object", "additionalProperties": {"type": "integer"}},
+            "raw_sample_classes": {"type": "object", "additionalProperties": {"type": "integer"}}
+          }
+        },
+        "fixture": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["tier1_precision", "pipeline_tier1_precision", "tier1_recall_within_pool", "raw_precision", "raw_precision_full_pool"],
+          "properties": {
+            "tier1_precision": {"type": "number", "minimum": 0, "maximum": 1},
+            "pipeline_tier1_precision": {"type": "number", "minimum": 0, "maximum": 1},
+            "tier1_recall_within_pool": {"type": "number", "minimum": 0, "maximum": 1},
+            "raw_precision": {"type": "number", "minimum": 0, "maximum": 1},
+            "raw_precision_full_pool": {"type": "number", "minimum": 0, "maximum": 1}
+          }
+        }
+      }
+    },
+    "events": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/definitions/event"}
+    }
+  },
+  "definitions": {
+    "event": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id", "samples", "corpus", "pointer", "markers", "language", "label", "label_source",
+        "judged_by", "rule_id", "excerpt_user", "excerpt_agent_before", "user_turn_sha256",
+        "hash_of", "tier1_v2_row"
+      ],
+      "properties": {
+        "id": {"type": "string", "pattern": "^e[0-9]{2}$"},
+        "samples": {
+          "type": "object",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "tier1_v2": {"type": "integer", "minimum": 1, "maximum": 30},
+            "raw_markers": {"type": "integer", "minimum": 1, "maximum": 30}
+          }
+        },
+        "corpus": {"enum": ["A", "B"]},
+        "pointer": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["project", "session", "turn"],
+          "properties": {
+            "project": {"type": "string"},
+            "session": {"type": "string"},
+            "turn": {"type": "integer", "minimum": 1},
+            "ts": {"type": ["string", "null"]},
+            "turn_index_scheme": {"enum": ["rule_detectors.py", "extract_corpus.py", "corpus_B_text_mirror"]}
+          }
+        },
+        "markers": {"type": "array", "items": {"type": "string"}},
+        "language": {"enum": ["sv", "en", "mixed", "none"]},
+        "label": {
+          "enum": ["genuine_agent_error", "user_changed_mind", "ambiguity", "tooling_fault", "not_a_correction"]
+        },
+        "sublabel": {
+          "enum": [
+            "acted_outside_rule", "wrong_state_claim", "wrong_output",
+            "not_human_text", "ordinary_language", "answered_offer", "narration",
+            "api_or_limit", "stuck_service", null
+          ]
+        },
+        "label_source": {"enum": ["report_example", "reconstructed_to_report_totals"]},
+        "judged_by": {"enum": ["hand"]},
+        "rule_id": {
+          "enum": ["§1", "§2", "§3", "§4", "§5", "§6", "§7", "§8", "§9", "§10", "§11", "§12", "state-claim", "unknown", null]
+        },
+        "rule_attribution": {"enum": ["this_pr_2026-10-11", null]},
+        "excerpt_user": {"type": "string", "minLength": 1, "maxLength": 240},
+        "excerpt_agent_before": {"type": "string", "maxLength": 240},
+        "user_turn_chars_min": {"type": "integer", "minimum": 1},
+        "user_turn_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "hash_of": {"type": "string"},
+        "tier1_v2_row": {"type": "boolean"},
+        "notes": {"type": "string", "maxLength": 400}
+      }
+    }
+  }
+}
