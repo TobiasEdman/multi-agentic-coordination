@@ -2748,6 +2748,341 @@ def write_handoff(repo: Path, value: Mapping[str, Any]) -> dict[str, Any]:
     return {"path": str(path), "handoff": record}
 
 
+# ---------------------------------------------------------------------------
+# Structured correction channel (`/nej`).
+#
+# A correction is the human saying "the agent just did something wrong". The
+# 2026-10-11 ruleset research found that regex-mined corrections yield ~30
+# usable events per six months at ~10% raw precision, while structured labels
+# arrive ~50x faster. This channel turns a correction into one typed JSONL
+# record per event so the records can later become a regression eval set.
+#
+# The channel only records. It never changes hook behaviour, rules or memory,
+# and it never writes into the session inbox or the comms-protocol ledger.
+# ---------------------------------------------------------------------------
+CORRECTION_SCHEMA_VERSION = "1"
+CORRECTION_KIND = "agentic-correction-v1"
+CORRECTION_RULES = tuple(f"§{number}" for number in range(1, 13))
+CORRECTION_RULE_UNKNOWN = "unknown"
+CORRECTION_SEVERITIES = ("nit", "wrong", "costly")
+CORRECTION_WHAT_MAX = 500
+CORRECTION_QUOTE_MAX = 1000
+CORRECTION_SESSION_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
+_CORRECTION_RULE_INPUT = re.compile(r"^(?:§|s|rule[- ]?)?\s*([0-9]{1,2})$", re.IGNORECASE)
+_CORRECTION_TS = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+_CORRECTION_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": CORRECTION_KIND,
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "schema_version",
+        "kind",
+        "id",
+        "ts",
+        "runtime",
+        "session",
+        "session_id",
+        "repository_key",
+        "rule",
+        "severity",
+        "what",
+        "turn",
+        "turn_source",
+        "transcript",
+        "quote",
+    ],
+    "properties": {
+        "schema_version": {"const": CORRECTION_SCHEMA_VERSION},
+        "kind": {"const": CORRECTION_KIND},
+        "id": {"type": "string", "pattern": r"^[0-9]{10,16}-[0-9a-f]{8}$"},
+        "ts": {"type": "string", "pattern": _CORRECTION_TS.pattern},
+        "runtime": {"enum": sorted(RUNTIMES)},
+        "session": {"type": "string", "pattern": r"^[a-z]+-[0-9a-f]{16}$"},
+        "session_id": {"type": "string", "pattern": f"^{CORRECTION_SESSION_ID.pattern}$"},
+        "repository_key": {"type": "string", "minLength": 1, "maxLength": 128},
+        "rule": {"enum": [*CORRECTION_RULES, CORRECTION_RULE_UNKNOWN]},
+        "severity": {"enum": list(CORRECTION_SEVERITIES)},
+        "what": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": CORRECTION_WHAT_MAX,
+            "pattern": r"^[^\n\r]+$",
+        },
+        "turn": {"type": ["integer", "null"], "minimum": 0},
+        "turn_source": {"enum": ["explicit", "active-session", None]},
+        "transcript": {"type": ["string", "null"], "minLength": 1, "maxLength": 4096},
+        "quote": {"type": ["string", "null"], "minLength": 1, "maxLength": CORRECTION_QUOTE_MAX},
+    },
+}
+_CORRECTION_VALIDATOR = Draft202012Validator(_CORRECTION_SCHEMA)
+
+
+def normalize_correction_rule(value: str | None) -> str:
+    """Map `1`, `§1`, `s1`, `rule-1` to `§1`; blank or `unknown` to `unknown`."""
+    text = (value or "").strip()
+    if not text or text.lower() == CORRECTION_RULE_UNKNOWN:
+        return CORRECTION_RULE_UNKNOWN
+    match = _CORRECTION_RULE_INPUT.match(text)
+    if match is None:
+        raise ContinuityError(f"rule must be §1..§12 or unknown, got {value!r}")
+    rule = f"§{int(match.group(1))}"
+    if rule not in CORRECTION_RULES:
+        raise ContinuityError(f"rule must be §1..§12 or unknown, got {value!r}")
+    return rule
+
+
+def _correction_line(value: str | None, *, field: str, maximum: int) -> str:
+    """Descriptive text only: collapse whitespace onto one line."""
+    text = " ".join((value or "").split())
+    if not text:
+        raise ContinuityError(f"{field} must not be empty")
+    if len(text) > maximum:
+        raise ContinuityError(f"{field} exceeds {maximum} characters")
+    return text
+
+
+def _correction_verbatim(value: str | None, *, field: str, maximum: int) -> str | None:
+    """Evidence keeps its bytes exactly; only an empty value becomes null."""
+    if value is None or value == "":
+        return None
+    if len(value) > maximum:
+        raise ContinuityError(f"{field} exceeds {maximum} characters")
+    return value
+
+
+def validate_correction(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Enforce the correction schema plus the real-UTC timestamp invariant."""
+    value = dict(record)
+    try:
+        _CORRECTION_VALIDATOR.validate(value)
+    except SchemaValidationError as exc:
+        location = "/".join(str(part) for part in exc.absolute_path) or "<record>"
+        raise ContinuityError(f"invalid correction record at {location}: {exc.message}") from exc
+    try:
+        datetime.strptime(value["ts"], "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError as exc:
+        raise ContinuityError(f"invalid correction timestamp: {value['ts']}") from exc
+    if (value["turn"] is None) != (value["turn_source"] is None):
+        raise ContinuityError("turn and turn_source must be present together")
+    return value
+
+
+def corrections_path(base: Path, repository_key: str) -> Path:
+    return base / "corrections" / f"{repository_key}.jsonl"
+
+
+def _active_session_pointer(
+    base: Path, runtime: str, session_id: str
+) -> tuple[int | None, str | None]:
+    """Cheap pointer to the offending turn from the session's own liveness record.
+
+    The liveness record is written by this runtime's hooks on every user turn,
+    so its `turns` counter names the turn the correction arrived in. For a
+    Claude session the transcript path is derived from the recorded cwd and
+    only reported when that file exists. Anything unreadable yields no pointer;
+    a correction is never refused for lack of one.
+    """
+    path = base / "active-sessions" / f"{_session_component(runtime, session_id)}.json"
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(value, dict):
+        return None, None
+    turns = value.get("turns")
+    turn = turns if isinstance(turns, int) and not isinstance(turns, bool) and turns >= 0 else None
+    transcript = None
+    cwd = value.get("cwd")
+    if runtime == "claude" and isinstance(cwd, str) and cwd:
+        project = re.sub(r"[^A-Za-z0-9]", "-", cwd)
+        candidate = Path.home() / ".claude" / "projects" / project / f"{session_id}.jsonl"
+        if candidate.is_file():
+            transcript = str(candidate)
+    return turn, transcript
+
+
+def _append_correction(path: Path, record: Mapping[str, Any]) -> None:
+    """Append one line to a private regular file; call under the log lock.
+
+    The destination is opened without following symlinks and must be a
+    regular file owned by this user; its mode is forced to 0600 even when an
+    older log was created more permissively. A damaged tail (a previous line
+    that never received its newline) is terminated first so the new record
+    can never be concatenated onto it; the prior bytes are preserved as they
+    are and surface as one malformed line when listed.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    flags = os.O_RDWR | os.O_APPEND | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise ContinuityError(f"refuse symlinked or unopenable correction log: {path}") from exc
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise ContinuityError(f"correction log is not a regular file: {path}")
+        if info.st_uid != os.getuid():
+            raise ContinuityError(f"correction log is not owned by this user: {path}")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            os.fchmod(descriptor, 0o600)
+        size = info.st_size
+        line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode()
+        if size > 0 and os.pread(descriptor, 1, size - 1) != b"\n":
+            line = b"\n" + line
+        # os.write may stop short; success is only the whole line on disk.
+        # A failure part-way leaves a partial tail that the next append
+        # terminates, so the damage is bounded to this one record.
+        view = memoryview(line)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise ContinuityError(f"correction log write made no progress: {path}")
+            view = view[written:]
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def record_correction(
+    repo: Path,
+    runtime: str,
+    session_id: str,
+    *,
+    severity: str,
+    what: str,
+    rule: str | None = None,
+    turn: int | None = None,
+    quote: str | None = None,
+    transcript: str | None = None,
+    root: Path | None = None,
+) -> dict[str, Any]:
+    """Append one typed correction to the per-repository append-only log."""
+    identity = repository_identity(repo)
+    runtime = _runtime(runtime)
+    if CORRECTION_SESSION_ID.fullmatch(session_id or "") is None:
+        raise ContinuityError("session id must be a plain native session identifier")
+    if severity not in CORRECTION_SEVERITIES:
+        raise ContinuityError(f"severity must be one of {', '.join(CORRECTION_SEVERITIES)}")
+    if turn is not None and (isinstance(turn, bool) or turn < 0):
+        raise ContinuityError("turn must be a non-negative integer")
+    base = root or continuity_root()
+    derived_turn, derived_transcript = _active_session_pointer(base, runtime, session_id)
+    turn_source: str | None = None
+    if turn is not None:
+        turn_source = "explicit"
+    elif derived_turn is not None:
+        turn, turn_source = derived_turn, "active-session"
+    if transcript is None:
+        transcript = derived_transcript
+    transcript = _correction_verbatim(transcript, field="transcript", maximum=4096)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    record = validate_correction(
+        {
+            "schema_version": CORRECTION_SCHEMA_VERSION,
+            "kind": CORRECTION_KIND,
+            "id": f"{int(time.time() * 1000)}-{secrets.token_hex(4)}",
+            "ts": now,
+            "runtime": runtime,
+            "session": _session_component(runtime, session_id),
+            "session_id": session_id,
+            "repository_key": identity["key"],
+            "rule": normalize_correction_rule(rule),
+            "severity": severity,
+            "what": _correction_line(what, field="what", maximum=CORRECTION_WHAT_MAX),
+            "turn": turn,
+            "turn_source": turn_source,
+            "transcript": transcript,
+            "quote": _correction_verbatim(quote, field="quote", maximum=CORRECTION_QUOTE_MAX),
+        }
+    )
+    path = corrections_path(base, identity["key"])
+    with _locked(path.parent / f"{path.name}.lock"):
+        _append_correction(path, record)
+    return {"path": str(path), "correction": record}
+
+
+def _since_timestamp(since: str | None) -> str | None:
+    if not since:
+        return None
+    try:
+        moment = datetime.fromisoformat(since)
+    except ValueError as exc:
+        raise ContinuityError("--since must be YYYY-MM-DD or an ISO-8601 timestamp") from exc
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def list_corrections(
+    repo: Path | None,
+    *,
+    root: Path | None = None,
+    since: str | None = None,
+) -> dict[str, Any]:
+    """Read every valid correction record; malformed lines are counted, not raised."""
+    base = root or continuity_root()
+    threshold = _since_timestamp(since)
+    if repo is None:
+        files = sorted((base / "corrections").glob("*.jsonl"))
+    else:
+        files = [corrections_path(base, repository_identity(repo)["key"])]
+    records: list[dict[str, Any]] = []
+    malformed = 0
+    for path in files:
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        for raw in data.split(b"\n"):
+            if not raw.strip():
+                continue
+            try:
+                value = json.loads(raw.decode("utf-8"))
+                if not isinstance(value, dict):
+                    raise ContinuityError("not an object")
+                record = validate_correction(value)
+            except (ValueError, ContinuityError):
+                malformed += 1
+                continue
+            if threshold is not None and record["ts"] < threshold:
+                continue
+            records.append(record)
+    records.sort(key=lambda item: (item["ts"], item["id"]))
+    return {
+        "paths": [str(path) for path in files],
+        "corrections": records,
+        "malformed": malformed,
+    }
+
+
+def format_corrections_table(records: Sequence[Mapping[str, Any]]) -> str:
+    """Fixed-width table: one record per line, `what` last and untruncated."""
+    columns = ("ts", "rule", "severity", "runtime", "session", "turn", "what")
+    rows = [
+        tuple(
+            "-" if record.get(column) is None else str(record[column])
+            for column in columns
+        )
+        for record in records
+    ]
+    widths = [
+        max(len(column), *(len(row[index]) for row in rows)) if rows else len(column)
+        for index, column in enumerate(columns)
+    ]
+    lines = []
+    for row in (columns, *rows):
+        cells = [
+            cell if index == len(columns) - 1 else cell.ljust(widths[index])
+            for index, cell in enumerate(row)
+        ]
+        lines.append("  ".join(cells).rstrip())
+    lines.append(f"{len(rows)} correction(s)")
+    return "\n".join(lines)
+
+
 def _emit(value: Mapping[str, Any]) -> None:
     print(json.dumps(value, ensure_ascii=False, sort_keys=True))
 
@@ -2861,6 +3196,24 @@ def build_parser() -> argparse.ArgumentParser:
     active_job_remove = active_job_sub.add_parser("remove", aliases=["rm"])
     active_job_remove.add_argument("slug")
 
+    corrections = sub.add_parser("corrections")
+    corrections_sub = corrections.add_subparsers(dest="corrections_command", required=True)
+    corrections_add = corrections_sub.add_parser("add")
+    corrections_add.add_argument("--repo", type=Path, required=True)
+    corrections_add.add_argument("--runtime", required=True)
+    corrections_add.add_argument("--session", required=True)
+    corrections_add.add_argument("--severity", choices=CORRECTION_SEVERITIES, required=True)
+    corrections_add.add_argument("--what", required=True)
+    corrections_add.add_argument("--rule", default=CORRECTION_RULE_UNKNOWN)
+    corrections_add.add_argument("--turn", type=int)
+    corrections_add.add_argument("--quote")
+    corrections_add.add_argument("--transcript")
+    corrections_list = corrections_sub.add_parser("list")
+    corrections_list.add_argument("--repo", type=Path)
+    corrections_list.add_argument("--all", action="store_true")
+    corrections_list.add_argument("--since")
+    corrections_list.add_argument("--json", action="store_true")
+
     migrate = sub.add_parser("migrate")
     migrate.add_argument("--home", type=Path)
     migrate.add_argument("--apply", action="store_true")
@@ -2970,6 +3323,34 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _emit(list_active_jobs())
             else:
                 _emit(remove_active_job(args.slug))
+        elif args.command == "corrections":
+            if args.corrections_command == "add":
+                _emit(
+                    record_correction(
+                        args.repo,
+                        args.runtime,
+                        args.session,
+                        severity=args.severity,
+                        what=args.what,
+                        rule=args.rule,
+                        turn=args.turn,
+                        quote=args.quote,
+                        transcript=args.transcript,
+                    )
+                )
+            else:
+                if args.all == (args.repo is not None):
+                    raise ContinuityError("corrections list needs exactly one of --repo or --all")
+                listing = list_corrections(None if args.all else args.repo, since=args.since)
+                if args.json:
+                    _emit(listing)
+                else:
+                    print(format_corrections_table(listing["corrections"]))
+                    if listing["malformed"]:
+                        print(
+                            f"skipped {listing['malformed']} malformed line(s)",
+                            file=sys.stderr,
+                        )
         elif args.command == "migrate":
             _emit(migration_plan(args.home, apply=args.apply))
         elif args.command == "verify":
