@@ -1,0 +1,106 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "evals verdicts fixture",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source", "summary", "verdicts", "block_then_pass"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "comments_endpoint", "verdict_regex", "note"],
+      "properties": {
+        "repository": {"type": "string"},
+        "comments_endpoint": {"type": "string"},
+        "verdict_regex": {"type": "string"},
+        "note": {"type": "string"}
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["verdicts", "prs_with_verdict", "prs_block_then_pass", "block_then_pass_pairs"],
+      "properties": {
+        "verdicts": {"type": "object", "additionalProperties": {"type": "integer"}},
+        "prs_with_verdict": {"type": "integer"},
+        "prs_block_then_pass": {"type": "integer"},
+        "block_then_pass_pairs": {"type": "integer"}
+      }
+    },
+    "verdicts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "pr", "at", "verdict", "head", "base", "reviewer_runtime", "author_runtime",
+          "posted_by", "pr_author", "head_ref", "base_ref", "parse", "body_sha256", "diff_stat"
+        ],
+        "properties": {
+          "pr": {"type": "integer", "minimum": 1},
+          "at": {"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+          "verdict": {"enum": ["PASS", "BLOCK", "NEEDS_CHANGES", "FAIL"]},
+          "head": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+          "base": {"type": ["string", "null"], "pattern": "^[0-9a-f]{40}$"},
+          "reviewer_runtime": {"enum": ["claude", "codex", "mistral", "unknown"]},
+          "author_runtime": {"enum": ["claude", "codex", "mistral", "human", null]},
+          "posted_by": {"type": "string"},
+          "pr_author": {"type": ["string", "null"]},
+          "head_ref": {"type": ["string", "null"]},
+          "base_ref": {"type": ["string", "null"]},
+          "parse": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["head", "base", "reviewer"],
+            "properties": {
+              "head": {"enum": ["structured", "prose", "missing"]},
+              "base": {"enum": ["structured", "prose", "missing"]},
+              "reviewer": {"enum": ["structured", "tag", "prose", "missing"]}
+            }
+          },
+          "body_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "diff_stat": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["files", "additions", "deletions", "commits", "status"],
+            "properties": {
+              "files": {"type": "integer", "minimum": 0},
+              "additions": {"type": "integer", "minimum": 0},
+              "deletions": {"type": "integer", "minimum": 0},
+              "commits": {"type": ["integer", "null"]},
+              "status": {"type": ["string", "null"]},
+              "truncated_files": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    },
+    "block_then_pass": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["pr", "block", "pass", "head_changed"],
+        "properties": {
+          "pr": {"type": "integer"},
+          "block": {"$ref": "#/definitions/verdict_ref"},
+          "pass": {"$ref": "#/definitions/verdict_ref"},
+          "head_changed": {"type": ["boolean", "null"]}
+        }
+      }
+    }
+  },
+  "definitions": {
+    "verdict_ref": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["at", "head"],
+      "properties": {
+        "at": {"type": "string"},
+        "head": {"type": ["string", "null"]}
+      }
+    }
+  }
+}
