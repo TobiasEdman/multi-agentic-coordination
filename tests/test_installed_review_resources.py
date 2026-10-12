@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import importlib.util
 import json
@@ -1170,6 +1171,20 @@ def _synthetic_wheel(
             archive.writestr(name, content)
 
 
+def _copy_launcher_stdlib(source: Path, destination: Path) -> None:
+    """Materialize import bytes without copying host directory ACLs or modes."""
+    destination.mkdir(parents=True, mode=0o700)
+    for entry in source.iterdir():
+        if entry.name in {"site-packages", "dist-packages", "__pycache__"} or entry.suffix == ".pyc":
+            continue
+        target = destination / entry.name
+        if entry.is_dir():
+            _copy_launcher_stdlib(entry, target)
+        else:
+            shutil.copyfile(entry, target)
+            target.chmod(0o600)
+
+
 def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
     """Copy Python's import roots without trusting the runner's parent modes.
 
@@ -1192,12 +1207,9 @@ def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
     shutil.copyfile(host_python, python)
     python.chmod(0o700)
     stdlib = base / host_stdlib.relative_to(host_prefix)
-    shutil.copytree(
-        host_stdlib,
-        stdlib,
-        copy_function=shutil.copyfile,
-        ignore=shutil.ignore_patterns("site-packages", "dist-packages", "__pycache__", "*.pyc"),
-    )
+    # copytree copies directory metadata even when copy_function=copyfile.
+    # On hosted runners that imports POSIX ACLs into the private fixture.
+    _copy_launcher_stdlib(host_stdlib, stdlib)
     library = base / library_relative
     library.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(host_library, library)
@@ -1232,6 +1244,69 @@ def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
     return SimpleNamespace(
         python=python, base=base, stdlib=stdlib, library=library, observed=observed
     )
+
+
+def test_launcher_stdlib_copy_does_not_import_host_access_controls(tmp_path, record_property):
+    source = tmp_path / "host-stdlib"
+    source.mkdir()
+    nested = source / "package"
+    nested.mkdir()
+    (nested / "__init__.py").write_bytes(b"VALUE = 42\n")
+    for name in ("site-packages", "dist-packages", "__pycache__"):
+        (source / name).mkdir()
+        (source / name / "ignored.py").write_bytes(b"ignored\n")
+    (source / "ignored.pyc").write_bytes(b"cached\n")
+    source.chmod(0o777)
+    nested.chmod(0o777)
+    posix_acl_exercised = False
+    if sys.platform == "linux":
+        import struct
+
+        # Actual ACLs on owned synthetic directories, including a default ACL
+        # that copytree's directory copystat would preserve. No host mutation.
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perms, identity)
+            for tag, perms, identity in (
+                (1, 7, 0xFFFFFFFF),
+                (2, 7, os.getuid() + 1),
+                (4, 0, 0xFFFFFFFF),
+                (16, 7, 0xFFFFFFFF),
+                (32, 0, 0xFFFFFFFF),
+            )
+        )
+        try:
+            for directory in (source, nested):
+                os.setxattr(directory, "system.posix_acl_access", acl)
+                os.setxattr(directory, "system.posix_acl_default", acl)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                raise
+        else:
+            posix_acl_exercised = True
+    # ACL-less filesystems still exercise copying modes, contents and filters.
+    # Evidence consumers can distinguish real POSIX-ACL coverage explicitly.
+    record_property("posix_acl_exercised", posix_acl_exercised)
+    before = {
+        directory: (
+            stat.S_IMODE(directory.stat().st_mode),
+            {name: os.getxattr(directory, name) for name in os.listxattr(directory)},
+        )
+        for directory in (source, nested)
+    }
+    destination = tmp_path / "private-stdlib"
+    _copy_launcher_stdlib(source, destination)
+    assert sorted(path.relative_to(destination).as_posix() for path in destination.rglob("*")) == [
+        "package", "package/__init__.py"
+    ]
+    assert (destination / "package/__init__.py").read_bytes() == b"VALUE = 42\n"
+    for directory in (destination, destination / "package"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        assert not set(os.listxattr(directory)) & {
+            "system.posix_acl_access", "system.posix_acl_default", "com.apple.acl.text"
+        }
+    for directory, (mode, attributes) in before.items():
+        assert stat.S_IMODE(directory.stat().st_mode) == mode
+        assert {name: os.getxattr(directory, name) for name in os.listxattr(directory)} == attributes
 
 
 @pytest.fixture
