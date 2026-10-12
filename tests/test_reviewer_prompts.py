@@ -201,9 +201,54 @@ def test_codex_review_step_is_pinned_read_only_and_isolated() -> None:
     assert "allow-bot-users: multi-agentic-coordinator" in step
     assert "allow-users" not in step.replace("allow-bot-users", "")
     assert "allow-bots: true" not in step
-    assert '"[codex/${{ matrix.lens }}]"' in step
-    assert "untrusted evidence" in step
+    # Codex PR198 finding 3: the prompt travels as a file, never as one
+    # environment variable or argument that an admitted diff can overflow.
+    assert "prompt-file: ${{ runner.temp }}/codex-prompt.md" in step
+    assert "prompt: |" not in step and "diff_json" not in step
     assert "openai/codex-action@v" not in _WORKFLOW.read_text(encoding="utf-8")
+
+
+def _heredoc(marker: str) -> str:
+    text = _WORKFLOW.read_text(encoding="utf-8")
+    step = text[text.index(marker) :]
+    start = step.index("python3 - <<'PY'") + len("python3 - <<'PY'")
+    body = step[start : step.index("\n          PY", start)]
+    return "\n".join(line[10:] if line.startswith(" " * 10) else line
+                     for line in body.splitlines())
+
+
+def test_codex_prompt_file_carries_a_diff_beyond_the_linux_string_limit(tmp_path) -> None:
+    """Run the workflow's own evidence and assembly code on a large diff."""
+    import json as _json
+    import os as _os
+    import shutil
+
+    (tmp_path / ".agents").mkdir()
+    shutil.copytree(_PROMPTS_DIR, tmp_path / ".agents" / "prompts")
+    diff = "+" + "x" * 150_000 + "\n"  # under the 200000-byte evidence cap
+    (tmp_path / "agent-review.diff").write_text(diff, encoding="utf-8")
+    output = tmp_path / "github-output"
+    output.write_text("", encoding="utf-8")
+    environment = {
+        "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output), "LENS": "docs",
+        "REPO": "acme/widget", "PR_NUMBER": "7", "TIER": "full",
+        "BASE_SHA": "b" * 40, "HEAD_SHA": "a" * 40,
+    }
+    previous, cwd = dict(_os.environ), _os.getcwd()
+    try:
+        _os.environ.update(environment)
+        _os.chdir(tmp_path)
+        for marker in ("Prepare bounded untrusted diff evidence", "Assemble Codex prompt file"):
+            exec(compile(_heredoc(marker), marker, "exec"), {"__name__": "__main__"})
+    finally:
+        _os.chdir(cwd)
+        _os.environ.clear()
+        _os.environ.update(previous)
+    prompt = (tmp_path / "codex-prompt.md").read_text(encoding="utf-8")
+    assert len(prompt.encode("utf-8")) > 131_072
+    assert _json.dumps(diff) in prompt
+    assert '"[codex/docs]"' in prompt and "untrusted evidence" in prompt
+    assert prompt.rstrip().endswith("does not enforce a merge gate.")
 
 
 def _run_codex_verdict_parser(tmp_path, final_message: str) -> str:

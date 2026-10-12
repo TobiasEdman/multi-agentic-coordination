@@ -31,8 +31,16 @@ HEAD="${2:-${HEAD:-HEAD}}"
 LOC=$(git diff --shortstat "$BASE..$HEAD" | awk '{s+=$4+$6} END {print s+0}')
 FILES=$(git diff --name-only "$BASE..$HEAD" | awk 'NF{c++} END {print c+0}')
 SCRIPT_ROOT=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
-PROTECTED=$(git diff --name-only -z "$BASE..$HEAD" \
-  | PYTHONPATH="$SCRIPT_ROOT/src" python3 -m agentic_task.protected_paths --null-input)
+# The protected-path list lives in this repository's agentic_task package.
+# A consumer that copied only this script has no such module; it fails
+# closed to the full tier rather than guessing which paths are protected.
+if [ -f "$SCRIPT_ROOT/src/agentic_task/protected_paths.py" ]; then
+  PROTECTED=$(git diff --name-only -z "$BASE..$HEAD" \
+    | PYTHONPATH="$SCRIPT_ROOT/src" python3 -m agentic_task.protected_paths --null-input)
+else
+  PROTECTED=true
+  echo "::warning title=Protected-path list unavailable::src/agentic_task/protected_paths.py is not in this repository; classifying every PR as full tier." >&2
+fi
 
 if [ "$PROTECTED" = "true" ]; then
   TIER="full"

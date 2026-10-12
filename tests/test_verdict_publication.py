@@ -32,10 +32,10 @@ HUMAN_COMMIT = _commit("someone@example.org")
 
 
 class FakeGitHub:
-    def __init__(self, commits=None, *, head=HEAD, fork=False, state="open"):
+    def __init__(self, commits=None, *, head=HEAD, fork=False, state="open", base_ref="main"):
         self.commits = [CLAUDE_COMMIT] if commits is None else commits
         self.head, self.fork, self.state = head, fork, state
-        self.count, self.live_base = len(self.commits), BASE
+        self.count, self.live_base, self.base_ref = len(self.commits), BASE, base_ref
         self.comment: dict | None = None
 
     def json(self, args):
@@ -47,7 +47,7 @@ class FakeGitHub:
                 "head": {"sha": self.head, "ref": "agent/te/claude/x",
                          "repo": {"full_name": "fork/widget" if self.fork else REPO}},
                 # The recorded base OID is historical; the live ref wins.
-                "base": {"ref": "main", "sha": STALE_BASE,
+                "base": {"ref": self.base_ref, "sha": STALE_BASE,
                          "repo": {"full_name": REPO, "id": 4242, "node_id": "R_kgDOAAAA"}},
             }
         if path == f"repos/{REPO}/git/ref/heads/main":
@@ -211,3 +211,31 @@ def test_cli_prepare_refusal_writes_nothing(github, tmp_path):
     ])
     assert result.exit_code == 1 and json.loads(result.output)["prepared"] is False
     assert not out.exists()
+
+
+def test_retargeted_pr_is_not_reported_base_current(github):
+    """Codex PR198 finding 1: same head, same old-branch tip, different base."""
+    _intent, body = _prepare()
+    github.publish(body)
+    github.base_ref = "release"
+    result = vp.check(COMMENT_URL)
+    assert result["head_current"] is True and result["base_current"] is False
+
+
+@pytest.mark.parametrize("name", ["relative-verdict", "verdict output"])
+def test_cli_prepare_emits_absolute_paths_and_a_quoted_command(github, tmp_path, monkeypatch, name):
+    """Codex PR198 finding 2: relative and space-containing output directories."""
+    import shlex
+
+    monkeypatch.chdir(tmp_path)
+    result = CliRunner().invoke(app, [
+        "verdict", "prepare", REPO, "7", "--decision", "PASS", "--reviewer", "codex",
+        "--head", HEAD, "--installation-id", "55", "--out-dir", name,
+    ])
+    assert result.exit_code == 0, result.output
+    receipt = json.loads(result.output)
+    for key in ("intent_file", "body_file"):
+        assert receipt[key].startswith("/") and receipt[key] == str(tmp_path / name / receipt[key].rsplit("/", 1)[1])
+    argv = shlex.split(receipt["publish"])
+    assert argv[argv.index("--intent-file") + 1] == receipt["intent_file"]
+    assert argv[argv.index("--body-file") + 1] == receipt["body_file"]

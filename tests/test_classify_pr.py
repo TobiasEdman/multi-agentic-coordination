@@ -209,3 +209,29 @@ def test_codex_joins_models_only_when_the_repository_opts_in(tmp_path, value, ex
     _git(repo, "add", "a.py")
     _git(repo, "commit", "-q", "-m", "x")
     assert _classify(repo, codex=value)["models"] == expected
+
+
+# --- Consumer install --------------------------------------------------------
+
+
+def test_copy_only_consumer_install_fails_closed_to_full_tier(tmp_path: Path) -> None:
+    """Codex PR198 finding 4: a consumer copying only the documented files has
+    no agentic_task.protected_paths; the classifier must still run, and must
+    not under-classify."""
+    import shutil
+
+    repo = _init_repo(tmp_path)
+    scripts = repo / ".github" / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy(_CLASSIFY, scripts / "classify-pr.sh")
+    (repo / "a.py").write_text("x = 1\n")
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-q", "-m", "tiny")
+    env = {k: v for k, v in os.environ.items() if k not in ("CODEX_REVIEW_ENABLED", "PYTHONPATH")}
+    result = subprocess.run(
+        ["bash", str(scripts / "classify-pr.sh"), "HEAD~1", "HEAD"],
+        cwd=repo, text=True, capture_output=True, env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "tier=full" in result.stdout.splitlines()
+    assert "Protected-path list unavailable" in result.stderr

@@ -41,7 +41,7 @@ agentic-coordinator-comment publish --repo /absolute/checkout \
 
 # 3. Reviewer runtime. Runs the gate's verify_durable_verdict on the comment.
 #    Exit 0 = valid carrier on the current head; 3 = valid but the head moved.
-#    Output also reports base_current. This checks the carrier only; it does
+#    Output also reports base_current (false after a retarget). This checks the carrier only; it does
 #    not predict the gate (later BLOCKs, required checks are scored there).
 agentic-task verdict check https://github.com/owner/repo/pull/13#issuecomment-<id>
 ```
@@ -70,7 +70,10 @@ profiles. `agentic-task verdict` ships in the first release after 0.7.7.
 ## 2. Advisory CI review lane (optional)
 
 Copy `.github/workflows/agent-review.yml`, `.github/scripts/classify-pr.sh`
-and `.agents/prompts/` from this repository. The Claude lane runs wherever
+and `.agents/prompts/` from this repository. The classifier's protected-path
+list is `src/agentic_task/protected_paths.py`, which a consumer does not have;
+without it every PR is classified as the full tier (all three lenses) and the
+job logs a warning, rather than under-classifying. The Claude lane runs wherever
 `CLAUDE_CODE_OAUTH_TOKEN` is set. The Codex lane is **off by default**; it
 runs only when the repository variable `CODEX_REVIEW_ENABLED` is exactly
 `true` **and** the secret `OPENAI_API_KEY` is set. Each lens then reports

@@ -22,8 +22,10 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 from typing import Any, Iterable
 from urllib.parse import quote
 
@@ -247,13 +249,17 @@ def check(comment_url: str) -> dict:
     verdict = cp._verdict_fields(lines[0])
     verdict.update(durable_ref=comment_url, durable_ts=comment.get("created_at"))
     cp.verify_durable_verdict(verdict)
-    live_head = ((_read_pull(repo, int(number)).get("head") or {}).get("sha"))
+    pull = _read_pull(repo, int(number))
+    live_head = (pull.get("head") or {}).get("sha")
+    # A retargeted PR keeps head and old-branch tip; compare the branch first.
+    same_base = (pull.get("base") or {}).get("ref") == verdict["base_ref_name"]
     # Carrier validity only. The gate also scores later BLOCKs, required
     # checks and base movement at integration time; this is not a preview.
     return {
         **verdict, "carrier": "verified", "carrier_only": True,
         "head_current": live_head == verdict["head_sha"],
-        "base_current": _live_base(repo, verdict["base_ref_name"]) == verdict["base_sha"],
+        "base_current": same_base
+        and _live_base(repo, verdict["base_ref_name"]) == verdict["base_sha"],
     }
 
 
@@ -283,6 +289,8 @@ def verdict_prepare_command(
             repo, number, decision=decision, reviewer=reviewer, reviewed_head=head,
             installation_id=installation_id, author=author, remote=remote,
         )
+        # The publisher accepts only absolute normalized paths.
+        out_dir = Path(os.path.abspath(out_dir.expanduser()))
         out_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
     except (VerdictError, cp.ProtocolError, ValueError, OSError) as error:
         _emit({"prepared": False, "error": str(error)}, 1)
@@ -296,11 +304,11 @@ def verdict_prepare_command(
         "intent_file": str(out_dir / "intent.json"),
         "body_file": str(out_dir / "body.md"),
         "intent_sha256": intent_sha,
-        "publish": (
-            f"agentic-coordinator-comment publish --repo <absolute checkout> "
-            f"--intent-file {out_dir / 'intent.json'} --intent-sha256 {intent_sha} "
-            f"--body-file {out_dir / 'body.md'} --key-file <coordinator.pem>"
-        ),
+        "publish": shlex.join([
+            "agentic-coordinator-comment", "publish", "--repo", "<absolute checkout>",
+            "--intent-file", str(out_dir / "intent.json"), "--intent-sha256", intent_sha,
+            "--body-file", str(out_dir / "body.md"), "--key-file", "<coordinator.pem>",
+        ]),
         "next": "after publication run: agentic-task verdict check <comment URL>",
     })
 
