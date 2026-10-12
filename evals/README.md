@@ -178,16 +178,19 @@ checks the Claude files do not: a rollout whose `session_meta` names a parent
 thread or a sub-agent source is a child whose "user" records are prompts
 written by the parent agent (skipped, counted); rollouts before October 2026
 carry the human turn only as `response_item`/`message` role `user`, newer
-ones also as `event_msg`/`user_message`, so both are read and the second
-carrier of one turn (same text, no agent activity in between) collapses into
-the first while a later verbatim repeat stays a turn of its own; and threads
-listed in `~/.codex/external_agent_session_imports.json` were created by
-importing a Claude transcript, so the contiguous prefix of turns that are
-human turns of the named source transcript (or, without the source, stamped
-within five minutes of the import) is replayed Claude history and skipped,
-and the first turn that is not replayed ends that prefix. In the text
-mirrors the `⮕ Tool` lines after a user block are the agent's answer to that
-turn and become the context of the next one. A
+ones also as `event_msg`/`user_message`, so both are read and only the
+*other* carrier of one turn (same text, no agent activity and no turn
+boundary such as `turn_aborted` in between) collapses into the first, while
+a repeat on the same carrier or after agent activity is a turn of its own;
+and threads listed in `~/.codex/external_agent_session_imports.json` were
+created by importing a Claude transcript, whose replayed records the importer
+stamps at import time, so inside the five-minute import window a turn that
+is a human turn of the named source transcript (or any turn, without the
+source) is replayed Claude history and skipped, and the first turn outside
+the window or not in the source ends that prefix. In the text mirrors the
+`⮕ Tool` lines after a user block are the agent's answer to that turn and
+become the context of the next one, and a rejected non-human block neither
+counts as a turn nor clears the context. A
 candidate is a human turn (or a peer-agent message) after an agent action with
 a tier-1 marker from `rule_detectors.py` plus the miner's extras ("not true",
 "inte så", "jag frågade", …), a short tier-2 turn, or an interrupt. Injected
@@ -198,19 +201,27 @@ markers are ordinary words ("fel", "igen") and that never address the agent
 are dropped as narration.
 
 Stage 2 is one headless `claude -p --output-format json` call per batch of
-twelve items. The call is tool-free by construction (`--tools ""`,
-`--strict-mcp-config`, `--disable-slash-commands`, `--no-session-persistence`)
-and runs in an empty private temporary directory, because transcript text is
-untrusted input to the judge; `judge_command()` is pinned by a test. The
-prompt is `JUDGE_PROMPT`, written once per prompt version as
-`judge-prompt-<sha8>.md`. Labels are the five research classes; a genuine
+twelve items. The call is tool-free and settings-free by construction
+(`--tools ""`, `--strict-mcp-config`, `--disable-slash-commands`,
+`--no-session-persistence`, `--setting-sources ""` so no configured hooks or
+plugins run, and `--system-prompt` with the fixed `JUDGE_SYSTEM_PROMPT` in
+place of the inherited instructions) and runs in an empty private temporary
+directory, because transcript text is untrusted input to the judge;
+`judge_command()` is pinned by a test. The prompts are `JUDGE_SYSTEM_PROMPT`
+and `JUDGE_PROMPT`, fingerprinted together and written once per version as
+`judge-prompt-<sha8>.md`. A floating model alias such as `sonnet` is resolved
+at the start of every judge run by a one-line probe whose envelope names the
+model the CLI actually used; rows are bound to that pinned id, each batch is
+checked to have been answered by it, and the alias → id mapping is recorded
+in `judge-models.json` for the report (which never calls a model and refuses
+an unresolved alias). Labels are the five research classes; a genuine
 error must carry a rule (§1–§12, `state-claim`, `none`) and a severity, any
 other label must carry neither, and every answer is validated against those
 conditional enums before it is accepted. Accepted rows record
 `judge_model`, `judge_prompt_sha256` and `judge_input_sha256` (the hash of
 the exact item block the judge saw) and are reused on a later run only when
-all three still match; everything else, including failed calls and missing
-or malformed answers, goes to `judge-failures.jsonl` and is retried. Reasons
+all three still match; everything else, including failed calls, missing,
+duplicate or malformed answers, goes to `judge-failures.jsonl` and is retried. Reasons
 and diagnostics pass through the same redaction as excerpts.
 
 Stage 3 writes one `agentic-correction-v1` record per candidate with the
@@ -221,8 +232,9 @@ records are candidates until the user confirms them. The report measures
 stage-1 recall and the judge's precision against this fixture by matching
 `pointer.session` + `pointer.ts`, then `user_turn_sha256`, then mirror
 session + turn. Hook causes in the report are stated only where the record
-shows them (turn positions; for §6 whether the recorded action contains a
-commit); otherwise they are marked not derivable.
+shows them (turn positions; for §6 whether the 200-character excerpt of the
+recorded action contains `git commit`, otherwise unknown); where nothing in
+the record supports a cause it is marked not derivable.
 
 `test_mine_corrections.py` covers the stage-1 filter on synthetic fixtures
 (skill expansion, hook feedback, Swedish narration, genuine sv/en corrections,
