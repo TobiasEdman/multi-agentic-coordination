@@ -499,3 +499,41 @@ def test_symlinked_log_destination_is_refused(repo: Path, tmp_path: Path) -> Non
 
     assert target.read_text() == "untouched\n"
     assert link.is_symlink()
+
+
+def test_short_writes_are_completed_before_success(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "continuity"
+    real_write = os.write
+    calls: list[int] = []
+
+    def capped(fd: int, data: bytes) -> int:
+        count = real_write(fd, bytes(data[:20]))
+        calls.append(count)
+        return count
+
+    monkeypatch.setattr(continuity.os, "write", capped)
+    receipt = _add(repo, root, what="short write probe")
+    monkeypatch.undo()
+
+    assert len(calls) > 1 and all(count <= 20 for count in calls)
+    listing = list_corrections(repo, root=root)
+    assert listing["malformed"] == 0
+    assert listing["corrections"] == [receipt["correction"]]
+
+
+def test_zero_progress_write_is_refused_not_reported_as_success(
+    repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "continuity"
+    monkeypatch.setattr(continuity.os, "write", lambda fd, data: 0)
+    with pytest.raises(ContinuityError, match="no progress"):
+        _add(repo, root)
+    monkeypatch.undo()
+
+    listing = list_corrections(repo, root=root)
+    assert listing["corrections"] == []
+    # The next append still succeeds and nothing is concatenated onto the empty log.
+    receipt = _add(repo, root, what="after the refusal")
+    assert list_corrections(repo, root=root)["corrections"] == [receipt["correction"]]

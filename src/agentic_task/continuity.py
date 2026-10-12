@@ -2932,7 +2932,15 @@ def _append_correction(path: Path, record: Mapping[str, Any]) -> None:
         line = (json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n").encode()
         if size > 0 and os.pread(descriptor, 1, size - 1) != b"\n":
             line = b"\n" + line
-        os.write(descriptor, line)
+        # os.write may stop short; success is only the whole line on disk.
+        # A failure part-way leaves a partial tail that the next append
+        # terminates, so the damage is bounded to this one record.
+        view = memoryview(line)
+        while view:
+            written = os.write(descriptor, view)
+            if written <= 0:
+                raise ContinuityError(f"correction log write made no progress: {path}")
+            view = view[written:]
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
