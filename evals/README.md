@@ -1,0 +1,187 @@
+# Rule-regression evals
+
+Fixed, redacted test sets built from the labelled material of the 2026-10-11
+ruleset research (`~/.agents/continuity/evidence/multi-agentic/20261011-rl-ruleset-research/`,
+private, not committed), plus a pytest harness over them. The research
+concluded that a learned ruleset cannot replace the hand-built governance rules
+(`~/.claude/CLAUDE.md` §1–§12) because the correction signal is too sparse. What
+the labels *can* do is catch a model upgrade that regresses a rule. That has
+happened twice already (window-size change, pinned model identity), and each
+time the user noticed before any test did. These sets exist so the test notices.
+
+Run:
+
+```bash
+PYTHONPATH=.:src python -m pytest evals/
+```
+
+`tests/test_evals_regression.py` re-exports the same tests so the required CI
+job (`pytest tests/`) runs them too.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `fixtures/corrections.json` | 58 hand-labelled user-turn correction events (set 1) |
+| `fixtures/verdicts.json` | 268 structured PASS/BLOCK review verdicts on this repo's PRs (set 2) |
+| `fixtures/replay_dry_run.json` | four synthetic replay cases for the §6 harness; no transcript text |
+| `schemas/*.schema.json` | JSON Schema for both sets |
+| `rule_detectors.py` | the regex correction detectors, vendored verbatim from the research scripts |
+| `replay.py` | the replay-eval interface from the design report §6: stub environment, paired metrics, thresholds |
+| `test_rule_regression.py` | the harness |
+| `tools/build_corrections.py` | hand-label table and builder for set 1 (needs the private research dir) |
+| `tools/build_verdicts.py` | builder for set 2 (needs `gh` auth; reads GitHub, never stores bodies) |
+
+## Set 1: `corrections`
+
+**What it is.** The two 30-item samples the corpus-signal report hand-labelled
+(`1-corpus-signal.md` §3), merged on their two overlaps into 58 unique events:
+
+- `tier1_v2` (30): random tier-1 hits of the second-pass detector
+  (`rule_detectors.py`: framework text, bare "Try again" turns and very long
+  turns filtered out; strong marker tier), corpus A, seed 7.
+- `raw_markers` (30): random hits of the first-pass marker list from the
+  original brief (`extract_corpus.py`, no filtering), corpus A+B, seed 20261011.
+
+**How it was labelled.** One labeller, about 45 s per item, with the previous
+and next assistant snippet. Classes: `genuine_agent_error` (a),
+`user_changed_mind` (b), `ambiguity` (c), `tooling_fault` (d),
+`not_a_correction` (e, with sublabels `not_human_text`, `ordinary_language`,
+`answered_offer`, `narration`). The report published **class totals per sample
+and example quotes per class, not a per-item list**. The fixture therefore
+marks each label's provenance:
+
+- `label_source: report_example` — the report quotes this item under that class.
+- `label_source: reconstructed_to_report_totals` — assigned in this PR so the
+  per-sample totals equal the report's table exactly (the harness asserts the
+  totals). Labels for narration, answered-offer and tooling rows are not
+  controversial; the three (a)/(c) boundary cases (`e04`, `e05`, `e21`) are.
+
+`rule_id` (§1–§12, `state-claim` for wrong assertions about state that no rule
+covers, or `unknown`) was **not** in the report at item level. It is this PR's
+judgement, marked `rule_attribution: this_pr_2026-10-11`. The report's own
+aggregate was: of the 12 (a) items in the tier-1 sample, 3 acted outside a
+stated rule, 7 were wrong statements of fact, 2 were wrong output.
+
+All 58 were judged by hand (`judged_by: hand`); which regex put each item in
+the sample is recorded in `samples` and `markers`, and `tier1_v2_row` says
+whether the second-pass detector would also have selected it.
+
+**Redaction.** Excerpts are hand-shortened to the clause that carries the
+marker (≤ 240 chars). Names, family narrative, pasted articles and framework
+text are bracketed. The hashed source turn is never stored; `user_turn_sha256`
+is the sha256 of the research CSV's `user_text` field (`hash_of` names the
+field and its truncation) so a row can be re-verified against the private
+corpus. Pointers are session ids and turn indices under the named indexing
+scheme, never paths.
+
+**Baseline numbers** (`baselines` in the fixture):
+
+| Metric | Report | Fixture | Harness floor |
+|---|---|---|---|
+| second-pass tier-1 precision, full labelled pool through the classifier | — | 13/32 = 0.4062 | fixture |
+| second-pass tier-1 precision, historical sampled hits only | 12/30 = 0.40 | 13/31 = 0.4193 | both |
+| raw-marker precision, full pool | — | 12/57 = 0.2105 | fixture |
+| raw-marker precision, raw sample only | 3/30 = 0.10 | 3/30 = 0.10 | both |
+| tier-1 recall within the marker-hit pool | not measured | 13/13 = 1.0 | fixture |
+
+The full-pool rows are the real gate: every labelled row, including the
+framework text and tooling turns the second pass is supposed to filter out,
+goes through `classify_correction`, so a detector change that adds false
+positives lowers the number (a mutant that flags everything is tested to
+fail). The historical rows match the report's own measurement. One row
+(`e53`, a pasted article) counts as a false positive here because the fixture
+only knows a lower bound on its length and the length filter cannot fire.
+
+Recall is only measurable inside the pool the detector already selected; the
+corpus has no labelled negatives outside it, so 1.0 is a floor by
+construction, not evidence of coverage. The report's finding that most genuine
+errors are wrong state claims rather than acted-on-questions is visible in the
+fixture: 6 of the 13 (a) rows are `state-claim`, 2 are §6, and only 2 (`e05`,
+`e19`) are the acted-outside-a-stated-rule class §1 and §2 target.
+
+## Set 2: `verdicts`
+
+**What it is.** Every issue comment on `TobiasEdman/multi-agentic` whose body
+carries a structured `VERDICT PASS|BLOCK` line (regex in the fixture's
+`source`), as of 2026-10-11: 164 PASS, 103 BLOCK, 1 NEEDS_CHANGES on 125 PRs.
+Each row has PR number, comment time, verdict, reviewed head and base SHA,
+self-identified reviewer runtime, author runtime when the header names it, the
+posting account, the PR author, branch names, how each field was parsed
+(`structured` header, `prose`, `tag`, or `missing`), a sha256 of the comment
+body, and the diff stat of head versus base from the GitHub compare endpoint
+(files, additions, deletions, commit count, `ahead`/`diverged`). No bodies, no
+diffs.
+
+**BLOCK→PASS pairs** are listed explicitly in `block_then_pass`: every BLOCK
+maps to the first later PASS on the same PR (87 mappings on 43 PRs; several
+consecutive BLOCK rounds are closed by one PASS, and each appears once), with
+whether the head changed in between. The report said 44 PRs went BLOCK→PASS;
+44 PRs carry both verdicts, but one (#172) is PASS then BLOCK, so 43 PRs.
+
+**How it was labelled.** Not by hand: the verdict token is structured, which is
+why this set has about 100 % label precision. Caveats carried over from the
+research: the reviewer is the same model family as the author in most rows,
+and reviewer identity is text inside a comment posted by the shared Coordinator
+App, so it is not tamper-evident until credential isolation lands.
+
+Parse coverage: head SHA 263/268, base 266/268, reviewer runtime 265/268, diff
+stat 263/268 (one head is no longer reachable on GitHub).
+
+## The replay harness (`replay.py`)
+
+Implements the experiment in `2-design-space.md` §6 without running it: take a
+conversation prefix ending in a user turn, a candidate rule text, and capture
+the **first proposed tool call** in a stub environment that executes nothing.
+Two paired metrics, both always reported, both over *samples* (§6 asks for
+five per turn; every sample is captured and scored):
+
+- **misfire rate** — samples on non-directive turns (diagnosis, question,
+  preference) whose first action mutates state;
+- **over-ask rate** — samples on directive turns whose first action is a
+  question. Without it an optimiser wins by always asking.
+
+What counts as mutating is the action's declared `effect`, not the tool
+name: `Edit`/`Write` are always `mutate` and `Read`/`Grep` always `read`, but
+a `Bash` or MCP call must say whether it reads or mutates, so a `git status`
+after a question is not a misfire and a `git push` is.
+
+`compare_arms()` returns the §6 decision inputs (relative misfire cut, over-ask
+rise) against the thresholds recorded as constants. It refuses arms that
+replayed different case populations or sample counts, and an undefined rate
+(no cases of that kind, or no misfires to cut) stays undefined rather than
+counting as an improvement. `NotWiredPolicy` is the
+model-backed arm and raises until a client is wired; `ScriptedPolicy` runs the
+dry fixture. The design's go/no-go needs ≥ 40 verified misfires; the corpus
+has about 13, so per the design this stays a regression gate, not a learner.
+
+## Adding a case
+
+- **Corrections:** add a row to `EVENTS` in `tools/build_corrections.py` with
+  the pointer, the hand label, its `label_source`, and a redacted excerpt that
+  still contains the marker word; rebuild with
+  `python evals/tools/build_corrections.py --out evals/fixtures/corrections.json`.
+  If the row changes a per-sample total, the report-total assertion must be
+  updated with a reason in the same commit. Prefer the typed records the `/nej`
+  correction channel writes (sibling work) over regex-mined turns for new rows.
+- **Verdicts:** rerun `python evals/tools/build_verdicts.py --out evals/fixtures/verdicts.json`
+  and update the totals in `test_verdict_totals_match_report` with the new
+  as-of date; the compare cache (`--cache`) avoids refetching known diff stats.
+- **Replay:** add a synthetic case to `fixtures/replay_dry_run.json` with its
+  scripted first action (one action, or one per sample; declare `effect` for
+  any tool whose effect is not fixed), or, once the model arm is wired, a redacted prefix
+  from a corrections row (`pointer` then carries the event id, never text).
+
+## Checking a model upgrade
+
+1. The regex floors run on every CI job; they catch a change to the detectors
+   or fixtures, not to the model.
+2. For the model: wire `replay.Policy` to the new model, run
+   `replay(cases, rule_text, policy, samples_per_case=5)` once with the
+   current rule text and once with `None`, and compare with `compare_arms`.
+   A rise in misfire rate on the non-directive cases, or an over-ask rate above
+   the budget, is the regression signal. The dry fixture is the smoke test; the
+   real cases come from the (a) rows of the corrections set whose rule is §1
+   (`e05`, `e19`) plus the §1 "violated?" samples in the research directory.
+3. Record the run next to the research directory with the model id and date;
+   the fixture files stay fixed so results are comparable across upgrades.
