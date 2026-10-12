@@ -8,6 +8,7 @@ against base..head, and asserts the (tier, lenses, models) output.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -35,9 +36,14 @@ def _init_repo(tmp_path: Path) -> Path:
     return r
 
 
-def _classify(repo: Path, base: str = "HEAD~1", head: str = "HEAD") -> dict[str, str]:
+def _classify(
+    repo: Path, base: str = "HEAD~1", head: str = "HEAD", codex: str | None = None
+) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k != "CODEX_REVIEW_ENABLED"}
+    if codex is not None:
+        env["CODEX_REVIEW_ENABLED"] = codex
     out = subprocess.check_output(
-        ["bash", str(_CLASSIFY), base, head], cwd=repo, text=True
+        ["bash", str(_CLASSIFY), base, head], cwd=repo, text=True, env=env
     )
     parsed: dict[str, str] = {}
     for line in out.splitlines():
@@ -185,3 +191,47 @@ def test_outputs_contain_required_keys(tmp_path: Path) -> None:
     assert {"tier", "lenses", "models", "loc", "files"} <= out.keys()
     assert out["loc"].isdigit()
     assert out["files"].isdigit()
+
+
+# --- Model routing ----------------------------------------------------------
+
+
+@pytest.mark.parametrize("value,expected", [
+    (None, '["claude"]'),
+    ("true", '["claude","codex"]'),
+    ("false", '["claude"]'),
+    ("TRUE", '["claude"]'),
+    ("", '["claude"]'),
+])
+def test_codex_joins_models_only_when_the_repository_opts_in(tmp_path, value, expected):
+    repo = _init_repo(tmp_path)
+    (repo / "a.py").write_text("x\n")
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-q", "-m", "x")
+    assert _classify(repo, codex=value)["models"] == expected
+
+
+# --- Consumer install --------------------------------------------------------
+
+
+def test_copy_only_consumer_install_fails_closed_to_full_tier(tmp_path: Path) -> None:
+    """Codex PR198 finding 4: a consumer copying only the documented files has
+    no agentic_task.protected_paths; the classifier must still run, and must
+    not under-classify."""
+    import shutil
+
+    repo = _init_repo(tmp_path)
+    scripts = repo / ".github" / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copy(_CLASSIFY, scripts / "classify-pr.sh")
+    (repo / "a.py").write_text("x = 1\n")
+    _git(repo, "add", "a.py")
+    _git(repo, "commit", "-q", "-m", "tiny")
+    env = {k: v for k, v in os.environ.items() if k not in ("CODEX_REVIEW_ENABLED", "PYTHONPATH")}
+    result = subprocess.run(
+        ["bash", str(scripts / "classify-pr.sh"), "HEAD~1", "HEAD"],
+        cwd=repo, text=True, capture_output=True, env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "tier=full" in result.stdout.splitlines()
+    assert "Protected-path list unavailable" in result.stderr
