@@ -98,11 +98,11 @@ One JSON object per line, keys sorted, no additional properties.
 | `repository_key` | string | Canonical repository identity (`<name>--<12 hex>`). |
 | `rule` | `§1`…`§12` or `unknown` | Which global rule was broken, if known. Input accepts `1`, `§1`, `s1`, `rule-1`. |
 | `severity` | `nit` / `wrong` / `costly` | How much it cost. |
-| `what` | string, 1–500 chars, one line | The agent's one-line summary of what it did wrong. |
+| `what` | string, 1–500 chars, one line | The agent's one-line summary of what it did wrong; whitespace is collapsed. |
 | `turn` | integer or null | User-turn index of the correction, if known. |
 | `turn_source` | `explicit` / `active-session` / null | Where `turn` came from; null exactly when `turn` is null. |
-| `transcript` | string or null | Path to the session transcript when cheaply derivable. |
-| `quote` | string, ≤1000 chars, one line, or null | The user's own words, verbatim. |
+| `transcript` | string or null, ≤4096 chars | Path to the session transcript when cheaply derivable; bytes kept exactly. |
+| `quote` | string or null, ≤1000 chars | The user's own words, verbatim: bytes kept exactly, newlines included. |
 
 Every record is validated against this schema before it is appended, and
 again when listed. A correction with an unknown rule is still a correction:
