@@ -171,8 +171,18 @@ directory (default `~/.agents/continuity/evidence/multi-agentic/20261012-correct
 
 Stage 1 streams `~/.claude/projects/*/*.jsonl` (main transcripts; sub-agent
 files skipped), the older text mirrors under
-`$AGENTIC_TEXT_MIRRORS/`, `~/.codex/sessions/**`
-(top-level threads only), and the cross-runtime inbox and comms ledger. A
+`$AGENTIC_TEXT_MIRRORS/`, the Codex rollouts
+under `~/.codex/sessions/**` and `~/.codex/archived_sessions/`, and the
+cross-runtime inbox and comms ledger. Codex rollouts need three provenance
+checks the Claude files do not: a rollout whose `session_meta` names a parent
+thread or a sub-agent source is a child whose "user" records are prompts
+written by the parent agent (skipped, counted); rollouts before October 2026
+carry the human turn only as `response_item`/`message` role `user`, newer
+ones also as `event_msg`/`user_message`, so both are read and verbatim
+repeats within three turns collapse to one; and threads listed in
+`~/.codex/external_agent_session_imports.json` were created by importing a
+Claude transcript, so turns stamped within five minutes of the import are
+replayed Claude history and skipped (already in the Claude corpus). A
 candidate is a human turn (or a peer-agent message) after an agent action with
 a tier-1 marker from `rule_detectors.py` plus the miner's extras ("not true",
 "inte så", "jag frågade", …), a short tier-2 turn, or an interrupt. Injected
@@ -199,7 +209,8 @@ session + turn.
 
 `test_mine_corrections.py` covers the stage-1 filter on synthetic fixtures
 (skill expansion, hook feedback, Swedish narration, genuine sv/en corrections,
-a Codex thread and a sub-agent thread, a text mirror, inbox/ledger records)
+Codex threads in the old and the new record format, a sub-agent thread, an
+imported Claude thread, a text mirror, inbox/ledger records)
 and the v1 shape of the emitted record; `tests/test_evals_mine.py` re-exports
 it for CI.
 
