@@ -155,6 +155,54 @@ model-backed arm and raises until a client is wired; `ScriptedPolicy` runs the
 dry fixture. The design's go/no-go needs ≥ 40 verified misfires; the corpus
 has about 13, so per the design this stays a regression gate, not a learner.
 
+## The correction miner (`tools/mine_corrections.py`)
+
+The sets above are fixed. The miner is the reusable auditor that produces new
+candidate corrections from every corpus on the machine, for the
+`correction-auditor` persona (`.agents/personas/correction-auditor.md`) to run
+on demand. Three stages, each resumable, all writing under a private evidence
+directory (default `~/.agents/continuity/evidence/multi-agentic/20261012-correction-audit/`):
+
+| Stage | Command | Output |
+|---|---|---|
+| 1 candidates | `python evals/tools/mine_corrections.py stage1` | `candidates.jsonl`, `stage1-counts.json` |
+| 2 judge | `python evals/tools/mine_corrections.py judge [--model sonnet]` | `judged.jsonl`, `judge-prompt.md` |
+| 3 report | `python evals/tools/mine_corrections.py report` | `corrections-mined.jsonl`, `report.md` |
+
+Stage 1 streams `~/.claude/projects/*/*.jsonl` (main transcripts; sub-agent
+files skipped), the older text mirrors under
+`$AGENTIC_TEXT_MIRRORS/`, `~/.codex/sessions/**`
+(top-level threads only), and the cross-runtime inbox and comms ledger. A
+candidate is a human turn (or a peer-agent message) after an agent action with
+a tier-1 marker from `rule_detectors.py` plus the miner's extras ("not true",
+"inte så", "jag frågade", …), a short tier-2 turn, or an interrupt. Injected
+text is dropped *per block*, which is what the shared `user_turns.py`
+definition cannot do: a human sentence that follows a `<system-reminder>` block
+in the same message is kept. Long third-person turns whose only strong
+markers are ordinary words ("fel", "igen") and that never address the agent
+are dropped as narration.
+
+Stage 2 is one headless `claude -p --output-format json` call per batch of
+twelve items with the prompt in `JUDGE_PROMPT` (also written to
+`judge-prompt.md`). Labels are the five research classes; genuine errors get
+a rule (§1–§12, `state-claim`, `none`) and a severity. Re-runs skip every
+candidate id already in `judged.jsonl`.
+
+Stage 3 writes one `agentic-correction-v1` record per candidate with the
+audit extension (`provenance: mined`, `judge_*`, `excerpt_*` ≤ 200 redacted
+chars, `candidate_id`, `event_uuid`, …); `strip_to_v1()` gives the bare
+record. Nothing is appended to `~/.agents/continuity/corrections/`; mined
+records are candidates until the user confirms them. The report measures
+stage-1 recall and the judge's precision against this fixture by matching
+`pointer.session` + `pointer.ts`, then `user_turn_sha256`, then mirror
+session + turn.
+
+`test_mine_corrections.py` covers the stage-1 filter on synthetic fixtures
+(skill expansion, hook feedback, Swedish narration, genuine sv/en corrections,
+a Codex thread and a sub-agent thread, a text mirror, inbox/ledger records)
+and the v1 shape of the emitted record; `tests/test_evals_mine.py` re-exports
+it for CI.
+
 ## Adding a case
 
 - **Corrections:** add a row to `EVENTS` in `tools/build_corrections.py` with
