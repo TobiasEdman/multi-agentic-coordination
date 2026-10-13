@@ -1646,7 +1646,13 @@ def _context_usage(transcript: Path | None) -> tuple[int, int, int, str]:
     elif not ceiling:
         is_large = model.endswith("[1m]") or any(
             model.startswith(prefix)
-            for prefix in ("claude-opus-4-8", "claude-opus-4-7", "claude-fable-5")
+            for prefix in (
+                "claude-opus-4-8",
+                "claude-opus-4-7",
+                "claude-opus-5",
+                "claude-fable-5",
+                "claude-mythos-5",
+            )
         )
         ceiling = 965_000 if is_large else 165_000
         if latest > ceiling * 1.05:

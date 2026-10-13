@@ -1791,6 +1791,40 @@ def test_claude_pre_compact_self_calibrates_after_compaction(repo: Path, tmp_pat
     assert "permissionDecision" not in output
 
 
+@pytest.mark.parametrize(
+    ("model", "ceiling"),
+    [
+        ("claude-opus-4-8", 965_000),
+        ("claude-opus-5-5", 965_000),
+        ("claude-fable-5-1", 965_000),
+        ("claude-mythos-5", 965_000),
+        ("claude-haiku-4-5-20251001", 165_000),
+    ],
+)
+def test_claude_pre_compact_cold_start_ceiling_follows_model_window(
+    repo: Path, tmp_path: Path, model: str, ceiling: int
+) -> None:
+    root = tmp_path / "continuity"
+    transcript = tmp_path / "claude.jsonl"
+    event = {"type": "assistant", "message": {"model": model, "usage": {"input_tokens": 140_000}}}
+    transcript.write_text(json.dumps(event) + "\n")
+
+    result = hook_pre_compact(
+        {
+            "session_id": "claude-session",
+            "cwd": str(repo),
+            "transcript_path": str(transcript),
+            "hook_event_name": "PreToolUse",
+        },
+        "claude",
+        root=root,
+    )
+
+    (state_path,) = root.glob("active-sessions/*.compact.json")
+    assert json.loads(state_path.read_text())["ceiling"] == ceiling
+    assert (result is None) == (ceiling == 965_000)
+
+
 def test_auto_mode_downgrades_only_advisory_hooks(repo: Path, tmp_path: Path) -> None:
     root = tmp_path / "continuity"
     root.mkdir()
