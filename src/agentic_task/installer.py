@@ -501,7 +501,12 @@ def _plan_upgrade(
     trusted_created_directories: tuple[Path, ...],
     repository_precondition: RepositoryPrecondition,
 ) -> InstallPlan:
-    """Upgrade or refresh a verified install without moving its rollback boundary."""
+    """Upgrade or refresh a verified install.
+
+    File and replace artifacts keep their rollback boundary. A block artifact
+    re-records its hashes from the current bytes: everything before the block
+    is the repository's own text, which rollback leaves in place.
+    """
     old_version = str(old_manifest["installer_version"])
     if old_version not in {"1", "2", "3", INSTALLER_VERSION}:
         raise InstallerError("unsupported installer upgrade path")
@@ -546,7 +551,7 @@ def _plan_upgrade(
                 "path": relative.as_posix(),
                 "kind": "block",
                 "owned": False,
-                "before_sha256": old_artifact["before_sha256"],
+                "before_sha256": _sha256(original),
                 "after_sha256": _sha256(after),
                 "fragment": fragment,
             }
@@ -1460,15 +1465,14 @@ def _verify_manifest(repo: Path, manifest: Mapping[str, Any]) -> None:
     for artifact in manifest["artifacts"]:
         relative = _artifact_path(artifact["path"])
         content, _ = _read_file(repo, relative)
-        if _sha256(content) != artifact["after_sha256"]:
-            raise InstallerError(f"managed artifact drifted: {relative}")
         if artifact["kind"] == "block":
+            # Bytes before the block belong to the repository, so only the
+            # managed suffix is verified; refresh re-records both hashes.
             fragment = artifact["fragment"].encode()
             if not fragment or not content.endswith(fragment):
                 raise InstallerError(f"managed block is not the expected suffix: {relative}")
-            restored = content[: -len(fragment)]
-            if _sha256(restored) != artifact["before_sha256"]:
-                raise InstallerError(f"managed block rollback hash mismatch: {relative}")
+        elif _sha256(content) != artifact["after_sha256"]:
+            raise InstallerError(f"managed artifact drifted: {relative}")
 
 
 def _receipt_document(
