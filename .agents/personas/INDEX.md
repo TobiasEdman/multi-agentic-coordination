@@ -9,6 +9,7 @@ One canonical persona set for every runtime working in this environment (Claude 
 | Persona | Capabilities | Use when |
 |---|---|---|
 | `architect` | read-only | Read user stories + existing code + external API references, then produce a structural-fitness analysis. |
+| `correction-auditor` | read-only | Find every place where the human had to correct Claude or Codex for not behaving as it should. |
 | `data-engineer` | executor | Build and fix non-geospatial backend / data-pipeline code end-to-end against a concrete task. |
 | `debugger` | read-only | Root-cause analyst for failing or misbehaving code. |
 | `developer` | read-only | Read user stories + existing code, produce per-story gap analysis with concrete implementation sketches. |
