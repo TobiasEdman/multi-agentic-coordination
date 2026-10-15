@@ -1246,7 +1246,21 @@ def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
     )
 
 
-def test_launcher_stdlib_copy_does_not_import_host_access_controls(tmp_path, record_property):
+@pytest.mark.parametrize(
+    "missing_xattr_api", [None, "listxattr", "getxattr"], ids=["native", "no-listxattr", "no-getxattr"]
+)
+def test_launcher_stdlib_copy_does_not_import_host_access_controls(
+    tmp_path, record_property, monkeypatch, missing_xattr_api
+):
+    if missing_xattr_api is not None:
+        monkeypatch.delattr(os, missing_xattr_api, raising=False)
+    can_read_xattrs = all(callable(getattr(os, name, None)) for name in ("listxattr", "getxattr"))
+
+    def attributes(directory):
+        if not can_read_xattrs:
+            return None
+        return {name: os.getxattr(directory, name) for name in os.listxattr(directory)}
+
     source = tmp_path / "host-stdlib"
     source.mkdir()
     nested = source / "package"
@@ -1259,7 +1273,7 @@ def test_launcher_stdlib_copy_does_not_import_host_access_controls(tmp_path, rec
     source.chmod(0o777)
     nested.chmod(0o777)
     posix_acl_exercised = False
-    if sys.platform == "linux":
+    if sys.platform == "linux" and can_read_xattrs and callable(getattr(os, "setxattr", None)):
         import struct
 
         # Actual ACLs on owned synthetic directories, including a default ACL
@@ -1283,13 +1297,14 @@ def test_launcher_stdlib_copy_does_not_import_host_access_controls(tmp_path, rec
                 raise
         else:
             posix_acl_exercised = True
-    # ACL-less filesystems still exercise copying modes, contents and filters.
+    # ACL-less filesystems and runtimes without xattr APIs still exercise
+    # copying modes, contents and filters.
     # Evidence consumers can distinguish real POSIX-ACL coverage explicitly.
     record_property("posix_acl_exercised", posix_acl_exercised)
     before = {
         directory: (
             stat.S_IMODE(directory.stat().st_mode),
-            {name: os.getxattr(directory, name) for name in os.listxattr(directory)},
+            attributes(directory),
         )
         for directory in (source, nested)
     }
@@ -1299,14 +1314,16 @@ def test_launcher_stdlib_copy_does_not_import_host_access_controls(tmp_path, rec
         "package", "package/__init__.py"
     ]
     assert (destination / "package/__init__.py").read_bytes() == b"VALUE = 42\n"
+    assert stat.S_IMODE((destination / "package/__init__.py").stat().st_mode) == 0o600
     for directory in (destination, destination / "package"):
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
-        assert not set(os.listxattr(directory)) & {
-            "system.posix_acl_access", "system.posix_acl_default", "com.apple.acl.text"
-        }
-    for directory, (mode, attributes) in before.items():
+        if can_read_xattrs:
+            assert not set(os.listxattr(directory)) & {
+                "system.posix_acl_access", "system.posix_acl_default", "com.apple.acl.text"
+            }
+    for directory, (mode, original_attributes) in before.items():
         assert stat.S_IMODE(directory.stat().st_mode) == mode
-        assert {name: os.getxattr(directory, name) for name in os.listxattr(directory)} == attributes
+        assert attributes(directory) == original_attributes
 
 
 @pytest.fixture
