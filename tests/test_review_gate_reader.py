@@ -1438,3 +1438,165 @@ def test_reader_target_and_runtime_properties_are_read_only(github):
         github.reader.target = github.reader.target
     with pytest.raises(AttributeError):
         github.reader.runtime = "claude"
+
+
+@pytest.mark.parametrize("runtime,slug", [
+    ("codex", cp.RUNTIME_APP_SLUGS["claude"]),
+    ("unknown-runtime", cp.RUNTIME_APP_SLUGS["codex"]),
+])
+def test_reviewer_runtime_binding_rejects_before_http(github, pem, runtime, slug):
+    refused = None
+    try:
+        VerifiedGateReader(
+            github.reader.target,
+            reviewer=AppIdentity(11, "reviewer-node", slug, pem),
+            runtime=runtime,
+            read_app=AppIdentity(12, "read-node", "reader-app", pem),
+            installation_id=13,
+            sender=github,
+            clock=lambda: github.clock,
+            monotonic=lambda: github.monotonic,
+        )
+    except cp.ProtocolError as error:
+        refused = str(error)
+    assert refused == "verified-reader: reviewer identity mismatch"
+    assert github.calls == []
+
+
+def test_wrong_runtime_app_cannot_authenticate_a_matching_caller_identity(github, pem):
+    other_slug = cp.RUNTIME_APP_SLUGS["claude"]
+
+    def mutate(method, path, body, data, headers):
+        if path == "/app" and github.app_phase == 1:
+            data["slug"] = other_slug
+
+    github.mutate = mutate
+    refused = None
+    try:
+        candidate = VerifiedGateReader(
+            github.reader.target,
+            reviewer=AppIdentity(11, "reviewer-node", other_slug, pem),
+            runtime="codex",
+            read_app=AppIdentity(12, "read-node", "reader-app", pem),
+            installation_id=13,
+            sender=github,
+            clock=lambda: github.clock,
+            monotonic=lambda: github.monotonic,
+        )
+    except cp.ProtocolError as error:
+        refused = str(error)
+    else:
+        # If constructor binding disappears, exercise the actual signed HTTP
+        # exchange: its /app response agrees with the caller's wrong App.
+        # The canonical PASS still names codex as reviewer of claude's work.
+        github.reader = candidate
+        allowed, failures, _ = github.evaluate()
+        assert not allowed, "another runtime's App authenticated the canonical PASS"
+        assert failures, "wrong-runtime authentication must fail closed"
+    assert refused == "verified-reader: reviewer identity mismatch"
+    assert github.calls == []
+
+
+@pytest.mark.parametrize("kind", ["gql-head", "bind-head"])
+def test_canonical_tuple_refusals_identify_the_guard(github, kind):
+    if kind == "gql-head":
+        github.view["headRefOid"] = LIVE
+        expected = "verified-reader: GraphQL target tuple mismatch"
+    else:
+        for history in github.histories:
+            history[0]["body"] = history[0]["body"].replace("head=" + HEAD, "head=" + LIVE)
+        expected = "verified-reader: selected verdict target or reviewer mismatch"
+    allowed, failures, snapshot = github.evaluate()
+    assert github.reader.failure_reason == expected
+    assert failures == [expected]
+    assert not allowed and snapshot is None
+    assert github.reader.read_at is None
+    assert_cleanup(github)
+
+
+def test_authenticated_comparison_rejects_repeated_commit_entries(github):
+    github.live = LIVE
+    # Distinct-count equality still holds. Only the entry-count guard rejects
+    # this response before the canonical collector can discard its error.
+    github.comparison["commits"].append({"sha": LIVE})
+    assert len(github.comparison["commits"]) > github.comparison["total_commits"]
+    assert len({c["sha"] for c in github.comparison["commits"]}) == github.comparison["total_commits"]
+    refusal = None
+    try:
+        with github.reader.session():
+            verdict = cp.latest_pass_verdict(WO, "codex", reader=github.reader)
+            github.reader.bind_verdict(verdict)
+            live = github.reader.live_base()["object"]["sha"]
+            github.reader.compare(verdict["base_sha"], live)
+    except cp.ProtocolError as error:
+        refusal = str(error)
+    expected = "verified-reader: incomplete comparison span"
+    assert refusal == expected
+    assert github.reader.failure_reason == expected
+    assert github.reader.read_at is None
+    assert_cleanup(github)
+
+
+@pytest.mark.parametrize("phase", [0, 1, 2])
+def test_comment_identity_cannot_repeat_across_pages(github, phase):
+    duplicate = comment(11, author="untrusted", body="ordinary prose")
+    github.histories[phase] = [[comment(), duplicate], [deepcopy(duplicate)]]
+    allowed, failures, snapshot = github.evaluate()
+    expected = "verified-reader: missing or repeated collection identity"
+    assert not allowed and snapshot is None
+    assert github.reader.failure_reason == expected
+    assert failures == [expected]
+    pages = [query["page"] for _, path, query, _ in github.calls
+             if path == PREFIX + "/issues/7/comments"]
+    assert pages[-2:] == [["1"], ["2"]]
+    assert github.reader.read_at is None
+    assert_cleanup(github)
+
+
+def test_selected_carrier_extra_prose_cannot_change_the_authenticated_body(github):
+    original = deepcopy(github.histories[0][0])
+
+    def mutate(method, path, body, data, headers):
+        if path == PREFIX + "/issues/comments/10":
+            data["body"] += "\n\nAdditional ordinary prose."
+            assert data["body"].splitlines()[0] == original["body"]
+            assert data["updated_at"] == original["updated_at"]
+
+    github.mutate = mutate
+    allowed, failures, snapshot = github.evaluate()
+    assert not allowed and snapshot is None
+    assert failures == ["durable-verdict: verified-reader: selected carrier body changed"]
+    assert github.reader.read_at is None
+    assert_cleanup(github)
+
+
+def test_graphql_terminal_page_must_deliver_the_reported_count(github):
+    def mutate(method, path, body, data, headers):
+        if path == "/graphql" and body["operationName"] == "VerifiedGateChecks":
+            connection = data["data"]["node"]["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]
+            assert connection["pageInfo"]["hasNextPage"] is False
+            connection["totalCount"] = len(connection["nodes"]) + 1
+
+    github.mutate = mutate
+    allowed, failures, snapshot = github.evaluate()
+    expected = "verified-reader: GraphQL collection incomplete"
+    assert not allowed and snapshot is None
+    assert github.reader.failure_reason == expected
+    assert failures == [expected]
+    assert github.reader.read_at is None
+    assert_cleanup(github)
+
+
+def test_far_future_mint_expiry_is_rejected_and_revoked(github):
+    def mutate(method, path, body, data, headers):
+        if path.endswith("/access_tokens"):
+            data["expires_at"] = datetime.fromtimestamp(NOW + 86400, timezone.utc).isoformat()
+
+    github.mutate = mutate
+    allowed, failures, snapshot = github.evaluate()
+    expected = "verified-reader: invalid read-token expiry"
+    assert not allowed and snapshot is None
+    assert github.reader.failure_reason == expected
+    assert failures == [expected]
+    assert not any(path == PREFIX for _, path, _, _ in github.calls)
+    assert_cleanup(github)
