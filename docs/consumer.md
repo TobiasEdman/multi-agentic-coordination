@@ -106,6 +106,43 @@ binding when it resumes even after an inbox message's TTL has expired. This
 does not prove that a particular native runtime actually presented the message;
 that must be observed in installed acceptance tests.
 
+## Record a correction
+
+When the user says the agent just did something wrong, the `nej` skill
+(`/nej`, alias `/wrong`) appends one typed record instead of leaving the
+correction as prose to be mined later:
+
+```sh
+agentic-continuity corrections add --repo /path/to/repo \
+  --runtime claude --session NATIVE_SESSION_ID \
+  --rule §1 --severity wrong \
+  --what 'Edited the fetch code while the user only asked what it does' \
+  --quote 'nej, det var en fråga'
+```
+
+`--rule` is `§1`..`§12` (also accepted as `1`, `s1`, `rule-1`) or `unknown`,
+the default. `--severity` is `nit`, `wrong` or `costly`. `--what` is one line
+of at most 500 characters; `--quote` carries the user's own words verbatim.
+`--turn` is optional; without it the command takes the turn counter from the
+session's liveness record under `active-sessions/` when one exists, and for a
+Claude session derives the transcript path when that file exists. The
+timestamp is always real UTC stamped by the command.
+
+Records go to `~/.agents/continuity/corrections/<repository-key>.jsonl`, one
+append-only file per canonical repository identity, written under a lock with
+fsync and never rewritten. The command never touches the session inbox, the
+comms-protocol ledger, hooks, rules or memory. Read them back with:
+
+```sh
+agentic-continuity corrections list --repo /path/to/repo [--since 2026-10-01] [--json]
+agentic-continuity corrections list --all
+```
+
+The table form prints one record per line; `--json` returns the validated
+records plus a count of malformed lines, which are skipped rather than raised.
+The record schema (`agentic-correction-v1`) is documented in
+`~/.agents/skills/nej/SKILL.md`.
+
 ## Address one session
 
 The existing continuity inbox can carry an explicitly addressed message:

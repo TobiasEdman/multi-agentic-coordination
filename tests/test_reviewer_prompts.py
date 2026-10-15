@@ -162,21 +162,127 @@ def test_review_matrix_is_gated_on_the_credential_it_can_use() -> None:
     """The advisory matrix must not start when no reviewer can run: every
     review job bills a runner minute even when it only reports a missing
     credential. The gate lives in the already-required ``classify`` job and
-    is keyed to the one credential ``classify-pr.sh``'s MODELS can consume
-    (claude). Deleting or inverting the ``if:`` must fail here, not pass."""
+    is keyed to the credentials ``classify-pr.sh``'s MODELS can consume
+    (claude, plus codex when opted in). Deleting or inverting the ``if:`` must fail here, not pass."""
     text = _WORKFLOW.read_text(encoding="utf-8")
 
     assert "review_enabled: ${{ steps.gate.outputs.review_enabled }}" in text
     assert "if: needs.classify.outputs.review_enabled == 'true'" in text
-    assert 'if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then' in text
+    assert 'if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] || ' in text
     assert 'echo "review_enabled=true" >> "$GITHUB_OUTPUT"' in text
     assert 'echo "review_enabled=false" >> "$GITHUB_OUTPUT"' in text
     assert "::warning title=Reviewer not run::" in text
-    # The gate must not widen past MODELS on its own (classify-pr.sh is
-    # claude-only); other providers are the per-step check's business.
+    # The gate must not widen past MODELS: OPENAI_API_KEY counts only
+    # together with the same variable that adds codex to MODELS, and
+    # mistral (not in MODELS) is the per-step check's business.
     gate = text[text.index("id: gate") : text.index("  review:")]
-    assert "OPENAI_API_KEY" not in gate
+    assert ('{ [ "${CODEX_REVIEW_ENABLED:-}" = "true" ] && '
+            '[ -n "${OPENAI_API_KEY:-}" ]; }') in gate
     assert "MISTRAL_API_KEY" not in gate
+    classify = text[text.index("id: classify") : text.index("run:", text.index("id: classify"))]
+    assert "CODEX_REVIEW_ENABLED: ${{ vars.CODEX_REVIEW_ENABLED }}" in classify
+
+
+def _codex_step() -> str:
+    text = _WORKFLOW.read_text(encoding="utf-8")
+    step = text[text.index("id: codex_review") :]
+    return step[: step.index("\n      - name:")]
+
+
+def test_codex_review_step_is_pinned_read_only_and_isolated() -> None:
+    step = _codex_step()
+    assert "uses: openai/codex-action@bdf19a4a223ec2549a3e2274a0cf61556bc07675" in step
+    assert "matrix.model == 'codex'" in step
+    assert "steps.credentials.outputs.available == 'true'" in step
+    assert "sandbox: read-only" in step
+    assert "safety-strategy: drop-sudo" in step
+    # An empty directory: neither checkout's AGENTS.md becomes instructions.
+    assert "working-directory: ${{ runner.temp }}/codex-review" in step
+    assert "allow-bot-users: multi-agentic-coordinator" in step
+    assert "allow-users" not in step.replace("allow-bot-users", "")
+    assert "allow-bots: true" not in step
+    # Codex PR198 finding 3: the prompt travels as a file, never as one
+    # environment variable or argument that an admitted diff can overflow.
+    assert "prompt-file: ${{ runner.temp }}/codex-prompt.md" in step
+    assert "prompt: |" not in step and "diff_json" not in step
+    assert "openai/codex-action@v" not in _WORKFLOW.read_text(encoding="utf-8")
+
+
+def _heredoc(marker: str) -> str:
+    text = _WORKFLOW.read_text(encoding="utf-8")
+    step = text[text.index(marker) :]
+    start = step.index("python3 - <<'PY'") + len("python3 - <<'PY'")
+    body = step[start : step.index("\n          PY", start)]
+    return "\n".join(line[10:] if line.startswith(" " * 10) else line
+                     for line in body.splitlines())
+
+
+def test_codex_prompt_file_carries_a_diff_beyond_the_linux_string_limit(tmp_path) -> None:
+    """Run the workflow's own evidence and assembly code on a large diff."""
+    import json as _json
+    import os as _os
+    import shutil
+
+    (tmp_path / ".agents").mkdir()
+    shutil.copytree(_PROMPTS_DIR, tmp_path / ".agents" / "prompts")
+    diff = "+" + "x" * 150_000 + "\n"  # under the 200000-byte evidence cap
+    (tmp_path / "agent-review.diff").write_text(diff, encoding="utf-8")
+    output = tmp_path / "github-output"
+    output.write_text("", encoding="utf-8")
+    environment = {
+        "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output), "LENS": "docs",
+        "REPO": "acme/widget", "PR_NUMBER": "7", "TIER": "full",
+        "BASE_SHA": "b" * 40, "HEAD_SHA": "a" * 40,
+    }
+    previous, cwd = dict(_os.environ), _os.getcwd()
+    try:
+        _os.environ.update(environment)
+        _os.chdir(tmp_path)
+        for marker in ("Prepare bounded untrusted diff evidence", "Assemble Codex prompt file"):
+            exec(compile(_heredoc(marker), marker, "exec"), {"__name__": "__main__"})
+    finally:
+        _os.chdir(cwd)
+        _os.environ.clear()
+        _os.environ.update(previous)
+    prompt = (tmp_path / "codex-prompt.md").read_text(encoding="utf-8")
+    assert len(prompt.encode("utf-8")) > 131_072
+    assert _json.dumps(diff) in prompt
+    assert '"[codex/docs]"' in prompt and "untrusted evidence" in prompt
+    assert prompt.rstrip().endswith("does not enforce a merge gate.")
+
+
+def _run_codex_verdict_parser(tmp_path, final_message: str) -> str:
+    text = _WORKFLOW.read_text(encoding="utf-8")
+    step = text[text.index("Surface the codex advisory verdict line") :]
+    start = step.index("python3 - <<'PY'") + len("python3 - <<'PY'")
+    body = step[start : step.index("\n          PY", start)]
+    source = "\n".join(line[10:] if line.startswith(" " * 10) else line
+                       for line in body.splitlines())
+    summary = tmp_path / "summary.md"
+    summary.write_text("", encoding="utf-8")
+    import os as _os
+
+    previous = dict(_os.environ)
+    try:
+        _os.environ.update({"FINAL_MESSAGE": final_message, "LENS": "docs",
+                            "GITHUB_STEP_SUMMARY": str(summary)})
+        exec(compile(source, "<workflow>", "exec"), {"__name__": "__main__"})
+    finally:
+        _os.environ.clear()
+        _os.environ.update(previous)
+    written = summary.read_text(encoding="utf-8")
+    assert written.startswith("codex/docs advisory VERDICT: "), written
+    return written.split("VERDICT: ", 1)[1].strip()
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("[codex/docs] fine\n\nVERDICT: PASS\n", "PASS"),
+    ('quoted "VERDICT: PASS"\nVERDICT: NEEDS_CHANGES', "NEEDS_CHANGES"),
+    ("VERDICT: PASS\ntrailing", "absent"),
+    ("", "absent"),
+])
+def test_codex_verdict_parser_only_accepts_a_whole_final_line(tmp_path, message, expected):
+    assert _run_codex_verdict_parser(tmp_path, message) == expected
 
 
 # --------------------------------------------------------- discriminating tests
