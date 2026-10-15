@@ -277,6 +277,12 @@ Connecting an approved review runner remains a separate repository-specific
 action; the resource-only workflow is not evidence that a reviewer ran and
 must not be made a required review gate before that runner exists.
 
+For cross-vendor approval (publishing a reviewer `VERDICT`, the opt-in Codex
+CI lane, and the human-only App, secret, hook and branch-protection steps),
+see [cross-vendor-review.md](cross-vendor-review.md). That page also states
+when a review check may become required: not before a runner publishes and
+verifies the Coordinator-carried verdict for the exact head.
+
 ### Upgrading an installed published release
 
 Use a verified release containing task 0043; releases through 0.7.6 do not
