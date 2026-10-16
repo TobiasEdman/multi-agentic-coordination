@@ -1,10 +1,77 @@
 # Cross-vendor review in a consumer repository
 
-A Claude-authored PR is approved and merged by Codex, and vice versa
+Normally, a Claude-authored PR is approved and merged by Codex, and vice versa
 ([comms-protocol rules](governance/comms-protocol-rules.md)). This page is
 what a consumer repository needs for that to work end to end. It has two
 independent parts: the **merge-gate verdict** (authoritative) and the
 **advisory CI review lane** (informational only).
+
+## Supported review when one model is unavailable
+
+Use the existing [explicit human-approval fallback](merge-queue.md#explicit-human-approval-fallback)
+for a remote PR when the other model cannot review. This changes the review
+route, not the acceptance criteria, required evidence or merge checks. It does
+not activate a standing mode or authorize future merges.
+
+1. Continue already authorized work on pending tasks or tasks owned by the
+   executing identity, using normal registration, claims and isolated worktrees.
+   Reviewer unavailability does not release another agent's claim. If ownership
+   transfer has no supported route, leave that task pending and work elsewhere.
+2. Verify the change against its normal acceptance criteria. Where available,
+   ask a fresh-context agent of the available model to review and record its
+   findings and their dispositions. Label this **same-model review**; with only
+   one agent, label verification **self-check**. Neither is cross-runtime review
+   or a canonical PASS. Missing required evidence keeps acceptance pending.
+3. Prepare the brief below in the existing PR description or an ordinary
+   comment. Explain consequential choices, answer Tobias's questions and
+   investigate concerns before requesting the integration decision. Discussing
+   or updating the brief needs no separate approval.
+4. Once ready to integrate, provide the exact approval text and PR destination
+   from the linked fallback contract. The trusted human posts it directly;
+   an agent relay or chat approval cannot replace that carrier. Verify it and
+   integrate through the existing command. Each registration or delivery PR
+   needs its own exact-head/base approval. Sequence dependent landings and
+   request approvals just before integration; if the tuple changes, explain
+   the delta and obtain fresh approval.
+5. Use the existing integration receipt as the outcome record. Reconcile an
+   uncertain submitted merge before retrying. When the other model returns,
+   resume normal review for new work and address recorded follow-ups through
+   existing tasks or handoffs.
+
+### Brief for the human decision
+
+Keep this proportional to the change, with links rather than copied evidence:
+
+- **Change and consequence:** purpose, observable before/after behavior, scope
+  and exact revision.
+- **Evidence:** acceptance criteria linked to checks, results, failures and
+  unknowns.
+- **Review:** actual reviewer identity and review type, findings/dispositions
+  and unresolved disagreements.
+- **Decision:** recommendation, consequential risks, reversibility and exactly
+  what the requested approval authorizes.
+
+The agent supports the human's review; it must not ask the human to compensate
+for missing specialist expertise or verification with an approval click. Green
+CI and an authenticated carrier do not prove the brief is adequate. This is a
+review obligation, not a new automated gate. For consequential changes, obtain
+adequate technical review or keep the affected action pending. Spending and
+live-operation approvals remain separate.
+
+A required later cross-model review belongs in an existing task or handoff,
+linked to the delivered revision, evidence and receipt, with an owner and
+completion condition. Do not defer evidence needed before landing. Preserve
+previously agreed review obligations. A returning reviewer may record no
+findings and close their own follow-up through the ordinary task route without
+another human decision; consequential remedies or unresolved disagreements
+still require the appropriate decision. Do not relabel earlier human approval
+as cross-runtime review.
+
+This procedure introduces no new queue, schema, task status or ownership
+transfer. It does not change local study or experiment review validation;
+record same-model findings as notes rather than fabricating a review identity.
+The ordinary queue display may not represent explicit human-approval readiness;
+use the existing fallback verification and integration receipt for that route.
 
 ## 1. Publishing the merge-gate verdict
 
