@@ -13,6 +13,15 @@ for a remote PR when the other model cannot review. This changes the review
 route, not the acceptance criteria, required evidence or merge checks. It does
 not activate a standing mode or authorize future merges.
 
+Before requesting a human approval, confirm the consumer's supported integration
+entrypoint. In installed 0.7.7, the CLI implements `integrate --human-approval`,
+but the verified launcher's command grammar does not admit `integrate`.
+CLI availability is not proof of verified-launcher support or permission to
+invoke it directly. Check the consumer's policy and documented operator route;
+if that route requires verified dispatch, resolve the dispatch prerequisite
+through a reviewed change first. Do not bypass it with a direct import or web
+merge, and do not request an approval that cannot yet be executed.
+
 1. Continue already authorized work on pending tasks or tasks owned by the
    executing identity, using normal registration, claims and isolated worktrees.
    Reviewer unavailability does not release another agent's claim. If ownership
