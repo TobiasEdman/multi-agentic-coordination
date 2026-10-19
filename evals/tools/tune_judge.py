@@ -61,7 +61,11 @@ def positive_int(value: str) -> int:
 
 
 def heldout_history(log: Path, prompt_sha256: str) -> list[dict]:
-    """Earlier held-out runs recorded for this prompt (any model)."""
+    """Earlier held-out runs recorded for this prompt (any model).
+
+    Lines that are not JSON objects (a damaged or hand-edited log) are
+    skipped, never fatal: the history is a warning, not a gate.
+    """
     if not log.exists():
         return []
     rows = []
@@ -70,7 +74,7 @@ def heldout_history(log: Path, prompt_sha256: str) -> list[dict]:
             row = json.loads(line)
         except ValueError:
             continue
-        if row.get("prompt_sha256") == prompt_sha256:
+        if isinstance(row, dict) and row.get("prompt_sha256") == prompt_sha256:
             rows.append(row)
     return rows
 
