@@ -142,8 +142,8 @@ So 3 runtimes × 3 lenses = 9 distinguishable summary comments on a PR. Reviewer
 
 Extends base §8. Base specifies the lens dimension (gated by risk-tier classifier); this section adds the **model** dimension as a matrix axis:
 
-- MVP runs Claude only (the workflow's `model` matrix is `["claude"]`).
-- Codex and Mistral are added when their runtimes are available — one matrix entry + one matching `if: matrix.model == '<x>'` step.
+- Claude always runs where its credential exists. Codex joins the `model` matrix only when the repository opts in (variable `CODEX_REVIEW_ENABLED=true` plus secret `OPENAI_API_KEY`); its lens output is prefixed `[codex/<lens>]`. Mistral is still a placeholder.
+- This lane is advisory and never a merge-gate verdict. The authoritative cross-vendor approval is a Coordinator-carried `VERDICT` line; see [`cross-vendor-review.md`](cross-vendor-review.md) for publishing it and for the human-only setup steps.
 - Token-budget routing per tier (trivial → 1 model; full → all 3) is a v3 concern.
 
 Workflow file: [`.github/workflows/agent-review.yml`](../.github/workflows/agent-review.yml). When new model rows land, the review step needs to load reviewer prompts from `.agents/prompts/` (vendor-neutral path), not `.claude/agents/` as the plan §C.2 draft YAML suggests.
@@ -255,6 +255,14 @@ reviewer are different runtimes, recorded in the handoff in Tier 0 and bound
 by the canonical verdict line in Tiers 1–3. **A report is not an
 observation**: the reviewer checks claims against the primary source, whether
 that is a cited paper, a data file, a test log or a live GitHub run.
+
+For remote PRs, the existing authenticated human-approval route is an explicit
+alternative when a reviewer model is unavailable. Follow
+[supported human review](cross-vendor-review.md#supported-review-when-one-model-is-unavailable):
+keep acceptance requirements, provide a decision brief and interactive support,
+and preserve exact-tuple approval and all other merge checks. This is human
+approval, not a claim of cross-runtime independence. It does not change Tier 0
+review validation or grant ownership of another runtime's tasks.
 
 Work graduates between tiers by a handoff with citations, never by copying:
 a study's synthesis is cited by the article section built on it; a hypothesis
