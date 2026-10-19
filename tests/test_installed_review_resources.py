@@ -1192,6 +1192,15 @@ def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
     and the interpreter's external shared-library dependencies remain host
     prerequisites; this fixture does not establish a published native runtime.
     """
+    if sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        # A macOS framework build links its library by absolute install name
+        # and derives sys.prefix from it, so a copied executable still reports
+        # the host framework as its prefix. Relinking would no longer be the
+        # real executable; report these tests as not run rather than passed.
+        pytest.skip(
+            "not run: framework-build Python cannot be copied into a private "
+            "relocated runtime; requires a non-framework interpreter"
+        )
     host_prefix = Path(sys.base_prefix).resolve()
     host_python = Path(sys.executable).resolve()
     host_stdlib = Path(sysconfig.get_path("stdlib")).resolve()
