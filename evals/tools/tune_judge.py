@@ -4,9 +4,15 @@
 Prompt work on ``mine_corrections.JUDGE_PROMPT`` is done against the dev half
 only; the held-out half is scored once, for the prompt that is kept.
 
-    tune_judge.py split                       # (re)write fixtures/corrections-judge-split.json
-    tune_judge.py eval --half dev --runs 3    # judge the dev rows 3x with the current prompt
-    tune_judge.py eval --half heldout         # once, at the end
+    tune_judge.py split                                     # (re)write fixtures/corrections-judge-split.json
+    tune_judge.py eval --half dev --runs 3                  # judge the dev rows 3x with the current prompt
+    tune_judge.py eval --half heldout --confirm-final       # once, at the end
+
+A held-out run refuses to start without ``--confirm-final``, and every
+held-out run is appended to ``heldout-evaluations.jsonl`` in the evidence
+directory (prompt sha, model, timestamp, score), so "scored once" can be
+checked afterwards instead of taken on trust. Earlier held-out runs of the
+same prompt are printed before a new one starts.
 
 ``eval`` reuses ``mine_corrections.judge_batch``, so every call has the same
 isolation as the audit itself (no tools, no settings, empty temp cwd, no
@@ -18,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import datetime as dt
 import json
 import sys
 import tempfile
@@ -43,8 +50,37 @@ def write_split(fixture_path: Path, split_path: Path) -> dict[str, list[str]]:
     return {"dev": data["dev"], "heldout": data["heldout"]}
 
 
+HELDOUT_LOG = "heldout-evaluations.jsonl"
+
+
+def positive_int(value: str) -> int:
+    n = int(value)
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive integer, got {value!r}")
+    return n
+
+
+def heldout_history(log: Path, prompt_sha256: str) -> list[dict]:
+    """Earlier held-out runs recorded for this prompt (any model)."""
+    if not log.exists():
+        return []
+    rows = []
+    for line in log.open(encoding="utf-8"):
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if row.get("prompt_sha256") == prompt_sha256:
+            rows.append(row)
+    return rows
+
+
 def run_eval(args: argparse.Namespace) -> None:
+    if args.half == "heldout" and not args.confirm_final:
+        raise SystemExit("held-out is scored once, for the prompt you keep: pass --confirm-final to run it "
+                         "(the run is appended to the held-out log)")
     evidence = Path(args.evidence_dir).expanduser()
+    log = Path(args.heldout_log).expanduser() if args.heldout_log else evidence / HELDOUT_LOG
     cands = [json.loads(line) for line in (evidence / "candidates.jsonl").open(encoding="utf-8")]
     fixture = json.loads(Path(args.fixture).read_text(encoding="utf-8"))
     split = mc.read_split(Path(args.split))
@@ -56,6 +92,11 @@ def run_eval(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir or tempfile.mkdtemp(prefix="judge-tune-"))
     out_dir.mkdir(parents=True, exist_ok=True)
     print(f"{args.half}: {len(items)} re-found rows, model={model}, prompt={mc.JUDGE_PROMPT_SHA256[:8]}, out={out_dir}", file=sys.stderr)
+    if args.half == "heldout":
+        for row in heldout_history(log, mc.JUDGE_PROMPT_SHA256):
+            print(f"  earlier held-out run of this prompt: {row.get('ts')} model={row.get('model')} "
+                  f"agree {row.get('agree')}/{row.get('n')}", file=sys.stderr)
+    started = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     totals = []
     for run in range(1, args.runs + 1):
         judged: dict[str, dict] = {}
@@ -73,6 +114,13 @@ def run_eval(args: argparse.Namespace) -> None:
                 fh.write(json.dumps({"event": k, "hand": v["event"]["label"], "hand_rule": v["event"].get("rule_id"), **row},
                                     ensure_ascii=False) + "\n")
         print(mc.agreement_line(f"{args.half} run {run}", a))
+        if args.half == "heldout":
+            entry = {"ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "evaluation_started": started,
+                     "prompt_sha256": mc.JUDGE_PROMPT_SHA256, "model": model, "requested_model": args.model,
+                     "split_salt": mc.SPLIT_SALT, "run": run, "of_runs": args.runs, "n": a["n"], "agree": a["agree"],
+                     "tp": a["tp"], "fp": a["fp"], "fn": a["fn"], "rule_agree": a["rule_agree"]}
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry) + "\n")
         if args.verbose:
             for k, v in sorted(found.items()):
                 row = judged.get(v["candidate"]["cid"], {})
@@ -93,11 +141,14 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--fixture", default=str(mc.FIXTURE))
         p.add_argument("--split", default=str(mc.JUDGE_SPLIT))
     ev.add_argument("--half", choices=("dev", "heldout"), required=True)
-    ev.add_argument("--evidence-dir", default=str(mc.DEFAULT_OUT), help="where candidates.jsonl lives (read only)")
+    ev.add_argument("--evidence-dir", default=str(mc.DEFAULT_OUT),
+                    help="where candidates.jsonl lives; read only, except that held-out runs append to its held-out log")
+    ev.add_argument("--heldout-log", default=None, help=f"held-out run log; default <evidence-dir>/{HELDOUT_LOG}")
+    ev.add_argument("--confirm-final", action="store_true", help="required for --half heldout")
     ev.add_argument("--out-dir", default=None, help="tuning rows go here; default a fresh temp dir")
     ev.add_argument("--model", default="sonnet")
-    ev.add_argument("--runs", type=int, default=1)
-    ev.add_argument("--batch", type=int, default=12)
+    ev.add_argument("--runs", type=positive_int, default=1)
+    ev.add_argument("--batch", type=positive_int, default=12)
     ev.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
     if args.cmd == "split":

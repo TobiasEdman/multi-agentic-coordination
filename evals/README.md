@@ -245,11 +245,14 @@ dev and a held-out half (`split_fixture`: within a label, ids ordered by
 `sha256("judge-split-v1:<id>")`, alternating; it depends on the fixture alone).
 Edit `JUDGE_PROMPT`, score it with
 `python evals/tools/tune_judge.py eval --half dev --runs 3`, and score
-`--half heldout` once, for the prompt you keep. The tuner calls the same
-isolated `judge_batch` and writes to a scratch directory, never to the audit's
-`judged.jsonl`. The report prints agreement for all re-found rows and per half.
-With 16 and 18 re-found rows, and the same prompt moving by a row or two
-between runs, a one-row difference is noise.
+`--half heldout --confirm-final` once, for the prompt you keep; every held-out
+run is appended to `heldout-evaluations.jsonl` in the evidence directory, and
+earlier runs of the same prompt are printed first. The tuner calls the same
+isolated `judge_batch` and writes its rows to a scratch directory, never to the
+audit's `judged.jsonl`. The report prints agreement for all re-found rows, per
+half, and per recorded (prompt, model) pair. Each half has under twenty re-found
+rows and the same prompt moves by a row or two between runs, so a difference of
+one or two rows is noise.
 
 `test_mine_corrections.py` covers the stage-1 filter on synthetic fixtures
 (skill expansion, hook feedback, Swedish narration, genuine sv/en corrections,
