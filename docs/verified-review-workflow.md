@@ -214,7 +214,9 @@ Bind the integration target to the gate's live base, including permitted
 carry-forward, not to a separately read newer base. Require the same-repository
 nondraft PR on the default protected branch. Only after the gate allows and
 reader cleanup is confirmed may a Coordinator write token be minted. Recheck
-the verified local context and the remote tuple, then call the existing
+the verified local context and the remote tuple (the remote recheck uses the
+existing `PullIntegrationTransport` reads under that Coordinator token, not
+the closed reader session or the supplemental profile), then call the existing
 `PullIntegrationTransport` at most once. Keep its head pinning, commit-parent
 verification and authenticated readback. GitHub does not provide an atomic
 gate-plus-effect transaction; do not claim this closes that race.
@@ -234,7 +236,13 @@ an explicit reviewed allowlist and tests before use.
 
 For publication, match the exact comment repository/issue URLs, id, bot and
 App identity, unchanged creation/update timestamps and body digest. A missing
-comment id cannot be recovered by guessing: return uncertain. For integration,
+comment id cannot be recovered by guessing: return uncertain. A
+publication left uncertain by a lost POST response is resolved by the next
+`integrate`, whose task 0060 gate reader lists the PR comments and finds the
+carrier if it exists. Re-publishing after an uncertain result may create a
+duplicate carrier of the same canonical line. PASS discovery selects the newest
+trusted carrier, so an identical duplicate replaces the original without
+changing the outcome. It still must not be created automatically. For integration,
 require the bound PR to be merged by the expected Coordinator bot, retrieve
 its merge SHA, and verify the exact two parents (gate base, reviewed head),
 alongside repository/PR identities. A PR merged differently is not confirmed
