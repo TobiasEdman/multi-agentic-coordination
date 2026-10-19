@@ -256,6 +256,14 @@ by the canonical verdict line in Tiers 1–3. **A report is not an
 observation**: the reviewer checks claims against the primary source, whether
 that is a cited paper, a data file, a test log or a live GitHub run.
 
+For remote PRs, the existing authenticated human-approval route is an explicit
+alternative when a reviewer model is unavailable. Follow
+[supported human review](cross-vendor-review.md#supported-review-when-one-model-is-unavailable):
+keep acceptance requirements, provide a decision brief and interactive support,
+and preserve exact-tuple approval and all other merge checks. This is human
+approval, not a claim of cross-runtime independence. It does not change Tier 0
+review validation or grant ownership of another runtime's tasks.
+
 Work graduates between tiers by a handoff with citations, never by copying:
 a study's synthesis is cited by the article section built on it; a hypothesis
 stated in a text becomes an experiment handoff that cites the text; an
