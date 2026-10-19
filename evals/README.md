@@ -257,12 +257,12 @@ one or two rows is noise.
 First use (task 0070, 2026-10-13, model `claude-sonnet-5-5`): a candidate
 prompt (`1af5d15b`) that spelled out each rule's definition was not adopted. It
 showed no agreement gain beyond noise on either half (dev +2 and held-out +1
-rows over round 2 in the full re-judge), it made rule attribution worse
-(held-out true-positive rule agreement 12/12 to 9/16 over three tuner runs
-each), and its held-out score is not a clean estimate: the diagnosis had seen
-all 34 re-found outcomes before the split was drawn. `JUDGE_PROMPT` stays at
-round 2 (`50bc3ff0`); the candidate is kept as `judge-prompt-1af5d15b.md` in
-the evidence directory.
+rows over round 2 in the full re-judge), its rule attribution was worse in the
+held-out tuner runs (true-positive rule agreement 12/12 to 9/16 over three runs
+each) though within noise in the full re-judge (5/9 to 6/9), and its held-out
+score is not a clean estimate: the diagnosis had seen all 34 re-found outcomes
+before the split was drawn. `JUDGE_PROMPT` stays at round 2 (`50bc3ff0`); the
+candidate is kept as `judge-prompt-1af5d15b.md` in the evidence directory.
 
 `test_mine_corrections.py` covers the stage-1 filter on synthetic fixtures
 (skill expansion, hook feedback, Swedish narration, genuine sv/en corrections,

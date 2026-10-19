@@ -61,7 +61,11 @@ def positive_int(value: str) -> int:
 
 
 def heldout_history(log: Path, prompt_sha256: str) -> list[dict]:
-    """Earlier held-out runs recorded for this prompt (any model)."""
+    """Earlier held-out runs recorded for this prompt (any model).
+
+    Lines that are not JSON objects (a damaged or hand-edited log) are
+    skipped, never fatal: the history is a warning, not a gate.
+    """
     if not log.exists():
         return []
     rows = []
@@ -70,7 +74,7 @@ def heldout_history(log: Path, prompt_sha256: str) -> list[dict]:
             row = json.loads(line)
         except ValueError:
             continue
-        if row.get("prompt_sha256") == prompt_sha256:
+        if isinstance(row, dict) and row.get("prompt_sha256") == prompt_sha256:
             rows.append(row)
     return rows
 
@@ -113,14 +117,15 @@ def run_eval(args: argparse.Namespace) -> None:
                 row = judged.get(v["candidate"]["cid"], {})
                 fh.write(json.dumps({"event": k, "hand": v["event"]["label"], "hand_rule": v["event"].get("rule_id"), **row},
                                     ensure_ascii=False) + "\n")
-        print(mc.agreement_line(f"{args.half} run {run}", a))
         if args.half == "heldout":
+            # logged before the score is shown, so a held-out score can never be seen without a record of it
             entry = {"ts": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "evaluation_started": started,
                      "prompt_sha256": mc.JUDGE_PROMPT_SHA256, "model": model, "requested_model": args.model,
                      "split_salt": mc.SPLIT_SALT, "run": run, "of_runs": args.runs, "n": a["n"], "agree": a["agree"],
                      "tp": a["tp"], "fp": a["fp"], "fn": a["fn"], "rule_agree": a["rule_agree"]}
             with log.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(entry) + "\n")
+        print(mc.agreement_line(f"{args.half} run {run}", a))
         if args.verbose:
             for k, v in sorted(found.items()):
                 row = judged.get(v["candidate"]["cid"], {})
