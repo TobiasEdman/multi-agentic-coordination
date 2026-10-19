@@ -102,6 +102,7 @@ def test_fresh_clone_without_receipts_directory_is_recovered(
     clone = tmp_path / "clone"
     _git(placeholder_install.repo, "clone", "-q", str(placeholder_install.repo), str(clone))
     clone = clone.resolve()
+    _configure_identity(clone)
     trusted_root = installer._git_common_dir(clone)
     assert not (trusted_root / "agentic-task").exists()
 
@@ -577,6 +578,11 @@ def _snapshot(install: PlaceholderInstall) -> dict[str, tuple[object, ...]]:
 
 def _git_init(repo: Path) -> None:
     subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    _configure_identity(repo)
+
+
+def _configure_identity(repo: Path) -> None:
+    # Repository-local, so tests never depend on the host's global git config.
     for key, value in (
         ("user.name", "test"),
         ("user.email", "test@example.invalid"),
