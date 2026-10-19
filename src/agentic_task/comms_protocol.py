@@ -71,6 +71,33 @@ from urllib.parse import quote
 
 from markdown_it import MarkdownIt
 
+from typing import Protocol, Any
+
+
+class GateReader(Protocol):
+    runtime: str
+    work_object: str
+    cleanup_status: str
+
+    def session(self) -> Any: ...
+    def comments(self) -> list: ...
+    def remember_carrier(self, verdict: dict, comments: list) -> None: ...
+    def bind_verdict(self, verdict: dict) -> None: ...
+    def carrier(self, identifier: int) -> dict: ...
+    def branch(self) -> dict: ...
+    def protection(self) -> dict: ...
+    def rules(self) -> list: ...
+    def check_runs(self, sha: str) -> list: ...
+    def pull_view(self) -> dict: ...
+    def rollup(self) -> list: ...
+    def live_base(self) -> dict: ...
+    def compare(self, reviewed: str, live: str) -> dict: ...
+    def files(self) -> list: ...
+    def pull_for_merge(self) -> dict: ...
+    def commit(self, sha: str) -> dict: ...
+    def finish(self, expected_base: str) -> tuple[dict, str]: ...
+
+
 SCHEMA_VERSION = "1"
 
 # US-COMMS-07 criterion 2: an actionability flip must be re-signalled to the
@@ -396,7 +423,7 @@ def _replay_gate_transitions(
     return [gate_id for gate_id, is_open in state.items() if is_open]
 
 
-def authenticated_gates(work_object: str) -> list[str]:
+def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -> list[str]:
     """Open gates for one work object, derived from the PRIMARY SOURCE.
 
     Gate declarations are published as canonical GATE lines on the work
@@ -434,7 +461,7 @@ def authenticated_gates(work_object: str) -> list[str]:
     """
     repo, number = _split_work_object(work_object)
     transitions: list[tuple[int, str, str, str]] = []
-    for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
+    for comment in (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments")):
         body = str(comment.get("body", ""))
         # Broad candidates only identify which authenticated history may be
         # ambiguous. They never create a transition or clear a gate.
@@ -2762,7 +2789,7 @@ def _is_app_id(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
-def _required_contexts(repo: str, branch: str) -> list[dict] | None:
+def _required_contexts(repo: str, branch: str, *, reader: GateReader | None = None) -> list[dict] | None:
     """The complete set of check requirements ``branch`` declares, or ``None``.
 
     Each requirement is ``{"context": str, "app_id": int | None}``. ``app_id``
@@ -2789,7 +2816,7 @@ def _required_contexts(repo: str, branch: str) -> list[dict] | None:
     # Classic protection. `protected` is a plain boolean on the branch object,
     # so "not protected" is read as a fact rather than inferred from a 404.
     try:
-        branch_object = _gh_json(["api", f"repos/{repo}/branches/{quote(branch, safe='')}"])
+        branch_object = (reader.branch() if reader is not None else _gh_json(["api", f"repos/{repo}/branches/{quote(branch, safe='')}"]))
     except (ProtocolError, json.JSONDecodeError):
         return None
     if not isinstance(branch_object, dict) or not isinstance(branch_object.get("protected"), bool):
@@ -2819,7 +2846,7 @@ def _required_contexts(repo: str, branch: str) -> list[dict] | None:
         # that does have classic protection (review requirements only, say).
         path = f"repos/{repo}/branches/{quote(branch, safe='')}/protection"
         try:
-            protection = _gh_json(["api", path])
+            protection = reader.protection() if reader is not None else _gh_json(["api", path])
         except (ProtocolError, json.JSONDecodeError):
             return None
         if not isinstance(protection, dict):
@@ -2853,7 +2880,7 @@ def _required_contexts(repo: str, branch: str) -> list[dict] | None:
     # a required check declared on page two is still required — collecting
     # page one alone authorizes a contract smaller than the branch has.
     try:
-        rules = _gh_json_all(f"repos/{repo}/rules/branches/{quote(branch, safe='')}")
+        rules = (reader.rules() if reader is not None else _gh_json_all(f"repos/{repo}/rules/branches/{quote(branch, safe='')}"))
     except (ProtocolError, json.JSONDecodeError):
         return None
     if not isinstance(rules, list):
@@ -2962,7 +2989,7 @@ def _gh_json_all_pages_field(path: str, field: str) -> list:
     return flat
 
 
-def _check_run_producers(repo: str, head_sha: str) -> dict[str, list]:
+def _check_run_producers(repo: str, head_sha: str, *, reader: GateReader | None = None) -> dict[str, list]:
     """Round-10 finding 2: map each check-run name at ``head_sha`` to the app
     ids that produced it.
 
@@ -2972,9 +2999,9 @@ def _check_run_producers(repo: str, head_sha: str) -> dict[str, list]:
     rather than a check run, say — which is not the same as an unconstrained
     one, and the evaluator refuses a bound requirement it cannot attribute.
     """
-    runs = _gh_json_all_pages_field(
+    runs = (reader.check_runs(head_sha) if reader is not None else _gh_json_all_pages_field(
         f"repos/{repo}/commits/{quote(head_sha, safe='')}/check-runs", "check_runs"
-    )
+    ))
     producers: dict[str, list] = {}
     for run in runs:
         _require(isinstance(run, dict), "check-run entry is not an object; refusing to guess")
@@ -2997,12 +3024,13 @@ def _split_work_object(work_object: str) -> tuple[str, int]:
     return repo, int(number)
 
 
-def verify_durable_verdict(verdict: dict, *, human_approval: bool = False) -> None:
+def verify_durable_verdict(verdict: dict, *, human_approval: bool = False, reader: GateReader | None = None) -> None:
     """Round 4 criterion 2: the durable carrier is fetched from GitHub and
     must be a comment on the verdict's own PR whose body carries the exact
     tuple and decision, and whose server-side created_at equals the
     verdict's durable_ts. A durable_ref that is not such a comment binds
     nothing."""
+    _require(not (reader is not None and human_approval), "reader does not support human approval")
     validate_verdict(verdict)
     repo, number = _split_work_object(verdict["work_object"])
     match = re.match(
@@ -3013,7 +3041,8 @@ def verify_durable_verdict(verdict: dict, *, human_approval: bool = False) -> No
         match is not None,
         f"durable_ref {verdict['durable_ref']!r} is not a comment URL on {verdict['work_object']}",
     )
-    comment = _gh_json(["api", f"repos/{repo}/issues/comments/{match.group(1)}"])
+    comment = (reader.carrier(int(match.group(1))) if reader is not None else
+               _gh_json(["api", f"repos/{repo}/issues/comments/{match.group(1)}"]))
     _require(isinstance(comment, dict), "unreadable verdict carrier comment")
     # Round-5 finding 1: exact source binding. The API tells us where the
     # comment truly lives; a rewritten durable_ref cannot borrow another
@@ -3307,12 +3336,12 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
     return count
 
 
-def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str]) -> dict:
+def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str], *, reader: GateReader | None = None) -> dict:
     """Round 4 criterion 1: the JIT snapshot is constructed here, from
     authenticated ``gh`` responses, and stamped with this function's own
     read time. The merge path never accepts a caller-authored snapshot."""
     repo, number = _split_work_object(verdict["work_object"])
-    view = _gh_json(
+    view = reader.pull_view() if reader is not None else _gh_json(
         [
             "pr",
             "view",
@@ -3332,7 +3361,8 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         isinstance(base_ref_name, str) and bool(base_ref_name),
         "PR base branch name is missing or invalid",
     )
-    checks = _gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,bucket"])
+    checks = (reader.rollup() if reader is not None else
+              _gh_json(["pr", "checks", str(number), "--repo", repo, "--json", "name,bucket"]))
     # Round-9 finding 3: GitHub timestamps have second resolution, so a BLOCK
     # posted in the same second as the PASS carrier is invisible to a
     # created_at comparison. Order by the immutable comment id instead, and
@@ -3340,14 +3370,15 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     carrier_id = int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
     # A timestamp API filter can discard same-second records before id ordering
     # ever sees them. Fetch all pages and filter solely by immutable comment id.
-    later = _gh_json_all(f"repos/{repo}/issues/{number}/comments")
+    later = (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments"))
     # Counted below, once the live base is known: under a carry-forward the
     # PASS is used against bases it never named, and a later BLOCK posted
     # against any of them is an objection it must not outrank.
     # A PR's baseRefOid can remain frozen after its target branch advances.
     # Bind approval to the live branch tip, read last to reduce staleness.
     # These separate reads still do not make evaluation and merge atomic.
-    base_ref = _gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(base_ref_name, safe='')}"])
+    base_ref = (reader.live_base() if reader is not None else
+                _gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(base_ref_name, safe='')}"]))
     _require(
         isinstance(base_ref, dict) and base_ref.get("ref") == f"refs/heads/{base_ref_name}",
         "live base branch response does not identify the exact requested ref",
@@ -3367,13 +3398,15 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # every present check to pass. A contract that could NOT be read yields
     # None, on which the evaluator refuses outright — an unreadable policy is
     # never treated as an absent one.
-    required_contexts = _required_contexts(repo, base_ref_name)
+    required_contexts = (_required_contexts(repo, base_ref_name, reader=reader)
+                         if reader is not None else _required_contexts(repo, base_ref_name))
     # Producer attribution for the observed checks. Read unconditionally so
     # the snapshot records what it saw rather than what the contract happened
     # to ask for; a contract read later cannot retroactively add evidence.
     head_sha = view.get("headRefOid")
     check_producers = (
-        _check_run_producers(repo, head_sha) if isinstance(head_sha, str) and head_sha else None
+        (_check_run_producers(repo, head_sha, reader=reader) if reader is not None
+         else _check_run_producers(repo, head_sha)) if isinstance(head_sha, str) and head_sha else None
     )
     # Read only when the base actually moved and the head is still the
     # reviewed one; otherwise there is nothing to carry forward and the
@@ -3381,7 +3414,8 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     base_carry_forward = None
     if base_object["sha"] != verdict["base_sha"] and head_sha == verdict["head_sha"]:
         base_carry_forward = _base_carry_forward_reading(
-            repo, number, verdict["head_sha"], verdict["base_sha"], base_object["sha"]
+            repo, number, verdict["head_sha"], verdict["base_sha"], base_object["sha"],
+            **({"reader": reader} if reader is not None else {}),
         )
     # Every base the move spans is scanned for a later BLOCK on this head: the
     # reviewed one, each main commit between, and the live tip. When the base
@@ -3396,6 +3430,12 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     later_blocks = sum(
         _later_block_count(dict(verdict, base_sha=sha), later, carrier_id) for sha in spanned
     )
+    if reader is not None:
+        # Score the final authenticated observation as well as checking its
+        # tuple. Discarding Q01 here could hide a new conflict/change request.
+        view, read_at = reader.finish(base_object["sha"])
+    else:
+        read_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     return {
         "head_sha": head_sha,
         "base_ref_name": base_ref_name,
@@ -3409,7 +3449,7 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         "open_declared_gates": list(open_declared_gates),
         "checks": checks,
         "merger_runtime": merger_runtime,
-        "read_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "read_at": read_at,
     }
 
 
@@ -3446,7 +3486,8 @@ def _paths_of(entries: object, *, cap: int) -> list[str] | None:
 
 
 def _base_carry_forward_reading(
-    repo: str, number: int, head_sha: str, verdict_base: str, live_base: str
+    repo: str, number: int, head_sha: str, verdict_base: str, live_base: str,
+    *, reader: GateReader | None = None,
 ) -> dict:
     """The authenticated readings behind a Phase 2c carry-forward.
 
@@ -3461,9 +3502,9 @@ def _base_carry_forward_reading(
         "merge_ref_sha": None, "merge_ref_parents": None, "merge_ref_check_runs": None,
     }
     try:
-        comparison = _gh_json(
+        comparison = (reader.compare(verdict_base, live_base) if reader is not None else _gh_json(
             ["api", f"repos/{repo}/compare/{verdict_base}...{live_base}?per_page=250&page=1"]
-        )
+        ))
         if isinstance(comparison, dict):
             status = comparison.get("status")
             total = comparison.get("total_commits")
@@ -3493,12 +3534,12 @@ def _base_carry_forward_reading(
         pass
     try:
         reading["pr_paths"] = _paths_of(
-            _gh_json_all(f"repos/{repo}/pulls/{number}/files"), cap=_PULL_FILES_CAP
+            (reader.files() if reader is not None else _gh_json_all(f"repos/{repo}/pulls/{number}/files")), cap=_PULL_FILES_CAP
         )
     except (ProtocolError, ValueError, OSError):
         pass
     try:
-        pull = _gh_json(["api", f"repos/{repo}/pulls/{number}"])
+        pull = reader.pull_for_merge() if reader is not None else _gh_json(["api", f"repos/{repo}/pulls/{number}"])
         merge_sha = pull.get("merge_commit_sha") if isinstance(pull, dict) else None
         pull_head = pull.get("head", {}).get("sha") if isinstance(pull, dict) else None
         if (
@@ -3511,7 +3552,7 @@ def _base_carry_forward_reading(
     merge_sha = reading["merge_ref_sha"]
     if merge_sha is not None:
         try:
-            commit = _gh_json(["api", f"repos/{repo}/git/commits/{merge_sha}"])
+            commit = reader.commit(merge_sha) if reader is not None else _gh_json(["api", f"repos/{repo}/git/commits/{merge_sha}"])
             parents = commit.get("parents") if isinstance(commit, dict) else None
             if (
                 isinstance(commit, dict) and commit.get("sha") == merge_sha
@@ -3526,9 +3567,9 @@ def _base_carry_forward_reading(
         # binding as ci-terminal-green. Every page is read; a page that is not
         # what it should be is an unreadable listing, recorded as None.
         try:
-            runs = _gh_json_all_pages_field(
+            runs = (reader.check_runs(merge_sha) if reader is not None else _gh_json_all_pages_field(
                 f"repos/{repo}/commits/{merge_sha}/check-runs", "check_runs"
-            )
+            ))
             recorded: list[dict] = []
             for run in runs:
                 if not isinstance(run, dict):
@@ -3655,6 +3696,7 @@ def run_merge_gate(
     verdict: dict,
     runtime_credential: dict,
     now: datetime | None = None,
+    *, reader: GateReader | None = None,
 ) -> tuple[bool, list[str]]:
     """THE merge-path entrypoint (round 4 criterion 7). Authenticates the
     EXECUTING runtime by its own App key and requires it to be the
@@ -3665,34 +3707,74 @@ def run_merge_gate(
     alone authorizes nothing (see the trust model in the module
     docstring). Merge only on (True, []). Unreadable gate or snapshot evidence
     may raise ProtocolError; the tool hook catches it and denies the merge."""
-    allowed, failures, _snapshot = merge_gate_reading(verdict, runtime_credential, now)
+    allowed, failures, _snapshot = merge_gate_reading(verdict, runtime_credential, now,
+                                                           **({"reader": reader} if reader is not None else {}))
     return allowed, failures
 
 
 def merge_gate_reading(
+    verdict: dict | None, runtime_credential: dict | None, now: datetime | None = None,
+    *, human_approval: bool = False, reader: GateReader | None = None,
+) -> tuple[bool, list[str], dict | None]:
+    """Canonical gate, with an optional bounded authenticated source reader.
+
+    The reader path selects its own primary PASS; caller expectations cannot
+    replace discovery, carrier authentication, replay, or the evaluator.
+    """
+    if reader is None:
+        return _merge_gate_reading(verdict, runtime_credential, now, human_approval=human_approval)
+    if human_approval:
+        return False, ["reader does not support human approval"], None
+    # Import only on this optional path: standalone installed hooks retain
+    # their dependency-free legacy behavior. Structural lookalikes must not
+    # replace App authentication with caller-authored normalized observations.
+    from agentic_task.review_gate_reader import VerifiedGateReader
+
+    if type(reader) is not VerifiedGateReader:
+        return False, ["reader must be the fixed authenticated VerifiedGateReader"], None
+    result: tuple[bool, list[str], dict | None]
+    try:
+        with reader.session():
+            selected = latest_pass_verdict(reader.work_object, reader.runtime, reader=reader)
+            _require(verdict is None or verdict == selected, "caller verdict differs from authenticated discovery")
+            _require(runtime_credential is None, "reader requires explicit App identities, not legacy credentials")
+            reader.bind_verdict(selected)
+            result = _merge_gate_reading(selected, {"runtime": reader.runtime}, now, reader=reader)
+    except (ProtocolError, ValueError, TypeError, KeyError, AttributeError):
+        result = False, [getattr(reader, "failure_reason", None) or "verified-reader: authenticated evidence unavailable"], None
+    if reader.cleanup_status != "completed":
+        return False, result[1] + ["verified-reader: credential cleanup " + reader.cleanup_status], result[2]
+    return result
+
+
+def _merge_gate_reading(
     verdict: dict,
     runtime_credential: dict,
     now: datetime | None = None,
-    *, human_approval: bool = False,
+    *, human_approval: bool = False, reader: GateReader | None = None,
 ) -> tuple[bool, list[str], dict | None]:
     """``run_merge_gate`` plus the snapshot it scored, for callers that must
     act on what the gate SAW rather than only on whether it allowed: the
     integrator binds the merge's first parent to the live base the snapshot
     read, which differs from the verdict's base under a carry-forward. The
     snapshot is ``None`` when the gate refused before reading GitHub."""
-    try:
-        authenticate_runtime(
-            runtime_credential["runtime"],
-            runtime_credential["app_id"],
-            runtime_credential["private_key_file"],
-        )
-    except (ProtocolError, KeyError) as error:
-        return False, [f"runtime-identity: {error}"], None
+    if reader is None:
+        try:
+            authenticate_runtime(
+                runtime_credential["runtime"],
+                runtime_credential["app_id"],
+                runtime_credential["private_key_file"],
+            )
+        except (ProtocolError, KeyError) as error:
+            return False, [f"runtime-identity: {error}"], None
     try:
         if human_approval:
             verify_durable_verdict(verdict, human_approval=True)
         else:
-            verify_durable_verdict(verdict)
+            if reader is None:
+                verify_durable_verdict(verdict)
+            else:
+                verify_durable_verdict(verdict, reader=reader)
     except ProtocolError as error:
         return False, [f"durable-verdict: {error}"], None
     executor = verdict["author_runtime"] if human_approval else verdict["reviewer_runtime"]
@@ -3703,8 +3785,10 @@ def merge_gate_reading(
             None,
         )
     merger_runtime = runtime_credential["runtime"]
-    declared = authenticated_gates(verdict["work_object"])
-    jit = gh_jit_snapshot(verdict, merger_runtime, declared)
+    declared = (authenticated_gates(verdict["work_object"], reader=reader) if reader is not None
+                else authenticated_gates(verdict["work_object"]))
+    jit = (gh_jit_snapshot(verdict, merger_runtime, declared, reader=reader) if reader is not None
+           else gh_jit_snapshot(verdict, merger_runtime, declared))
     if human_approval:
         # Human consent replaces cross-runtime review, never a BLOCK. Scan
         # the whole history, including objections predating the approval.
@@ -5432,11 +5516,12 @@ def merge_target_from_hook(payload: dict) -> tuple[str, int, str] | None:
     return repo, int(number), matched_head
 
 
-def latest_pass_verdict(work_object: str, reviewer_runtime: str) -> dict:
+def latest_pass_verdict(work_object: str, reviewer_runtime: str, *, reader: GateReader | None = None) -> dict:
     """Load the newest canonical PASS carrier for one work object."""
     repo, number = _split_work_object(work_object)
     candidates: list[tuple[int, dict]] = []
-    for comment in _gh_json_all(f"repos/{repo}/issues/{number}/comments"):
+    history = reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments")
+    for comment in history:
         # Only eligible carriers participate in discovery/ranking. Otherwise
         # an untrusted canonical PASS can outrank a genuine one and deny work
         # when verification later rejects its author. Eligibility is not
@@ -5473,7 +5558,10 @@ def latest_pass_verdict(work_object: str, reviewer_runtime: str) -> dict:
             )
         )
     _require(bool(candidates), f"no canonical PASS by {reviewer_runtime} for {work_object}")
-    return max(candidates, key=lambda item: item[0])[1]
+    selected = max(candidates, key=lambda item: item[0])[1]
+    if reader is not None:
+        reader.remember_carrier(selected, history)
+    return selected
 
 
 def reviewer_credential(runtime: str, home: Path | None = None) -> dict:

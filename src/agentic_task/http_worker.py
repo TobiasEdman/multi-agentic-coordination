@@ -18,7 +18,7 @@ import time
 from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import ProxyHandler, HTTPRedirectHandler, Request, build_opener
 
 MAX_METADATA_BYTES = 65_536
 MAX_REQUEST_BYTES = 1_048_576
@@ -166,7 +166,9 @@ def _validate_request(value: Any) -> dict[str, Any]:
     return value
 
 
-def _exchange(opener: Any, metadata: dict[str, Any], body: bytes) -> tuple[dict[str, Any], bytes]:
+def _exchange(
+    opener: Any, metadata: dict[str, Any], body: bytes, *, reject_duplicate_links: bool = False,
+) -> tuple[dict[str, Any], bytes]:
     request = Request(
         metadata["url"],
         data=body if metadata["has_body"] else None,
@@ -179,6 +181,10 @@ def _exchange(opener: Any, metadata: dict[str, Any], body: bytes) -> tuple[dict[
         response = exc
     # HTTPError also owns a response stream and must be closed on every path.
     with response:
+        # Preserve the legacy mapping envelope, but never let the restricted
+        # reader lose a pagination field in dict's last-value normalization.
+        if reject_duplicate_links and len(response.headers.get_all("Link", [])) > 1:
+            raise OSError("duplicate Link header")
         headers = dict(response.headers.items())
         header = {"nonce": metadata["nonce"], "status": response.code, "headers": headers}
         metadata_bytes(header)
@@ -195,9 +201,11 @@ def _exchange(opener: Any, metadata: dict[str, Any], body: bytes) -> tuple[dict[
         return header, data
 
 
-def serve(channel: socket.socket, owner_pid: int) -> None:
+def serve(channel: socket.socket, owner_pid: int, *,
+          inherit_network_environment: bool = True) -> None:
     watchdog = _Watchdog(owner_pid)
-    opener = build_opener(_NoRedirects())
+    opener = (build_opener(_NoRedirects()) if inherit_network_environment
+              else build_opener(ProxyHandler({}), _NoRedirects()))
     try:
         while True:
             # Idle EOF retires the helper without a cadence-dependent timeout.
@@ -216,7 +224,10 @@ def serve(channel: socket.socket, owner_pid: int) -> None:
             if body and not request["has_body"]:
                 raise ValueError("invalid HTTP helper body")
             try:
-                header, response = _exchange(opener, request, body)
+                header, response = _exchange(
+                    opener, request, body,
+                    **({"reject_duplicate_links": True} if not inherit_network_environment else {}),
+                )
             except Exception:
                 # No URL, bearer, body or raw exception leaves the helper on failure.
                 header, response = {"nonce": request["nonce"], "error": "transport_failed"}, b""
@@ -230,10 +241,10 @@ def serve(channel: socket.socket, owner_pid: int) -> None:
 
 def main() -> int:
     try:
-        if len(sys.argv) != 3:
+        if len(sys.argv) not in (3, 4) or (len(sys.argv) == 4 and sys.argv[3] != "--no-network-environment"):
             return 2
         with socket.socket(fileno=int(sys.argv[1])) as channel:
-            serve(channel, int(sys.argv[2]))
+            serve(channel, int(sys.argv[2]), inherit_network_environment=len(sys.argv) == 3)
         return 0
     except Exception:
         return 2
