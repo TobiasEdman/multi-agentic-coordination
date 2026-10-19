@@ -910,19 +910,107 @@ def wake_children(repo: Path, tmp_path: Path):
         child.communicate(timeout=5)
 
 
-def _wait_for_wake_lock(root: Path, child: subprocess.Popen) -> None:
+def _wait_for_wake_lock(
+    root: Path, child: subprocess.Popen, *, watcher_pid: int | None = None,
+) -> None:
+    watcher_pid = child.pid if watcher_pid is None else watcher_pid
     deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         assert child.poll() is None, "watcher exited before acquiring its lock"
-        for path in (root / "session-inbox" / ".wake").glob("*.watch.lock"):
-            with path.open("rb") as stream:
-                try:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    return
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        try:
+            os.kill(watcher_pid, 0)
+        except ProcessLookupError as exc:
+            raise AssertionError("watcher exited before acquiring its lock") from exc
+        # Production publishes these states atomically only after acquiring
+        # the lock. Taking that lock here could suppress replacement startup.
+        for path in (root / "session-inbox" / ".wake").glob("*.status.json"):
+            status = json.loads(path.read_text())
+            if status.get("pid") == watcher_pid and status.get("state") in {
+                "watching", "rate_limited",
+            }:
+                return
         time.sleep(0.01)
     pytest.fail("watcher did not retain its lock")
+
+
+@pytest.fixture
+def readiness_child():
+    """A real owned PID for observer-only status fixtures."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        yield child
+    finally:
+        if child.poll() is None:
+            child.terminate()
+        child.communicate(timeout=5)
+
+
+def _write_readiness_status(root: Path, pid: int, state: str) -> None:
+    wake = root / "session-inbox" / ".wake"
+    wake.mkdir(parents=True, exist_ok=True)
+    temporary = wake / "observer.status.tmp"
+    temporary.write_text(json.dumps({"schema_version": 1, "pid": pid, "state": state}))
+    temporary.replace(wake / "observer.status.json")
+
+
+@pytest.mark.parametrize("state", ["watching", "rate_limited"])
+def test_wake_readiness_observation_never_takes_watch_lock(
+    tmp_path, readiness_child, monkeypatch, state,
+):
+    _write_readiness_status(tmp_path, readiness_child.pid, state)
+    (tmp_path / "session-inbox/.wake/observer.watch.lock").touch()
+
+    def refuse_lock(*_args):
+        pytest.fail("readiness observation attempted to acquire the watcher lock")
+
+    with monkeypatch.context() as observer:
+        observer.setattr(fcntl, "flock", refuse_lock)
+        _wait_for_wake_lock(tmp_path, readiness_child)
+    assert readiness_child.poll() is None
+
+
+@pytest.mark.parametrize("stale", ["previous-pid", "timeout", "notified", "parent_exited", "error"])
+def test_wake_readiness_ignores_stale_pid_and_terminal_status(
+    tmp_path, readiness_child, monkeypatch, stale,
+):
+    pid = readiness_child.pid + 1 if stale == "previous-pid" else readiness_child.pid
+    state = "watching" if stale == "previous-pid" else stale
+    _write_readiness_status(tmp_path, pid, state)
+    observations = []
+
+    def publish_current_status(_delay):
+        observations.append(stale)
+        _write_readiness_status(tmp_path, readiness_child.pid, "watching")
+
+    with monkeypatch.context() as observer:
+        observer.setattr(time, "sleep", publish_current_status)
+        _wait_for_wake_lock(tmp_path, readiness_child)
+    assert observations == [stale], "stale or terminal status was accepted as readiness"
+    assert readiness_child.poll() is None
+
+
+def test_wake_readiness_rejects_exited_child_despite_active_status(tmp_path, readiness_child):
+    _write_readiness_status(tmp_path, readiness_child.pid, "watching")
+    readiness_child.terminate()
+    readiness_child.communicate(timeout=5)
+    with pytest.raises(AssertionError, match="watcher exited before acquiring its lock"):
+        _wait_for_wake_lock(tmp_path, readiness_child)
+
+
+def test_wake_readiness_checks_actual_watcher_liveness(tmp_path, readiness_child):
+    watcher = subprocess.Popen(
+        [sys.executable, "-c", "pass"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    watcher.communicate(timeout=5)
+    _write_readiness_status(tmp_path, watcher.pid, "watching")
+    assert readiness_child.poll() is None
+    with pytest.raises(AssertionError, match="watcher exited before acquiring its lock"):
+        _wait_for_wake_lock(tmp_path, readiness_child, watcher_pid=watcher.pid)
 
 
 def _assert_body_free_wake(child: subprocess.Popen, sent: dict, root: Path) -> None:
@@ -2224,7 +2312,7 @@ time.sleep(15)
     )
     child_pid = int(parent.stdout.readline())
     try:
-        _wait_for_wake_lock(root, parent)
+        _wait_for_wake_lock(root, parent, watcher_pid=child_pid)
         parent.terminate()
         parent.communicate(timeout=5)
         lock = next((root / "session-inbox" / ".wake").glob("*.watch.lock"))
