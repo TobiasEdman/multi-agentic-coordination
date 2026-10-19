@@ -24,12 +24,14 @@ job (`pytest tests/`) runs them too.
 |---|---|
 | `fixtures/corrections.json` | 58 hand-labelled user-turn correction events (set 1) |
 | `fixtures/verdicts.json` | 268 structured PASS/BLOCK review verdicts on this repo's PRs (set 2) |
+| `fixtures/corrections-judge-split.json` | recorded dev/held-out split of set 1 for judge-prompt work |
 | `fixtures/replay_dry_run.json` | four synthetic replay cases for the §6 harness; no transcript text |
 | `schemas/*.schema.json` | JSON Schema for both sets |
 | `rule_detectors.py` | the regex correction detectors, vendored verbatim from the research scripts |
 | `replay.py` | the replay-eval interface from the design report §6: stub environment, paired metrics, thresholds |
 | `test_rule_regression.py` | the harness |
 | `tools/build_corrections.py` | hand-label table and builder for set 1 (needs the private research dir) |
+| `tools/tune_judge.py` | scores the miner's current judge prompt on one half of the split |
 | `tools/build_verdicts.py` | builder for set 2 (needs `gh` auth; reads GitHub, never stores bodies) |
 
 ## Set 1: `corrections`
@@ -235,6 +237,32 @@ session + turn. Hook causes in the report are stated only where the record
 shows them (turn positions; for §6 whether the 200-character excerpt of the
 recorded action contains `git commit`, otherwise unknown); where nothing in
 the record supports a cause it is marked not derivable.
+
+**Changing the judge prompt.** The hand labels are the only yardstick, so
+prompt work must not be fitted to all of them.
+`fixtures/corrections-judge-split.json` splits the 58 events by label into a
+dev and a held-out half (`split_fixture`: within a label, ids ordered by
+`sha256("judge-split-v1:<id>")`, alternating; it depends on the fixture alone).
+Edit `JUDGE_PROMPT`, score it with
+`python evals/tools/tune_judge.py eval --half dev --runs 3`, and score
+`--half heldout --confirm-final` once, for the prompt you keep; every held-out
+run is appended to `heldout-evaluations.jsonl` in the evidence directory, and
+earlier runs of the same prompt are printed first. The tuner calls the same
+isolated `judge_batch` and writes its rows to a scratch directory, never to the
+audit's `judged.jsonl`. The report prints agreement for all re-found rows, per
+half, and per recorded (prompt, model) pair. Each half has under twenty re-found
+rows and the same prompt moves by a row or two between runs, so a difference of
+one or two rows is noise.
+
+First use (task 0070, 2026-10-13, model `claude-sonnet-5-5`): a candidate
+prompt (`1af5d15b`) that spelled out each rule's definition was not adopted. It
+showed no agreement gain beyond noise on either half (dev +2 and held-out +1
+rows over round 2 in the full re-judge), it made rule attribution worse
+(held-out true-positive rule agreement 12/12 to 9/16 over three tuner runs
+each), and its held-out score is not a clean estimate: the diagnosis had seen
+all 34 re-found outcomes before the split was drawn. `JUDGE_PROMPT` stays at
+round 2 (`50bc3ff0`); the candidate is kept as `judge-prompt-1af5d15b.md` in
+the evidence directory.
 
 `test_mine_corrections.py` covers the stage-1 filter on synthetic fixtures
 (skill expansion, hook feedback, Swedish narration, genuine sv/en corrections,
