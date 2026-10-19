@@ -3320,42 +3320,198 @@ def test_merge_hook_fails_closed_on_unqualified_target():
     assert "requires --repo owner/repo" in output["permissionDecisionReason"]
 
 
-def test_merge_hook_consumes_run_merge_gate(monkeypatch):
-    verdict = _verdict()
-    monkeypatch.setattr(cp, "latest_pass_verdict", lambda work_object, runtime: verdict)
-    monkeypatch.setattr(cp, "reviewer_credential", lambda runtime, home=None: CRED)
-    calls = []
+def _refuse_gate_lookup(monkeypatch):
+    """The hook must refuse a human-token merge without consulting the gate:
+    a PASS does not make a merge under the human's login acceptable."""
 
-    def gate(candidate, credential):
-        calls.append((candidate, credential))
-        return True, []
+    def unexpected(*args, **kwargs):
+        raise AssertionError("the merge hook consulted the verdict or gate")
 
-    monkeypatch.setattr(cp, "run_merge_gate", gate)
+    for name in ("latest_pass_verdict", "reviewer_credential", "run_merge_gate"):
+        monkeypatch.setattr(cp, name, unexpected)
+
+
+def test_merge_hook_refuses_gh_pr_merge_even_with_a_pass(monkeypatch):
+    # multi-agentic#163 merged this way on 2026-10-08 with a canonical PASS and
+    # an allowing gate, and GitHub recorded the human as the merger.
+    _refuse_gate_lookup(monkeypatch)
     result = cp.hook_merge_gate(
         _merge_hook_payload(
             f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"
         ),
-        "codex",
-    )
-    assert "permissionDecision" not in result["hookSpecificOutput"]
-    assert verdict["head_sha"] in result["hookSpecificOutput"]["additionalContext"]
-    assert calls == [(verdict, CRED)]
+        "claude",
+    )["hookSpecificOutput"]
+    assert result["permissionDecision"] == "deny"
+    reason = result["permissionDecisionReason"]
+    assert "human-token-merge" in reason
+    assert "TobiasEdman/multi-agentic#47" in reason
+    assert "Next: Reviewer:" in reason and "agentic-task integrate" in reason
+    assert "additionalContext" not in result
 
 
-def test_merge_hook_propagates_gate_block(monkeypatch):
-    monkeypatch.setattr(cp, "latest_pass_verdict", lambda work_object, runtime: _verdict())
-    monkeypatch.setattr(cp, "reviewer_credential", lambda runtime, home=None: CRED)
-    monkeypatch.setattr(
-        cp, "run_merge_gate", lambda verdict, credential: (False, ["tuple-unchanged"])
-    )
-    result = cp.hook_merge_gate(
-        _merge_hook_payload(
-            f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"
-        ),
-        "codex",
-    )
-    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert "tuple-unchanged" in result["hookSpecificOutput"]["permissionDecisionReason"]
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh api -X PUT repos/TobiasEdman/multi-agentic/pulls/47/merge",
+        "gh api --method PUT /repos/A/B/pulls/47/merge -f merge_method=merge",
+        "gh api --method=PUT repos/A/B/pulls/47/merge",
+        "gh api -XPUT repos/A/B/pulls/47/merge",
+        "gh api repos/A/B/pulls/47/merge -f sha=abc",
+        'gh api -X "$M" repos/A/B/pulls/47/merge',
+        'gh api -X PUT "$BASE/pulls/47/merge"',
+        "gh api -X POST repos/A/B/merges -f base=main -f head=feature",
+        "gh api repos/A/B/merges -f base=main -f head=feature",
+        "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"X\"}) "
+        "{ clientMutationId } }'",
+        "gh api graphql -f query='mutation { enablePullRequestAutoMerge(input: "
+        "{pullRequestId: \"X\"}) { clientMutationId } }'",
+        "gh api graphql --input mutation.json",
+        "gh api graphql -F query=@mutation.graphql",
+        "GH_TOKEN=x gh api -X PUT repos/A/B/pulls/47/merge",
+        "cd /tmp && gh api -X PUT repos/A/B/pulls/47/merge",
+        "/opt/homebrew/bin/gh api -X PUT repos/A/B/pulls/47/merge",
+        "gh api -X PUT repos/A/B/pulls/47/merge; echo done",
+        "gh api 'repos/A/B/pulls/47/merge?x=1&y=2' -X PUT",
+        "bash -c 'gh api -X PUT repos/A/B/pulls/47/merge'",
+        "eval gh api -X PUT repos/A/B/pulls/47/merge",
+        # Review findings on the first draft, each a miss before the fix.
+        "echo start\ngh api -X PUT repos/A/B/pulls/47/merge",
+        "bash -lc 'gh api -X PUT repos/A/B/pulls/47/merge'",
+        "bash -ec 'gh api -X PUT repos/A/B/pulls/47/merge'",
+        "gh api -X PUT repos/A/B/pulls/47/merge>/dev/null",
+        "gh api -X PUT repos/A/B/pulls/47/merge|jq .",
+        "gh api https://api.github.com/graphql -f query='mutation { mergePullRequest(input: "
+        "{pullRequestId: \"X\"}) { clientMutationId } }'",
+        "gh api /graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"X\"}) "
+        "{ clientMutationId } }'",
+        "gh api graphql -f query='mutation { mergeBranch(input: {repositoryId: \"R\", "
+        "base: \"main\", head: \"x\"}) { clientMutationId } }'",
+        "gh api graphql -f query='mutation { enqueuePullRequest(input: "
+        "{pullRequestId: \"X\"}) { clientMutationId } }'",
+        "gh api graphql -f query='mutation {\n  mergePullRequest(input: {pullRequestId: \"X\"})"
+        " {\n    clientMutationId\n  }\n}'",
+        # Codex review 6069355929 on head d74221bf; each returned no decision.
+        "gh api -X PUT repos/A/B/pulls/47/merge # -X GET",
+        "gh api -X PUT repos/A/B/pulls/47/merge;echo -X GET",
+        "gh api -iX PUT repos/A/B/pulls/47/merge",
+        "gh api -iXPUT repos/A/B/pulls/47/merge",
+        "gh api graphql>/dev/null -f query='mutation { mergePullRequest(input: "
+        "{pullRequestId: \"X\"}) { clientMutationId } }'",
+        # Further forms the structural parser now reaches.
+        "gh api a#b -X PUT repos/A/B/pulls/47/merge && gh api -X PUT repos/A/B/pulls/47/merge",
+        "echo $(gh api -X PUT repos/A/B/pulls/47/merge) done",
+        "gh api --method=PUT repos/A/B/pulls/47/merge 2>/dev/null",
+        "gh api graphql -f query='mutation M($id: ID!) { m: mergePullRequest(input: "
+        "{pullRequestId: $id}) { clientMutationId } }' -f id=X",
+        "gh api graphql -f query='mutation { ...F } fragment F on Mutation { "
+        "mergePullRequest(input: {pullRequestId: \"X\"}) { clientMutationId } }'",
+        'gh api graphql -f query="$Q"',
+        # Codex supplemental review 6070447449 on head ecc7172c; each returned
+        # no decision there.
+        r"gh api repos/A/B/pulls/47/merge -H X-Note:\ #tag -X PUT",
+        "gh api graphql -f query='mutation query { mergePullRequest(input: "
+        "{pullRequestId: \"X\"}) { clientMutationId } }'",
+        "gh api graphql -f query='mutation M($subscription: ID! = \"X\") { mergePullRequest("
+        "input: {pullRequestId: $subscription}) { clientMutationId } }'",
+        'gh api graphql -f query="mutation { $FIELD(input: {pullRequestId: \\"X\\"}) '
+        '{ clientMutationId } }"',
+        'echo "$(gh api -X PUT repos/A/B/pulls/47/merge)"',
+        "echo `gh api -X PUT repos/A/B/pulls/47/merge`",
+        "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"X\"}) "
+        "{ clientMutationId } ...Unknown }'",
+        # Codex review 6070909454 on head b67d212e; each returned no decision.
+        'echo "${MISSING:-$(gh api -X PUT repos/A/B/pulls/47/merge)}"',
+        'echo "${SET:+$(gh api -X PUT repos/A/B/pulls/47/merge)}"',
+        "gh api graphql -f query='query Read($x:) { viewer { login } }'",
+        "gh api graphql -f query='query { repository(owner:, name: \"B\") { name } }'",
+        # A real merge on a later line of a script must still be refused.
+        "echo start\ngh api -X PUT repos/A/B/pulls/47/merge\necho end",
+        # Codex review 6075594206 on head 315a94ae; each returned no decision.
+        "echo \"${MISSING:-'$(gh api -X PUT repos/A/B/pulls/47/merge)'}\"",
+        "echo \"${SET:+'$(gh api -X PUT repos/A/B/pulls/47/merge)'}\"",
+        "echo \"${MISSING:- #$(gh api -X PUT repos/A/B/pulls/47/merge)}\"",
+        "gh api graphql -f query='query Read($x: Int = $y) { viewer { login } }'",
+        "gh api graphql -f query='query Read($x: Input = {a: [$y]}) { viewer { login } }'",
+    ],
+)
+def test_merge_hook_refuses_gh_api_merges(monkeypatch, command):
+    _refuse_gate_lookup(monkeypatch)
+    result = cp.hook_merge_gate(_merge_hook_payload(command), "claude")["hookSpecificOutput"]
+    assert result["permissionDecision"] == "deny"
+    assert "human-token-merge" in result["permissionDecisionReason"]
+    assert "agentic-task integrate" in result["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh api repos/A/B/pulls/47/merge",
+        "gh api -X GET repos/A/B/pulls/47/merge",
+        "gh api repos/A/B/pulls/47 --jq .merged_by.login",
+        "gh api 'repos/A/B/pulls?state=closed&per_page=5' --jq '.[].merged_by.login'",
+        "gh api -X PUT repos/A/B/pulls/47/update-branch",
+        "gh api graphql -f query='query { repository(owner: \"A\", name: \"B\") "
+        "{ pullRequest(number: 47) { merged } } }'",
+        "echo gh api -X PUT repos/A/B/pulls/47/merge",
+        "grep -n mergePullRequest src/agentic_task/comms_protocol.py",
+        "git log --merges --oneline",
+        # `-f` never reads a file, so `@me` is a literal value, not a hidden query.
+        "gh api graphql -f query='query { viewer { login } }' -f owner=@me",
+        # An unparseable command that only reads must not be refused.
+        "gh api repos/A/B/pulls/47/merge --jq . <<EOF\nit's a read\nEOF",
+        # Codex review 6069355929 on head d74221bf; each was refused.
+        "gh api -X=GET repos/A/B/pulls/47/merge",
+        "gh api graphql -f query='query { mergePullRequest: viewer { login } }'",
+        "gh api graphql -f query='query { search(query: \"mergePullRequest\", type: ISSUE, "
+        "first: 1) { issueCount } }'",
+        # A mutation that is not a merge, and a read with a redirect.
+        "gh api graphql -f query='mutation { addComment(input: {subjectId: \"X\", body: "
+        "\"y\"}) { clientMutationId } }'",
+        "gh api repos/A/B/pulls/47/merge 2>/dev/null",
+        "gh api -i repos/A/B/pulls/47/merge",
+        # Codex supplemental review 6070447449 on head ecc7172c; each was refused.
+        "echo ';' gh api -X PUT repos/A/B/pulls/47/merge",
+        r"echo \; gh api -X PUT repos/A/B/pulls/47/merge",
+        "gh api graphql -f query='mutation M($mergePullRequest: ID!) { addComment(input: "
+        "{subjectId: $mergePullRequest, body: \"test\"}) { clientMutationId } }' "
+        "-f mergePullRequest=X",
+        # Controls the structural lexer must keep: a real comment, GraphQL
+        # variables in single quotes, and a literal dollar in a read.
+        "gh api repos/A/B/pulls/47/merge # -X PUT",
+        "gh api graphql -f query='query Q($n: Int!) { viewer { login } }' -F n=1",
+        "gh api 'repos/A/B/pulls/47/merge?note=$HOME'",
+        "echo '$(gh api -X PUT repos/A/B/pulls/47/merge)'",
+        "gh api graphql -f query='query { search(query: \"$FIELD\", type: ISSUE, first: 1) "
+        "{ issueCount } }'",
+        # operationName selects the read; the merge mutation in the document never runs.
+        "gh api graphql -f operationName=Read -f query='query Read { viewer { login } } "
+        "mutation Merge { mergePullRequest(input: {pullRequestId: \"X\"}) "
+        "{ clientMutationId } }'",
+        "gh api -XGET repos/A/B/pulls/47/merge -f detail=true",
+        # Codex review 6070909454 on head b67d212e; each was refused.
+        "echo 'example:\ngh api -X PUT repos/A/B/pulls/47/merge\nend'",
+        'echo "example:\ngh api -X PUT repos/A/B/pulls/47/merge\nend"',
+        # Inert parameter-expansion controls.
+        "echo \"${MISSING:-gh api -X PUT repos/A/B/pulls/47/merge}\"",
+        "echo ${SET:+'$(gh api -X PUT repos/A/B/pulls/47/merge)'}",
+        # Codex review 6075594206 on head 315a94ae: refused there, inert data.
+        "echo 'example:\ngh pr merge 47 --repo A/B --match-head-commit " + "a" * 40 + "\nend'",
+    ],
+)
+def test_merge_hook_leaves_reads_and_mentions_alone(monkeypatch, command):
+    _refuse_gate_lookup(monkeypatch)
+    assert cp.hook_merge_gate(_merge_hook_payload(command), "claude") is None
+
+
+def test_merge_hook_main_refuses_a_gh_api_merge(monkeypatch, capsys):
+    import io
+    _refuse_gate_lookup(monkeypatch)
+    payload = _merge_hook_payload("gh api -X PUT repos/A/B/pulls/47/merge")
+    monkeypatch.setattr(cp.sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert cp._merge_hook_main(["--hook-runtime", "claude"]) == 0
+    result = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert result["permissionDecision"] == "deny"
+    assert "human-token-merge" in result["permissionDecisionReason"]
 
 
 @pytest.mark.parametrize(
@@ -3375,6 +3531,7 @@ def test_merge_hook_propagates_gate_block(monkeypatch):
         ("durable-verdict: edited carrier", "Reviewer", "unedited authenticated carrier"),
         ("command-target: missing head", "Caller", "explicit repository, PR and reviewed head"),
         ("gate-error: unreadable evidence", "Reviewer", "authenticated evidence"),
+        ("human-token-merge: gh pr merge", "Reviewer", "agentic-task integrate"),
     ],
 )
 def test_gate_refusal_names_actor_and_remedy(failure, actor, action):
@@ -3427,20 +3584,6 @@ def test_gate_refusal_for_a_closed_pr_checks_applicability_first():
     assert "PR is still open and applicable" in message
 
 
-def test_merge_hook_displays_remedy_without_changing_denial(monkeypatch):
-    monkeypatch.setattr(cp, "latest_pass_verdict", lambda *args: _verdict())
-    monkeypatch.setattr(cp, "reviewer_credential", lambda *args: CRED)
-    monkeypatch.setattr(cp, "run_merge_gate", lambda *args: (False, ["declared-gates"]))
-    result = cp.hook_merge_gate(
-        _merge_hook_payload(
-            f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {HEAD}"
-        ), "codex",
-    )["hookSpecificOutput"]
-    assert result["permissionDecision"] == "deny"
-    assert "Next: Declaring runtime:" in result["permissionDecisionReason"]
-    assert "additionalContext" not in result
-
-
 def test_merge_hook_payload_error_has_remedy_and_stays_denied(monkeypatch, capsys):
     import io
     monkeypatch.setattr(cp.sys, "stdin", io.StringIO("[]"))
@@ -3464,20 +3607,36 @@ def test_merge_hook_rejects_non_jit_safe_invocations(command, reason):
     assert reason in result["hookSpecificOutput"]["permissionDecisionReason"]
 
 
-def test_merge_hook_rejects_head_not_bound_to_pass(monkeypatch):
-    monkeypatch.setattr(cp, "latest_pass_verdict", lambda work_object, runtime: _verdict())
-    other = "f" * 40
-    result = cp.hook_merge_gate(
-        _merge_hook_payload(
-            f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {other}"
-        ),
-        "codex",
-    )
-    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert (
-        "does not match the durable PASS head"
-        in result["hookSpecificOutput"]["permissionDecisionReason"]
-    )
+@pytest.mark.parametrize(
+    "command",
+    [
+        f"echo start\ngh pr merge 47 --repo A/B --match-head-commit {HEAD}",
+        f"cd /tmp\ngh pr merge 47 --repo A/B --match-head-commit {HEAD}\necho done",
+    ],
+)
+def test_merge_hook_refuses_gh_pr_merge_on_a_later_line(monkeypatch, command):
+    # POSIX shlex folds the newline into whitespace, so before 0049 the merge
+    # on line two was never in command position and the hook had no decision.
+    _refuse_gate_lookup(monkeypatch)
+    result = cp.hook_merge_gate(_merge_hook_payload(command), "claude")["hookSpecificOutput"]
+    assert result["permissionDecision"] == "deny"
+    assert "human-token-merge" in result["permissionDecisionReason"]
+    assert "A/B#47" in result["permissionDecisionReason"]
+
+
+def test_merge_hook_refuses_every_head_without_reading_a_verdict(monkeypatch):
+    # Before 0049 a head bound to the PASS was allowed and any other head was
+    # refused against the verdict. Now neither is read: both are refused.
+    _refuse_gate_lookup(monkeypatch)
+    for head in (HEAD, "f" * 40):
+        result = cp.hook_merge_gate(
+            _merge_hook_payload(
+                f"gh pr merge 47 --repo TobiasEdman/multi-agentic --match-head-commit {head}"
+            ),
+            "codex",
+        )["hookSpecificOutput"]
+        assert result["permissionDecision"] == "deny"
+        assert "human-token-merge" in result["permissionDecisionReason"]
 
 
 # ------------- round 11: the universal-deny regression, dead

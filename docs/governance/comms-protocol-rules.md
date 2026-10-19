@@ -9,12 +9,12 @@ käll-, aktörs- och identitetsbunden med verifiering INUTI
 enforcement-gränsen, referenser och övergångar valideras i replay, och
 kanoniska bärarrader ersätter prosa. Regel 3c är inte längre öppen.
 **Scope-deklaration:** kontraktet mergades i `TobiasEdman/multi-agentic#47`.
-Uppföljningsändringen kopplar nu `run_merge_gate` till båda runtimernas
-`PreToolUse:Bash` för explicita `gh pr merge`-anrop. Hooken kräver
-repo-kvalificerat objekt, full `--match-head-commit`, en kanonisk durabel
-PASS-bärare och en godkänd JIT-grind; tvetydighet, `--auto` och varje
-grindfel nekas fail-closed. Direkt REST/GraphQL-merge ligger utanför denna
-första konsuments scope och får inte beskrivas som skyddad av hooken. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
+Båda runtimernas `PreToolUse:Bash`-hook nekar sedan task 0049 (0.7.9)
+**varje** igenkänd merge genom människans gh-inloggning — `gh pr merge` och
+`gh api`-merge via REST eller GraphQL — även med kanonisk PASS och godkänd
+grind; se regel 3 (d). Merge sker genom `agentic-task integrate`, som kör
+`run_merge_gate` och mergar som Coordinator App. Tvetydighet och
+indirektion nekas fortsatt fail-closed. Varje regel bär sin incidentgrund och sitt acceptanstest — en regel
 utan test driftar (consumer-g-lärdomen, governance-doc-drift). De
 exekverbara delarna bor i `src/agentic_task/comms_protocol.py` med
 tester i `tests/test_comms_protocol.py`; detta dokument är den normativa
@@ -413,6 +413,75 @@ Auktoritetens livscykel, exekverbart modellerad i
 **Acceptanstest (exekverbart):** ett testfall per livscykelklass plus
 relay-avvisning — `test_comms_protocol.py::test_authority_*` (initial,
 standing, expired, revoked, conflicting, relay-never).
+
+### (d) Merge sker som Coordinator App, aldrig under människans gh-inloggning
+
+**Incident:** 2026-10-08 mergade en Claude-session
+`TobiasEdman/multi-agentic#163` med `gh pr merge … --match-head-commit`.
+Verdiktet var en kanonisk PASS och grinden godkände, men gh kör under den
+inloggade människans token, så GitHub registrerade `merged_by=TobiasEdman`
+för agentarbete — i strid med global regel 7. Av de 40 senaste mergarna i
+repot var 39 gjorda av Coordinator App via `agentic-task integrate`; den
+enda under människans namn var agentens.
+
+**Regel:** en agentsession mergar endast genom `agentic-task integrate
+<repo> --owner OWNER --repo-name NAME --pull N --reviewer RUNTIME --receipt
+PATH`. Kommandot läser granskat huvud och bas ur den kanoniska PASS:en,
+kör samma grind och mergar med App-installationens token, så att
+`merged_by` blir Coordinator App. Hooken nekar varje igenkänd merge genom
+gh, med orsakskoden `human-token-merge` och `integrate` som nästa steg:
+
+- `gh pr merge`, oavsett PASS, grind eller huvud — även på en senare rad i
+  ett flerradskommando, som POSIX-shlex annars viker ihop till ett enda
+  kommando;
+- `gh api` med annan metod än GET mot `pulls/<n>/merge`, eller mot `merges`;
+- `gh api` mot `graphql` (även som URL) där en `mutation`-operation, eller ett
+  fragment `on Mutation`, anropar fältet `mergePullRequest`,
+  `enablePullRequestAutoMerge`, `mergeBranch` eller `enqueuePullRequest`;
+  samt en fråga som inte kan granskas: läst från fil (`--input`,
+  `-F query=@…`) eller utan GraphQL-dokument (`-f query="$Q"`).
+
+`gh api` läses som skalet och CLI:t läser det, inte som text (två varv på
+#171, Codex-granskningar 6069355929 och 6070447449). En egen lexer följer
+citattecken och escape: bara en ociterad operator — även fasthängd
+(`merge;echo`) — avgränsar kommandon, medan `';'` och `\;` är data; `#`
+inleder en kommentar bara i början av ett ord, så `X-Note:\ #tag` är ett ord;
+omdirigeringar (`graphql>/dev/null`) skiljs från endpointen; `$(…)`,
+backticks och `<(…)` — även inom dubbla citattecken och i `${X:-…}` — läses
+som egna kommandon. Lyckas läsningen av hela kommandot gäller dess resultat,
+så citerad flerradstext förblir ett argument; bara ett kommando som inte kan
+läsas (en heredoc-kropp med apostrof) läses rad för rad. Korta flaggkluster och `=`-former tolkas som i gh (`-iX PUT`,
+`-iXPUT`, `-X=GET`, `--method=PUT`). GraphQL tolkas strukturellt:
+operationstyp, valfritt namn, variabeldefinitioner och direktiv konsumeras
+innan urvalet, och bara fältval räknas — alias, argument, strängar och
+`$variabler` gör det inte; fragment följs; `operationName` väljer den operation
+GitHub kör. Argumentlistor, värdenästling, variabeldefinitioner (konstanta
+standardvärden, inga `$variabler`) och typreferenser prövas strukturellt;
+lexikala tal- och strängformer prövas inte, och inte heller schemat. En fråga
+med skalexpansion (`"$Q"`, `"mutation { $FIELD … }"`) eller strukturfel kan
+inte granskas och nekas. Ordet i `${X:-…}` läses i sin egen citatkontext: inom
+dubbla citattecken är `'` ett vanligt tecken, och `#` inleder aldrig en kommentar.
+
+Läsningar förblir obeslutade: `GET pulls/<n>/merge` (även `-X=GET`),
+`merged_by`-frågor, mutationer som inte mergar och kommandon som bara nämner
+en merge (`echo`, `grep`). Hooken följer `gh api` in i `bash -c` (även `-lc`,
+`-ec`), `sh -c`, `eval` och `$(…)`/`(…)`. En människa som själv mergar i
+GitHub påverkas inte.
+
+Kända luckor, som bekvämlighetsgrind (se *Vad hooken INTE är*):
+`timeout`/`xargs` framför `gh`, `curl` och andra interpretatorer, merge genom
+att flytta målgrenens ref (`PATCH git/refs/heads/<bas>`), som GitHub också
+tillskriver tokenägaren, samt `gh pr merge` via de skalformer som den äldre
+`merge_target_from_hook` inte når. En heredoc-rad som själv är ett
+merge-kommando nekas, eftersom varje rad läses för sig; skriv sådana filer med
+ett filverktyg.
+
+**Acceptanstest:** `test_comms_protocol.py::test_merge_hook_refuses_gh_pr_merge_even_with_a_pass`,
+`::test_merge_hook_refuses_gh_api_merges`,
+`::test_merge_hook_refuses_gh_pr_merge_on_a_later_line`,
+`::test_merge_hook_leaves_reads_and_mentions_alone` och
+`::test_merge_hook_refuses_every_head_without_reading_a_verdict` — den sista
+säkerställer att hooken nekar utan att läsa verdikt eller grind.
 
 
 ## Vad hooken INTE är

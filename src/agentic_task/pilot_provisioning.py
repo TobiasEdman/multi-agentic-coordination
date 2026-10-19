@@ -23,8 +23,10 @@ import re
 import stat
 import sys
 from typing import Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
 
+from agentic_task.deployment_profile import (DeploymentProfile, DeploymentProfileError,
+    PILOT_BOOTSTRAP, pilot_context, require_pilot, lock_repository_registration)
 from agentic_task import pilot_service
 from agentic_task.auth import CredentialIssuer
 from agentic_task.postgres import PostgresStore, lock_project
@@ -32,11 +34,11 @@ from agentic_task.vendor_identity import require_canonical_vendor
 
 
 INSTALL_ROOT = Path(__file__).resolve().parents[1]
-ORGANIZATION_ID = "example-consumer-pilot-org"
-PROJECT_ID = "example-consumer-pilot"
-GIT_HOST_REPOSITORY_ID = "1000000001"
-SERVICE_IDENTITY = "github-app:example-consumer-governance"
-TARGET_BRANCH = "main"
+ORGANIZATION_ID = PILOT_BOOTSTRAP.organization_id
+PROJECT_ID = PILOT_BOOTSTRAP.project_id
+GIT_HOST_REPOSITORY_ID = PILOT_BOOTSTRAP.git_host_repository_id
+SERVICE_IDENTITY = PILOT_BOOTSTRAP.service_identity
+TARGET_BRANCH = PILOT_BOOTSTRAP.target_branch
 CANONICAL_ROLES = frozenset(
     {
         "proposer",
@@ -74,6 +76,8 @@ class ProvisioningError(RuntimeError):
 
 @dataclass(frozen=True)
 class OperatorAuthorization:
+    project_id: str
+    manifest_identity: tuple[str, ...]
     operation: str
     manifest_hash: str
     human_principal_id: str
@@ -95,32 +99,36 @@ def _canonical_hash(value: object) -> str:
 
 
 def pilot_remote_identity(remote: object) -> tuple[str, str, str]:
-    """Validate the one immutable-ID pilot repository under an explicit owner."""
-
-    if not isinstance(remote, str) or not remote or remote != remote.strip():
-        raise ProvisioningError("manifest canonical remote is outside the pilot")
     try:
-        parsed = urlsplit(remote)
-        port = parsed.port
-    except ValueError as exc:
-        raise ProvisioningError("manifest canonical remote is outside the pilot") from exc
-    parts = parsed.path.split("/")
-    owner = parts[1] if len(parts) == 3 else ""
-    repository = parts[2] if len(parts) == 3 else ""
-    if (
-        parsed.scheme != "https"
-        or parsed.hostname != "github.com"
-        or port not in {None, 443}
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-        or _GITHUB_OWNER_RE.fullmatch(owner) is None
-        or repository != "example-consumer.git"
-        or remote != f"https://github.com/{owner}/example-consumer.git"
-    ):
-        raise ProvisioningError("manifest canonical remote is outside the pilot")
-    return remote, owner, "example-consumer"
+        profile = pilot_context(remote)
+        return profile.canonical_remote, profile.github_owner, profile.github_repository
+    except DeploymentProfileError as exc:
+        raise ProvisioningError(str(exc)) from exc
+
+
+def _manifest_context(manifest: Mapping[str, Any], context: DeploymentProfile | None = None) -> DeploymentProfile:
+    try:
+        if context is None:
+            context = pilot_context(manifest.get("repository", {}).get("canonical_remote"))
+        context.require_manifest(manifest)
+        return context
+    except (DeploymentProfileError, AttributeError) as exc:
+        raise ProvisioningError(str(exc)) from exc
+
+
+def _require_active_context(context: DeploymentProfile) -> None:
+    try:
+        require_pilot(context)
+    except DeploymentProfileError as exc:
+        raise ProvisioningError(str(exc)) from exc
+
+
+def _require_authorization_context(authorization: OperatorAuthorization, context: DeploymentProfile,
+                                   operation: str, manifest_hash: str) -> None:
+    if (authorization.project_id != context.project_id
+            or authorization.manifest_identity != context.identity
+            or authorization.operation != operation or authorization.manifest_hash != manifest_hash):
+        raise ProvisioningError("operator authorization does not match selected context, manifest or operation")
 
 
 def load_operator_authorization(path: Path) -> dict[str, Any]:
@@ -139,6 +147,7 @@ def verify_operator_authorization(
     *,
     operation: str,
     now_epoch: int,
+    context: DeploymentProfile | None = None,
 ) -> OperatorAuthorization:
     """Verify one offline Ed25519 authorization against the manifest admin device."""
 
@@ -149,6 +158,9 @@ def verify_operator_authorization(
         "pilot.repository.rebind",
     }:
         raise ProvisioningError("operator authorization operation is invalid")
+    context = _manifest_context(manifest, context)
+    if operation != "pilot.identity.provision":
+        _require_active_context(context)
     manifest_hash = _canonical_hash(manifest)
     issued_at = artifact.get("issued_at")
     expires_at = artifact.get("expires_at")
@@ -159,7 +171,7 @@ def verify_operator_authorization(
     if (
         set(artifact) != OPERATOR_AUTHORIZATION_FIELDS
         or artifact.get("schema_version") != "1.0"
-        or artifact.get("project_id") != PROJECT_ID
+        or artifact.get("project_id") != context.project_id
         or artifact.get("operation") != operation
         or artifact.get("manifest_sha256") != manifest_hash
         or isinstance(issued_at, bool)
@@ -224,6 +236,8 @@ def verify_operator_authorization(
     except (InvalidSignature, ValueError) as exc:
         raise ProvisioningError("operator authorization signature is invalid") from exc
     return OperatorAuthorization(
+        project_id=context.project_id,
+        manifest_identity=context.identity,
         operation=operation,
         manifest_hash=manifest_hash,
         human_principal_id=human_id,
@@ -346,7 +360,7 @@ def _require_satisfiable_topology(principals: Sequence[Mapping[str, Any]]) -> No
     )
 
 
-def load_manifest(path: Path) -> dict[str, Any]:
+def load_manifest(path: Path, *, context: DeploymentProfile | None = None) -> dict[str, Any]:
     try:
         manifest = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -375,18 +389,8 @@ def load_manifest(path: Path) -> dict[str, Any]:
         "target_branch",
     }:
         raise ProvisioningError("provisioning repository is invalid")
-    if _string(organization, "id", "organization") != ORGANIZATION_ID:
-        raise ProvisioningError("manifest is bound to another organization")
+    context = _manifest_context(manifest, context)
     _text(organization, "name", "organization")
-    expected = {
-        "project_id": PROJECT_ID,
-        "git_host_repository_id": GIT_HOST_REPOSITORY_ID,
-        "service_identity": SERVICE_IDENTITY,
-        "target_branch": TARGET_BRANCH,
-    }
-    if any(repository.get(key) != value for key, value in expected.items()):
-        raise ProvisioningError("manifest is bound to another repository")
-    pilot_remote_identity(repository.get("canonical_remote"))
 
     humans = _records(manifest["humans"], "humans")
     devices = _records(manifest["devices"], "devices")
@@ -605,10 +609,13 @@ def _fetchone(cursor: Any, query: str, params: tuple[Any, ...]) -> tuple[Any, ..
 def _consume_operator_authorization(
     cursor: Any,
     authorization: OperatorAuthorization,
+    *, context: DeploymentProfile, operation: str, manifest_hash: str,
 ) -> None:
+    _require_active_context(context)
+    _require_authorization_context(authorization, context, operation, manifest_hash)
     cursor.execute(
         "SELECT pg_advisory_xact_lock(hashtext(%s))",
-        (f"operator-authorization:{PROJECT_ID}",),
+        (f"operator-authorization:{context.project_id}",),
     )
     actor = _fetchone(
         cursor,
@@ -618,7 +625,7 @@ def _consume_operator_authorization(
         "JOIN devices d ON d.human_principal_id=h.id WHERE m.organization_id=%s "
         "AND h.id=%s AND d.id=%s",
         (
-            ORGANIZATION_ID,
+            context.organization_id,
             authorization.human_principal_id,
             authorization.device_id,
         ),
@@ -649,8 +656,8 @@ def _consume_operator_authorization(
         (
             authorization.authorization_hash,
             authorization.nonce,
-            ORGANIZATION_ID,
-            PROJECT_ID,
+            context.organization_id,
+            context.project_id,
             authorization.human_principal_id,
             authorization.device_id,
             authorization.operation,
@@ -683,11 +690,11 @@ def _insert_then_require(
 
 
 def _scope_record(
-    principal: Mapping[str, Any], *, session_id: str | None = None
+    principal: Mapping[str, Any], *, session_id: str | None = None, context: DeploymentProfile = PILOT_BOOTSTRAP
 ) -> dict[str, Any]:
     return {
-        "organization_id": ORGANIZATION_ID,
-        "project_id": PROJECT_ID,
+        "organization_id": context.organization_id,
+        "project_id": context.project_id,
         "human_principal_id": principal["human_principal_id"],
         "agent_principal_id": principal["agent_principal_id"],
         "delegation_root_id": principal["delegation_root_id"],
@@ -697,15 +704,14 @@ def _scope_record(
     }
 
 
-def _build_catalog(manifest: Mapping[str, Any]) -> dict[str, Any]:
+def _build_catalog(manifest: Mapping[str, Any], *, context: DeploymentProfile | None = None) -> dict[str, Any]:
     """Build the stable catalog whose clone remote is part of the audit hash."""
 
-    canonical_remote = pilot_remote_identity(
-        manifest["repository"]["canonical_remote"]
-    )[0]
+    context = _manifest_context(manifest, context)
+    canonical_remote = context.canonical_remote
     return {
         "schema_version": "1.0",
-        "project_id": PROJECT_ID,
+        "project_id": context.project_id,
         "clones": [
             {
                 "clone_id": clone["clone_id"],
@@ -744,11 +750,15 @@ def provision(
     signing_key: bytes,
     authorization: OperatorAuthorization,
     *,
+    context: DeploymentProfile | None = None,
     ttl_seconds: int,
     now_epoch: int,
 ) -> tuple[dict[str, Any], dict[str, str]]:
     """Apply or verify one exact manifest and return catalog plus raw tokens."""
 
+    context = _manifest_context(manifest, context)
+    _require_active_context(context)
+    _require_authorization_context(authorization, context, "pilot.identity.provision", _canonical_hash(manifest))
     _require_materialized_manifest(manifest)
     if len(signing_key) < 32:
         raise ProvisioningError("service signing key contains invalid material")
@@ -769,18 +779,22 @@ def provision(
         raise ProvisioningError("operator authorization does not permit provisioning")
     tokens: dict[str, str] = {}
     canonical_remote = pilot_remote_identity(manifest["repository"]["canonical_remote"])[0]
-    catalog = _build_catalog(manifest)
+    catalog = _build_catalog(manifest, context=context)
 
     with store.transaction() as cursor:
-        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"provision:{PROJECT_ID}",))
+        try:
+            lock_repository_registration(cursor, context)
+        except DeploymentProfileError as exc:
+            raise ProvisioningError(str(exc)) from exc
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"provision:{context.project_id}",))
         organization = manifest["organization"]
         _insert_then_require(
             cursor,
             insert_sql="INSERT INTO organizations(id,name) VALUES (%s,%s) ON CONFLICT DO NOTHING",
-            insert_params=(ORGANIZATION_ID, organization["name"]),
+            insert_params=(context.organization_id, organization["name"]),
             select_sql="SELECT id,name FROM organizations WHERE id=%s",
-            select_params=(ORGANIZATION_ID,),
-            expected=(ORGANIZATION_ID, organization["name"]),
+            select_params=(context.organization_id,),
+            expected=(context.organization_id, organization["name"]),
             label="organization",
         )
         cursor.execute(
@@ -788,25 +802,25 @@ def provision(
             "git_host_repository_id,service_identity,target_branch,enabled) "
             "VALUES (%s,%s,%s,%s,%s,%s,false) ON CONFLICT DO NOTHING",
             (
-                PROJECT_ID,
-                ORGANIZATION_ID,
+                context.project_id,
+                context.organization_id,
                 canonical_remote,
-                GIT_HOST_REPOSITORY_ID,
-                SERVICE_IDENTITY,
-                TARGET_BRANCH,
+                context.git_host_repository_id,
+                context.service_identity,
+                context.target_branch,
             ),
         )
         observed_repository = _fetchone(
             cursor,
             "SELECT organization_id,canonical_remote,git_host_repository_id,service_identity,"
             "target_branch FROM repositories WHERE project_id=%s",
-            (PROJECT_ID,),
+            (context.project_id,),
         )
         if observed_repository is None or (
-            observed_repository[0] != ORGANIZATION_ID
+            observed_repository[0] != context.organization_id
             or observed_repository[1] != canonical_remote
             or tuple(observed_repository[2:])
-            != (GIT_HOST_REPOSITORY_ID, SERVICE_IDENTITY, TARGET_BRANCH)
+            != (context.git_host_repository_id, context.service_identity, context.target_branch)
         ):
             raise ProvisioningError("existing repository conflicts with the example-consumer pilot")
 
@@ -818,25 +832,25 @@ def provision(
                 "display_name) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                 insert_params=(
                     human_id,
-                    ORGANIZATION_ID,
+                    context.organization_id,
                     human["external_subject"],
                     human["display_name"],
                 ),
                 select_sql="SELECT organization_id,external_subject,display_name,disabled_at "
                 "FROM human_principals WHERE id=%s",
                 select_params=(human_id,),
-                expected=(ORGANIZATION_ID, human["external_subject"], human["display_name"], None),
+                expected=(context.organization_id, human["external_subject"], human["display_name"], None),
                 label=f"human {human_id}",
             )
             _insert_then_require(
                 cursor,
                 insert_sql="INSERT INTO memberships(organization_id,human_principal_id,"
                 "constitutional_admin) VALUES (%s,%s,%s) ON CONFLICT DO NOTHING",
-                insert_params=(ORGANIZATION_ID, human_id, human["constitutional_admin"]),
+                insert_params=(context.organization_id, human_id, human["constitutional_admin"]),
                 select_sql="SELECT organization_id,human_principal_id,constitutional_admin "
                 "FROM memberships WHERE organization_id=%s AND human_principal_id=%s",
-                select_params=(ORGANIZATION_ID, human_id),
-                expected=(ORGANIZATION_ID, human_id, human["constitutional_admin"]),
+                select_params=(context.organization_id, human_id),
+                expected=(context.organization_id, human_id, human["constitutional_admin"]),
                 label=f"membership {human_id}",
             )
 
@@ -865,7 +879,7 @@ def provision(
                 label=f"device {device['device_id']}",
             )
 
-        _consume_operator_authorization(cursor, authorization)
+        _consume_operator_authorization(cursor, authorization, context=context, operation="pilot.identity.provision", manifest_hash=manifest_hash)
 
         for clone in manifest["clones"]:
             _insert_then_require(
@@ -874,7 +888,7 @@ def provision(
                 "workspace_fingerprint) VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING",
                 insert_params=(
                     clone["clone_id"],
-                    PROJECT_ID,
+                    context.project_id,
                     clone["device_id"],
                     clone["worktree_id"],
                     clone["workspace_fingerprint"],
@@ -883,7 +897,7 @@ def provision(
                 "FROM repository_clones WHERE id=%s",
                 select_params=(clone["clone_id"],),
                 expected=(
-                    PROJECT_ID,
+                    context.project_id,
                     clone["device_id"],
                     clone["worktree_id"],
                     clone["workspace_fingerprint"],
@@ -901,7 +915,7 @@ def provision(
                 "ON CONFLICT DO NOTHING",
                 insert_params=(
                     principal_id,
-                    ORGANIZATION_ID,
+                    context.organization_id,
                     principal["human_principal_id"],
                     principal["device_id"],
                     principal["delegation_root_id"],
@@ -914,7 +928,7 @@ def provision(
                 "FROM agent_principals WHERE id=%s",
                 select_params=(principal_id,),
                 expected=(
-                    ORGANIZATION_ID,
+                    context.organization_id,
                     principal["human_principal_id"],
                     principal["device_id"],
                     principal["delegation_root_id"],
@@ -925,7 +939,7 @@ def provision(
                 ),
                 label=f"agent principal {principal_id}",
             )
-            scope = _scope_record(principal)
+            scope = _scope_record(principal, context=context)
             scope_hash = _canonical_hash(scope)
             credential_id = principal["credential_id"]
             row = _fetchone(
@@ -946,7 +960,7 @@ def provision(
                         credential_id,
                         principal_id,
                         principal["human_principal_id"],
-                        PROJECT_ID,
+                        context.project_id,
                         principal["delegation_root_id"],
                         principal["session_id"],
                         json.dumps(principal["roles"]),
@@ -962,7 +976,7 @@ def provision(
                 expected_scope = (
                     principal_id,
                     principal["human_principal_id"],
-                    PROJECT_ID,
+                    context.project_id,
                     principal["delegation_root_id"],
                     principal["session_id"],
                     principal["roles"],
@@ -993,7 +1007,7 @@ def provision(
                 "ON CONFLICT DO NOTHING",
                 insert_params=(
                     principal["session_id"],
-                    PROJECT_ID,
+                    context.project_id,
                     principal["clone_id"],
                     principal_id,
                     credential_id,
@@ -1005,7 +1019,7 @@ def provision(
                 "model,roles,stopped_at FROM sessions WHERE id=%s",
                 select_params=(principal["session_id"],),
                 expected=(
-                    PROJECT_ID,
+                    context.project_id,
                     principal["clone_id"],
                     principal_id,
                     credential_id,
@@ -1024,7 +1038,7 @@ def provision(
                     "VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s) ON CONFLICT DO NOTHING",
                     insert_params=(
                         principal["worker_id"],
-                        PROJECT_ID,
+                        context.project_id,
                         principal_id,
                         principal["device_id"],
                         principal["runtime"],
@@ -1039,7 +1053,7 @@ def provision(
                     "FROM worker_registrations WHERE id=%s",
                     select_params=(principal["worker_id"],),
                     expected=(
-                        PROJECT_ID,
+                        context.project_id,
                         principal_id,
                         principal["device_id"],
                         principal["runtime"],
@@ -1069,12 +1083,12 @@ def provision(
             "ON CONFLICT DO NOTHING",
             (
                 event_id,
-                ORGANIZATION_ID,
-                PROJECT_ID,
+                context.organization_id,
+                context.project_id,
                 authorization.human_principal_id,
                 "pilot.identity_provisioned",
                 "repository",
-                PROJECT_ID,
+                context.project_id,
                 json.dumps(audit_data, sort_keys=True),
             ),
         )
@@ -1250,26 +1264,26 @@ def write_rotated_tokens(tokens: Mapping[str, str], token_directory: Path) -> No
         _replace_private(token_path, token_bytes)
 
 
-def _coordination_sessions(cursor: Any) -> Mapping[str, Any]:
+def _coordination_sessions(cursor: Any, *, context: DeploymentProfile = PILOT_BOOTSTRAP) -> Mapping[str, Any]:
     """Return the latest durable service sessions or fail on malformed state."""
 
     from agentic_task.session_persistence import read_head, records
 
-    head = read_head(cursor, PROJECT_ID)
+    head = read_head(cursor, context.project_id)
     if head is not None:
         cursor.execute(
             "SELECT sequence FROM coordination_snapshots WHERE project_id=%s "
-            "ORDER BY sequence DESC LIMIT 1", (PROJECT_ID,),
+            "ORDER BY sequence DESC LIMIT 1", (context.project_id,),
         )
         row = cursor.fetchone()
         if row is None or row[0] != head["sequence"]:
             raise ProvisioningError("indexed coordination authority checkpoint diverged")
-        return records(cursor, PROJECT_ID, "sessions")
+        return records(cursor, context.project_id, "sessions")
 
     cursor.execute(
         "SELECT state FROM coordination_snapshots WHERE project_id=%s "
         "ORDER BY sequence DESC LIMIT 1 FOR UPDATE",
-        (PROJECT_ID,),
+        (context.project_id,),
     )
     row = cursor.fetchone()
     if row is None:
@@ -1319,16 +1333,28 @@ def _rotated_session_id(authorization_hash: str, principal_id: str) -> str:
     return f"pilot-session-{digest}"
 
 
+def _require_locked_current(cursor: Any, context: DeploymentProfile) -> None:
+    row = _fetchone(cursor, "SELECT organization_id,project_id,canonical_remote,git_host_repository_id,"
+                    "service_identity,target_branch FROM repositories WHERE project_id=%s FOR UPDATE",
+                    (context.project_id,))
+    if row != context.identity:
+        raise ProvisioningError("database registration conflicts with selected context")
+
+
 def rotate_credentials(
     store: PostgresStore,
     manifest: Mapping[str, Any],
     signing_key: bytes,
     authorization: OperatorAuthorization,
     *,
+    context: DeploymentProfile | None = None,
     ttl_seconds: int,
 ) -> dict[str, str]:
     """Rotate bearer material onto fresh sessions with stable credential IDs."""
 
+    context = _manifest_context(manifest, context)
+    _require_active_context(context)
+    _require_authorization_context(authorization, context, "pilot.credentials.rotate", _canonical_hash(manifest))
     _require_materialized_manifest(manifest)
     manifest_hash = _canonical_hash(manifest)
     if (
@@ -1345,8 +1371,9 @@ def rotate_credentials(
     prior_sessions: dict[str, str] = {}
     new_sessions: dict[str, str] = {}
     with store.transaction() as cursor:
-        lock_project(cursor, PROJECT_ID)
-        _consume_operator_authorization(cursor, authorization)
+        lock_project(cursor, context.project_id)
+        _require_locked_current(cursor, context)
+        _consume_operator_authorization(cursor, authorization, context=context, operation="pilot.credentials.rotate", manifest_hash=manifest_hash)
         cursor.execute("SELECT clock_timestamp()")
         clock_row = cursor.fetchone()
         if clock_row is None or not isinstance(clock_row[0], datetime):
@@ -1354,7 +1381,7 @@ def rotate_credentials(
         rotation_time = clock_row[0].timestamp()
         issued_at = int(rotation_time)
         expires_at = issued_at + ttl_seconds
-        coordination_sessions = _coordination_sessions(cursor)
+        coordination_sessions = _coordination_sessions(cursor, context=context)
         for principal in manifest["principals"]:
             credential_id = principal["credential_id"]
             row = _fetchone(
@@ -1378,13 +1405,13 @@ def rotate_credentials(
             prior_session_id = row[4]
             if not isinstance(prior_session_id, str) or not prior_session_id:
                 raise ProvisioningError(f"credential {credential_id} session is invalid")
-            current_scope = _scope_record(principal, session_id=prior_session_id)
+            current_scope = _scope_record(principal, session_id=prior_session_id, context=context)
             if (
                 tuple((*row[:4], roles, row[6]))
                 != (
                     principal["agent_principal_id"],
                     principal["human_principal_id"],
-                    PROJECT_ID,
+                    context.project_id,
                     principal["delegation_root_id"],
                     principal["roles"],
                     _canonical_hash(current_scope),
@@ -1407,7 +1434,7 @@ def rotate_credentials(
             new_session_id = _rotated_session_id(
                 authorization.authorization_hash, principal["agent_principal_id"]
             )
-            new_scope = _scope_record(principal, session_id=new_session_id)
+            new_scope = _scope_record(principal, session_id=new_session_id, context=context)
             prior_expiries[credential_id] = int(row[7])
             prior_sessions[credential_id] = prior_session_id
             new_sessions[credential_id] = new_session_id
@@ -1423,7 +1450,7 @@ def rotate_credentials(
                 "runtime,model,roles) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb)",
                 (
                     new_session_id,
-                    PROJECT_ID,
+                    context.project_id,
                     principal["clone_id"],
                     principal["agent_principal_id"],
                     credential_id,
@@ -1469,12 +1496,12 @@ def rotate_credentials(
             "event_type,object_type,object_id,data) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb)",
             (
                 f"pilot-credential-rotation:{authorization.authorization_hash}",
-                ORGANIZATION_ID,
-                PROJECT_ID,
+                context.organization_id,
+                context.project_id,
                 authorization.human_principal_id,
                 "pilot.credentials_rotated",
                 "repository",
-                PROJECT_ID,
+                context.project_id,
                 json.dumps(audit_data, sort_keys=True),
             ),
         )
@@ -1486,12 +1513,16 @@ def rebind_repository(
     manifest: Mapping[str, Any],
     authorization: OperatorAuthorization,
     *,
+    context: DeploymentProfile | None = None,
     bundle_path: Path,
     policy_evidence_key: bytes,
     integration_app_id: int,
 ) -> dict[str, Any]:
     """Auditably rebind only the owner component of the immutable-ID pilot."""
 
+    context = _manifest_context(manifest, context)
+    _require_active_context(context)
+    _require_authorization_context(authorization, context, "pilot.repository.rebind", _canonical_hash(manifest))
     _require_materialized_manifest(manifest)
     manifest_hash = _canonical_hash(manifest)
     target_remote = pilot_remote_identity(manifest["repository"]["canonical_remote"])[0]
@@ -1505,12 +1536,12 @@ def rebind_repository(
     ):
         raise ProvisioningError("repository rebind configuration is invalid")
     contract = pilot_service
-    catalog = _build_catalog(manifest)
+    catalog = _build_catalog(manifest, context=context)
 
     with store.transaction() as cursor:
         cursor.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))",
-            (f"repository-rebind:{PROJECT_ID}",),
+            (f"repository-rebind:{context.project_id}",),
         )
         row = _fetchone(
             cursor,
@@ -1518,7 +1549,7 @@ def rebind_repository(
             "git_host_repository_id,target_branch,enabled,active_policy_commit,"
             "active_policy_hash,policy_version,emergency_stopped_at "
             "FROM repositories WHERE project_id=%s FOR UPDATE",
-            (PROJECT_ID,),
+            (context.project_id,),
         )
         if row is None:
             raise ProvisioningError("pilot registration is not provisioned")
@@ -1536,13 +1567,16 @@ def rebind_repository(
             "emergency_stopped_at",
         )
         registration = dict(zip(fields, row, strict=True))
-        old_remote = pilot_remote_identity(registration["canonical_remote"])[0]
+        current_context = _manifest_context({"organization": {"id": registration["organization_id"]},
+            "repository": registration})
+        _require_active_context(current_context)
+        old_remote = current_context.canonical_remote
         if (
-            registration["project_id"] != PROJECT_ID
-            or registration["organization_id"] != ORGANIZATION_ID
-            or registration["service_identity"] != SERVICE_IDENTITY
-            or registration["git_host_repository_id"] != GIT_HOST_REPOSITORY_ID
-            or registration["target_branch"] != TARGET_BRANCH
+            registration["project_id"] != context.project_id
+            or registration["organization_id"] != context.organization_id
+            or registration["service_identity"] != context.service_identity
+            or registration["git_host_repository_id"] != context.git_host_repository_id
+            or registration["target_branch"] != context.target_branch
             or registration["enabled"] is not False
             or any(
                 registration[name] is not None
@@ -1560,7 +1594,7 @@ def rebind_repository(
 
         cursor.execute(
             "SELECT count(*) FROM coordination_snapshots WHERE project_id=%s",
-            (PROJECT_ID,),
+            (context.project_id,),
         )
         snapshot_row = cursor.fetchone()
         if snapshot_row != (0,):
@@ -1568,12 +1602,12 @@ def rebind_repository(
 
         previous_manifest = json.loads(json.dumps(manifest))
         previous_manifest["repository"]["canonical_remote"] = old_remote
-        previous_catalog_hash = _canonical_hash(_build_catalog(previous_manifest))
+        previous_catalog_hash = _canonical_hash(_build_catalog(previous_manifest, context=current_context))
         prior_audit = _fetchone(
             cursor,
             "SELECT organization_id,data FROM audit_events WHERE project_id=%s "
             "AND event_type='pilot.identity_provisioned' ORDER BY sequence DESC LIMIT 1",
-            (PROJECT_ID,),
+            (context.project_id,),
         )
         prior_data = prior_audit[1] if prior_audit is not None else None
         if isinstance(prior_data, str):
@@ -1583,13 +1617,13 @@ def rebind_repository(
                 raise ProvisioningError("constitutional provisioning audit is invalid") from exc
         if (
             prior_audit is None
-            or prior_audit[0] != ORGANIZATION_ID
+            or prior_audit[0] != context.organization_id
             or not isinstance(prior_data, Mapping)
             or prior_data.get("worker_catalog_hash") != previous_catalog_hash
         ):
             raise ProvisioningError("repository rebind differs from constitutional provisioning")
 
-        _consume_operator_authorization(cursor, authorization)
+        _consume_operator_authorization(cursor, authorization, context=context, operation="pilot.repository.rebind", manifest_hash=manifest_hash)
         clock_row = _fetchone(cursor, "SELECT extract(epoch FROM clock_timestamp())::bigint", ())
         if clock_row is None or isinstance(clock_row[0], bool) or not isinstance(clock_row[0], int):
             raise ProvisioningError("PostgreSQL rebind clock is unavailable")
@@ -1602,6 +1636,7 @@ def rebind_repository(
                 policy_evidence_key,
                 clock=lambda: rebind_epoch,
                 expected_integration_app_id=integration_app_id,
+                context=context,
             )
         except Exception as exc:
             raise ProvisioningError(
@@ -1624,9 +1659,9 @@ def rebind_repository(
             "AND policy_version IS NULL AND emergency_stopped_at IS NULL RETURNING canonical_remote",
             (
                 target_remote,
-                PROJECT_ID,
+                context.project_id,
                 old_remote,
-                GIT_HOST_REPOSITORY_ID,
+                context.git_host_repository_id,
             ),
         )
         if cursor.fetchone() != (target_remote,):
@@ -1636,7 +1671,7 @@ def rebind_repository(
         audit_data = {
             "manifest_hash": manifest_hash,
             "worker_catalog_hash": catalog_hash,
-            "git_host_repository_id": GIT_HOST_REPOSITORY_ID,
+            "git_host_repository_id": context.git_host_repository_id,
             "old_canonical_remote": old_remote,
             "new_canonical_remote": target_remote,
             "policy_version": evidence["policy_version"],
@@ -1655,19 +1690,19 @@ def rebind_repository(
             "event_type,object_type,object_id,data) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb)",
             (
                 event_id,
-                ORGANIZATION_ID,
-                PROJECT_ID,
+                context.organization_id,
+                context.project_id,
                 authorization.human_principal_id,
                 "pilot.repository_rebound",
                 "repository",
-                PROJECT_ID,
+                context.project_id,
                 json.dumps(audit_data, sort_keys=True),
             ),
         )
         observed = _fetchone(
             cursor,
             "SELECT canonical_remote FROM repositories WHERE project_id=%s",
-            (PROJECT_ID,),
+            (context.project_id,),
         )
         audit = _fetchone(
             cursor,
@@ -1683,12 +1718,12 @@ def rebind_repository(
             or audit is None
             or tuple(audit[:6])
             != (
-                ORGANIZATION_ID,
-                PROJECT_ID,
+                context.organization_id,
+                context.project_id,
                 authorization.human_principal_id,
                 "pilot.repository_rebound",
                 "repository",
-                PROJECT_ID,
+                context.project_id,
             )
             or observed_data != audit_data
         ):
@@ -1699,6 +1734,7 @@ def rebind_repository(
 def activate_registration(
     store: PostgresStore,
     *,
+    context: DeploymentProfile | None = None,
     authorization: OperatorAuthorization,
     manifest_hash: str,
     bundle_path: Path,
@@ -1707,6 +1743,13 @@ def activate_registration(
 ) -> dict[str, Any]:
     """Activate only the exact freshly verified policy and append an audit event."""
 
+    if context is None:
+        try:
+            context = pilot_context(authorization.manifest_identity[2])
+        except (DeploymentProfileError, IndexError) as exc:
+            raise ProvisioningError("operator authorization has invalid repository identity") from exc
+    _require_active_context(context)
+    _require_authorization_context(authorization, context, "pilot.policy.activate", manifest_hash)
     if (
         authorization.operation != "pilot.policy.activate"
         or authorization.manifest_hash != manifest_hash
@@ -1714,15 +1757,14 @@ def activate_registration(
         raise ProvisioningError("operator authorization does not permit activation")
     contract = pilot_service
     with store.transaction() as cursor:
-        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"activate:{PROJECT_ID}",))
-        _consume_operator_authorization(cursor, authorization)
+        cursor.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"activate:{context.project_id}",))
         row = _fetchone(
             cursor,
             "SELECT project_id,organization_id,service_identity,canonical_remote,"
             "git_host_repository_id,target_branch,enabled,active_policy_commit,"
             "active_policy_hash,policy_version,emergency_stopped_at "
             "FROM repositories WHERE project_id=%s FOR UPDATE",
-            (PROJECT_ID,),
+            (context.project_id,),
         )
         if row is None:
             raise ProvisioningError("pilot registration disappeared during activation")
@@ -1740,6 +1782,12 @@ def activate_registration(
             "emergency_stopped_at",
         )
         registration = dict(zip(fields, row, strict=True))
+        try:
+            pilot_service._require_database_registration_scope(registration, context=context)
+        except pilot_service.ConfigurationError as exc:
+            raise ProvisioningError(str(exc)) from exc
+        _consume_operator_authorization(cursor, authorization, context=context,
+            operation="pilot.policy.activate", manifest_hash=manifest_hash)
         clock_row = _fetchone(cursor, "SELECT extract(epoch FROM clock_timestamp())::bigint", ())
         if clock_row is None or isinstance(clock_row[0], bool) or not isinstance(clock_row[0], int):
             raise ProvisioningError("PostgreSQL activation clock is unavailable")
@@ -1751,6 +1799,7 @@ def activate_registration(
                 policy_evidence_key,
                 clock=lambda: activation_epoch,
                 expected_integration_app_id=integration_app_id,
+                context=context,
             )
         except Exception as exc:
             raise ProvisioningError(
@@ -1794,13 +1843,13 @@ def activate_registration(
                 "UPDATE repositories SET enabled=true,active_policy_commit=%s,"
                 "active_policy_hash=%s,policy_version=%s WHERE project_id=%s AND enabled=false "
                 "AND emergency_stopped_at IS NULL",
-                (policy_commit, policy_hash, policy_version, PROJECT_ID),
+                (policy_commit, policy_hash, policy_version, context.project_id),
             )
             updated = _fetchone(
                 cursor,
                 "SELECT enabled,active_policy_commit,active_policy_hash,policy_version,"
                 "emergency_stopped_at FROM repositories WHERE project_id=%s",
-                (PROJECT_ID,),
+                (context.project_id,),
             )
             if updated != exact_activation:
                 raise ProvisioningError("pilot registration activation did not commit exactly")
@@ -1809,12 +1858,12 @@ def activate_registration(
                 "event_type,object_type,object_id,data) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb)",
                 (
                     event_id,
-                    ORGANIZATION_ID,
-                    PROJECT_ID,
+                    context.organization_id,
+                    context.project_id,
                     authorization.human_principal_id,
                     "pilot.policy_activated",
                     "repository",
-                    PROJECT_ID,
+                    context.project_id,
                     json.dumps(audit_data, sort_keys=True),
                 ),
             )
@@ -1826,12 +1875,12 @@ def activate_registration(
             (event_id,),
         )
         expected_audit_binding = (
-            ORGANIZATION_ID,
-            PROJECT_ID,
+            context.organization_id,
+            context.project_id,
             authorization.human_principal_id,
             "pilot.policy_activated",
             "repository",
-            PROJECT_ID,
+            context.project_id,
         )
         if observed_audit is None or tuple(observed_audit[:6]) != expected_audit_binding:
             raise ProvisioningError("existing activation audit conflicts with protected evidence")

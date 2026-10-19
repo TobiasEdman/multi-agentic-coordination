@@ -23,9 +23,11 @@ from typing import Any
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
+from agentic_task.deployment_profile import DeploymentProfile
 from agentic_task.pilot_provisioning import (
     OPERATOR_AUTHORIZATION_TTL_SECONDS,
-    PROJECT_ID,
+    _manifest_context,
+    _require_active_context,
     ProvisioningError,
     _canonical_bytes,
     _canonical_hash,
@@ -180,9 +182,13 @@ def build_authorization(
     issued_at: int,
     ttl_seconds: int,
     nonce: str,
+    context: DeploymentProfile | None = None,
 ) -> dict[str, Any]:
     """Build one exact, short-lived pilot operator authorization."""
 
+    context = _manifest_context(manifest, context)
+    if operation != "pilot.identity.provision":
+        _require_active_context(context)
     if operation not in OPERATIONS:
         raise ProvisioningError("operator authorization operation is invalid")
     if (
@@ -231,7 +237,7 @@ def build_authorization(
         raise ProvisioningError("operator authorization nonce is invalid")
     payload: dict[str, Any] = {
         "schema_version": "1.0",
-        "project_id": PROJECT_ID,
+        "project_id": context.project_id,
         "operation": operation,
         "manifest_sha256": _canonical_hash(manifest),
         "human_principal_id": human_principal_id,
