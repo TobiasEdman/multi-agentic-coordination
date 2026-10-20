@@ -131,6 +131,17 @@ from all of them. This check catches mistakes, not adversaries: attribution
 is text the commit author writes, so omitted or forged attribution is not
 detected. PRs over 250 commits are refused (GitHub's commit-list limit).
 
+When strict protection requires the PR to be current with `main`, do not push
+an update commit from the reviewing runtime. Its attribution would make the
+reviewer a PR author. Do not ask the human to click **Update branch** either.
+Run `agentic-task author update-branch --owner … --repo … --repo-id …
+--pull N --expected-head <head>` instead. The Coordinator App asks GitHub for
+the update, and the commit is authored by the App bot, which counts as no
+runtime. It needs the Coordinator installation to grant `contents:write`.
+The update creates a new head, so prepare the verdict on that head. Until a
+release includes the command, run it from source on `main`. See
+[`pr-branch-update.md`](pr-branch-update.md).
+
 The **reviewer** runtime then runs `agentic-task integrate --reviewer codex`.
 The gate authenticates that runtime's own reviewer App key and requires it to
 equal `reviewer=` on the carrier; the merge itself is executed under the
