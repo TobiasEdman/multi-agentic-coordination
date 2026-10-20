@@ -345,6 +345,9 @@ def test_poll_reads_are_bounded_even_if_the_clock_stalls():
     [{"sha": "e" * 40}, {"sha": BASE}],
     [{"sha": HEAD}],
     [{"sha": HEAD}, {"sha": BASE}, {"sha": "e" * 40}],
+    [{"sha": HEAD}, "junk", {"sha": BASE}],
+    [{"sha": HEAD}, None, {"sha": BASE}],
+    [HEAD, BASE],
     None,
 ])
 def test_unexpected_parents_are_uncertain_never_confirmed(parents):
@@ -354,7 +357,9 @@ def test_unexpected_parents_are_uncertain_never_confirmed(parents):
     assert result.outcome == "uncertain"
     assert result.reason == "pull_branch_update_parents_unexpected"
     assert result.new_head_sha == NEW_HEAD
-    expected = None if parents is None else tuple(p["sha"] for p in parents)
+    expected = None if parents is None else tuple(
+        p["sha"] if isinstance(p, dict) else "<malformed>" for p in parents
+    )
     assert result.parents == expected
     assert len(sender.puts) == 1 and t.cleanup_state == "completed"
 

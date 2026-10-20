@@ -2208,8 +2208,10 @@ class PullBranchUpdateTransport(GitHubAppTransport):
         except GitHubError as error:
             return PullBranchUpdateResult("uncertain", new_head, None, error.code)
         parents = commit.get("parents")
+        # A malformed entry stays in the tuple, so it can never compare equal
+        # to the bound pair; filtering it out would confirm [head, junk, base].
         observed = (
-            tuple(str(p.get("sha")) for p in parents if isinstance(p, Mapping))
+            tuple(str(p.get("sha")) if isinstance(p, Mapping) else "<malformed>" for p in parents)
             if isinstance(parents, list) else None
         )
         author = commit.get("author")
