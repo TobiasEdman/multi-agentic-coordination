@@ -817,11 +817,15 @@ def test_apply_rejects_managed_parent_swap_without_writing_outside_repo(
 
     monkeypatch.setattr(installer, "_replace_at", swap_parent_then_write)
 
-    with pytest.raises(InstallerError, match="managed parent|rolled back"):
+    with pytest.raises(
+        InstallerError, match="unmanaged changes.*rollback incomplete or uncertain"
+    ) as error:
         apply_plan(plan)
 
+    assert "rolled back" not in str(error.value)
     assert list(outside.iterdir()) == []
     assert (repo / ".agents").is_symlink()
+    assert held.is_dir()
 
 
 def test_apply_rejects_head_change_after_planning_before_any_installer_write(

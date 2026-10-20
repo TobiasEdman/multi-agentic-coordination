@@ -30,7 +30,7 @@ SPEC.loader.exec_module(rollout)
 V4_INSTALLER_FILES = {
     "agentic_task/__init__.py": "e50a1a611272e73d85202fda93de8a7ccb4212abdfb2a694a5194e74fcf82280",
     "agentic_task/governance_git.py": "5c9574ba20a94e5d7ed67db4aba23a0a21f6eb7721400f9d4b8134a1ec698b63",
-    "agentic_task/installer.py": "23609ddf665a95180adf67ee95a02d4669a1f962fe7e6841a9a4d79720a78682",
+    "agentic_task/installer.py": "3b7bc5d82897fa8e00f360292174b4c50742fa66a2e89f98d726af5345d4bc41",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
     "agentic_task/resources/agent-review-installer-v3.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
     "agentic_task/resources/agent-review-installer-v4.yml": "20c96927fc3f26f93b65b668ab2bcf1a260f897c6527dc4d56b3b6addbb3eff1",
@@ -46,7 +46,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
     "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
     "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
-    "agentic_task/resources/agents-readme.md": "07c6010879178c16ea3e809be6ea6a3e54a37751de46c9a3616ac54e2e11c3f2",
+    "agentic_task/resources/agents-readme.md": "fe0c53f18dbc1d18ed170d8ccc85e92da2058ecd5d6073fb5fa6aceeec384c16",
     "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
     "agentic_task/resources/claude-block-installer-v2.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
     "agentic_task/resources/claude-block-installer-v3.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
@@ -74,7 +74,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/tasks.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "agentic_task/resources/toolchain-lock-installer-v4.json": "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3",
     "agentic_task/resources/toolchain-lock.json": "fc72adba2f70f63d7c6ce87c0f16922e723e74ce34d5901c8e09694251264d28",
-    "agentic_task/verified_context.py": "195e01889187a095f5d4b2e0d4825e3336c2b6c4cde4c7943dbcc3602cf02626"
+    "agentic_task/verified_context.py": "7c35f926c5c6098a41d2000165f2b8d5797bd12cc8768e158a8b11aad2974ad5"
 }
 
 # The historical v1/v2 operators stay byte-pinned. This operator reuses only

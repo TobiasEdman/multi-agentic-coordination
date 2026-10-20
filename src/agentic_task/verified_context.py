@@ -9,12 +9,197 @@ import stat
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
+from typing import Any, Iterator, Mapping
+from weakref import WeakValueDictionary
 
 
 class VerifiedContextError(RuntimeError):
     """A child command attempted to escape its verified repository."""
+
+
+@dataclass
+class _InstallerTransaction:
+    """Process-local authority; never reconstructed from caller environment."""
+
+    repo: Path
+    plan: Any = None
+    consumed: bool = False
+    active: bool = False
+    lock_changed: bool = False
+    lock_removed: bool = False
+    agents_removed: bool = False
+    lock_marker: str | None = None
+    lock_sha256: str | None = None
+    agents_identity: str | None = None
+
+
+_installer_dispatch: _InstallerTransaction | None = None
+
+
+@dataclass
+class _InitRecovery:
+    """One failed authenticated apply, held roots and its actual applied journal."""
+
+    plan: Any
+    roots: Any
+    previous: tuple[str | None, ...]
+    journal: tuple[Any, ...] = ()
+    active: bool = False
+    drift: str | None = None
+
+
+_init_plans: WeakValueDictionary[int, Any] = WeakValueDictionary()
+_init_recovery: _InitRecovery | None = None
+
+
+def _register_init_plan(plan: Any) -> None:
+    if os.environ.get("AGENTIC_VERIFIED_REPO"):
+        _init_plans[id(plan)] = plan
+
+
+def _forget_init_plan(plan: Any) -> None:
+    _init_plans.pop(id(plan), None)
+
+
+def _arm_init_recovery(plan: Any, roots: Any) -> _InitRecovery | None:
+    global _init_recovery
+    if not os.environ.get("AGENTIC_VERIFIED_REPO") or plan.command != "init":
+        return None
+    if _init_recovery is not None or _init_plans.pop(id(plan), None) is not plan:
+        raise VerifiedContextError("verified initialization requires its authenticated plan")
+    require_verified_repo(plan.repo)
+    recovery = _InitRecovery(plan, roots, _previous_release_values())
+    _init_recovery = recovery
+    return recovery
+
+
+def _activate_init_recovery(recovery: _InitRecovery | None, journal: tuple[Any, ...]) -> None:
+    if recovery is not None:
+        if recovery is not _init_recovery or recovery.active or not journal:
+            raise VerifiedContextError("invalid failed initialization recovery")
+        recovery.journal = journal
+        recovery.active = True
+
+
+def _revoke_init_recovery(recovery: _InitRecovery | None) -> None:
+    global _init_recovery
+    if recovery is not None:
+        recovery.active = False
+        recovery.journal = ()
+        if _init_recovery is recovery:
+            _init_recovery = None
+
+
+def _check_init_recovery(recovery: _InitRecovery, plan: Any, roots: Any, applied: Any) -> None:
+    if (
+        recovery is not _init_recovery or not recovery.active
+        or recovery.plan is not plan or recovery.roots is not roots
+        or not any(applied is entry for entry in recovery.journal)
+        or _previous_release_values() != recovery.previous
+    ):
+        raise VerifiedContextError("initialization recovery binding changed or expired")
+
+
+def _require_verified_repo_for_recovery(
+    repo: Path, recovery: _InitRecovery, plan: Any, roots: Any, applied: Any,
+) -> Path:
+    _check_init_recovery(recovery, plan, roots, applied)
+    if repo != recovery.plan.repo:
+        raise VerifiedContextError("initialization recovery repository changed")
+    return _require_verified_repo(repo, recovery=recovery)
+
+
+@contextmanager
+def verified_dispatch(module: str, arguments: list[str]) -> Iterator[None]:
+    """Bootstrap-only scope for one exact verified uninstall invocation."""
+    global _installer_dispatch
+    repo = require_verified_repo(_required_environment("AGENTIC_VERIFIED_REPO"))
+    if _installer_dispatch is not None:
+        raise VerifiedContextError("nested verified installer dispatch")
+    exact = module == "agentic_task.cli" and arguments in (
+        ["uninit", str(repo), "--apply"],
+        ["uninit", str(repo), "--apply", "--json"],
+    )
+    authority = _InstallerTransaction(repo) if exact else None
+    _installer_dispatch = authority
+    try:
+        yield
+    finally:
+        if authority is not None:
+            authority.active = False
+            authority.consumed = True
+            authority.plan = None
+        _installer_dispatch = None
+        _init_plans.clear()
+        _revoke_init_recovery(_init_recovery)
+
+
+def _register_uninit_plan(plan: Any) -> None:
+    """Called only after the installer authenticates manifest and Git receipt."""
+    authority = _installer_dispatch
+    if authority is not None and not authority.consumed and plan.repo == authority.repo:
+        if authority.plan is not None:
+            raise VerifiedContextError("verified uninstall plan already issued")
+        authority.plan = plan
+
+
+def _begin_installer_transaction(plan: Any) -> _InstallerTransaction | None:
+    if not os.environ.get("AGENTIC_VERIFIED_REPO"):
+        return None
+    if plan.command != "uninit":
+        expected_digest = os.environ.get(
+            "AGENTIC_VERIFIED_REPO_LOCK_TARGET_SHA256"
+            if os.environ.get("AGENTIC_VERIFIED_REPO_LOCK_STATE") == "migration-existing"
+            else "AGENTIC_VERIFIED_REPO_LOCK_SHA256"
+        )
+        if any(
+            change.scope == "repo" and change.path == Path(".agents/toolchain-lock.json")
+            and (
+                plan.command != "init" or change.after is None
+                or hashlib.sha256(change.after).hexdigest() != expected_digest
+            )
+            for change in plan.changes
+        ) or any(
+            directory.scope == "repo" and directory.path == Path(".agents")
+            for directory in plan.remove_directories
+        ):
+            raise VerifiedContextError("verified lock removal requires its authenticated dispatch plan")
+        return None
+    authority = _installer_dispatch
+    if (
+        authority is None or authority.consumed or authority.plan is not plan
+        or authority.repo != plan.repo
+    ):
+        raise VerifiedContextError("verified uninstall requires its authenticated dispatch plan")
+    authority.consumed = True
+    authority.active = True
+    return authority
+
+
+def _check_installer_transaction(transaction: _InstallerTransaction, repo: Path) -> None:
+    if (
+        transaction is not _installer_dispatch or not transaction.active
+        or not transaction.consumed or transaction.repo != repo
+    ):
+        raise VerifiedContextError("verified installer transaction is no longer active")
+
+
+def _finish_installer_transaction(transaction: _InstallerTransaction | None) -> None:
+    # Restoration creates new inodes. Only the authenticated restoration path
+    # supplies these markers; absence authority is never exported to the env.
+    if transaction is not None:
+        _check_installer_transaction(transaction, transaction.repo)
+        if not transaction.lock_changed and transaction.lock_marker is not None:
+            os.environ["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = transaction.lock_marker
+        if not transaction.agents_removed and transaction.agents_identity is not None:
+            os.environ["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = transaction.agents_identity
+        transaction.active = False
+    if _installer_dispatch is not None:
+        _installer_dispatch.consumed = True
+        _installer_dispatch.plan = None
 
 
 def _reject_fd_access_controls(descriptor: int, display: Path) -> None:
@@ -447,32 +632,92 @@ def _require_config_binding(prefix: str) -> None:
         os.close(parent_fd)
 
 
-def _require_previous_release_binding() -> None:
+def _previous_release_values() -> tuple[str | None, ...]:
     root_key = "AGENTIC_VERIFIED_PREVIOUS_RELEASE_ROOT"
     lock_prefix = "AGENTIC_VERIFIED_PREVIOUS_RELEASE_LOCK"
     names = (root_key, f"{root_key}_IDENTITY", *(
         f"{lock_prefix}_{suffix}"
         for suffix in ("PATH", "STATE", "MARKER", "SHA256", "MAX_BYTES")
     ))
-    values = [os.environ.get(name) for name in names]
+    return tuple(os.environ.get(name) for name in names)
+
+
+@dataclass(frozen=True)
+class _PreviousReceiptDataDrift:
+    message: str = "verified previous release receipt data changed"
+
+
+def _previous_release_observation(
+    values: tuple[str | None, ...],
+) -> _PreviousReceiptDataDrift | None:
     if all(value is None for value in values):
-        return
+        return None
     if not all(values):
         raise VerifiedContextError("verified previous release binding is incomplete")
-    root = Path(_required_environment(root_key))
+    root_text, identity, path_text, state, expected, digest, limit = values
+    assert root_text and path_text and expected and limit and digest
+    root, path = Path(root_text), Path(path_text)
+    fields = expected.split(":")
     if (
-        Path(_required_environment(f"{lock_prefix}_PATH")).parent != root
-        or _required_environment(f"{lock_prefix}_STATE") != "present"
+        path.parent != root or not path.is_absolute()
+        or os.fspath(path) != os.path.normpath(path) or state != "present"
+        or len(fields) != 8 or not all(field.isdecimal() for field in fields)
+        or len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest)
     ):
         raise VerifiedContextError("verified previous release binding is invalid")
-    if _directory_identity(root, "previous release trust root") != _required_environment(
-        f"{root_key}_IDENTITY"
-    ):
-        raise VerifiedContextError("verified previous release trust root changed")
-    _require_config_binding(lock_prefix)
+    try:
+        maximum = int(limit)
+    except ValueError as exc:
+        raise VerifiedContextError("verified previous release size limit is invalid") from exc
+    if not 1 <= maximum <= 64 * 1024 * 1024:
+        raise VerifiedContextError("verified previous release size limit is invalid")
+    parent = _open_directory(root, "previous release trust root")
+    try:
+        if _directory_marker(os.fstat(parent)) != identity:
+            raise VerifiedContextError("verified previous release trust root changed")
+        before = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+        if (
+            not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or before.st_uid not in {0, os.geteuid()} or stat.S_IMODE(before.st_mode) & 0o022
+            or _file_marker(before).split(":")[:5] != fields[:5]
+        ):
+            raise VerifiedContextError("verified previous release receipt identity changed")
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            opened = os.fstat(descriptor)
+            if _file_marker(opened) != _file_marker(before):
+                raise VerifiedContextError("verified previous release receipt changed during read")
+            _reject_fd_access_controls(descriptor, path)
+            content = _read_limited(descriptor, maximum)
+            after = os.fstat(descriptor)
+            current = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if _file_marker(opened) != _file_marker(after) or _file_marker(after) != _file_marker(current):
+                raise VerifiedContextError("verified previous release receipt changed during read")
+            _reject_fd_access_controls(descriptor, path)
+            if _directory_identity(root, "previous release trust root") != identity:
+                raise VerifiedContextError("verified previous release trust root changed")
+            if _file_marker(opened) != expected or hashlib.sha256(content).hexdigest() != digest:
+                return _PreviousReceiptDataDrift()
+        finally:
+            os.close(descriptor)
+    except OSError as exc:
+        raise VerifiedContextError("verified previous release receipt identity changed") from exc
+    finally:
+        os.close(parent)
+    return None
 
 
-def _require_repository_lock_binding(repo: Path) -> None:
+def _require_previous_release_binding() -> None:
+    drift = _previous_release_observation(_previous_release_values())
+    if drift is not None:
+        raise VerifiedContextError(drift.message)
+
+
+def _require_repository_lock_binding(
+    repo: Path, transaction: _InstallerTransaction | None = None
+) -> None:
+    if transaction is not None:
+        _check_installer_transaction(transaction, repo)
     state = _required_environment("AGENTIC_VERIFIED_REPO_LOCK_STATE")
     expected_path = Path(_required_environment("AGENTIC_VERIFIED_REPO_LOCK_PATH"))
     expected_sha256 = _required_environment("AGENTIC_VERIFIED_REPO_LOCK_SHA256")
@@ -491,9 +736,13 @@ def _require_repository_lock_binding(repo: Path) -> None:
         try:
             agents_marker = os.stat(".agents", dir_fd=repo_fd, follow_symlinks=False)
         except FileNotFoundError:
+            if transaction is not None and transaction.agents_removed:
+                return
             if state == "bootstrap-absent" and agents_state == "absent":
                 return
             raise VerifiedContextError("verified repository lock parent disappeared") from None
+        if transaction is not None and transaction.agents_removed:
+            raise VerifiedContextError("removed repository lock parent reappeared")
         if (
             not stat.S_ISDIR(agents_marker.st_mode)
             or agents_marker.st_uid not in {0, os.geteuid()}
@@ -513,16 +762,23 @@ def _require_repository_lock_binding(repo: Path) -> None:
             ):
                 raise VerifiedContextError("verified repository lock parent changed")
             _reject_fd_access_controls(agents_fd, repo / ".agents")
-            if agents_state == "present" and _directory_marker(
+            expected_agents = (
+                transaction.agents_identity if transaction is not None else None
+            ) or os.environ.get("AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY")
+            if agents_state == "present" and _mutable_directory_marker(
                 opened_agents
-            ) != _required_environment("AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"):
+            ) != expected_agents:
                 raise VerifiedContextError("verified repository lock parent changed")
             try:
                 before = os.stat("toolchain-lock.json", dir_fd=agents_fd, follow_symlinks=False)
             except FileNotFoundError:
+                if transaction is not None and transaction.lock_removed:
+                    return
                 if state == "bootstrap-absent":
                     return
                 raise VerifiedContextError("verified repository lock disappeared") from None
+            if transaction is not None and transaction.lock_removed:
+                raise VerifiedContextError("removed repository lock reappeared")
             if (
                 not stat.S_ISREG(before.st_mode)
                 or before.st_nlink != 1
@@ -545,7 +801,13 @@ def _require_repository_lock_binding(repo: Path) -> None:
                 if _file_marker(opened) != _file_marker(after):
                     raise VerifiedContextError("verified repository lock changed")
                 observed_sha256 = hashlib.sha256(content).hexdigest()
-                if state == "migration-existing":
+                if transaction is not None and transaction.lock_sha256 is not None:
+                    if (
+                        observed_sha256 != transaction.lock_sha256
+                        or _file_marker(opened) != transaction.lock_marker
+                    ):
+                        raise VerifiedContextError("verified repository lock changed")
+                elif state == "migration-existing":
                     target_sha256 = _required_environment(
                         "AGENTIC_VERIFIED_REPO_LOCK_TARGET_SHA256"
                     )
@@ -559,9 +821,10 @@ def _require_repository_lock_binding(repo: Path) -> None:
                 else:
                     if observed_sha256 != expected_sha256:
                         raise VerifiedContextError("verified repository lock changed")
-                    if state == "present" and _file_marker(opened) != _required_environment(
-                        "AGENTIC_VERIFIED_REPO_LOCK_MARKER"
-                    ):
+                    expected_marker = (
+                        transaction.lock_marker if transaction is not None else None
+                    ) or os.environ.get("AGENTIC_VERIFIED_REPO_LOCK_MARKER")
+                    if state == "present" and _file_marker(opened) != expected_marker:
                         raise VerifiedContextError("verified repository lock changed")
             finally:
                 os.close(descriptor)
@@ -588,8 +851,17 @@ def _git_path(git: str, repo: Path, argument: str, label: str) -> Path:
     return value
 
 
-def require_verified_repo(repo: Path | str) -> Path:
-    """Return the resolved repo, rejecting a mismatch in verified mode."""
+def require_verified_repo(
+    repo: Path | str, *, transaction: _InstallerTransaction | None = None
+) -> Path:
+    """Return the resolved repo; ordinary calls never acquire recovery authority."""
+    return _require_verified_repo(repo, transaction=transaction)
+
+
+def _require_verified_repo(
+    repo: Path | str, *, transaction: _InstallerTransaction | None = None,
+    recovery: _InitRecovery | None = None,
+) -> Path:
     expected_text = os.environ.get("AGENTIC_VERIFIED_REPO")
     expected_identity = os.environ.get("AGENTIC_VERIFIED_REPO_IDENTITY")
     resolved = Path(repo).expanduser().resolve(strict=True)
@@ -654,7 +926,13 @@ def require_verified_repo(repo: Path | str) -> Path:
     _require_config_binding("AGENTIC_VERIFIED_STDLIB_ZIP")
     _require_config_binding("AGENTIC_VERIFIED_RUNTIME_LIBRARY")
     _require_config_binding("AGENTIC_VERIFIED_RELEASE_LOCK")
-    _require_previous_release_binding()
+    if recovery is None:
+        _require_previous_release_binding()
+    else:
+        # Deferring data drift never skips a structural check or any later binding.
+        drift = _previous_release_observation(recovery.previous)
+        if drift is not None:
+            recovery.drift = drift.message
     service_origin = os.environ.get("AGENTIC_VERIFIED_GOVERNANCE_ORIGIN")
     service_values = (
         service_origin,
@@ -689,7 +967,7 @@ def require_verified_repo(repo: Path | str) -> Path:
         if not active_binding or active_binding != verified_active_binding:
             raise VerifiedContextError("verified active-binding path changed")
         _require_config_binding("AGENTIC_VERIFIED_ACTIVE_BINDING")
-    _require_repository_lock_binding(resolved)
+    _require_repository_lock_binding(resolved, transaction)
     marker_binding = _git_marker(resolved)
     expected_marker = (
         _required_environment("AGENTIC_VERIFIED_GIT_MARKER_KIND"),

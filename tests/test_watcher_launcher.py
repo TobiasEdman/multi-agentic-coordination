@@ -247,7 +247,15 @@ def test_real_exec_preserves_pid_and_signal_delivery_without_bounded_runner(laun
     package = site / "agentic_task"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("")
-    (package / "verified_context.py").write_text("def require_verified_repo(repo): pass\n")
+    (package / "verified_context.py").write_text(
+        "from contextlib import contextmanager\n"
+        "def require_verified_repo(repo): pass\n"
+        "@contextmanager\n"
+        "def verified_dispatch(module, arguments):\n"
+        "    assert module == 'agentic_task.pilot_watcher'\n"
+        "    assert arguments == []\n"
+        "    yield\n"
+    )
     (package / "installer.py").write_text("def _resource_bytes(name): return b'fixture'\n")
     (package / "pilot_watcher.py").write_text("""import json,os,pathlib,signal,sys,time
 root=pathlib.Path(os.environ['AGENTIC_WATCHER_JOURNAL_ROOT'])

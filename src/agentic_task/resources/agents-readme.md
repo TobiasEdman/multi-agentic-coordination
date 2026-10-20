@@ -540,3 +540,30 @@ agentic_task.verified_toolchain enforces it without loading executable code
 from the repository. Personal checkpoints, mechanical snapshots, the live
 inbox, active-session state, and active-job locks remain outside Git under
 ~/.agents/continuity/.
+
+Verified uninstall requires the exact forwarded command
+`agentic-task -- uninit ABSOLUTE_REPO --apply [--json]`. The bootstrap issues a
+single-use, process-local capability bound to the authenticated installer plan;
+ordinary commands and environment flags never authorize a missing lock.
+Existing `.agents` children may change while its directory identity, ownership,
+mode and access controls stay bound. Uninstall retains unmanaged content,
+adopted files, nonempty directories and other worktree receipts.
+
+The installer rechecks repository, Git, HEAD, runtime and release bindings
+around every mutation. In-process recovery restores authenticated bytes and
+metadata, rebinding only identities it recreated. It preserves concurrent
+changes and reports incomplete or uncertain restoration; it does not promise
+process-crash atomicity. A failed authenticated init can defer only previous
+release receipt data/size/timestamp drift while restoring its actual journal.
+The original receipt's structural binding and every current runtime/release,
+repository, Git, HEAD, parent and target check remain mandatory. Recovery never
+writes or adopts the external receipt. The private scope expires before full
+ordinary verification: receipt drift still makes verification and the command
+fail, even when installer-owned state was restored. Ordinary/forward commands,
+caller flags and replay cannot acquire this exception.
+
+Same-user check-to-unlink/replace races on non-create-only restores and the
+capture of created-directory identity before validation remain known limits.
+Source lifecycle tests do not establish installed
+APFS/Linux acceptance: consumer migration requires a separately reviewed
+immutable release and native installation evidence.

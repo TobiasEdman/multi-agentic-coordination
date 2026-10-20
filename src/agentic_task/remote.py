@@ -155,7 +155,11 @@ class UrllibHTTPTransport:
     retirement allows at most one additional second to reap a killed helper.
     """
 
-    def __init__(self, *, max_response_bytes: int = MAX_RESPONSE_BYTES) -> None:
+    def __init__(self, *, max_response_bytes: int = MAX_RESPONSE_BYTES,
+                 inherit_network_environment: bool = True) -> None:
+        if type(inherit_network_environment) is not bool:
+            raise ValueError("network environment option must be a boolean")
+        self._inherit_network_environment = inherit_network_environment
         if type(max_response_bytes) is not int or not 1 <= max_response_bytes <= MAX_RESPONSE_BYTES:
             raise ValueError("invalid HTTP response byte limit")
         self._max_response_bytes = max_response_bytes
@@ -163,6 +167,10 @@ class UrllibHTTPTransport:
         self._state = _HTTPWorkerState()
         self._closed = False
         self._finalizer = weakref.finalize(self, self._state.retire)
+
+    @property
+    def inherit_network_environment(self) -> bool:
+        return self._inherit_network_environment
 
     def close(self) -> None:
         with self._lock:
@@ -194,9 +202,15 @@ class UrllibHTTPTransport:
                 names = {"LANG", "LC_CTYPE", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUEST_METHOD"}
                 environment = {k: v for k, v in os.environ.items()
                                if k in names or k.lower() in {"http_proxy", "https_proxy", "all_proxy", "no_proxy"}}
+                arguments = [sys.executable, "-I", "-S", "-B", str(_HTTP_WORKER_PATH),
+                             str(child.fileno()), str(os.getpid())]
+                if not self.inherit_network_environment:
+                    environment = {k: v for k, v in environment.items()
+                                   if not k.lower().endswith("_proxy")
+                                   and k.lower() not in {"ssl_cert_file", "ssl_cert_dir"}}
+                    arguments.append("--no-network-environment")
                 state.process = subprocess.Popen(
-                    [sys.executable, "-I", "-S", "-B", str(_HTTP_WORKER_PATH),
-                     str(child.fileno()), str(os.getpid())],
+                    arguments,
                     pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     env=environment, close_fds=True,

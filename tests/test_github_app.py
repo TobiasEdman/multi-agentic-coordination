@@ -1054,3 +1054,178 @@ def test_integration_profile_rejects_authorship_paths() -> None:
             "/repos/TobiasEdman/example-consumer/issues/24/comments",
             body={"body": "x"},
         )
+
+
+_ENVELOPE_PATH = "/repos/test-owner/test-repository/issues/7/comments"
+_ENVELOPE_URL = GITHUB_API_ORIGIN + _ENVELOPE_PATH
+_ENVELOPE_AUTH = "Bearer synthetic-envelope-bearer"
+_ENVELOPE_SECRET = "synthetic-envelope-response-secret"
+
+
+class _EnvelopeSender:
+    """Supply raw HTTP evidence; decoding and validation use production code."""
+
+    def __init__(self, response: HTTPResponse) -> None:
+        self.response = response
+        self.calls: list[tuple[Any, ...]] = []
+
+    def __call__(self, *args: Any) -> HTTPResponse:
+        self.calls.append(args)
+        return self.response
+
+
+def _envelope_transport(sender: Any, *, limit: int = 1024) -> Any:
+    from agentic_task.github_app import _GitHubJSONTransport
+
+    return _GitHubJSONTransport(sender=sender, timeout=7, max_response_bytes=limit)
+
+
+def test_json_envelope_retains_link_headers_and_counts_exact_utf8_wire_bytes() -> None:
+    raw = '\n { "label": "å🧪", "escaped": "\\u0061", "items": [1, 2] }\n'.encode("utf-8")
+    link = f'<{_ENVELOPE_URL}?per_page=100&page=2>; rel="next"'
+    sender = _EnvelopeSender(HTTPResponse(
+        200, {"Link": link, "x-github-request-id": "synthetic-request"}, raw, _ENVELOPE_URL
+    ))
+    result = _envelope_transport(sender)._send_json_response(
+        "GET", _ENVELOPE_PATH, authorization=_ENVELOPE_AUTH, body=None
+    )
+
+    assert result.data == {"label": "å🧪", "escaped": "a", "items": [1, 2]}
+    assert result.headers == {"Link": link, "x-github-request-id": "synthetic-request"}
+    assert result.response_bytes == len(raw)
+    assert result.response_bytes > len(raw.decode("utf-8"))
+    assert len(sender.calls) == 1
+
+
+@pytest.mark.parametrize("status,raw", [(200, b"{}"), (204, b"")])
+def test_json_envelope_detaches_headers_from_the_sender_response(status: int, raw: bytes) -> None:
+    headers = {"Link": f'<{_ENVELOPE_URL}?page=2>; rel="next"'}
+    expected = dict(headers)
+    sender = _EnvelopeSender(HTTPResponse(status, headers, raw, _ENVELOPE_URL))
+    result = _envelope_transport(sender)._send_json_response(
+        "GET", _ENVELOPE_PATH, authorization=_ENVELOPE_AUTH, body=None
+    )
+    headers["Link"] = "changed after validation"
+    headers["Unexpected"] = "new sender-owned header"
+
+    assert result.headers is not headers
+    assert result.headers == expected
+    assert result.data == {}
+    assert result.response_bytes == len(raw)
+
+
+@pytest.mark.parametrize("status,raw,allow_array,expected", [
+    (200, b'{"name":"object","count":2}', False, {"name": "object", "count": 2}),
+    (200, '[{"label":"å"}]'.encode("utf-8"), True, [{"label": "å"}]),
+    (200, b"[]", True, []),
+    (204, b"", False, {}),
+])
+def test_json_body_wrapper_preserves_objects_arrays_and_empty_204(
+    status: int, raw: bytes, allow_array: bool, expected: Any
+) -> None:
+    sender = _EnvelopeSender(HTTPResponse(status, {"Link": "retained internally"}, raw, _ENVELOPE_URL))
+    result = _envelope_transport(sender)._send_json(
+        "GET", _ENVELOPE_PATH, authorization=_ENVELOPE_AUTH, body=None, allow_array=allow_array
+    )
+    assert result == expected
+    assert type(result) is type(expected)
+    assert len(sender.calls) == 1
+
+
+@pytest.mark.parametrize("entry_point", ["_send_json", "_send_json_response"])
+def test_json_envelope_and_wrapper_preserve_request_encoding_and_version_override(
+    entry_point: str,
+) -> None:
+    sender = _EnvelopeSender(HTTPResponse(200, {}, b"[]", _ENVELOPE_URL))
+    result = getattr(_envelope_transport(sender), entry_point)(
+        "POST", _ENVELOPE_PATH, authorization=_ENVELOPE_AUTH,
+        body={"z": 2, "a": "å"}, allow_array=True, api_version="2022-11-28",
+    )
+    assert (result.data if entry_point == "_send_json_response" else result) == []
+    assert len(sender.calls) == 1
+    method, url, headers, body, timeout, limit = sender.calls[0]
+    assert method == "POST" and url == _ENVELOPE_URL
+    assert headers["Authorization"] == _ENVELOPE_AUTH
+    assert headers["X-GitHub-Api-Version"] == "2022-11-28"
+    assert headers["Content-Type"] == "application/json"
+    assert body == b'{"a":"\\u00e5","z":2}'
+    assert (timeout, limit) == (7, 1024)
+
+
+@pytest.mark.parametrize("entry_point", ["_send_json", "_send_json_response"])
+@pytest.mark.parametrize("status,headers,raw,url,allow_array,code", [
+    pytest.param(200, None, b"{}", _ENVELOPE_URL, False,
+                 "invalid_git_host_response", id="headers-not-mapping"),
+    pytest.param(200, [(_ENVELOPE_SECRET, "value")], b"{}", _ENVELOPE_URL, False,
+                 "invalid_git_host_response", id="headers-pair-list"),
+    pytest.param(200, {7: _ENVELOPE_SECRET}, b"{}", _ENVELOPE_URL, False,
+                 "invalid_git_host_response", id="header-key-not-string"),
+    pytest.param(200, {"Link": [_ENVELOPE_SECRET]}, b"{}", _ENVELOPE_URL, False,
+                 "invalid_git_host_response", id="header-value-not-string"),
+    pytest.param(302, {"Location": "https://redirect.invalid/" + _ENVELOPE_SECRET},
+                 b"{}", _ENVELOPE_URL, False, "github_redirect_denied", id="redirect-status"),
+    pytest.param(200, {}, b"{}", "https://redirect.invalid/" + _ENVELOPE_SECRET, False,
+                 "github_redirect_denied", id="changed-effective-url"),
+    *[
+        pytest.param(status, {"X-Secret": _ENVELOPE_SECRET}, _ENVELOPE_SECRET.encode(),
+                     _ENVELOPE_URL, False, code, id=f"status-{status}")
+        for status, code in (
+            (401, "github_authentication_failed"), (403, "github_permission_denied"),
+            (404, "not_found"), (409, "github_conflict"),
+            (422, "github_invalid_request"), (500, "github_http_error"),
+        )
+    ],
+    pytest.param(200, {}, ('{"leaked":"' + _ENVELOPE_SECRET).encode(), _ENVELOPE_URL,
+                 False, "invalid_git_host_response", id="malformed-json"),
+    pytest.param(200, {}, b'\xff' + _ENVELOPE_SECRET.encode(), _ENVELOPE_URL,
+                 False, "invalid_git_host_response", id="invalid-utf8"),
+    pytest.param(200, {}, b"", _ENVELOPE_URL, False,
+                 "invalid_git_host_response", id="empty-200"),
+    pytest.param(200, {}, b"[]", _ENVELOPE_URL, False,
+                 "invalid_git_host_response", id="array-without-opt-in"),
+    pytest.param(200, {}, json.dumps(_ENVELOPE_SECRET).encode(), _ENVELOPE_URL, True,
+                 "invalid_git_host_response", id="string-with-array-opt-in"),
+    pytest.param(200, {}, b"null", _ENVELOPE_URL, True,
+                 "invalid_git_host_response", id="null-with-array-opt-in"),
+    pytest.param(200, {}, b"true", _ENVELOPE_URL, True,
+                 "invalid_git_host_response", id="bool-with-array-opt-in"),
+    pytest.param(200, {}, b"7", _ENVELOPE_URL, True,
+                 "invalid_git_host_response", id="number-with-array-opt-in"),
+    pytest.param(200, {}, (_ENVELOPE_SECRET * 50).encode(), _ENVELOPE_URL, False,
+                 "github_response_too_large", id="oversize-before-decoding"),
+])
+def test_json_envelope_and_wrapper_preserve_refusals_without_secret_echo(
+    entry_point: str, status: int, headers: Any, raw: bytes, url: str,
+    allow_array: bool, code: str,
+) -> None:
+    sender = _EnvelopeSender(HTTPResponse(status, headers, raw, url))
+    with pytest.raises(GitHubError) as caught:
+        getattr(_envelope_transport(sender), entry_point)(
+            "GET", _ENVELOPE_PATH, authorization=_ENVELOPE_AUTH,
+            body=None, allow_array=allow_array,
+        )
+    assert caught.value.code == code
+    rendered = f"{caught.value!s} {caught.value!r} {caught.value.details!r}"
+    assert _ENVELOPE_SECRET not in rendered
+    assert _ENVELOPE_AUTH.removeprefix("Bearer ") not in rendered
+    assert len(sender.calls) == 1
+
+
+@pytest.mark.parametrize("entry_point", ["_send_json", "_send_json_response"])
+def test_json_envelope_and_wrapper_redact_sender_exceptions_without_retry(entry_point: str) -> None:
+    calls = []
+
+    def sender(*args: Any) -> HTTPResponse:
+        calls.append(args)
+        raise RuntimeError(_ENVELOPE_SECRET + " " + _ENVELOPE_AUTH)
+
+    with pytest.raises(GitHubError) as caught:
+        getattr(_envelope_transport(sender), entry_point)(
+            "GET", _ENVELOPE_PATH, authorization=_ENVELOPE_AUTH, body=None
+        )
+    assert caught.value.code == "github_transport_failed"
+    rendered = f"{caught.value!s} {caught.value!r} {caught.value.details!r}"
+    assert _ENVELOPE_SECRET not in rendered
+    assert _ENVELOPE_AUTH.removeprefix("Bearer ") not in rendered
+    assert caught.value.__suppress_context__
+    assert len(calls) == 1
