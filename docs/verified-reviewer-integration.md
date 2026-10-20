@@ -713,3 +713,62 @@ acceptance is supplied by admitting this specification.
 Implementation documentation may be appended after this specification. The task
 GoalContract binds the immutable registration blob; later candidate documentation
 does not replace or expand those admitted semantics.
+
+## Library use and source verification
+
+`agentic_task.review_gate_reader.VerifiedGateReader` implements the source-only
+reader. Construct a frozen `ReviewTarget` with the expected repository and pull
+request IDs, node IDs, reviewed head, and intended base. Supply frozen
+`AppIdentity` values containing explicit reviewer/read App identities and PEM
+bytes, the reviewer runtime, and the read installation ID. The library neither
+locates credentials nor accepts a pre-issued bearer or a generic API operation.
+
+Use the existing canonical entrypoint:
+
+```python
+allowed, failures, snapshot = merge_gate_reading(None, None, reader=reader)
+```
+
+The entrypoint selects the canonical PASS from primary comments, authenticates
+its selected carrier, replays a separate fresh gate collection, builds the
+snapshot from fixed primary reads, and calls the existing evaluator. A reader
+is single-use. It retires its bounded sender after one cleanup attempt and
+exposes `cleanup_status` separately from the evidence result. A captured token
+is revoked even when an evidence limit or mint-envelope validation fails.
+A lost mint with no captured token remains cleanup-uncertain. Failed or
+uncertain cleanup cannot return an allowed result.
+
+Production constructs `BoundedGitHubSender(inherit_network_environment=False)`
+for the entire reader lifetime. Existing transport callers retain the default
+`True`; the private helper flag changes only that instance's proxy/CA inheritance.
+The reader has no CLI, launcher, publication method, merge operation or
+human-approval mode. Existing gate calls without a reader retain their prior
+behavior.
+
+The snapshot scores the final authenticated Q01 mergeability and review
+decision. `finish(expected_base)` returns that normalized pull view together
+with the evidence timestamp to the canonical snapshot builder; the existing
+evaluator remains the only positive gate path. The restricted HTTP helper
+refuses repeated `Link` fields before mapping normalization can erase them.
+The default helper behavior and bounded IPC envelope are unchanged.
+Each REST collection retains any advertised last page and refuses changing
+or contradictory relations, including premature termination without a next
+link. Pagination state is local to that collection, so fresh comment phases
+remain independent.
+
+After complete evidence collection and successful cleanup,
+`reader.selected_verdict` returns a detached copy of the selected parsed
+verdict, including its durable carrier reference. It raises `ProtocolError`
+before completion or after incomplete evidence or failed cleanup. This
+property is evidence only: a fully collected CI-refused snapshot can still
+expose its selected verdict. Callers must require `allowed is True` from the
+same reader's `merge_gate_reading` result; property access grants no authority.
+
+`tests/test_review_gate_reader.py` uses real App signing, fixed synthetic HTTP
+responses, and the canonical parser and evaluator. Transport tests use isolated
+loopback proxy/TLS fixtures. This is source evidence: no App provisioning,
+actual six-read issuance, live GraphQL visibility, installed release acceptance
+or merge authority follows from it. U03 remains downstream operational work.
+Separate reads do not make history atomic or detect deleted comments.
+The normative meaning remains pinned to the admitted Git blob above; these
+usage notes do not replace that immutable specification.
