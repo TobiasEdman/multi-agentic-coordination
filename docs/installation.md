@@ -228,7 +228,13 @@ The default `coordination` profile manages:
 - `.agents/toolchain-lock.json`;
 - `.agents/install-manifest.json`.
 
-Existing instruction files are preserved outside the managed block. Existing
+Existing instruction files are preserved outside the managed block, and stay
+the repository's to edit after installation: for a pre-existing `AGENTS.md` or
+`CLAUDE.md` the installer verifies only that the file still ends with its exact
+managed block, so text added above it (such as the cooperation-tier line) is not
+drift. An edit inside the block, or text after it, is refused as `managed block
+is not the expected suffix`. Instruction files the installer created, and every
+other managed file, must still match their recorded hash exactly. Existing
 byte-identical artifacts are adopted but not owned, so rollback will not delete
 them. Byte-exact known legacy `.agents/README.md` variants are migrated to the
 current safe protocol and restored by rollback. Any other differing unmanaged
@@ -240,7 +246,10 @@ an authenticated v4 installation when the current package changes without an
 installer-version bump. Published v1–v4 resources needed for rollback are
 retained as byte-exact package snapshots. Upgrade and refresh replace only
 managed content, atomically advance the manifest and receipt, and preserve the
-original pre-install rollback boundary. A second invocation is unchanged.
+original pre-install rollback boundary of every managed file. A managed block
+instead re-records its hashes from the current bytes, so an install whose
+instruction files were edited above the block recovers on its next `init`
+without manual steps. A second invocation is unchanged.
 
 ### Migrating an installer-v4 placeholder lock
 
@@ -341,9 +350,10 @@ agentic-task uninit /absolute/path/to/repo
 agentic-task uninit /absolute/path/to/repo --apply
 ```
 
-Rollback removes only installer-owned files and exact managed blocks. Adopted
-files remain. If any managed artifact has drifted from its manifest hash,
-rollback aborts without modifying it.
+Rollback removes only installer-owned files and exact managed blocks; text a
+repository added above a block stays. Adopted files remain. If any managed
+artifact has drifted from its manifest hash, or a block is no longer the exact
+suffix of its file, rollback aborts without modifying it.
 
 Through the verified launcher, apply uses the exact forwarded form
 `agentic-task -- uninit ABSOLUTE_REPO --apply [--json]`. The wheel bootstrap

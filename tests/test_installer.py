@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -9,16 +10,19 @@ import shutil
 import stat
 import subprocess
 import sys
+import zlib
 from importlib.resources import files
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from typer.testing import CliRunner
 
 from agentic_task import installer
 from agentic_task.cli import app
-from agentic_task.installer import InstallerError, apply_plan, plan_init
+from agentic_task.installer import InstallerError, apply_plan, plan_init, plan_uninit
 from agentic_task.schema import TASK_SCHEMA, validate_task
+from tests import test_published_lock_upgrade as published_lock
 
 runner = CliRunner()
 
@@ -902,6 +906,197 @@ def test_uninit_refuses_drift_and_preserves_user_change(repo: Path) -> None:
     assert _snapshot(repo) == before
 
 
+# Consumer instruction files that exist before install, so both get a managed
+# block, and the edits a consumer then makes outside it (#166): AGENTS.md gets
+# the cooperation-tier line conventions-multi-agent.md §11 requires.
+CONSUMER_FILES = {
+    "AGENTS.md": "# Consumer agents\n\n## Repo identity\n\n- **Name:** demo\n",
+    "CLAUDE.md": "# Consumer Claude\n\nKeep this mechanic.\n",
+}
+CONSUMER_EDITS = {
+    "AGENTS.md": ("- **Name:** demo\n", "- **Cooperation tier:** 2 — experiment\n"),
+    "CLAUDE.md": ("# Consumer Claude\n", "\nOnboarding: read docs/INSTALL.md first.\n"),
+}
+EDITED_CONSUMER_FILES = {
+    name: CONSUMER_FILES[name].replace(anchor, anchor + addition).encode()
+    for name, (anchor, addition) in CONSUMER_EDITS.items()
+}
+
+
+@pytest.fixture
+def drifted_consumer(tmp_path: Path) -> SimpleNamespace:
+    """An install whose instruction files were edited above the block afterwards.
+
+    The edits are committed while the manifest and receipt still record the
+    pre-edit hashes: the state example-consumer reached (#166). ``rollout`` owns
+    the receipt; ``primary`` is the same commit in a checkout without one.
+    """
+    primary = (tmp_path / "primary").resolve()
+    rollout = (tmp_path / "rollout").resolve()
+    subprocess.run(["git", "init", "-q", "-b", "main", str(primary)], check=True)
+    _configure(primary)
+    _write_consumer_files(primary)
+    _commit_all(primary, "consumer instructions")
+    _git(primary, "worktree", "add", "-q", "-b", "rollout", str(rollout))
+    apply_plan(plan_init(rollout))
+    _commit_all(rollout, "install coordination")
+    _edit_above_blocks(rollout)
+    _commit_all(rollout, "consumer edits outside the managed block")
+    _git(primary, "merge", "--ff-only", "rollout")
+
+    manifest = json.loads((rollout / installer.MANIFEST_PATH).read_bytes())
+    for artifact in manifest["artifacts"]:
+        if artifact["path"] in CONSUMER_FILES:
+            content = (rollout / artifact["path"]).read_bytes()
+            assert artifact["kind"] == "block"
+            assert artifact["after_sha256"] != hashlib.sha256(content).hexdigest()
+    common_dir = installer._git_common_dir(rollout)
+    return SimpleNamespace(
+        primary=primary,
+        rollout=rollout,
+        receipt=common_dir / installer._receipt_path(rollout),
+        primary_receipt=common_dir / installer._receipt_path(primary),
+    )
+
+
+def test_drifted_consumer_recovers_on_first_refresh(drifted_consumer: SimpleNamespace) -> None:
+    repo = drifted_consumer.rollout
+    installed = _consumer_bytes(repo)
+
+    plan = plan_init(repo)
+
+    assert plan.status == "planned"
+    repo_changes = {change.path for change in plan.changes if change.scope == "repo"}
+    assert repo_changes == {installer.MANIFEST_PATH}
+    apply_plan(plan)
+    assert _consumer_bytes(repo) == installed
+    manifest = json.loads((repo / installer.MANIFEST_PATH).read_bytes())
+    receipt = json.loads(drifted_consumer.receipt.read_bytes())
+    recorded = {item["path"]: item for item in manifest["artifacts"]}
+    received = {item["path"]: item for item in receipt["artifacts"]}
+    for name, edited in EDITED_CONSUMER_FILES.items():
+        assert installed[name] == edited + recorded[name]["fragment"].encode()
+        assert recorded[name]["after_sha256"] == hashlib.sha256(installed[name]).hexdigest()
+        assert recorded[name]["before_sha256"] == hashlib.sha256(edited).hexdigest()
+        assert received[name]["after_sha256"] == recorded[name]["after_sha256"]
+        assert received[name]["before_sha256"] == recorded[name]["before_sha256"]
+    assert plan_init(repo).status == "unchanged"
+
+
+def test_drifted_consumer_uninit_removes_only_the_managed_block(
+    drifted_consumer: SimpleNamespace,
+) -> None:
+    repo = drifted_consumer.rollout
+
+    apply_plan(plan_uninit(repo))
+
+    assert _consumer_bytes(repo) == EDITED_CONSUMER_FILES
+    assert not (repo / installer.MANIFEST_PATH).exists()
+    assert not drifted_consumer.receipt.exists()
+
+
+def test_edit_above_block_keeps_every_installer_command_working(
+    drifted_consumer: SimpleNamespace,
+) -> None:
+    """Receipt materialize, refresh, repeat and uninit from one drifted checkout."""
+    repo = drifted_consumer.primary
+    installed = _consumer_bytes(repo)
+
+    apply_plan(installer.plan_materialize_receipt(repo, drifted_consumer.receipt))
+    assert drifted_consumer.primary_receipt.is_file()
+    apply_plan(plan_init(repo))
+    assert _consumer_bytes(repo) == installed
+    assert plan_init(repo).status == "unchanged"
+    apply_plan(plan_uninit(repo))
+
+    assert _consumer_bytes(repo) == EDITED_CONSUMER_FILES
+    assert not (repo / installer.MANIFEST_PATH).exists()
+    assert not drifted_consumer.primary_receipt.exists()
+    assert drifted_consumer.receipt.is_file()
+
+
+@pytest.mark.parametrize("command", ["refresh", "receipt materialize", "uninit"])
+@pytest.mark.parametrize("edit", ["inside block", "after block"])
+def test_edit_inside_or_after_block_is_still_refused(
+    drifted_consumer: SimpleNamespace,
+    edit: str,
+    command: str,
+) -> None:
+    agents = drifted_consumer.rollout / "AGENTS.md"
+    content = agents.read_bytes()
+    if edit == "inside block":
+        end = b"\n" + installer.BLOCK_END.encode()
+        assert content.count(end) == 1
+        content = content.replace(end, b"\nUnreviewed instruction." + end)
+    else:
+        content += b"\nAppended after the block.\n"
+    agents.write_bytes(content)
+    _commit_all(drifted_consumer.rollout, edit)
+    _git(drifted_consumer.primary, "merge", "--ff-only", "rollout")
+    receipt = drifted_consumer.receipt.read_bytes()
+    before = _snapshot(drifted_consumer.rollout)
+
+    with pytest.raises(InstallerError) as refused:
+        if command == "refresh":
+            plan_init(drifted_consumer.rollout)
+        elif command == "uninit":
+            plan_uninit(drifted_consumer.rollout)
+        else:
+            installer.plan_materialize_receipt(drifted_consumer.primary, drifted_consumer.receipt)
+
+    assert str(refused.value) == "managed block is not the expected suffix: AGENTS.md"
+    assert _snapshot(drifted_consumer.rollout) == before
+    assert drifted_consumer.receipt.read_bytes() == receipt
+    assert not drifted_consumer.primary_receipt.exists()
+
+
+@pytest.fixture(params=sorted(published_lock.PREVIOUS_RECEIPTS))
+def consumer_upgrade(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> SimpleNamespace:
+    """The published-lock upgrade fixture, for a repository with its own instructions."""
+    encoded, expected = published_lock.PREVIOUS_RECEIPTS[request.param]
+    previous = zlib.decompress(base64.b85decode(encoded))
+    assert hashlib.sha256(previous).hexdigest() == expected
+    repository = published_lock._repository
+
+    def consumer_repository(path: Path) -> Path:
+        repo = repository(path)
+        _write_consumer_files(repo)
+        _commit_all(repo, "consumer instructions")
+        return repo
+
+    monkeypatch.setattr(published_lock, "_repository", consumer_repository)
+    return published_lock.upgrade.__wrapped__(tmp_path, monkeypatch, previous)
+
+
+def test_edit_above_block_survives_published_lock_upgrade(
+    consumer_upgrade: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = consumer_upgrade.repo
+    _commit_all(repo, "install the previous release")
+    _edit_above_blocks(repo)
+    _commit_all(repo, "consumer edits outside the managed block")
+    installed = _consumer_bytes(repo)
+
+    environment = published_lock._activate(consumer_upgrade, monkeypatch)
+    assert environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] == "migration-existing"
+    apply_plan(plan_init(repo))
+
+    assert (repo / ".agents/toolchain-lock.json").read_bytes() == consumer_upgrade.target_bytes
+    assert _consumer_bytes(repo) == installed
+    published_lock._activate(consumer_upgrade, monkeypatch)
+    assert plan_init(repo).status == "unchanged"
+    # The activated environment binds the .agents directory for init; uninit
+    # empties it, so run it outside that environment like the other uninit tests.
+    monkeypatch.undo()
+    apply_plan(plan_uninit(repo))
+    assert _consumer_bytes(repo) == EDITED_CONSUMER_FILES
+
+
 def test_manifest_cannot_target_git_metadata(repo: Path) -> None:
     applied = runner.invoke(app, ["init", str(repo), "--apply"])
     assert applied.exit_code == 0, applied.output
@@ -1416,6 +1611,27 @@ def _configure(repo: Path) -> None:
 def _commit_all(repo: Path, message: str) -> None:
     subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", message], check=True)
+
+
+def _git(repo: Path, *arguments: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *arguments], check=True)
+
+
+def _write_consumer_files(repo: Path) -> None:
+    for name, text in CONSUMER_FILES.items():
+        (repo / name).write_bytes(text.encode())
+
+
+def _edit_above_blocks(repo: Path) -> None:
+    for name, (anchor, addition) in CONSUMER_EDITS.items():
+        path = repo / name
+        content = path.read_bytes()
+        assert content.count(anchor.encode()) == 1
+        path.write_bytes(content.replace(anchor.encode(), (anchor + addition).encode()))
+
+
+def _consumer_bytes(repo: Path) -> dict[str, bytes]:
+    return {name: (repo / name).read_bytes() for name in CONSUMER_FILES}
 
 
 def _status(repo: Path) -> str:
