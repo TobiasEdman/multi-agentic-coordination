@@ -239,11 +239,14 @@ App identity, unchanged creation/update timestamps and body digest. A missing
 comment id cannot be recovered by guessing: return uncertain. This workflow
 has no read-only way to resolve a publication left uncertain by a lost POST
 response, because the supplemental profile cannot list comments. Running
-`integrate` is not a probe: if the carrier exists, it proceeds to integrate.
-The operator inspects the PR comments outside this workflow first. Any
-re-publication is a separate, deliberate operator action, never a retry. If it
-does duplicate the same canonical line, PASS discovery selects the newest
-trusted carrier, so the outcome is unchanged. For integration,
+`integrate` is not a probe: if the carrier exists and the gate allows, it
+integrates. The operator inspects the PR comments outside this workflow first.
+Any re-publication is a separate, deliberate operator action, never a retry.
+A duplicate is not neutral: PASS discovery selects the newest trusted carrier,
+and only BLOCKs newer than the selected carrier refuse. A duplicate PASS
+published after an intervening BLOCK would therefore silently override that
+BLOCK. Before re-publishing, confirm that no BLOCK exists after the original
+carrier. For integration,
 require the bound PR to be merged by the expected Coordinator bot, retrieve
 its merge SHA, and verify the exact two parents (gate base, reviewed head),
 alongside repository/PR identities. A PR merged differently is not confirmed
