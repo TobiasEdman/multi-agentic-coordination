@@ -151,6 +151,15 @@ class _CachedToken:
     repository_node_id: str
 
 
+@dataclass(frozen=True)
+class _JSONResponse:
+    """Validated JSON with pagination metadata and exact wire-body accounting."""
+
+    data: Any
+    headers: Mapping[str, str]
+    response_bytes: int
+
+
 class _GitHubJSONTransport:
     """Shared bounded JSON envelope; no credential acquisition policy."""
 
@@ -166,6 +175,16 @@ class _GitHubJSONTransport:
         self._max_response_bytes = max_response_bytes
 
     def _send_json(
+        self, method: str, path: str, *, authorization: str,
+        body: Mapping[str, Any] | None, allow_array: bool = False,
+        api_version: str | None = None,
+    ) -> Any:
+        return self._send_json_response(
+            method, path, authorization=authorization, body=body,
+            allow_array=allow_array, api_version=api_version,
+        ).data
+
+    def _send_json_response(
         self,
         method: str,
         path: str,
@@ -209,6 +228,10 @@ class _GitHubJSONTransport:
                 "github_transport_failed", details={"method": method, "path": path}
             ) from None
 
+        if not isinstance(response.headers, Mapping) or any(
+            not isinstance(k, str) or not isinstance(v, str) for k, v in response.headers.items()
+        ):
+            raise GitHubError("invalid_git_host_response")
         if response.url != expected_url:
             raise GitHubError(
                 "github_redirect_denied",
@@ -234,7 +257,7 @@ class _GitHubJSONTransport:
                 details={"status": response.status, "method": method, "path": path},
             )
         if not response.body and response.status == 204:
-            return {}
+            return _JSONResponse({}, dict(response.headers), 0)
         try:
             decoded = json.loads(response.body)
         except (ValueError, RecursionError):
@@ -243,7 +266,7 @@ class _GitHubJSONTransport:
             ) from None
         if not isinstance(decoded, Mapping) and not (allow_array and isinstance(decoded, list)):
             raise GitHubError("invalid_git_host_response", details={"method": method, "path": path})
-        return decoded
+        return _JSONResponse(decoded, dict(response.headers), len(response.body))
 
 
 class GitHubAppTransport(_GitHubJSONTransport):
@@ -2499,9 +2522,17 @@ class FixedTokenClaimTransport(_GitHubJSONTransport):
 class BoundedGitHubSender:
     """Preserve GitHub response validation with the shared bounded HTTP helper."""
 
-    def __init__(self, *, max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES) -> None:
+    def __init__(self, *, max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
+                 inherit_network_environment: bool = True) -> None:
         from agentic_task.remote import UrllibHTTPTransport
-        self._transport = UrllibHTTPTransport(max_response_bytes=max_response_bytes)
+        self._transport = UrllibHTTPTransport(
+            max_response_bytes=max_response_bytes,
+            inherit_network_environment=inherit_network_environment,
+        )
+
+    @property
+    def inherit_network_environment(self) -> bool:
+        return self._transport.inherit_network_environment
 
     def __call__(self, method: str, url: str, headers: Mapping[str, str], body: bytes | None,
                  timeout: float, max_response_bytes: int) -> HTTPResponse:
