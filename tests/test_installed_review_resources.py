@@ -1185,6 +1185,19 @@ def _copy_launcher_stdlib(source: Path, destination: Path) -> None:
             target.chmod(0o600)
 
 
+def _skip_on_framework_python() -> None:
+    # A macOS framework build links its library by absolute install name and
+    # derives sys.prefix from it, so a copied executable still reports the
+    # host framework as its prefix. Relinking would no longer be the real
+    # executable; report these tests as not run rather than passed.
+    if sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        pytest.skip(
+            "not run: a copied framework-build Python keeps the host framework "
+            "prefix, so no private relocated runtime can be built; requires a "
+            "non-framework interpreter"
+        )
+
+
 def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
     """Copy Python's import roots without trusting the runner's parent modes.
 
@@ -1192,15 +1205,7 @@ def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
     and the interpreter's external shared-library dependencies remain host
     prerequisites; this fixture does not establish a published native runtime.
     """
-    if sysconfig.get_config_var("PYTHONFRAMEWORK"):
-        # A macOS framework build links its library by absolute install name
-        # and derives sys.prefix from it, so a copied executable still reports
-        # the host framework as its prefix. Relinking would no longer be the
-        # real executable; report these tests as not run rather than passed.
-        pytest.skip(
-            "not run: framework-build Python cannot be copied into a private "
-            "relocated runtime; requires a non-framework interpreter"
-        )
+    _skip_on_framework_python()
     host_prefix = Path(sys.base_prefix).resolve()
     host_python = Path(sys.executable).resolve()
     host_stdlib = Path(sysconfig.get_path("stdlib")).resolve()
@@ -1346,6 +1351,7 @@ def candidate_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     verified_context, child bootstrap, CLI and installer transactions stay real.
     No installed agentic_task package or shared environment is modified.
     """
+    _skip_on_framework_python()  # before the costly wheel and repository setup
     repo = _repository(tmp_path / "repo")
     runtime = _verified_environment(repo)
     prefix = Path(runtime["AGENTIC_VERIFIED_OPERATOR_PREFIX"])
