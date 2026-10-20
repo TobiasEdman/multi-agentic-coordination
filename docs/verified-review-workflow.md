@@ -236,13 +236,14 @@ an explicit reviewed allowlist and tests before use.
 
 For publication, match the exact comment repository/issue URLs, id, bot and
 App identity, unchanged creation/update timestamps and body digest. A missing
-comment id cannot be recovered by guessing: return uncertain. A
-publication left uncertain by a lost POST response is resolved by the next
-`integrate`, whose task 0060 gate reader lists the PR comments and finds the
-carrier if it exists. Re-publishing after an uncertain result may create a
-duplicate carrier of the same canonical line. PASS discovery selects the newest
-trusted carrier, so an identical duplicate replaces the original without
-changing the outcome. It still must not be created automatically. For integration,
+comment id cannot be recovered by guessing: return uncertain. This workflow
+has no read-only way to resolve a publication left uncertain by a lost POST
+response, because the supplemental profile cannot list comments. Running
+`integrate` is not a probe: if the carrier exists, it proceeds to integrate.
+The operator inspects the PR comments outside this workflow first. Any
+re-publication is a separate, deliberate operator action, never a retry. If it
+does duplicate the same canonical line, PASS discovery selects the newest
+trusted carrier, so the outcome is unchanged. For integration,
 require the bound PR to be merged by the expected Coordinator bot, retrieve
 its merge SHA, and verify the exact two parents (gate base, reviewed head),
 alongside repository/PR identities. A PR merged differently is not confirmed
