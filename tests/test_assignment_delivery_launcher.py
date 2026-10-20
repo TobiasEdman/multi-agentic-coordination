@@ -230,7 +230,15 @@ def test_real_verified_exec_forwards_only_delivery_flag_and_stdin(launch):
     package = site / "agentic_task"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text("")
-    (package / "verified_context.py").write_text("def require_verified_repo(repo): pass\n")
+    (package / "verified_context.py").write_text(
+        "from contextlib import contextmanager\n"
+        "def require_verified_repo(repo): pass\n"
+        "@contextmanager\n"
+        "def verified_dispatch(module, arguments):\n"
+        "    assert module == 'agentic_task.pilot_worker'\n"
+        "    assert arguments == ['--delivery-stdin']\n"
+        "    yield\n"
+    )
     (package / "installer.py").write_text("def _resource_bytes(name): return b'fixture'\n")
     (package / "pilot_worker.py").write_text(
         "import json,os,sys\nprint(json.dumps({'argv':sys.argv[1:],'input':json.load(sys.stdin),'cwd':os.getcwd()}))\n"
@@ -274,6 +282,8 @@ from agentic_task import verified_toolchain as t
 c=json.load(open(sys.argv[1]))
 t.verify=lambda *a,**kw: ({'fixture':'test-only'},c['environment'])
 t._configure_worker_environment=lambda arguments,**kw: t._worker_environment_argument(arguments)
+def bounded(*a,**kw): raise AssertionError('worker entered the short-command runner')
+t._run_bounded=bounded
 raise SystemExit(t.main(c['arguments']))
 """
     delivery = {"delivery_id": "service-delivery", "signature": "original"}

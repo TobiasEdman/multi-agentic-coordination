@@ -3594,12 +3594,13 @@ _CHILD_BOOTSTRAP_CODE = (
     "sys.path.insert(0,sys.argv.pop(1));"
     "module=sys.argv.pop(1);"
     "lock=base64.b64decode(os.environ['AGENTIC_VERIFIED_TOOLCHAIN_LOCK_B64']);"
-    "from agentic_task.verified_context import require_verified_repo;"
+    "from agentic_task.verified_context import require_verified_repo,verified_dispatch;"
     "require_verified_repo(os.environ['AGENTIC_VERIFIED_REPO']);"
     "import agentic_task.installer as installer;"
     "original=installer._resource_bytes;"
     "installer._resource_bytes=lambda name: lock if name=='toolchain-lock.json' else original(name);"
-    "runpy.run_module(module,run_name='__main__',alter_sys=True)"
+    "\nwith verified_dispatch(module,sys.argv[1:]):\n"
+    " runpy.run_module(module,run_name='__main__',alter_sys=True)"
 )
 
 
@@ -4590,7 +4591,9 @@ def verify(
     agents_path = repo / ".agents"
     if agents_path.exists():
         environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
-        environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = _directory_marker(agents_path)
+        environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = _mutable_directory_identity(
+            agents_path, "repository lock parent"
+        )
     else:
         environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "absent"
     if repository_snapshot is None:
