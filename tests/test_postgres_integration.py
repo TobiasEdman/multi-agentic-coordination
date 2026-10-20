@@ -654,25 +654,26 @@ def test_both_inserters_wait_on_immutable_repository_lock(isolated_deployment_st
     assert result
 
 
-@pytest.mark.parametrize("state", ["active_original", "disabled_rebound", "active_rebound"])
-def test_migrate_preserves_existing_pilot_binding(
-    isolated_deployment_store, tmp_path, monkeypatch, state,
-):
-    """Redeployment preserves activated and constitutionally rebound bindings."""
-    from urllib.parse import urlsplit
-    import psycopg
+def _migration_environment(store, tmp_path, monkeypatch):
+    """Use the real migration owner when provided; map only the CI admin DSN.
+
+    CI initializes its disposable service as agentic_test. That compatibility
+    lane still executes every SQL statement through the default driver. Native
+    acceptance initializes agentic_migrator and does not replace PostgresStore.
+    """
+    from urllib.parse import unquote, urlsplit
     from agentic_task import pilot_service as service
     from agentic_task.deployment_profile import PILOT_BOOTSTRAP
     from test_deployment_profile import registration_template
 
-    store = isolated_deployment_store
     dsn = urlsplit(store._dsn)
+    assert dsn.username in {"agentic_test", "agentic_migrator"}
     password = tmp_path / "synthetic-migrator-password"
-    password.write_text(dsn.password)
+    password.write_text(unquote(dsn.password))
     runtime_password = tmp_path / "synthetic-runtime-password"
     runtime_password.write_text("synthetic-runtime-password-at-least-32-bytes")
-    registration_file = tmp_path / "registration.json"
-    registration_file.write_text(json.dumps(registration_template(PILOT_BOOTSTRAP)))
+    registration = tmp_path / "registration.json"
+    registration.write_text(json.dumps(registration_template(PILOT_BOOTSTRAP)))
     environment = {
         "AGENTIC_DB_USER": "agentic_migrator",
         "AGENTIC_DB_HOST": dsn.hostname,
@@ -681,20 +682,32 @@ def test_migrate_preserves_existing_pilot_binding(
         "AGENTIC_DB_PASSWORD_FILE": str(password),
         "AGENTIC_DB_SSLMODE": "disable",
         "AGENTIC_RUNTIME_DB_PASSWORD_FILE": str(runtime_password),
-        "AGENTIC_REGISTRATION_FILE": str(registration_file),
+        "AGENTIC_REGISTRATION_FILE": str(registration),
         "AGENTIC_MIGRATION_DIR": str(Path(__file__).parents[1] / "migrations"),
     }
-    # Existing role DDL binds PASSWORD as a parameter. PostgreSQL requires
-    # client-side binding for that SQL. Keep all migrate_database SQL real,
-    # while isolating this regression from the pre-existing driver-DDL issue.
-    # Map the reserved migration role to this disposable fixture's administrator.
-    def migration_store(selected_dsn):
-        assert urlsplit(selected_dsn).path == dsn.path
-        return PostgresStore(store._dsn, connect=lambda value: psycopg.connect(
-            value, cursor_factory=psycopg.ClientCursor,
-        ))
+    if dsn.username == "agentic_test":
+        def ci_admin_store(selected_dsn):
+            selected = urlsplit(selected_dsn)
+            assert (selected.hostname, selected.port, selected.path, selected.username) == (
+                dsn.hostname, dsn.port, dsn.path, "agentic_migrator",
+            )
+            return PostgresStore(store._dsn)
 
-    monkeypatch.setattr(service, "PostgresStore", migration_store)
+        monkeypatch.setattr(service, "PostgresStore", ci_admin_store)
+    return environment
+
+
+@pytest.mark.parametrize("state", ["active_original", "disabled_rebound", "active_rebound"])
+def test_migrate_preserves_existing_pilot_binding(
+    isolated_deployment_store, tmp_path, monkeypatch, state,
+):
+    """Redeployment preserves activated and constitutionally rebound bindings."""
+    from agentic_task import pilot_service as service
+    from agentic_task.deployment_profile import PILOT_BOOTSTRAP
+    from test_deployment_profile import registration_template
+
+    store = isolated_deployment_store
+    environment = _migration_environment(store, tmp_path, monkeypatch)
     migrated = []
 
     def checkpoint(observed_state):
@@ -748,6 +761,217 @@ def test_default_registration_rejects_foreign_pilot_scope(isolated_deployment_st
     with pytest.raises(service.ConfigurationError, match="(outside|identity fields|already registered)"):
         service.ensure_disabled_registration(store, template)
     assert _database_bytes(store) == before
+
+
+def _runtime_role_record(store):
+    # The verifier is used only for restoration/comparison, never as evidence output.
+    with store.transaction() as cursor:
+        cursor.execute(
+            "SELECT oid,rolsuper,rolcreatedb,rolcreaterole,rolreplication,"
+            "rolbypassrls,rolcanlogin,rolinherit,rolpassword FROM pg_authid "
+            "WHERE rolname='agentic_runtime'"
+        )
+        return cursor.fetchone()
+
+
+def _role_fingerprint(record):
+    if record is None:
+        return None
+    verifier = record[-1]
+    return (*record[:-1], hashlib.sha256((verifier or "").encode()).hexdigest())
+
+
+@pytest.fixture
+def role_password_case(tmp_path, monkeypatch, record_property):
+    """Own one empty DB; preserve any CI runtime role rather than replacing it."""
+    import uuid
+    from types import SimpleNamespace
+    from urllib.parse import urlsplit
+    import psycopg
+    from psycopg import sql
+
+    assert DSN is not None
+    admin = PostgresStore(DSN)
+    original_role = _runtime_role_record(admin)
+    with admin.transaction() as cursor:
+        cursor.execute("SELECT rolname FROM pg_roles ORDER BY rolname")
+        roles_before = {row[0] for row in cursor.fetchall()}
+    name = "task0061_case_" + uuid.uuid4().hex
+    with psycopg.connect(DSN, autocommit=True) as connection:
+        assert type(connection.cursor()) is psycopg.Cursor
+        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        database_oid = connection.execute("SELECT oid FROM pg_database WHERE datname=%s", (name,)).fetchone()[0]
+    store = PostgresStore(urlsplit(DSN)._replace(path="/" + name).geturl())
+    case = SimpleNamespace(
+        store=store, environment=_migration_environment(store, tmp_path, monkeypatch),
+        original_role=original_role, owned_role_oid=None, roles_before=roles_before,
+    )
+    case.password_file = Path(case.environment["AGENTIC_RUNTIME_DB_PASSWORD_FILE"])
+    record_property("migration_connection", "direct-agentic_migrator" if urlsplit(DSN).username == "agentic_migrator" else "CI-administrator-DSN-mapping")
+    record_property("initial_runtime_role", "absent" if original_role is None else "existing")
+    try:
+        with store.transaction() as cursor:
+            cursor.execute("CREATE TABLE task0061_password_sentinel(value text NOT NULL)")
+            cursor.execute("INSERT INTO task0061_password_sentinel VALUES ('unchanged')")
+        yield case
+    finally:
+        with psycopg.connect(DSN, autocommit=True) as connection:
+            assert connection.execute("SELECT oid FROM pg_database WHERE datname=%s", (name,)).fetchone() == (database_oid,)
+            connection.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+        current = _runtime_role_record(admin)
+        if original_role is None:
+            if current is not None:
+                assert case.owned_role_oid == current[0], "runtime role ownership changed"
+                with admin.transaction() as cursor:
+                    cursor.execute("DROP ROLE agentic_runtime")
+        else:
+            assert current is not None and current[0] == original_role[0], "preexisting runtime role identity changed"
+            attributes = [flag if value else "NO" + flag for flag, value in zip(
+                ["SUPERUSER", "CREATEDB", "CREATEROLE", "REPLICATION", "BYPASSRLS", "LOGIN", "INHERIT"],
+                original_role[1:8], strict=True,
+            )]
+            with admin.transaction() as cursor:
+                cursor.execute(sql.SQL("ALTER ROLE agentic_runtime " + " ".join(attributes) + " PASSWORD {}")
+                               .format(sql.Literal(original_role[-1])).as_string(cursor))
+            assert _role_fingerprint(_runtime_role_record(admin)) == _role_fingerprint(original_role)
+
+
+def _run_password_migration(case):
+    from agentic_task import pilot_service as service
+    try:
+        service.migrate_database(case.environment)
+    finally:
+        current = _runtime_role_record(case.store)
+        if case.original_role is None and current is not None:
+            if case.owned_role_oid is None:
+                case.owned_role_oid = current[0]
+            assert current[0] == case.owned_role_oid, "owned runtime role identity changed"
+
+
+def _authenticate_runtime(case, password):
+    from urllib.parse import urlsplit
+    import psycopg
+    dsn = urlsplit(case.store._dsn)
+    with psycopg.connect(
+        host=dsn.hostname, port=dsn.port or 5432, dbname=dsn.path.removeprefix("/"),
+        user="agentic_runtime", password=password, sslmode="disable", connect_timeout=5,
+    ) as connection:
+        with connection.cursor() as cursor:
+            assert type(cursor) is psycopg.Cursor
+            cursor.execute("SELECT current_user")
+            assert cursor.fetchone() == ("agentic_runtime",)
+
+
+def _assert_role_and_sentinel(case):
+    record = _runtime_role_record(case.store)
+    assert record[1:8] == (False, False, False, False, False, True, False)
+    with case.store.transaction() as cursor:
+        cursor.execute("SELECT rolname FROM pg_roles ORDER BY rolname")
+        assert {row[0] for row in cursor.fetchall()} == case.roles_before | {"agentic_runtime"}
+        cursor.execute("SELECT value FROM task0061_password_sentinel")
+        assert cursor.fetchall() == [("unchanged",)]
+
+
+@pytest.mark.parametrize("password_kind", ["quoted", "adversarial_utf8"])
+def test_default_driver_role_password_create_and_rotate(
+    role_password_case, password_kind, capsys, caplog, record_property,
+):
+    import psycopg
+    case = role_password_case
+    passwords = {
+        "quoted": " leading ' quote and \\ slash synthetic password ",
+        "adversarial_utf8": "synthetic-password-long'; DELETE FROM task0061_password_sentinel; ALTER ROLE agentic_runtime SUPERUSER; -- café雪\\tail",
+    }
+    first = passwords[password_kind]
+    rotated = "rotated-" + first
+    record_property("first_password_ddl", "CREATE" if case.original_role is None else "ALTER-existing-CI-role")
+    case.password_file.write_bytes(first.encode("utf-8") + b"\r\n")
+    _run_password_migration(case)
+    _assert_role_and_sentinel(case)
+    _authenticate_runtime(case, first)
+    with pytest.raises(psycopg.OperationalError, match="password authentication failed"):
+        _authenticate_runtime(case, first + "-incorrect")
+    case.password_file.write_bytes(rotated.encode("utf-8") + b"\r\n\n")
+    _run_password_migration(case)
+    _assert_role_and_sentinel(case)
+    _authenticate_runtime(case, rotated)
+    with pytest.raises(psycopg.OperationalError, match="password authentication failed"):
+        _authenticate_runtime(case, first)
+    output = capsys.readouterr()
+    assert all(secret not in output.out + output.err + caplog.text for secret in (first, rotated))
+    record_property("password_authentication", "initial-valid,wrong-refused,rotation-valid,old-refused")
+
+
+@pytest.mark.parametrize("invalid_kind", ["short", "nul", "non_utf8"])
+def test_default_driver_invalid_runtime_secret_preserves_role(role_password_case, invalid_kind):
+    from agentic_task import pilot_service as service
+    case = role_password_case
+    before = _role_fingerprint(_runtime_role_record(case.store))
+    case.password_file.write_bytes({"short": b"short", "nul": b"x" * 40 + b"\0", "non_utf8": b"\xff" * 40}[invalid_kind])
+    with pytest.raises(service.ConfigurationError, match="invalid secret material|UTF-8 text"):
+        _run_password_migration(case)
+    assert _role_fingerprint(_runtime_role_record(case.store)) == before
+    with case.store.transaction() as cursor:
+        cursor.execute("SELECT value FROM task0061_password_sentinel")
+        assert cursor.fetchall() == [("unchanged",)]
+        cursor.execute("SELECT to_regclass('public.schema_migrations')")
+        assert cursor.fetchone() == (None,)
+
+
+@pytest.mark.parametrize("unsafe_attribute", ["SUPERUSER", "CREATEDB", "CREATEROLE", "REPLICATION", "BYPASSRLS", "INHERIT"])
+def test_default_driver_unsafe_runtime_role_refused(role_password_case, unsafe_attribute):
+    from agentic_task import pilot_service as service
+    case = role_password_case
+    _run_password_migration(case)
+    with case.store.transaction() as cursor:
+        cursor.execute("ALTER ROLE agentic_runtime " + unsafe_attribute)
+    before = _role_fingerprint(_runtime_role_record(case.store))
+    before_tables = _database_bytes(case.store)
+    case.password_file.write_text("replacement-password-must-never-be-applied")
+    with pytest.raises(service.ConfigurationError, match="not restricted exactly"):
+        _run_password_migration(case)
+    assert _role_fingerprint(_runtime_role_record(case.store)) == before
+    assert _database_bytes(case.store) == before_tables
+
+
+@pytest.mark.parametrize("prepare_existing", [False, True])
+def test_default_driver_role_transaction_rollback(
+    role_password_case, monkeypatch, prepare_existing, record_property,
+):
+    from contextlib import contextmanager
+    import psycopg
+    from agentic_task import pilot_service as service
+    case = role_password_case
+    previous_password = case.password_file.read_text()
+    if prepare_existing:
+        _run_password_migration(case)
+        _authenticate_runtime(case, previous_password)
+    before = _role_fingerprint(_runtime_role_record(case.store))
+    record_property("rolled_back_role_ddl", "CREATE" if before is None else "ALTER")
+    case.password_file.write_text("new-role-password-that-must-be-rolled-back")
+    observed = []
+
+    class AbortRoleTransaction(PostgresStore):
+        @contextmanager
+        def transaction(self):
+            with super().transaction() as cursor:
+                assert type(cursor) is psycopg.Cursor
+                yield cursor
+                cursor.execute("SELECT rolcanlogin FROM pg_roles WHERE rolname='agentic_runtime'")
+                observed.append(cursor.fetchone())
+                # A real server failure after the real DDL, before this same
+                # role transaction commits. No claim about later migrations.
+                cursor.execute("SELECT 1 / 0")
+
+    monkeypatch.setattr(service, "PostgresStore", lambda _dsn: AbortRoleTransaction(case.store._dsn))
+    with pytest.raises(psycopg.errors.DivisionByZero):
+        _run_password_migration(case)
+    assert observed == [(True,)]
+    assert _role_fingerprint(_runtime_role_record(case.store)) == before
+    if prepare_existing:
+        _authenticate_runtime(case, previous_password)
+        with pytest.raises(psycopg.OperationalError, match="password authentication failed"):
+            _authenticate_runtime(case, case.password_file.read_text())
 
 
 def test_explicit_pilot_context_still_requires_inactive_registration(isolated_deployment_store):

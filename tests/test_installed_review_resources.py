@@ -1,22 +1,28 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
+import importlib.util
 import json
 import os
 import platform
 import pwd
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
+import sysconfig
 import tomllib
 import zipfile
 from copy import deepcopy
 from concurrent.futures import ThreadPoolExecutor
 from importlib.resources import files
+from importlib import metadata
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import typer
@@ -1129,14 +1135,15 @@ def _synthetic_wheel(
     extra: dict[str, bytes] | None = None,
     entry_points: bytes | None = None,
 ) -> None:
-    dist_info = "multi_agentic-0.7.2.dist-info"
+    version = path.name.removeprefix("multi_agentic-").removesuffix("-py3-none-any.whl")
+    dist_info = f"multi_agentic-{version}.dist-info"
     record_name = f"{dist_info}/RECORD"
     payload = {
         "agentic_task/__init__.py": b"\n",
         toolchain.EMBEDDED_LOCK: b"{}\n",
         "agentic_task/verified_toolchain.py": b"# preflight\n",
         f"{dist_info}/METADATA": (
-            b"Name: multi-agentic\nVersion: 0.7.2\nRequires-Python: >=3.11\n"
+            f"Name: multi-agentic\nVersion: {version}\nRequires-Python: >=3.11\n".encode()
         ),
         f"{dist_info}/WHEEL": (
             b"Wheel-Version: 1.0\nGenerator: test (1)\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
@@ -1162,6 +1169,586 @@ def _synthetic_wheel(
     with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, content in sorted(payload.items()):
             archive.writestr(name, content)
+
+
+def _copy_launcher_stdlib(source: Path, destination: Path) -> None:
+    """Materialize import bytes without copying host directory ACLs or modes."""
+    destination.mkdir(parents=True, mode=0o700)
+    for entry in source.iterdir():
+        if entry.name in {"site-packages", "dist-packages", "__pycache__"} or entry.suffix == ".pyc":
+            continue
+        target = destination / entry.name
+        if entry.is_dir():
+            _copy_launcher_stdlib(entry, target)
+        else:
+            shutil.copyfile(entry, target)
+            target.chmod(0o600)
+
+
+def _skip_on_framework_python() -> None:
+    # A macOS framework build links its library by absolute install name and
+    # derives sys.prefix from it, so a copied executable still reports the
+    # host framework as its prefix. Relinking would no longer be the real
+    # executable; report these tests as not run rather than passed.
+    if sysconfig.get_config_var("PYTHONFRAMEWORK"):
+        pytest.skip(
+            "not run: a copied framework-build Python keeps the host framework "
+            "prefix, so no private relocated runtime can be built; requires a "
+            "non-framework interpreter"
+        )
+
+
+def _private_launcher_runtime(runtime_root: Path) -> SimpleNamespace:
+    """Copy Python's import roots without trusting the runner's parent modes.
+
+    The real copied executable supplies its startup identity. System loaders
+    and the interpreter's external shared-library dependencies remain host
+    prerequisites; this fixture does not establish a published native runtime.
+    """
+    _skip_on_framework_python()
+    host_prefix = Path(sys.base_prefix).resolve()
+    host_python = Path(sys.executable).resolve()
+    host_stdlib = Path(sysconfig.get_path("stdlib")).resolve()
+    # LIBDIR can retain the build-time prefix after a runtime is relocated.
+    # Select the library beside the executing base interpreter instead.
+    library_relative = Path("lib") / sysconfig.get_config_var("INSTSONAME")
+    host_library = (host_prefix / library_relative).resolve(strict=True)
+    base = runtime_root / "base-python"
+    binary_root = base / "bin"
+    binary_root.mkdir(parents=True, mode=0o700)
+    base.chmod(0o700)
+    python = binary_root / host_python.name
+    shutil.copyfile(host_python, python)
+    python.chmod(0o700)
+    stdlib = base / host_stdlib.relative_to(host_prefix)
+    # copytree copies directory metadata even when copy_function=copyfile.
+    # On hosted runners that imports POSIX ACLs into the private fixture.
+    _copy_launcher_stdlib(host_stdlib, stdlib)
+    library = base / library_relative
+    library.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(host_library, library)
+    # Copy file contents, never hardlinks or host file ownership. Private fixture
+    # modes are independent of group-writable /opt toolcache ancestry in CI.
+    for path in base.rglob("*"):
+        assert not path.is_symlink()
+        path.chmod(0o700 if path.is_dir() or path == python else 0o600)
+        if path.is_file():
+            assert path.stat().st_nlink == 1
+    command = [
+        str(python),
+        *toolchain._OPERATOR_LAUNCHER_FLAGS,
+        "-c",
+        "import json,platform,sys,sysconfig; print(json.dumps({"
+        "'executable':sys.executable,'base_executable':sys._base_executable,"
+        "'prefix':sys.prefix,'base_prefix':sys.base_prefix,"
+        "'exec_prefix':sys.exec_prefix,'base_exec_prefix':sys.base_exec_prefix,"
+        "'stdlib':sysconfig.get_path('stdlib'),'path':sys.path,"
+        "'version':platform.python_version(),'implementation':platform.python_implementation().lower(),"
+        "'system':platform.system(),'machine':platform.machine(),"
+        "'cache_tag':sys.implementation.cache_tag,"
+        "'isolated':sys.flags.isolated,'dont_write_bytecode':sys.dont_write_bytecode}))",
+    ]
+    result = subprocess.run(command, capture_output=True, text=True, check=True, timeout=30)
+    observed = json.loads(result.stdout)
+    assert observed["executable"] == observed["base_executable"] == str(python)
+    assert observed["prefix"] == observed["base_prefix"] == str(base)
+    assert observed["stdlib"] == str(stdlib)
+    assert observed["isolated"] == 1 and observed["dont_write_bytecode"] is True
+    assert all(Path(path).is_relative_to(base) for path in observed["path"])
+    return SimpleNamespace(
+        python=python, base=base, stdlib=stdlib, library=library, observed=observed
+    )
+
+
+@pytest.mark.parametrize(
+    "missing_xattr_api", [None, "listxattr", "getxattr"], ids=["native", "no-listxattr", "no-getxattr"]
+)
+def test_launcher_stdlib_copy_does_not_import_host_access_controls(
+    tmp_path, record_property, monkeypatch, missing_xattr_api
+):
+    if missing_xattr_api is not None:
+        monkeypatch.delattr(os, missing_xattr_api, raising=False)
+    can_read_xattrs = all(callable(getattr(os, name, None)) for name in ("listxattr", "getxattr"))
+
+    def attributes(directory):
+        if not can_read_xattrs:
+            return None
+        return {name: os.getxattr(directory, name) for name in os.listxattr(directory)}
+
+    source = tmp_path / "host-stdlib"
+    source.mkdir()
+    nested = source / "package"
+    nested.mkdir()
+    (nested / "__init__.py").write_bytes(b"VALUE = 42\n")
+    for name in ("site-packages", "dist-packages", "__pycache__"):
+        (source / name).mkdir()
+        (source / name / "ignored.py").write_bytes(b"ignored\n")
+    (source / "ignored.pyc").write_bytes(b"cached\n")
+    source.chmod(0o777)
+    nested.chmod(0o777)
+    posix_acl_exercised = False
+    if sys.platform == "linux" and can_read_xattrs and callable(getattr(os, "setxattr", None)):
+        import struct
+
+        # Actual ACLs on owned synthetic directories, including a default ACL
+        # that copytree's directory copystat would preserve. No host mutation.
+        acl = struct.pack("<I", 2) + b"".join(
+            struct.pack("<HHI", tag, perms, identity)
+            for tag, perms, identity in (
+                (1, 7, 0xFFFFFFFF),
+                (2, 7, os.getuid() + 1),
+                (4, 0, 0xFFFFFFFF),
+                (16, 7, 0xFFFFFFFF),
+                (32, 0, 0xFFFFFFFF),
+            )
+        )
+        try:
+            for directory in (source, nested):
+                os.setxattr(directory, "system.posix_acl_access", acl)
+                os.setxattr(directory, "system.posix_acl_default", acl)
+        except OSError as exc:
+            if exc.errno not in {errno.ENOTSUP, errno.EOPNOTSUPP}:
+                raise
+        else:
+            posix_acl_exercised = True
+    # ACL-less filesystems and runtimes without xattr APIs still exercise
+    # copying modes, contents and filters.
+    # Evidence consumers can distinguish real POSIX-ACL coverage explicitly.
+    record_property("posix_acl_exercised", posix_acl_exercised)
+    before = {
+        directory: (
+            stat.S_IMODE(directory.stat().st_mode),
+            attributes(directory),
+        )
+        for directory in (source, nested)
+    }
+    destination = tmp_path / "private-stdlib"
+    _copy_launcher_stdlib(source, destination)
+    assert sorted(path.relative_to(destination).as_posix() for path in destination.rglob("*")) == [
+        "package", "package/__init__.py"
+    ]
+    assert (destination / "package/__init__.py").read_bytes() == b"VALUE = 42\n"
+    assert stat.S_IMODE((destination / "package/__init__.py").stat().st_mode) == 0o600
+    for directory in (destination, destination / "package"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700
+        if can_read_xattrs:
+            assert not set(os.listxattr(directory)) & {
+                "system.posix_acl_access", "system.posix_acl_default", "com.apple.acl.text"
+            }
+    for directory, (mode, original_attributes) in before.items():
+        assert stat.S_IMODE(directory.stat().st_mode) == mode
+        assert attributes(directory) == original_attributes
+
+
+@pytest.fixture
+def candidate_launcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Run candidate verification/dispatch against a private candidate wheel/site.
+
+    This is source integration, not acceptance of a published native runtime.
+    Only host startup/bin/profile setup is synthetic. The private runtime,
+    stdlib and library are copied and checked by the production verifier. Package
+    inventory, selected-site binding, wheel and RECORD verification, Git,
+    verified_context, child bootstrap, CLI and installer transactions stay real.
+    No installed agentic_task package or shared environment is modified.
+    """
+    _skip_on_framework_python()  # before the costly wheel and repository setup
+    repo = _repository(tmp_path / "repo")
+    runtime = _verified_environment(repo)
+    prefix = Path(runtime["AGENTIC_VERIFIED_OPERATOR_PREFIX"])
+    site = (
+        prefix
+        / "lib"
+        / f"python{sys.version_info.major}.{sys.version_info.minor}"
+        / "site-packages"
+    )
+    site.mkdir(parents=True)
+    package = site / "agentic_task"
+    source = REPO_ROOT / "src/agentic_task"
+    shutil.copytree(source, package, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+
+    lock = _synthetic_published_lock()
+    profile = deepcopy(next(iter(lock["runtime_profiles"].values())))
+    dependency_names = set(profile["distributions"]) - {"multi-agentic"}
+    # Python 3.12 versions of the dependency closure can need this backport.
+    try:
+        metadata.distribution("typing-extensions")
+    except metadata.PackageNotFoundError:
+        pass
+    else:
+        dependency_names.add("typing-extensions")
+    specifications = {}
+    for name in sorted(dependency_names):
+        distribution = metadata.distribution(name)
+        copied = {}
+        for entry in distribution.files or ():
+            relative = toolchain._distribution_relative_path(site, str(entry))
+            if (
+                relative is None
+                or "__pycache__" in Path(relative).parts
+                or relative.endswith(".pyc")
+            ):
+                continue
+            original = Path(distribution.locate_file(entry))
+            if not original.is_file():
+                continue
+            destination = site / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            copied[relative] = original.read_bytes()
+            destination.write_bytes(copied[relative])
+        record = next(key for key in copied if key.endswith(".dist-info/RECORD"))
+        rows = []
+        for relative, content in sorted(copied.items()):
+            if relative == record:
+                continue
+            digest = (
+                base64.urlsafe_b64encode(hashlib.sha256(content).digest()).rstrip(b"=").decode()
+            )
+            rows.append(f"{relative},sha256={digest},{len(content)}")
+        (site / record).write_text("\n".join([*rows, f"{record},,"]) + "\n")
+        wheel_tag = next(
+            line.removeprefix("Tag: ")
+            for line in distribution.read_text("WHEEL").splitlines()
+            if line.startswith("Tag: ")
+        )
+        specifications[name] = {
+            "version": distribution.version,
+            "artifact": {
+                "filename": f"{name.replace('-', '_')}-{distribution.version}-{wheel_tag}.whl",
+                "sha256": "b" * 64,
+            },
+            "tree_sha256": "b" * 64,
+        }
+
+    trust = Path(runtime["AGENTIC_VERIFIED_RELEASE_ROOT"])
+    wheel = trust / lock["package"]["wheel"]["filename"]
+    package_files = toolchain._package_files(package)
+    lock["package_file_count"] = len(package_files) - 1
+    lock["package_tree_sha256"] = toolchain._tree_digest(package_files)
+    lock["package"]["preflight"]["sha256"] = hashlib.sha256(
+        package_files["agentic_task/verified_toolchain.py"]
+    ).hexdigest()
+    # First obtain canonical wheel metadata, then freeze its digest in the
+    # embedded contract before computing the final detached wheel digest.
+    _synthetic_wheel(wheel, extra=package_files)
+    lock["package"]["wheel"]["metadata_sha256"] = toolchain._wheel_release_inventory(wheel)[1]
+    embedded = toolchain._canonical_lock_bytes(toolchain._lock_contract(lock))
+    package_files[toolchain.EMBEDDED_LOCK] = embedded
+    _synthetic_wheel(wheel, extra=package_files)
+    lock["package"]["wheel"]["sha256"] = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    lock["package"]["wheel"]["embedded_lock_sha256"] = hashlib.sha256(embedded).hexdigest()
+    for declared in lock["runtime_profiles"].values():
+        declared["distributions"]["multi-agentic"]["artifact"]["sha256"] = lock["package"]["wheel"][
+            "sha256"
+        ]
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(site)
+    release = trust / "toolchain-lock.json"
+    release.write_bytes(toolchain._canonical_lock_bytes(lock))
+    specifications["multi-agentic"] = {
+        "version": lock["package"]["version"],
+        "artifact": {"filename": wheel.name, "sha256": lock["package"]["wheel"]["sha256"]},
+        "tree_sha256": "b" * 64,
+    }
+
+    name = "_candidate_verified_toolchain"
+    spec = importlib.util.spec_from_file_location(name, package / "verified_toolchain.py")
+    candidate = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, candidate)
+    # Loading the verifier is fixture setup, before its real -B bootstrap.
+    # Keep that import from contaminating the wheel inventory with bytecode
+    # even when pytest itself runs with ordinary bytecode-writing enabled.
+    prior_bytecode_setting = sys.dont_write_bytecode
+    with monkeypatch.context() as setup:
+        setup.setattr(sys, "dont_write_bytecode", True)
+        spec.loader.exec_module(candidate)
+    assert sys.dont_write_bytecode is prior_bytecode_setting
+    assert not (package / "__pycache__").exists()
+    assert candidate._CHILD_BOOTSTRAP_CODE == toolchain._CHILD_BOOTSTRAP_CODE
+    for relative in ("verified_context.py", "verified_toolchain.py", "cli.py", "installer.py"):
+        assert (package / relative).read_bytes() == (source / relative).read_bytes()
+    assert candidate._wheel_package_files(wheel) == candidate._package_files(package)
+    candidate._verify_wheel(wheel, lock)
+
+    # Adapt only physical runtime prerequisites. The production
+    # _verify_runtime body still checks selected-site identity, package digest,
+    # every distribution byte/RECORD and all returned context bindings.
+    private_runtime = _private_launcher_runtime(Path(runtime["AGENTIC_VERIFIED_RUNTIME_ROOT"]))
+    python, stdlib = private_runtime.python, private_runtime.stdlib
+    stdlib_fixture = candidate._runtime_stdlib_files(stdlib)
+    python_profile = profile["python"]
+    python_profile.update(
+        {
+            "version": private_runtime.observed["version"],
+            "implementation": private_runtime.observed["implementation"],
+            "base_executable_sha256": hashlib.sha256(python.read_bytes()).hexdigest(),
+            "base_executable_relative_path": python.relative_to(
+                Path(runtime["AGENTIC_VERIFIED_RUNTIME_ROOT"])
+            ).as_posix(),
+            "runtime_library_relative_path": private_runtime.library.relative_to(
+                private_runtime.base
+            ).as_posix(),
+            "runtime_library_sha256": hashlib.sha256(
+                private_runtime.library.read_bytes()
+            ).hexdigest(),
+            "stdlib_file_count": len(stdlib_fixture),
+            "stdlib_tree_sha256": candidate._tree_digest(stdlib_fixture),
+        }
+    )
+    profile["platform"].update(
+        {
+            "system": private_runtime.observed["system"],
+            "machine": private_runtime.observed["machine"],
+            "python_cache_tag": private_runtime.observed["cache_tag"],
+        }
+    )
+    profile["distributions"] = specifications
+    profile["install_profiles"]["coordination"]["additional_distributions"] = {}
+    monkeypatch.setattr(candidate, "_runtime_profile", lambda _lock: profile)
+    observed = candidate._verify_distributions(
+        lock, site, candidate._site_files(site), installed_wheel=wheel, verify_tree_digests=False
+    )
+    for distribution_name, digest in observed.items():
+        specifications[distribution_name]["tree_sha256"] = digest
+    isolated_sys = SimpleNamespace(**vars(sys))
+    for attribute in ("executable", "prefix", "base_prefix", "exec_prefix", "base_exec_prefix", "path"):
+        setattr(isolated_sys, attribute, private_runtime.observed[attribute])
+    isolated_sys._base_executable = private_runtime.observed["base_executable"]
+    monkeypatch.setattr(candidate, "sys", isolated_sys)
+    isolated_sysconfig = SimpleNamespace(**vars(sysconfig))
+    isolated_sysconfig.get_path = (
+        lambda name: str(stdlib) if name == "stdlib" else sysconfig.get_path(name)
+    )
+    monkeypatch.setattr(candidate, "sysconfig", isolated_sysconfig)
+    monkeypatch.setattr(candidate, "_verified_startup_problem", lambda: None)
+    (prefix / "pyvenv.cfg").write_text("synthetic host startup fixture\n")
+    monkeypatch.setattr(
+        candidate,
+        "_verified_pyvenv_snapshot",
+        lambda root, _python: candidate._config_snapshot(root, "pyvenv.cfg", optional=False),
+    )
+    monkeypatch.setattr(candidate, "_verify_operator_bin", lambda *_args: None)
+    monkeypatch.setattr(candidate, "_smoke_install_profile", lambda *_args: None)
+    monkeypatch.setattr(candidate, "_profile_tool", lambda *_args: Path("/usr/bin/git"))
+    kwargs = dict(
+        repo=repo,
+        operator_prefix=prefix,
+        runtime_root=Path(runtime["AGENTIC_VERIFIED_RUNTIME_ROOT"]),
+        git=Path("/usr/bin/git"),
+        author_name="Toolchain Test",
+        author_email="toolchain@example.invalid",
+        wheel=wheel,
+        trust_root=trust,
+        release_lock=release,
+        bootstrap=True,
+        install_profile="coordination",
+    )
+    options = [
+        part
+        for key, value in kwargs.items()
+        if key != "bootstrap"
+        for part in ("--" + key.replace("_", "-"), str(value))
+    ]
+
+    def invoke(arguments):
+        isolated_sys.stdout, isolated_sys.stderr = sys.stdout, sys.stderr
+        return candidate.main([*options, "agentic-task", "--", *arguments])
+
+    return SimpleNamespace(
+        repo=repo,
+        site=site,
+        package=package,
+        wheel=wheel,
+        lock=lock,
+        candidate=candidate,
+        private_runtime=private_runtime,
+        kwargs=kwargs,
+        invoke=invoke,
+    )
+
+
+def _candidate_owned_snapshot(repo: Path):
+    """Include trusted Git receipts, not only working-tree artifacts."""
+    roots = (repo, installer._git_common_dir(repo) / "agentic-task")
+    return {
+        str(path): (path.read_bytes(), stat.S_IMODE(path.stat().st_mode))
+        for root in roots
+        if root.exists()
+        for path in root.rglob("*")
+        if path.is_file() and (root != repo or ".git" not in path.relative_to(repo).parts)
+    }
+
+
+def test_candidate_bootstrap_runs_real_cli_install_and_exact_uninstall(candidate_launcher, capsys):
+    fixture = candidate_launcher
+    before = _candidate_owned_snapshot(fixture.repo)
+    assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 0
+    initialized = json.loads(capsys.readouterr().out)
+    assert initialized["status"] == "applied"
+    assert (
+        fixture.repo / ".agents/toolchain-lock.json"
+    ).read_bytes() == toolchain._canonical_lock_bytes(fixture.lock)
+    receipt = installer._git_common_dir(fixture.repo) / installer._receipt_path(fixture.repo)
+    assert receipt.is_file()
+    assert fixture.invoke(["uninit", str(fixture.repo), "--apply", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "applied"
+    assert not receipt.exists()
+    assert _candidate_owned_snapshot(fixture.repo) == before
+
+
+def test_candidate_nonexact_uninstall_is_refused_before_lifecycle_writes(
+    candidate_launcher, capsys
+):
+    fixture = candidate_launcher
+    assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 0
+    capsys.readouterr()
+    before = _candidate_owned_snapshot(fixture.repo)
+    # Typer accepts --apply before the positional path. verified_dispatch
+    # deliberately gives lifecycle authority only to its exact supported argv.
+    environment = fixture.candidate.verify(**fixture.kwargs)[1]
+    environment["AGENTIC_VERIFIED_TOOLCHAIN_LOCK_B64"] = base64.b64encode(
+        toolchain._canonical_lock_bytes(fixture.lock)
+    ).decode()
+    result = subprocess.run(
+        [
+            str(fixture.private_runtime.python),
+            *toolchain._OPERATOR_LAUNCHER_FLAGS,
+            "-c",
+            fixture.candidate._CHILD_BOOTSTRAP_CODE,
+            str(fixture.site),
+            "agentic_task.cli",
+            "uninit",
+            "--apply",
+            str(fixture.repo),
+            "--json",
+        ],
+        cwd=fixture.repo,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "verified uninstall requires its authenticated dispatch plan" in " ".join(
+        result.stderr.split()
+    )
+    assert _candidate_owned_snapshot(fixture.repo) == before
+
+
+def test_candidate_launcher_refuses_writable_runtime_before_cli_writes(
+    candidate_launcher, capsys
+):
+    fixture = candidate_launcher
+    runtime = fixture.private_runtime
+    assert runtime.python.is_relative_to(fixture.kwargs["runtime_root"])
+    assert runtime.stdlib.is_relative_to(fixture.kwargs["runtime_root"])
+    _, environment = fixture.candidate.verify(**fixture.kwargs)
+    assert Path(environment["AGENTIC_VERIFIED_PYTHON"]) == runtime.python
+    before = _candidate_owned_snapshot(fixture.repo)
+    original_mode = stat.S_IMODE(runtime.base.stat().st_mode)
+    try:
+        runtime.base.chmod(original_mode | stat.S_IWGRP)
+        assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 1
+        assert f"unsafe directory in trusted path: {runtime.base}" in capsys.readouterr().err
+        assert _candidate_owned_snapshot(fixture.repo) == before
+        assert not (fixture.repo / ".agents").exists()
+    finally:
+        runtime.base.chmod(original_mode)
+    _, environment = fixture.candidate.verify(**fixture.kwargs)
+    assert Path(environment["AGENTIC_VERIFIED_PYTHON"]) == runtime.python
+
+
+@pytest.mark.parametrize(
+    "module,arguments",
+    [
+        ("agentic_task.pilot_worker", ["--delivery-stdin"]),
+        ("agentic_task.pilot_watcher", []),
+    ],
+)
+def test_production_daemon_dispatch_cannot_apply_an_uninstall(
+    candidate_launcher, monkeypatch, capsys, module, arguments
+):
+    fixture = candidate_launcher
+    assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 0
+    capsys.readouterr()
+    environment = fixture.candidate.verify(**fixture.kwargs)[1]
+    _activate_verified_environment(monkeypatch, environment)
+    before = _candidate_owned_snapshot(fixture.repo)
+    assert (
+        Path(verified_context.__file__).read_bytes()
+        == (fixture.package / "verified_context.py").read_bytes()
+    )
+    with verified_context.verified_dispatch(module, arguments):
+        assert verified_context._installer_dispatch is None
+        assert verified_context._init_recovery is None
+        plan = installer.plan_uninit(fixture.repo)
+        with pytest.raises(
+            VerifiedContextError,
+            match="verified uninstall requires its authenticated dispatch plan",
+        ):
+            installer.apply_plan(plan)
+    assert _candidate_owned_snapshot(fixture.repo) == before
+    assert verified_context._installer_dispatch is None
+    assert verified_context._init_recovery is None
+
+
+@pytest.mark.parametrize(
+    "tamper,diagnostic",
+    [
+        ("stale-context", "operator package tree differs from the reviewed digest"),
+        ("changed-wheel", "operator wheel differs from the reviewed artifact digest"),
+        ("wrong-tree", "verified_toolchain was not loaded from selected site-packages"),
+    ],
+)
+def test_candidate_launcher_refuses_mixed_package_before_cli_writes(
+    candidate_launcher, capsys, tamper, diagnostic
+):
+    fixture = candidate_launcher
+    before = _candidate_owned_snapshot(fixture.repo)
+    if tamper == "stale-context":
+        (fixture.package / "verified_context.py").write_text(
+            "def require_verified_repo(repo): pass\n"
+        )
+    elif tamper == "changed-wheel":
+        fixture.wheel.write_bytes(fixture.wheel.read_bytes() + b"changed wheel\n")
+    else:
+        wrong = fixture.site.parent / "other-site/agentic_task"
+        shutil.copytree(fixture.package, wrong)
+        fixture.candidate.__file__ = str(wrong / "verified_toolchain.py")
+    assert fixture.invoke(["init", str(fixture.repo), "--apply", "--json"]) == 1
+    assert diagnostic in capsys.readouterr().err
+    assert _candidate_owned_snapshot(fixture.repo) == before
+    assert not (fixture.repo / ".agents").exists()
+
+
+def test_production_verify_keeps_existing_agents_binding_when_children_change(
+    candidate_launcher, monkeypatch
+):
+    fixture = candidate_launcher
+    agents = fixture.repo / ".agents"
+    agents.mkdir()
+    (agents / "unmanaged.txt").write_text("preserved unmanaged content\n")
+    # Capture via production verify: using the context's marker helper to
+    # fabricate both sides would not detect a regression in verify itself.
+    _, environment = fixture.candidate.verify(**fixture.kwargs)
+    _activate_verified_environment(monkeypatch, environment)
+    assert require_verified_repo(fixture.repo) == fixture.repo
+    before = agents.stat()
+    (agents / "new-child").mkdir()
+    (agents / "new-child/data").write_bytes(b"new child data\n")
+    after = agents.stat()
+    assert (before.st_dev, before.st_ino, before.st_mode, before.st_uid) == (
+        after.st_dev,
+        after.st_ino,
+        after.st_mode,
+        after.st_uid,
+    )
+    assert before.st_mtime_ns != after.st_mtime_ns or before.st_nlink != after.st_nlink
+    assert require_verified_repo(fixture.repo) == fixture.repo
+    assert (agents / "unmanaged.txt").read_text() == "preserved unmanaged content\n"
+    # The same captured context still binds structural security metadata.
+    agents.chmod(0o755 if stat.S_IMODE(after.st_mode) == 0o700 else 0o700)
+    with pytest.raises(VerifiedContextError, match="verified repository lock parent changed"):
+        require_verified_repo(fixture.repo)
 
 
 def test_wheel_inventory_rejects_dependency_shadowing_payload(tmp_path: Path) -> None:
@@ -1385,7 +1972,7 @@ def test_verified_context_binds_existing_placeholder_during_migration(
     repository_lock.write_bytes(placeholder)
     environment = _verified_environment(repo)
     environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
-    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._directory_marker(agents)
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._mutable_directory_identity(agents, "repository lock parent")
     environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
     environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(placeholder).hexdigest()
     environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = toolchain._config_marker(
@@ -1445,7 +2032,7 @@ def test_verified_placeholder_migration_survives_installer_postchecks(
     repository_lock = agents / "toolchain-lock.json"
     environment = _verified_environment(repo)
     environment["AGENTIC_VERIFIED_REPO_AGENTS_STATE"] = "present"
-    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._directory_marker(agents)
+    environment["AGENTIC_VERIFIED_REPO_AGENTS_IDENTITY"] = toolchain._mutable_directory_identity(agents, "repository lock parent")
     environment["AGENTIC_VERIFIED_REPO_LOCK_STATE"] = "migration-existing"
     environment["AGENTIC_VERIFIED_REPO_LOCK_SHA256"] = hashlib.sha256(old_lock).hexdigest()
     environment["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = toolchain._config_marker(

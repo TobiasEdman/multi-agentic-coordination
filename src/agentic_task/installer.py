@@ -21,6 +21,19 @@ from typing import Any, Iterable, Mapping
 from agentic_task.governance_git import run_bounded_process
 from agentic_task.verified_context import (
     VerifiedContextError,
+    _InstallerTransaction,
+    _InitRecovery,
+    _activate_init_recovery,
+    _arm_init_recovery,
+    _check_init_recovery,
+    _forget_init_plan,
+    _register_init_plan,
+    _require_verified_repo_for_recovery,
+    _revoke_init_recovery,
+    _begin_installer_transaction,
+    _check_installer_transaction,
+    _finish_installer_transaction,
+    _register_uninit_plan,
     _reject_fd_access_controls,
     require_verified_repo,
 )
@@ -271,12 +284,15 @@ class _BoundRoot:
 class _AppliedChange:
     change: Change
     marker: _FilesystemMarker | None
+    outcome: str = "applied"
 
 
 @dataclass(frozen=True)
 class _AppliedDirectory:
     directory: DirectoryRef
-    marker: _FilesystemMarker
+    marker: _FilesystemMarker | None
+    metadata: FileMetadata | None = None
+    outcome: str = "applied"
 
 
 @dataclass(frozen=True)
@@ -358,6 +374,12 @@ class InstallPlan:
 
 
 def plan_init(repo: Path, profile: str = "coordination") -> InstallPlan:
+    plan = _plan_init(repo, profile)
+    _register_init_plan(plan)
+    return plan
+
+
+def _plan_init(repo: Path, profile: str) -> InstallPlan:
     repo = _repository_root(repo)
     trusted_root = _git_common_dir(repo)
     if profile not in PROFILES:
@@ -906,7 +928,10 @@ def plan_uninit(repo: Path) -> InstallPlan:
     manifest_file = repo / MANIFEST_PATH
     if not _path_exists(manifest_file):
         _require_clean_except(repo, set())
-        return InstallPlan("uninit", repo, trusted_root, None, "unchanged", (), ())
+        return InstallPlan(
+            "uninit", repo, trusted_root, None, "unchanged", (), (),
+            repository_preconditions=(_repository_precondition(repo),),
+        )
 
     manifest_bytes, manifest_metadata = _read_file(repo, MANIFEST_PATH)
     manifest = _load_manifest(
@@ -1025,7 +1050,7 @@ def plan_uninit(repo: Path) -> InstallPlan:
         )
         for directory in remove_directories
     )
-    return InstallPlan(
+    plan = InstallPlan(
         "uninit",
         repo,
         trusted_root,
@@ -1037,32 +1062,131 @@ def plan_uninit(repo: Path) -> InstallPlan:
         preconditions=preconditions,
         repository_preconditions=(repository_precondition,),
     )
+    _register_uninit_plan(plan)
+    return plan
 
 
 def apply_plan(plan: InstallPlan) -> dict[str, Any]:
     """Apply a fully prepared plan and restore exact prior state on failure."""
-    _preflight_plan(plan)
+    transaction = None
+    try:
+        _preflight_plan(plan)
+        if not (plan.changes or plan.create_directories or plan.remove_directories):
+            return plan.result(applied=True)
+        transaction = _begin_installer_transaction(plan)
+        return _apply_preflighted_plan(plan, transaction)
+    finally:
+        _forget_init_plan(plan)
+        if transaction is None or transaction.active:
+            _finish_installer_transaction(transaction)
+
+
+def _record_lifecycle_change(
+    transaction: _InstallerTransaction | None,
+    item: Change | DirectoryRef,
+    marker: _FilesystemMarker | None,
+    *,
+    restoring: bool = False,
+) -> None:
+    if transaction is None or item.scope != "repo":
+        return
+    _check_installer_transaction(transaction, transaction.repo)
+    plan = transaction.plan
+    if isinstance(item, Change) and item.path == Path(".agents/toolchain-lock.json"):
+        if not any(item is change for change in plan.changes):
+            raise InstallerError("invalid verified lock transition")
+        if restoring:
+            if not transaction.lock_changed or marker is None or item.before is None:
+                raise InstallerError("invalid verified lock restoration")
+            content = item.before
+        else:
+            if transaction.lock_changed or (item.after is None) != (marker is None):
+                raise InstallerError("invalid verified lock mutation")
+            content = item.after
+        transaction.lock_marker = _verified_lock_marker(marker) if marker is not None else None
+        transaction.lock_sha256 = _sha256(content) if content is not None else None
+        transaction.lock_removed = content is None
+        transaction.lock_changed = not restoring
+    elif isinstance(item, DirectoryRef) and item.path == Path(".agents"):
+        if not any(item is directory for directory in plan.remove_directories):
+            raise InstallerError("invalid verified parent transition")
+        if restoring:
+            if not transaction.agents_removed or marker is None:
+                raise InstallerError("invalid verified parent restoration")
+            transaction.agents_identity = ":".join(str(value) for value in (
+                marker.device, marker.inode, marker.mode, marker.uid,
+            ))
+        elif transaction.agents_removed or not transaction.lock_removed:
+            raise InstallerError("invalid verified parent removal")
+        transaction.agents_removed = not restoring
+
+
+def _verified_lock_marker(marker: _FilesystemMarker) -> str:
+    return ":".join(str(value) for value in (
+        marker.device, marker.inode, marker.mode, marker.uid, marker.links,
+        marker.size, marker.modified_ns, marker.changed_ns,
+    ))
+
+
+def _rebind_migration_rollback(
+    plan: InstallPlan, change: Change, marker: _FilesystemMarker | None,
+    recovery: _InitRecovery | None, roots: dict[str, _BoundRoot], applied: _AppliedChange,
+) -> None:
+    """Rebind a recreated original lock, never a new digest or missing lock.
+
+    This runs only after the journal-owned reversal and exact bytes/metadata
+    check. Init migration has no uninstall capability and needs none: its
+    original authenticated digest and all other bindings stay unchanged.
+    """
+    if (
+        not os.environ.get("AGENTIC_VERIFIED_REPO")
+        or change.scope != "repo" or change.path != Path(".agents/toolchain-lock.json")
+        or change.before is None
+    ):
+        return
+    if recovery is None:
+        raise InstallerError("restored lock lacks authenticated recovery journal")
+    _check_init_recovery(recovery, plan, roots, applied)
+    if (
+        plan.command != "init" or str(plan.repo) != os.environ["AGENTIC_VERIFIED_REPO"]
+        or marker is None
+        or _sha256(change.before) != os.environ.get("AGENTIC_VERIFIED_REPO_LOCK_SHA256")
+        or os.environ.get("AGENTIC_VERIFIED_REPO_LOCK_STATE") not in {"present", "migration-existing"}
+    ):
+        raise InstallerError("cannot rebind unauthenticated restored repository lock")
+    os.environ["AGENTIC_VERIFIED_REPO_LOCK_MARKER"] = _verified_lock_marker(marker)
+
+
+def _apply_preflighted_plan(
+    plan: InstallPlan, transaction: _InstallerTransaction | None
+) -> dict[str, Any]:
     roots = _bind_mutation_roots(plan)
     completed: list[_AppliedChange] = []
     created_directories: list[_AppliedDirectory] = []
     removed_directories: list[_AppliedDirectory] = []
+    recovery = None
     try:
-        _preflight_repository_preconditions(plan, exact_status=True)
+        directory_metadata = {
+            directory: _directory_metadata_at(roots[directory.scope], directory.path)
+            for directory in plan.remove_directories
+        }
+        _preflight_repository_preconditions(plan, exact_status=True, transaction=transaction)
+        recovery = _arm_init_recovery(plan, roots)
         for directory in plan.create_directories:
-            _preflight_repository_preconditions(plan, exact_status=False)
+            _preflight_repository_preconditions(plan, exact_status=False, transaction=transaction)
             root = roots[directory.scope]
             try:
                 marker = _create_directory_at(root, directory.path)
             except _MutationAppliedError as mutation:
-                if mutation.marker is not None:
-                    created_directories.append(
-                        _AppliedDirectory(directory, mutation.marker)
-                    )
+                created_directories.append(_AppliedDirectory(
+                    directory, mutation.marker,
+                    outcome="applied" if mutation.marker is not None else "uncertain",
+                ))
                 raise
             created_directories.append(_AppliedDirectory(directory, marker))
-            _preflight_repository_preconditions(plan, exact_status=False)
+            _preflight_repository_preconditions(plan, exact_status=False, transaction=transaction)
         for change in plan.changes:
-            _preflight_repository_preconditions(plan, exact_status=False)
+            _preflight_repository_preconditions(plan, exact_status=False, transaction=transaction)
             if change.path == MANIFEST_PATH or change.scope == "trusted":
                 _preflight_preconditions(plan)
             root = roots[change.scope]
@@ -1077,34 +1201,68 @@ def apply_plan(plan: InstallPlan) -> dict[str, Any]:
                     create_only=change.before is None,
                 )
             except _MutationAppliedError as mutation:
-                completed.append(_AppliedChange(change, mutation.marker))
+                outcome = "applied" if change.after is None or mutation.marker is not None else "uncertain"
+                completed.append(_AppliedChange(change, mutation.marker, outcome))
+                if outcome == "applied":
+                    _record_lifecycle_change(transaction, change, mutation.marker)
                 raise
             else:
                 completed.append(_AppliedChange(change, marker))
-            _preflight_repository_preconditions(plan, exact_status=False)
+                _record_lifecycle_change(transaction, change, marker)
+            _preflight_repository_preconditions(plan, exact_status=False, transaction=transaction)
         for directory in plan.remove_directories:
-            _preflight_repository_preconditions(plan, exact_status=False)
+            _preflight_repository_preconditions(plan, exact_status=False, transaction=transaction)
             root = roots[directory.scope]
+            metadata = _directory_metadata_at(root, directory.path)
+            original_metadata = directory_metadata[directory]
+            if (metadata.mode, metadata.uid, metadata.gid, metadata.xattrs) != (
+                original_metadata.mode, original_metadata.uid,
+                original_metadata.gid, original_metadata.xattrs,
+            ):
+                raise InstallerError(f"directory metadata changed during apply: {directory.path}")
             expected = _preflight_directory_at(root, directory.path, must_exist=True)
             assert expected is not None
             try:
                 _remove_directory_at(root, directory.path, expected=expected)
             except _MutationAppliedError:
-                removed_directories.append(_AppliedDirectory(directory, expected))
+                removed_directories.append(_AppliedDirectory(directory, expected, directory_metadata[directory]))
+                _record_lifecycle_change(transaction, directory, None)
                 raise
-            removed_directories.append(_AppliedDirectory(directory, expected))
-            _preflight_repository_preconditions(plan, exact_status=False)
+            removed_directories.append(_AppliedDirectory(directory, expected, directory_metadata[directory]))
+            _record_lifecycle_change(transaction, directory, None)
+            _preflight_repository_preconditions(plan, exact_status=False, transaction=transaction)
     except Exception as exc:
         rollback_errors: list[str] = []
+        journal = tuple(removed_directories + completed + created_directories)
+        if recovery is not None and journal:
+            _activate_init_recovery(recovery, journal)
+
+        def recovery_preflight(applied: _AppliedChange | _AppliedDirectory) -> None:
+            _preflight_recovery_preconditions(plan, transaction, recovery, roots, applied)
         for applied in reversed(removed_directories):
             try:
+                recovery_preflight(applied)
                 root = roots[applied.directory.scope]
-                _create_directory_at(root, applied.directory.path)
+                reverse_error = None
+                try:
+                    marker = _create_directory_at(root, applied.directory.path, metadata=applied.metadata)
+                except _MutationAppliedError as mutation:
+                    marker = mutation.marker
+                    reverse_error = mutation
+                    if marker is None or _directory_metadata_at(root, applied.directory.path) != applied.metadata:
+                        raise InstallerError("directory restoration outcome uncertain") from mutation
+                _record_lifecycle_change(transaction, applied.directory, marker, restoring=True)
+                recovery_preflight(applied)
+                if reverse_error is not None:
+                    raise InstallerError(f"restored directory durability uncertain: {reverse_error}")
             except Exception as rollback_exc:  # pragma: no cover - catastrophic path
                 rollback_errors.append(f"{applied.directory.path}: {rollback_exc}")
         for applied in reversed(completed):
             change = applied.change
             try:
+                if applied.outcome != "applied":
+                    raise InstallerError("mutation outcome uncertain; preserving target")
+                recovery_preflight(applied)
                 root = roots[change.scope]
                 current = _preflight_expected_at(
                     root,
@@ -1116,18 +1274,37 @@ def apply_plan(plan: InstallPlan) -> dict[str, Any]:
                     raise InstallerError(
                         f"managed artifact changed before rollback: {change.path}"
                     )
-                _replace_at(
-                    root,
-                    change.path,
-                    change.before,
-                    change.before_metadata,
-                    expected=current,
-                    create_only=change.after is None,
-                )
+                reverse_error = None
+                try:
+                    marker = _replace_at(
+                        root,
+                        change.path,
+                        change.before,
+                        change.before_metadata,
+                        expected=current,
+                        create_only=change.after is None,
+                    )
+                except _MutationAppliedError as mutation:
+                    marker = mutation.marker
+                    reverse_error = mutation
+                    if change.before is not None and marker is None:
+                        raise InstallerError("artifact restoration outcome uncertain") from mutation
+                restored = _preflight_expected_at(root, change.path, change.before, change.before_metadata)
+                if marker != restored:
+                    raise InstallerError(f"restored artifact changed: {change.path}")
+                if transaction is None:
+                    _rebind_migration_rollback(plan, change, marker, recovery, roots, applied)
+                _record_lifecycle_change(transaction, change, marker, restoring=True)
+                recovery_preflight(applied)
+                if reverse_error is not None:
+                    raise InstallerError(f"restored artifact durability uncertain: {reverse_error}")
             except Exception as rollback_exc:  # pragma: no cover - catastrophic path
                 rollback_errors.append(f"{change.path}: {rollback_exc}")
         for applied in reversed(created_directories):
             try:
+                if applied.outcome != "applied" or applied.marker is None:
+                    raise InstallerError("mutation outcome uncertain; preserving directory")
+                recovery_preflight(applied)
                 root = roots[applied.directory.scope]
                 current = _preflight_directory_at(
                     root, applied.directory.path, must_exist=True
@@ -1139,15 +1316,42 @@ def apply_plan(plan: InstallPlan) -> dict[str, Any]:
                         f"managed directory changed before rollback: {applied.directory.path}"
                     )
                 _remove_directory_at(root, applied.directory.path, expected=current)
+                recovery_preflight(applied)
             except Exception as rollback_exc:  # pragma: no cover - catastrophic path
                 rollback_errors.append(f"{applied.directory.path}: {rollback_exc}")
+        # Restored children change directory timestamps. Restore the original
+        # directory metadata last, through the rebound, owned descriptors.
+        for applied in removed_directories:
+            try:
+                recovery_preflight(applied)
+                assert applied.metadata is not None
+                _restore_directory_metadata_at(roots[applied.directory.scope], applied.directory.path, applied.metadata)
+                recovery_preflight(applied)
+            except Exception as rollback_exc:
+                rollback_errors.append(f"{applied.directory.path}: {rollback_exc}")
+        # Revocation precedes strict verification. Owned restoration and trust
+        # verification are independent outcomes; drift never becomes authority.
+        _revoke_init_recovery(recovery)
+        if transaction is not None:
+            _finish_installer_transaction(transaction)
+        verification_error = None
+        try:
+            _preflight_repository_core(plan, exact_status=False)
+        except Exception as final_exc:
+            verification_error = str(final_exc)
         suffix = ""
+        if verification_error is not None:
+            suffix += f"; ordinary verification failed: {verification_error}"
         if rollback_errors:
-            suffix = f"; rollback errors: {'; '.join(rollback_errors)}"
+            suffix += f"; rollback incomplete or uncertain: {'; '.join(rollback_errors)}"
+        else:
+            suffix += "; installer-owned state restored"
         if isinstance(exc, InstallerError):
             raise InstallerError(f"{exc}{suffix}") from exc
-        raise InstallerError(f"apply failed and was rolled back: {exc}{suffix}") from exc
+        message = "apply failed" if rollback_errors else "apply failed and was rolled back"
+        raise InstallerError(f"{message}: {exc}{suffix}") from exc
     finally:
+        _revoke_init_recovery(recovery)
         _close_mutation_roots(roots)
     return plan.result(applied=True)
 
@@ -1800,9 +2004,16 @@ def _artifact_path(value: object) -> Path:
     return relative
 
 
-def _repository_root(repo: Path) -> Path:
+def _repository_root(
+    repo: Path, transaction: _InstallerTransaction | None = None,
+    recovery_binding: tuple[Any, ...] | None = None,
+) -> Path:
     try:
-        requested = require_verified_repo(repo)
+        requested = (
+            require_verified_repo(repo, transaction=transaction)
+            if recovery_binding is None
+            else _require_verified_repo_for_recovery(repo, *recovery_binding)
+        )
         result = _run_installer_git(
             requested,
             "rev-parse",
@@ -1936,6 +2147,13 @@ def _porcelain_entries(output: bytes) -> list[tuple[str, str]]:
 
 
 def _preflight_plan(plan: InstallPlan) -> None:
+    if os.environ.get("AGENTIC_VERIFIED_REPO"):
+        _repository_root(plan.repo)
+        if (
+            (plan.changes or plan.create_directories or plan.remove_directories)
+            and not plan.repository_preconditions
+        ):
+            raise InstallerError("verified installer plan lacks repository preconditions")
     total_bytes = 0
     for change in plan.changes:
         for content in (change.before, change.after):
@@ -1977,7 +2195,27 @@ def _preflight_plan(plan: InstallPlan) -> None:
 
 
 def _preflight_repository_preconditions(
-    plan: InstallPlan, *, exact_status: bool = True
+    plan: InstallPlan, *, exact_status: bool = True,
+    transaction: _InstallerTransaction | None = None,
+) -> None:
+    _preflight_repository_core(plan, exact_status=exact_status, transaction=transaction)
+
+
+def _preflight_recovery_preconditions(
+    plan: InstallPlan, transaction: _InstallerTransaction | None,
+    recovery: _InitRecovery | None, roots: dict[str, _BoundRoot],
+    applied: _AppliedChange | _AppliedDirectory,
+) -> None:
+    binding = (recovery, plan, roots, applied) if recovery is not None else None
+    _preflight_repository_core(
+        plan, exact_status=False, transaction=transaction, recovery_binding=binding,
+    )
+
+
+def _preflight_repository_core(
+    plan: InstallPlan, *, exact_status: bool = True,
+    transaction: _InstallerTransaction | None = None,
+    recovery_binding: tuple[Any, ...] | None = None,
 ) -> None:
     allowed = {
         change.path.as_posix()
@@ -1990,7 +2228,7 @@ def _preflight_repository_preconditions(
         if precondition.scope == "repo"
     )
     for precondition in plan.repository_preconditions:
-        if _repository_root(precondition.repo) != precondition.repo:
+        if _repository_root(precondition.repo, transaction, recovery_binding) != precondition.repo:
             raise InstallerError("repository path changed after planning")
         if _git_dir(precondition.repo) != precondition.git_dir:
             raise InstallerError("repository Git directory changed after planning")
@@ -2900,6 +3138,9 @@ def _preflight_directory_at(
         marker = _validate_directory_descriptor(descriptor, display)
         if (before.st_dev, before.st_ino) != (marker.device, marker.inode):
             raise InstallerError(f"managed directory changed during apply: {relative}")
+        bound = root.directories.get(relative)
+        if bound is None or not _same_directory_binding(bound, marker):
+            raise InstallerError(f"managed directory changed during apply: {relative}")
         if os.listdir(descriptor):
             raise InstallerError(f"managed directory is not empty: {relative}")
         return marker
@@ -2911,7 +3152,58 @@ def _preflight_directory_at(
         os.close(parent)
 
 
-def _create_directory_at(root: _BoundRoot, relative: Path) -> _FilesystemMarker:
+def _open_bound_directory_at(root: _BoundRoot, relative: Path) -> int:
+    parent, name = _open_parent_at(root, relative)
+    descriptor = -1
+    try:
+        descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        marker = _validate_directory_descriptor(descriptor, root.path / relative)
+        expected = root.directories.get(relative)
+        if expected is None or not _same_directory_binding(expected, marker):
+            raise InstallerError(f"managed directory changed during apply: {relative}")
+        _recheck_target_at(parent, name, marker, root.path / relative)
+        return descriptor
+    except Exception:
+        if descriptor >= 0:
+            os.close(descriptor)
+        raise
+    finally:
+        os.close(parent)
+
+
+def _directory_metadata_at(root: _BoundRoot, relative: Path) -> FileMetadata:
+    descriptor = _open_bound_directory_at(root, relative)
+    try:
+        marker = os.fstat(descriptor)
+        return FileMetadata(
+            stat.S_IMODE(marker.st_mode), marker.st_uid, marker.st_gid,
+            marker.st_atime_ns, marker.st_mtime_ns,
+            _read_extended_attributes_fd(descriptor, root.path / relative),
+        )
+    finally:
+        os.close(descriptor)
+
+
+def _restore_directory_metadata_at(
+    root: _BoundRoot, relative: Path, metadata: FileMetadata
+) -> None:
+    descriptor = _open_bound_directory_at(root, relative)
+    try:
+        current = _directory_metadata_at(root, relative)
+        if (current.mode, current.uid, current.gid, current.xattrs) != (
+            metadata.mode, metadata.uid, metadata.gid, metadata.xattrs
+        ):
+            raise InstallerError(f"directory metadata changed before rollback: {relative}")
+        if metadata.atime_ns is not None and metadata.mtime_ns is not None:
+            os.utime(descriptor, ns=(metadata.atime_ns, metadata.mtime_ns))
+        _fsync_directory_fd(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _create_directory_at(
+    root: _BoundRoot, relative: Path, *, metadata: FileMetadata | None = None
+) -> _FilesystemMarker:
     parent, name = _open_parent_at(root, relative)
     descriptor = -1
     mutated = False
@@ -2919,18 +3211,27 @@ def _create_directory_at(root: _BoundRoot, relative: Path) -> _FilesystemMarker:
     try:
         if _stat_at(parent, name) is not None:
             raise InstallerError(f"directory changed after planning: {relative}")
-        os.mkdir(name, mode=0o755, dir_fd=parent)
+        os.mkdir(name, mode=metadata.mode if metadata is not None else 0o755, dir_fd=parent)
         mutated = True
         descriptor = os.open(
             name,
             os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0),
             dir_fd=parent,
         )
+        marker = _filesystem_marker(os.fstat(descriptor))
+        root.directories[relative] = marker
+        if metadata is not None:
+            os.fchown(descriptor, metadata.uid, metadata.gid)
+            os.fchmod(descriptor, metadata.mode)
+            _write_extended_attributes_fd(descriptor, root.path / relative, metadata.xattrs)
+            if metadata.atime_ns is not None and metadata.mtime_ns is not None:
+                os.utime(descriptor, ns=(metadata.atime_ns, metadata.mtime_ns))
         marker = _validate_directory_descriptor(descriptor, root.path / relative)
         root.directories[relative] = marker
+        _recheck_target_at(parent, name, marker, root.path / relative)
         _fsync_directory_fd(parent)
         return marker
-    except OSError as exc:
+    except (OSError, InstallerError) as exc:
         error = InstallerError(f"could not create managed directory: {relative}")
         if mutated:
             raise _MutationAppliedError(str(error), marker) from exc
@@ -2973,7 +3274,7 @@ def _remove_directory_at(
         mutated = True
         root.directories.pop(relative, None)
         _fsync_directory_fd(parent)
-    except OSError as exc:
+    except (OSError, InstallerError) as exc:
         error = InstallerError(f"could not remove managed directory: {relative}")
         if mutated:
             raise _MutationAppliedError(str(error)) from exc
@@ -3072,27 +3373,34 @@ def _replace_at(
                 # A concurrent writer owns the destination now; preserve it.
                 raise InstallerError(f"target changed after planning: {display}") from exc
             mutated = True
+            result_marker = _filesystem_marker(os.fstat(descriptor))
             os.unlink(temporary, dir_fd=parent)
             temporary = None
+            result_marker = _filesystem_marker(os.fstat(descriptor))
         else:
             if expected is None:
                 raise InstallerError(f"replacement target disappeared: {display}")
             os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
             mutated = True
             temporary = None
+            result_marker = _filesystem_marker(os.fstat(descriptor))
         # macOS may attach provenance again when the inode is linked into its
         # final directory. Normalize through the still-held inode descriptor,
         # never by resolving the target pathname after the atomic mutation.
         _write_extended_attributes_fd(descriptor, display, metadata.xattrs)
+        result_marker = _filesystem_marker(os.fstat(descriptor))
         os.fsync(descriptor)
-        result = os.stat(name, dir_fd=parent, follow_symlinks=False)
-        result_marker = _filesystem_marker(result)
+        _recheck_target_at(parent, name, result_marker, display)
         _fsync_directory_fd(parent)
         return result_marker
-    except OSError as exc:
-        error = InstallerError(f"could not write managed artifact: {display}")
+    except (OSError, InstallerError) as exc:
+        error = exc if isinstance(exc, InstallerError) else InstallerError(
+            f"could not write managed artifact: {display}"
+        )
         if mutated:
             raise _MutationAppliedError(str(error), result_marker) from exc
+        if isinstance(exc, InstallerError):
+            raise
         raise error from exc
     finally:
         if descriptor >= 0:
