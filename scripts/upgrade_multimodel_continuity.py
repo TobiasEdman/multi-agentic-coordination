@@ -30,7 +30,7 @@ SPEC.loader.exec_module(rollout)
 V4_INSTALLER_FILES = {
     "agentic_task/__init__.py": "e50a1a611272e73d85202fda93de8a7ccb4212abdfb2a694a5194e74fcf82280",
     "agentic_task/governance_git.py": "5c9574ba20a94e5d7ed67db4aba23a0a21f6eb7721400f9d4b8134a1ec698b63",
-    "agentic_task/installer.py": "a734ee85198c0600000f9f74f3b9f94cb1f30033572dd495c1f80b13b68769a2",
+    "agentic_task/installer.py": "3b158fde836f7375f602b22ef3fb49e486e636becac6e25a9ac3849016081389",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
     "agentic_task/resources/agent-review-installer-v3.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
     "agentic_task/resources/agent-review-installer-v4.yml": "20c96927fc3f26f93b65b668ab2bcf1a260f897c6527dc4d56b3b6addbb3eff1",

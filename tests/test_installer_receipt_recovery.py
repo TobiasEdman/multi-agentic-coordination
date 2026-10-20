@@ -356,6 +356,91 @@ def test_recovery_refuses_an_untracked_file(placeholder_install: PlaceholderInst
     _assert_refused_without_writes(install, "working tree has unmanaged changes", absent=REFUSED)
 
 
+def test_recovery_refuses_an_ignored_artifact_not_tracked_at_head(
+    placeholder_install: PlaceholderInstall,
+) -> None:
+    """An empty managed file whose `git show` output would match: only the
+    tracked-at-HEAD check can refuse it, because the status is clean."""
+    install = placeholder_install
+    gitkeep = Path(".agents/tasks/.gitkeep")
+    assert (install.repo / gitkeep).read_bytes() == b""
+    _git(install.repo, "rm", "-q", "--cached", gitkeep.as_posix())
+    (install.repo / ".gitignore").write_text(f"{gitkeep.as_posix()}\n")
+    _commit_all(install.repo, "ignore a managed artifact")
+    install.receipt.unlink()
+    assert _status(install.repo) == ""
+
+    _assert_refused_without_writes(install, MISSING, REFUSED, "not tracked at HEAD")
+
+
+def test_recovery_refuses_a_non_canonical_manifest(
+    placeholder_install: PlaceholderInstall,
+) -> None:
+    install = placeholder_install
+    (install.repo / installer.MANIFEST_PATH).write_bytes(_manifest_bytes(install) + b"\n")
+    _commit_all(install.repo, "reformat manifest")
+    install.receipt.unlink()
+
+    _assert_refused_without_writes(
+        install, MISSING, REFUSED, "installer manifest is not in canonical form"
+    )
+
+
+def test_recovery_refuses_a_one_byte_change_in_a_file_digest(
+    placeholder_install: PlaceholderInstall,
+) -> None:
+    install = placeholder_install
+    _recommit_manifest(
+        install, HANDOFF_SCHEMA, lambda a: a.update(after_sha256=_flip(a["after_sha256"]))
+    )
+    install.receipt.unlink()
+
+    _assert_refused_without_writes(
+        install, MISSING, REFUSED, f"managed artifact drifted: {HANDOFF_SCHEMA}"
+    )
+
+
+def test_recovery_refuses_a_one_byte_change_in_a_block_fragment(
+    block_install: PlaceholderInstall,
+) -> None:
+    install = block_install
+
+    def flip_body(artifact: dict[str, Any]) -> None:
+        fragment = artifact["fragment"]
+        artifact["fragment"] = _flip(fragment, fragment.rfind(installer.BLOCK_END) - 2)
+
+    _recommit_manifest(install, AGENTS, flip_body)
+    install.receipt.unlink()
+
+    _assert_refused_without_writes(
+        install, MISSING, REFUSED, f"managed block is not the expected suffix: {AGENTS}"
+    )
+
+
+def test_recovery_rederives_block_digests(block_install: PlaceholderInstall) -> None:
+    """Block digests cannot vouch for anything once the text above the block is
+    the repository's own (task 0052), so recovery re-derives them from the bytes."""
+    install = block_install
+    _recommit_manifest(
+        install,
+        AGENTS,
+        lambda a: a.update(
+            before_sha256=_flip(a["before_sha256"]), after_sha256=_flip(a["after_sha256"])
+        ),
+    )
+    install.receipt.unlink()
+
+    plan = plan_init(install.repo)
+    assert "recover trusted receipt (missing)" in {a["action"] for a in plan.actions}
+    apply_plan(plan)
+    content = (install.repo / AGENTS).read_bytes()
+    recorded = _artifact(install, AGENTS)
+    prefix = content[: -len(recorded["fragment"].encode())]
+    assert recorded["before_sha256"] == hashlib.sha256(prefix).hexdigest()
+    assert recorded["after_sha256"] == hashlib.sha256(content).hexdigest()
+    assert plan_init(install.repo).status == "unchanged"
+
+
 def test_recovery_refuses_changes_staged_on_managed_paths(
     placeholder_install: PlaceholderInstall,
 ) -> None:
@@ -520,6 +605,22 @@ def _superseded_path(install: PlaceholderInstall, stale: bytes) -> Path:
 
 def _manifest_bytes(install: PlaceholderInstall) -> bytes:
     return (install.repo / installer.MANIFEST_PATH).read_bytes()
+
+
+def _recommit_manifest(
+    install: PlaceholderInstall, relative: Path, mutate: Callable[[dict[str, Any]], None]
+) -> None:
+    """Edit one artifact entry in the committed manifest, keeping it canonical."""
+    manifest = json.loads(_manifest_bytes(install))
+    mutate(next(a for a in manifest["artifacts"] if a["path"] == relative.as_posix()))
+    (install.repo / installer.MANIFEST_PATH).write_bytes(installer._canonical_json(manifest))
+    _commit_all(install.repo, f"edit manifest entry {relative.as_posix()}")
+
+
+def _flip(value: str, index: int = -1) -> str:
+    """Change exactly one character, keeping hex digests hex."""
+    replacement = "1" if value[index] == "0" else "0"
+    return value[:index] + replacement + value[index:][1:]
 
 
 def _artifact(install: PlaceholderInstall, relative: Path) -> dict[str, Any]:

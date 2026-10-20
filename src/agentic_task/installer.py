@@ -1809,7 +1809,13 @@ def _plan_receipt_recovery(
     lock_bytes, _ = _read_file(repo, _TOOLCHAIN_LOCK_PATH)
     if lock_bytes != _resource_bytes(_INSTALLER_V4_PLACEHOLDER_LOCK):
         return None
+    # Every v4 installer writes the manifest canonically, so any other byte
+    # form was edited. Block digests are not compared: the text above a block
+    # belongs to the repository, and the refresh re-records them.
+    if manifest_bytes != _canonical_json(manifest):
+        raise InstallerError("installer manifest is not in canonical form")
     _require_clean_except(repo, set())
+    _verify_manifest(repo, manifest)
     _require_packaged_artifact_bytes(repo, manifest)
     _require_installation_tracked_at_head(repo, manifest, manifest_bytes)
     stale_bytes: bytes | None = None
