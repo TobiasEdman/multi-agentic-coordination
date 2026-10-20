@@ -134,6 +134,29 @@ def test_block_artifacts_are_recovered(block_install: PlaceholderInstall) -> Non
     assert (install.repo / AGENTS).read_bytes().startswith(b"# Repository notes\n")
 
 
+def test_block_with_repository_edits_above_it_is_recovered(
+    block_install: PlaceholderInstall,
+) -> None:
+    """Text above a managed block belongs to the repository (task 0052): recovery
+    compares only the block, and the refresh re-records the block's hashes."""
+    install = block_install
+    fragment = _artifact(install, AGENTS)["fragment"].encode()
+    content = (install.repo / AGENTS).read_bytes()
+    prefix = content[: -len(fragment)] + b"Consumer note added after install.\n"
+    (install.repo / AGENTS).write_bytes(prefix + fragment)
+    _commit_all(install.repo, "edit above the managed block")
+    install.receipt.unlink()
+
+    plan = plan_init(install.repo)
+    assert "recover trusted receipt (missing)" in {a["action"] for a in plan.actions}
+    apply_plan(plan)
+    assert (install.repo / AGENTS).read_bytes() == prefix + fragment
+    recorded = _artifact(install, AGENTS)
+    assert recorded["before_sha256"] == hashlib.sha256(prefix).hexdigest()
+    assert recorded["after_sha256"] == hashlib.sha256(prefix + fragment).hexdigest()
+    assert plan_init(install.repo).status == "unchanged"
+
+
 def test_stale_receipt_is_recovered_and_preserved_byte_exact(
     placeholder_install: PlaceholderInstall,
 ) -> None:

@@ -289,13 +289,16 @@ for, and only under these conditions, all checked before any write:
   packaged installer-v4 placeholder;
 - every managed artifact equals the current packaged rendering or a byte-exact
   pinned snapshot such as `agents-readme-installer-v4-initial.md` and
-  `handoff-schema-installer-v4.json` from the first installer-v4 release;
+  `handoff-schema-installer-v4.json` from the first installer-v4 release; for a
+  managed block only the block itself is compared, since the text above it
+  belongs to the repository;
 - the working tree and index are clean, and the manifest and every managed
   artifact are tracked at `HEAD`.
 
 A one-byte difference in the lock falls through to the ordinary receipt
-refusal. A difference in any managed file is refused as `managed artifact is
-not a packaged rendering: <path>`, and an uncommitted manifest or artifact as
+refusal. A difference in any managed file or block is refused as `managed
+artifact is not a packaged rendering: <path>`, and an uncommitted manifest or
+artifact as
 `installed artifact differs from HEAD: <path>`; each message also carries the
 receipt refusal that triggered recovery. A corrupt receipt, or one for another
 path, keeps its own refusal. A stale receipt is never discarded: its bytes are
