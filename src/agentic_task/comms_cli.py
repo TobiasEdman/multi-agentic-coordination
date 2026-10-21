@@ -190,7 +190,7 @@ def consumer_bind(
     to_session: str = typer.Option(...), if_watermark: str = typer.Option(...),
     if_revision: str = typer.Option(...),
 ) -> None:
-    """Registrant binds the next action to a native session with two-store CAS."""
+    """Registrant binds the next action to a session (derived or native id) with two-store CAS."""
     _consumer_call(repo, "bind", expectation_id=expectation, runtime=runtime,
                    recipient_runtime=to_runtime, recipient_session=to_session,
                    watermark=if_watermark, revision=if_revision)

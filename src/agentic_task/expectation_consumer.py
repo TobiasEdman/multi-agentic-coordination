@@ -27,6 +27,7 @@ from agentic_task.continuity import (
     _open_nofollow_directory_fd,
     _private_wake_file,
     _read_wake_json,
+    _recipient_component,
     _session_component,
     repository_identity,
     send_message,
@@ -51,8 +52,9 @@ def _session(runtime: str, session: str) -> str:
     _require(runtime in ("claude", "codex", "mistral"), "unsupported consumer runtime")
     _require(isinstance(session, str) and
              re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", session) is not None,
-             "invalid native session id")
-    return _session_component(runtime, session)
+             "invalid session id")
+    # Accept the derived id agents see as well as the native id; never re-hash.
+    return _recipient_component(runtime, session)
 
 
 def _action(records: list[dict], expectation_id: str) -> dict:
@@ -77,8 +79,12 @@ def _action(records: list[dict], expectation_id: str) -> dict:
 def _validate_binding(binding: object) -> None:
     _require(isinstance(binding, dict), "invalid consumer binding")
     try:
-        _require(binding["session"] == _session(binding["runtime"], binding["native_session"]),
-                 "consumer session mismatch")
+        # Journals written before derived ids were accepted stored a second
+        # hash of a derived id; they stay readable but are not rerouted.
+        _require(binding["session"] in (
+            _session(binding["runtime"], binding["native_session"]),
+            _session_component(binding["runtime"], binding["native_session"]),
+        ), "consumer session mismatch")
         protocol.validate_work_object(binding["work_object"])
         _require(binding["registrant"] in protocol.KNOWN_RUNTIMES, "invalid registrant")
         for key, pattern in (("generation", r"[0-9a-f]{32}"),
@@ -348,5 +354,8 @@ class ExpectationConsumer:
                    + pointer)
         receipt = send_message(self.repo, runtime, session, message, root=self.root,
                                recipient_runtime=binding["runtime"],
-                               recipient_session=binding["native_session"])
+                               recipient_session=binding["native_session"],
+                               # The registrant's binding is the explicit address;
+                               # an idle recipient picks it up at its next hook.
+                               allow_offline=True)
         return self._result(value, records, delivery=receipt, accepted=False, execution_verified=False)

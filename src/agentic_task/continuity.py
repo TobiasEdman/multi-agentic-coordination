@@ -204,6 +204,103 @@ def _session_component(runtime: str, session_id: str) -> str:
     return f"{runtime}-{digest}"
 
 
+_DERIVED_SESSION = re.compile(r"(?P<runtime>[a-z]+)-[0-9a-f]{16}")
+_NATIVE_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
+ACTIVE_SESSION_FILE_BYTES = 64 * 1024
+
+
+def _recipient_component(runtime: str, session_id: str) -> str:
+    """Return the derived ID of a session addressed by either ID form.
+
+    A session derives its *own* ID once from its native ID with
+    :func:`_session_component`; that derivation is unchanged. Agents only ever
+    see derived IDs (inbox ``from``, ``active-sessions/``), so a recipient
+    already shaped ``<runtime>-<16 hex>`` is used as is and never hashed
+    again. Any other value is a native ID and is derived exactly once.
+    """
+    runtime = _runtime(runtime)
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise ContinuityError("recipient session id must not be empty")
+    derived = _DERIVED_SESSION.fullmatch(session_id)
+    if derived is not None and derived["runtime"] in RUNTIMES:
+        if derived["runtime"] != runtime:
+            raise ContinuityError(
+                f"recipient session {session_id} is a {derived['runtime']} session id, "
+                f"but the recipient runtime is {runtime}"
+            )
+        return session_id
+    return _session_component(runtime, session_id)
+
+
+def _active_session_record(
+    base: Path, identity: Mapping[str, str], runtime: str, component: str
+) -> dict[str, Any] | None:
+    """Read this repository's liveness record for one derived session ID."""
+    flags = os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(base / "active-sessions" / f"{component}.json", flags)
+    except OSError:
+        return None
+    try:
+        marker = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(marker.st_mode)
+            or marker.st_uid != os.geteuid()
+            or marker.st_size > ACTIVE_SESSION_FILE_BYTES
+        ):
+            return None
+        value = json.loads(os.read(descriptor, ACTIVE_SESSION_FILE_BYTES + 1))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(descriptor)
+    if (
+        not isinstance(value, dict)
+        or value.get("runtime") != runtime
+        or value.get("session") != component
+        or value.get("repository_key") != identity["key"]
+    ):
+        return None
+    return value
+
+
+def _resolve_recipient(
+    base: Path,
+    identity: Mapping[str, str],
+    runtime: str,
+    session_id: str,
+    *,
+    allow_offline: bool,
+) -> str:
+    """Resolve an addressed recipient or refuse it; never store a guess.
+
+    A recipient resolves when this repository has a liveness record for its
+    derived ID (registered by the SessionStart/cadence hooks of both
+    runtimes). An unregistered session is accepted only when the caller
+    explicitly allows offline delivery and the ID is well formed.
+    """
+    runtime = _runtime(runtime)
+    component = _recipient_component(runtime, session_id)
+    if _active_session_record(base, identity, runtime, component) is not None:
+        return component
+    if allow_offline and (
+        component == session_id or _NATIVE_SESSION.fullmatch(session_id) is not None
+    ):
+        return component
+    shown = session_id if len(session_id) <= 80 else session_id[:77] + "..."
+    detail = (
+        "is not a well-formed session id"
+        if allow_offline
+        else f"is not an active session for repository {identity['key']}"
+    )
+    raise ContinuityError(
+        f"recipient {runtime} session {shown!r} ({component}) {detail}; nothing was sent. "
+        "Address a live session by its derived or native id, or pass --allow-offline "
+        "for a well-formed id of a session known to be idle or unregistered."
+    )
+
+
 def _runtime(runtime: str) -> str:
     normalized = runtime.strip().lower()
     if normalized not in RUNTIMES:
@@ -486,9 +583,11 @@ def send_message(
     codex_executable: Path | None = None,
     recipient_runtime: str | None = None,
     recipient_session: str | None = None,
+    allow_offline: bool = False,
 ) -> dict[str, Any]:
     identity = repository_identity(repo)
     runtime = _runtime(runtime)
+    base = root or continuity_root()
     if not message.strip():
         raise ContinuityError("message must not be empty")
     if len(message) > 2000:
@@ -497,12 +596,16 @@ def send_message(
         raise ContinuityError("message TTL must be between 1 and 86400 seconds")
     if (recipient_runtime is None) != (recipient_session is None):
         raise ContinuityError("recipient runtime and session must be provided together")
+    if allow_offline and recipient_runtime is None:
+        raise ContinuityError("--allow-offline applies only to an addressed recipient")
     recipient = None
     if recipient_runtime is not None:
         if not isinstance(recipient_runtime, str) or not isinstance(recipient_session, str):
             raise ContinuityError("recipient runtime and session must be strings")
         recipient_runtime = _runtime(recipient_runtime)
-        recipient = _session_component(recipient_runtime, recipient_session)
+        recipient = _resolve_recipient(
+            base, identity, recipient_runtime, recipient_session, allow_offline=allow_offline
+        )
     now_value = datetime.now(timezone.utc)
     now = now_value.isoformat(timespec="seconds").replace("+00:00", "Z")
     sender = _session_component(runtime, session_id)
@@ -520,7 +623,6 @@ def send_message(
     }
     if recipient is not None:
         record.update(to=recipient, to_runtime=recipient_runtime)
-    base = root or continuity_root()
     path = base / "session-inbox" / f"{identity['key']}.jsonl"
     with _locked(path.parent / f"{path.name}.lock"):
         _append_jsonl(path, record)
@@ -2258,6 +2360,8 @@ def hook_cadence(
         "schema_version": SCHEMA_VERSION,
         "runtime": _runtime(runtime),
         "session": _session_component(runtime, session_id),
+        # Optional: lets a sender address this session by either id form.
+        "native_session": session_id,
         "repository_key": identity["key"],
         "cwd": identity["root"],
         "continuity_implementation": _implementation_identity(),
@@ -3182,7 +3286,21 @@ def build_parser() -> argparse.ArgumentParser:
     tell.add_argument("--message", required=True)
     tell.add_argument("--ttl-seconds", type=int, default=DEFAULT_INBOX_TTL_SECONDS)
     tell.add_argument("--to-runtime", help="Address one runtime/session instead of broadcasting")
-    tell.add_argument("--to-session", help="Opaque native session ID; requires --to-runtime")
+    tell.add_argument(
+        "--to-session",
+        help=(
+            "Recipient session: its derived id (<runtime>-<16 hex>, as shown in inbox "
+            "'from' and active-sessions/) or its native id; requires --to-runtime"
+        ),
+    )
+    tell.add_argument(
+        "--allow-offline",
+        action="store_true",
+        help=(
+            "Store an addressed message for a well-formed recipient that has no active "
+            "session record in this repository (idle or unregistered)"
+        ),
+    )
 
     handoff = sub.add_parser("handoff")
     handoff.add_argument("--repo", type=Path, required=True)
@@ -3301,6 +3419,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ttl_seconds=args.ttl_seconds,
                     recipient_runtime=args.to_runtime,
                     recipient_session=args.to_session,
+                    allow_offline=args.allow_offline,
                 )
             )
         elif args.command == "handoff":
