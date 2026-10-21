@@ -27,6 +27,7 @@ from agentic_task.continuity import (
     _open_nofollow_directory_fd,
     _private_wake_file,
     _read_wake_json,
+    _recipient_component,
     _session_component,
     repository_identity,
     send_message,
@@ -51,8 +52,9 @@ def _session(runtime: str, session: str) -> str:
     _require(runtime in ("claude", "codex", "mistral"), "unsupported consumer runtime")
     _require(isinstance(session, str) and
              re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", session) is not None,
-             "invalid native session id")
-    return _session_component(runtime, session)
+             "invalid session id")
+    # Accept the derived id agents see as well as the native id; never re-hash.
+    return _recipient_component(runtime, session)
 
 
 def _action(records: list[dict], expectation_id: str) -> dict:
@@ -77,8 +79,14 @@ def _action(records: list[dict], expectation_id: str) -> dict:
 def _validate_binding(binding: object) -> None:
     _require(isinstance(binding, dict), "invalid consumer binding")
     try:
-        _require(binding["session"] == _session(binding["runtime"], binding["native_session"]),
-                 "consumer session mismatch")
+        # Journals written before derived ids were accepted may store a second
+        # hash of a derived id. They stay readable, and notify now reaches the
+        # real session, but that session cannot see or accept the binding
+        # (status/accept compare against the stored double hash): rebind it.
+        _require(binding["session"] in (
+            _session(binding["runtime"], binding["native_session"]),
+            _session_component(binding["runtime"], binding["native_session"]),
+        ), "consumer session mismatch")
         protocol.validate_work_object(binding["work_object"])
         _require(binding["registrant"] in protocol.KNOWN_RUNTIMES, "invalid registrant")
         for key, pattern in (("generation", r"[0-9a-f]{32}"),
@@ -326,6 +334,10 @@ class ExpectationConsumer:
     def notify(self, expectation_id: str, *, runtime: str, session: str,
                generation: str, watermark: str) -> dict:
         _session(runtime, session)
+        # The sender id is derived from a native id inside send_message; a
+        # derived id here would be hashed again into a sender nobody knows.
+        _require(_session(runtime, session) != session,
+                 "notify --session must be the sender's native session id, not a derived id")
         with protocol.ledger_write_lock(self.ledger), self._journal(create=False) as fd:
             records = self._records(watermark)
             value = self._read(fd)
@@ -348,5 +360,8 @@ class ExpectationConsumer:
                    + pointer)
         receipt = send_message(self.repo, runtime, session, message, root=self.root,
                                recipient_runtime=binding["runtime"],
-                               recipient_session=binding["native_session"])
+                               recipient_session=binding["native_session"],
+                               # The registrant's binding is the explicit address;
+                               # an idle recipient picks it up at its next hook.
+                               allow_offline=True)
         return self._result(value, records, delivery=receipt, accepted=False, execution_verified=False)

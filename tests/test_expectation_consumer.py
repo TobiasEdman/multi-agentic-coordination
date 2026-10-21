@@ -1,5 +1,6 @@
 """Real ledger/journal transitions, routing and interrupted-attempt recovery."""
 
+import hashlib
 import json
 import os
 import stat
@@ -11,7 +12,7 @@ from threading import Event
 import pytest
 
 from agentic_task import comms_protocol as cp
-from agentic_task.continuity import ContinuityError, _session_component
+from agentic_task.continuity import ContinuityError, _session_component, hook_cadence, hook_inbox
 from agentic_task.expectation_consumer import ConsumerError, ExpectationConsumer
 
 
@@ -423,3 +424,61 @@ def test_observation_must_identify_original_attempt_and_primary_source(flow, fie
     with pytest.raises(ConsumerError):
         progress(flow, "observe", observation=report)
     assert (flow.directory / flow.filename).read_bytes() == before
+
+
+def _derived(runtime, native):
+    """Independent pin of the one-time derivation; deliberately not imported."""
+    return f"{runtime}-{hashlib.sha256(native.encode()).hexdigest()[:16]}"
+
+
+@pytest.mark.parametrize("form", ["native", "derived"])
+def test_bind_and_notify_reach_the_bound_session_by_either_id_form(flow, monkeypatch, form):
+    payload = {"session_id": "receiver", "cwd": str(flow.repo)}
+    hook_cadence(payload, "claude", root=flow.root)
+    append(flow)
+    recipient = "receiver" if form == "native" else _derived("claude", "receiver")
+    bound = bind(flow, recipient_session=recipient)
+    assert bound["binding"]["session"] == _derived("claude", "receiver")
+    for seen_as in ("receiver", _derived("claude", "receiver")):
+        assert len(status(flow, session=seen_as)["bindings"]) == 1
+    monkeypatch.setattr("agentic_task.continuity._codex_queue_executable", lambda _: None)
+    receipt = flow.notify("review", runtime="codex", session="author",
+                          generation=bound["binding"]["generation"], watermark=bound["watermark"])
+    assert receipt["delivery"]["message"]["to"] == _derived("claude", "receiver")
+    delivered = hook_inbox(payload, "claude", root=flow.root)
+    assert delivered is not None
+    assert bound["binding"]["generation"] in delivered["hookSpecificOutput"]["additionalContext"]
+    progress(flow, "accept", session=recipient)
+
+
+def test_legacy_double_hashed_binding_stays_readable_and_notify_reaches_session(flow, monkeypatch):
+    append(flow)
+    bind(flow)
+    journal = flow.directory / flow.filename
+    value = json.loads(journal.read_text())
+    legacy = value["bindings"]["review"]
+    legacy["native_session"] = _derived("claude", "receiver")
+    legacy["session"] = _derived("claude", legacy["native_session"])
+    journal.write_text(json.dumps(value, sort_keys=True) + "\n")
+    state = status(flow, session="unrelated")
+    assert state["bindings"] == []
+    monkeypatch.setattr("agentic_task.continuity._codex_queue_executable", lambda _: None)
+    receipt = flow.notify("review", runtime="codex", session="author",
+                          generation=legacy["generation"], watermark=state["watermark"])
+    assert receipt["delivery"]["message"]["to"] == _derived("claude", "receiver")
+
+
+def test_notify_refuses_a_derived_sender_id(flow, monkeypatch):
+    append(flow)
+    bound = bind(flow)
+    state = status(flow, session="unrelated")
+    monkeypatch.setattr("agentic_task.continuity._codex_queue_executable", lambda _: None)
+    with pytest.raises(ConsumerError, match="native session id"):
+        flow.notify("review", runtime="codex", session=_derived("codex", "author"),
+                    generation=bound["binding"]["generation"], watermark=state["watermark"])
+
+
+def test_consumer_refuses_a_derived_id_of_another_runtime(flow):
+    append(flow)
+    with pytest.raises(ContinuityError, match="is a codex session id"):
+        bind(flow, recipient_session=_derived("codex", "receiver"))

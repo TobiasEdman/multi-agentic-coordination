@@ -558,6 +558,7 @@ def test_addressed_inbox_reaches_only_designated_session(repo, tmp_path, recipie
     sessions = ["designated", "bystander"]
     payloads = [{"session_id": s, "cwd": str(repo)} for s in sessions]
     for payload in payloads:
+        hook_cadence(payload, recipient_runtime, root=root)
         hook_inbox(payload, recipient_runtime, root=root)
     executable = tmp_path / "codex"
     executable.write_text("#!/bin/sh\nexit 0\n")
@@ -599,6 +600,7 @@ def test_addressed_inbox_reaches_only_designated_session(repo, tmp_path, recipie
 def test_explicit_self_address_can_resume_the_same_session(repo, tmp_path, runtime):
     root = tmp_path / "continuity"
     payload = {"session_id": "same-session", "cwd": str(repo)}
+    hook_cadence(payload, runtime, root=root)
     hook_inbox(payload, runtime, root=root)
     executable = tmp_path / "codex"
     executable.write_text("#!/bin/sh\nexit 0\n")
@@ -659,6 +661,7 @@ def test_malformed_address_never_falls_back_to_broadcast(repo, tmp_path, address
 def test_tell_cli_passes_the_explicit_recipient(repo, tmp_path, monkeypatch, capsys):
     root = tmp_path / "continuity"
     monkeypatch.setattr(continuity, "continuity_root", lambda: root)
+    hook_cadence({"session_id": "designated", "cwd": str(repo)}, "claude", root=root)
     code = continuity_main([
         "tell", "--repo", str(repo), "--runtime", "codex", "--session", "sender",
         "--message", "An existing work reference", "--to-runtime", "claude",
@@ -668,6 +671,201 @@ def test_tell_cli_passes_the_explicit_recipient(repo, tmp_path, monkeypatch, cap
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["message"]["to_runtime"] == "claude"
     assert receipt["message"]["to"] == continuity._session_component("claude", "designated")
+
+
+def _derived(runtime: str, native: str) -> str:
+    """Independent pin of the one-time derivation; deliberately not imported."""
+    return f"{runtime}-{hashlib.sha256(native.encode()).hexdigest()[:16]}"
+
+
+def _session_start(payload, runtime, root):
+    """The two SessionStart hooks both runtimes install: liveness, then inbox."""
+    hook_concurrent(payload, runtime, root=root)
+    hook_inbox(payload, runtime, root=root)
+
+
+def _fake_codex(tmp_path):
+    executable = tmp_path / "codex"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o700)
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    return executable, runner, calls
+
+
+NATIVE_IDS = {
+    "claude": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+    "codex": "018f9a31-35a4-7d87-8b90-1264aef42d11",
+}
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_own_session_ids_are_derived_exactly_as_before(repo, tmp_path, runtime):
+    root = tmp_path / "continuity"
+    native = NATIVE_IDS[runtime]
+    own = _derived(runtime, native)
+    payload = {"session_id": native, "cwd": str(repo)}
+    hook_cadence(payload, runtime, root=root)
+    state = json.loads((root / "active-sessions" / f"{own}.json").read_text())
+    assert state["session"] == own and state["native_session"] == native
+    sent = send_message(repo, runtime, native, "Own id pin", root=root,
+                        codex_executable=tmp_path / "absent-codex")
+    assert sent["message"]["from"] == own
+    checkpoint = write_checkpoint(repo, runtime, native, "pin", "drift", "x\n", root=root)
+    assert f"session: {own}" in Path(checkpoint["path"]).read_text()
+    snapshot = hook_snapshot(payload, runtime, root=root)
+    assert Path(snapshot["snapshot"]).name == f"{own}.md"
+    # A session's own derivation always hashes, whatever its native id looks like.
+    lookalike = f"{runtime}-0123456789abcdef"
+    assert continuity._session_component(runtime, lookalike) == _derived(runtime, lookalike)
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_derived_recipient_lands_at_its_own_id_not_a_second_hash(repo, tmp_path, runtime):
+    root = tmp_path / "continuity"
+    native = NATIVE_IDS[runtime]
+    payload = {"session_id": native, "cwd": str(repo)}
+    _session_start(payload, runtime, root)
+    # The id an agent actually sees: the liveness record's derived session.
+    seen = json.loads(next((root / "active-sessions").glob("*.json")).read_text())["session"]
+    assert seen == _derived(runtime, native)
+    executable, runner, _ = _fake_codex(tmp_path)
+    for form in (seen, native):
+        sent = send_message(repo, "claude", "sender", f"Addressed by {form}", root=root,
+                            recipient_runtime=runtime, recipient_session=form,
+                            wake_runner=runner, codex_executable=executable)
+        assert sent["message"]["to"] == seen
+        assert sent["message"]["to"] != _derived(runtime, seen)  # the old double hash
+    delivered = hook_inbox(payload, runtime, root=root)
+    assert delivered is not None
+    context = delivered["hookSpecificOutput"]["additionalContext"]
+    assert f"Addressed by {seen}" in context and f"Addressed by {native}" in context
+
+
+def test_legacy_liveness_record_without_native_id_still_resolves(repo, tmp_path):
+    root = tmp_path / "continuity"
+    hook_cadence({"session_id": "older", "cwd": str(repo)}, "codex", root=root)
+    path = root / "active-sessions" / f"{_derived('codex', 'older')}.json"
+    state = json.loads(path.read_text())
+    del state["native_session"]
+    path.write_text(json.dumps(state))
+    for form in ("older", _derived("codex", "older")):
+        sent = send_message(repo, "claude", "sender", "Still reachable", root=root,
+                            recipient_runtime="codex", recipient_session=form,
+                            codex_executable=tmp_path / "absent-codex")
+        assert sent["message"]["to"] == _derived("codex", "older")
+
+
+@pytest.mark.parametrize("form", ["native", "derived"])
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_unresolvable_recipient_is_refused_and_nothing_is_appended(repo, tmp_path, runtime, form):
+    root = tmp_path / "continuity"
+    other = tmp_path / "other"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(other)], check=True)
+    # Live elsewhere: a record for another repository does not resolve here.
+    hook_cadence({"session_id": "elsewhere", "cwd": str(other)}, runtime, root=root)
+    broadcast = send_message(repo, "claude", "sender", "Broadcast is unchanged", root=root,
+                             codex_executable=tmp_path / "absent-codex")
+    inbox = Path(broadcast["path"])
+    before = inbox.read_bytes()
+    recipient = "elsewhere" if form == "native" else _derived(runtime, "elsewhere")
+    with pytest.raises(ContinuityError) as refused:
+        send_message(repo, "claude", "sender", "Must not be stored", root=root,
+                     recipient_runtime=runtime, recipient_session=recipient)
+    assert recipient in str(refused.value) and "not an active session" in str(refused.value)
+    assert inbox.read_bytes() == before
+
+
+@pytest.mark.parametrize("age,resolves", [(3600, True), (2 * 86400, False)])
+def test_only_a_recently_updated_session_record_counts_as_active(repo, tmp_path, age, resolves):
+    root = tmp_path / "continuity"
+    hook_cadence({"session_id": "maybe-dead", "cwd": str(repo)}, "codex", root=root)
+    record = root / "active-sessions" / f"{_derived('codex', 'maybe-dead')}.json"
+    then = time.time() - age
+    os.utime(record, (then, then))
+    send = lambda: send_message(repo, "claude", "sender", "Are you there", root=root,  # noqa: E731
+                                recipient_runtime="codex", recipient_session="maybe-dead",
+                                codex_executable=tmp_path / "absent-codex")
+    if resolves:
+        assert send()["message"]["to"] == _derived("codex", "maybe-dead")
+    else:
+        with pytest.raises(ContinuityError, match="not an active session"):
+            send()
+
+
+@pytest.mark.parametrize("recipient", ["idle-native-id", _derived("codex", "idle-native-id")])
+def test_allow_offline_stores_a_well_formed_unregistered_recipient(repo, tmp_path, recipient):
+    root = tmp_path / "continuity"
+    sent = send_message(repo, "claude", "sender", "For an idle session", root=root,
+                        recipient_runtime="codex", recipient_session=recipient,
+                        allow_offline=True, codex_executable=tmp_path / "absent-codex")
+    assert sent["message"]["to"] == _derived("codex", "idle-native-id")
+    payload = {"session_id": "idle-native-id", "cwd": str(repo)}
+    assert hook_inbox(payload, "codex", root=root) is not None
+
+
+@pytest.mark.parametrize("address,match", [
+    ({"recipient_runtime": "codex", "recipient_session": "bad id/with space",
+      "allow_offline": True}, "not a well-formed session id"),
+    ({"recipient_runtime": "claude", "recipient_session": _derived("codex", "x"),
+      "allow_offline": True}, "is a codex session id"),
+    ({"allow_offline": True}, "only to an addressed recipient"),
+    # Near-misses of a derived id would otherwise be hashed into nobody's id.
+    ({"recipient_runtime": "codex", "recipient_session": _derived("codex", "x")[:-3],
+      "allow_offline": True}, "looks like a derived session id"),
+    ({"recipient_runtime": "codex", "recipient_session": _derived("codex", "x").upper(),
+      "allow_offline": True}, "looks like a derived session id"),
+    ({"recipient_runtime": "claude", "recipient_session": _derived("claude", "x") + "0",
+      "allow_offline": True}, "looks like a derived session id"),
+])
+def test_allow_offline_still_refuses_malformed_or_crossed_ids(repo, tmp_path, address, match):
+    root = tmp_path / "continuity"
+    with pytest.raises(ContinuityError, match=match):
+        send_message(repo, "claude", "sender", "Refused", root=root, **address)
+    assert not (root / "session-inbox").exists()
+
+
+def test_tell_cli_refusal_exits_nonzero_and_names_the_recipient(repo, tmp_path, monkeypatch, capsys):
+    root = tmp_path / "continuity"
+    monkeypatch.setattr(continuity, "continuity_root", lambda: root)
+    absent = _derived("claude", "gone")
+    argv = ["tell", "--repo", str(repo), "--runtime", "codex", "--session", "sender",
+            "--message", "Lost before this fix", "--to-runtime", "claude", "--to-session", absent]
+    assert continuity_main(argv) == 1
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["ok"] is False and absent in receipt["message"]
+    assert not (root / "session-inbox").exists()
+    assert continuity_main([*argv, "--allow-offline"]) == 0
+    assert json.loads(capsys.readouterr().out)["message"]["to"] == absent
+
+
+@pytest.mark.parametrize("addressee", [None, ("claude", "a"), ("claude", "b"),
+                                       ("codex", "x"), ("codex", "y")])
+def test_wake_set_is_exactly_the_addressee_or_the_broadcast(repo, tmp_path, addressee):
+    root = tmp_path / "continuity"
+    sessions = {("claude", "a"), ("claude", "b"), ("codex", "x"), ("codex", "y")}
+    payloads = {key: {"session_id": key[1], "cwd": str(repo)} for key in sessions}
+    for (runtime, _), payload in payloads.items():
+        _session_start(payload, runtime, root)
+    executable, runner, calls = _fake_codex(tmp_path)
+    address = {}
+    if addressee is not None:
+        address = {"recipient_runtime": addressee[0],
+                   "recipient_session": _derived(*addressee)}
+    # Sender is Claude session "a"; a broadcast excludes it, an address does not.
+    send_message(repo, "claude", "a", "Wake set probe", root=root, wake_runner=runner,
+                 codex_executable=executable, **address)
+    expected = {addressee} if addressee else sessions - {("claude", "a")}
+    queued = {("codex", argv[3]) for argv in calls}
+    assert queued == {key for key in expected if key[0] == "codex"}
+    woken = {key for key, payload in payloads.items() if key[0] == "claude"
+             and wait_for_inbox_wake(payload, "claude", root=root,
+                                     timeout_seconds=0.03, poll_seconds=0.01) is not None}
+    assert woken == {key for key in expected if key[0] == "claude"}
 
 
 def test_codex_queue_failure_does_not_lose_jsonl_message(repo: Path, tmp_path: Path) -> None:
