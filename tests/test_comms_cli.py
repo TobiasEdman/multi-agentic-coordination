@@ -391,3 +391,52 @@ def test_ack_intent_digest_serialization_contract_stays_unchanged():
     assert cp.intent_digest({"intent_id": "i1", "payload": "Granska å"}) == (
         "7928609f368eb3b5c531eb677f549eff05f95ba0852e78f66e3aeaba196e5045"
     )
+
+
+def test_key_migration_moves_ledger_and_names_pre_migration_watermark(cli, tmp_path):
+    call, write, legacy_path = cli
+    registered = _record("registered", "codex", work_object=WORK,
+                         addressee_runtime="claude", what="Review")
+    assert write(registered, cp.ledger_watermark([], path=legacy_path),
+                 initialize=True).exit_code == 0
+    before = _status(call)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "https://git.example.org/team/project.git"], check=True)
+
+    after = _status(call)
+
+    identity = repository_identity(repo)
+    assert after["repository_key"] == identity["key"] != before["repository_key"]
+    assert after["source"] != before["source"] and not legacy_path.exists()
+    assert after["record_count"] == 1 and after["watermark"] != before["watermark"]
+    refused = write(_record("addressed", "claude"), before["watermark"])
+    assert refused.exit_code == 2
+    assert "re-read 'comms status'" in refused.output and identity["key"] in refused.output
+    accepted = write(_record("addressed", "claude"), after["watermark"])
+    assert accepted.exit_code == 0, accepted.output
+    assert json.loads(accepted.output)["repository_key"] == identity["key"]
+
+
+def test_key_migration_combines_both_ledgers_in_timestamp_order(cli, tmp_path):
+    call, write, legacy_path = cli
+    repo = tmp_path / "repo"
+    first = _record("registered", "codex", work_object=WORK, addressee_runtime="claude",
+                    what="Review", expectation_id="one", ts=NOW.isoformat())
+    second = _record("registered", "claude", work_object=WORK, addressee_runtime="codex",
+                     what="Review back", expectation_id="two",
+                     ts=(NOW + timedelta(minutes=1)).isoformat())
+    third = _record("addressed", "claude", expectation_id="one",
+                    ts=(NOW + timedelta(minutes=2)).isoformat())
+    cp.append_record(legacy_path, first, initialize=True)
+    cp.append_record(legacy_path, third)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "git@git.example.org:team/project.git"], check=True)
+    current = cp.ledger_path(cp.CONTINUITY_ROOT, repository_identity(repo)["key"])
+    cp.append_record(current, first, initialize=True)
+    cp.append_record(current, second)
+
+    status = _status(call)
+
+    assert cp.load_ledger(current) == [first, second, third]
+    assert status["record_count"] == 3 and not legacy_path.exists()

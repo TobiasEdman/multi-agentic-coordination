@@ -13,7 +13,7 @@ from pathlib import Path
 import typer
 
 from agentic_task import comms_protocol as protocol
-from agentic_task.continuity import ContinuityError, repository_identity
+from agentic_task.continuity import ContinuityError, migrate_repository_key, repository_identity
 from agentic_task.expectation_consumer import ExpectationConsumer
 
 comms_app = typer.Typer(
@@ -83,7 +83,31 @@ def expectation_summary(records: list[dict], now: datetime) -> dict:
 
 def _path(repo: Path) -> tuple[Path, dict]:
     identity = repository_identity(repo)
+    # A path-keyed ledger is folded into the forge key before it is read.
+    migrate_repository_key(identity, protocol.CONTINUITY_ROOT, need=("comms-protocol",))
     return protocol.ledger_path(protocol.CONTINUITY_ROOT, identity["key"]), identity
+
+
+def _refuse_pre_migration_watermark(path: Path, identity: dict, watermark: str) -> None:
+    """Name the key migration when a token was issued for the legacy ledger.
+
+    The watermark binds the ledger path, so a token observed before the
+    path-keyed ledger moved to the forge key can never match again. It is
+    refused like any stale token, but with the reason and the remedy.
+    """
+    legacy = identity.get("legacy_key") or identity["key"]
+    if legacy == identity["key"]:
+        return
+    records = protocol.load_ledger(path)
+    if watermark == protocol.ledger_watermark(records, path=path):
+        return
+    legacy_path = protocol.ledger_path(protocol.CONTINUITY_ROOT, legacy)
+    if watermark == protocol.ledger_watermark(records, path=legacy_path):
+        raise protocol.ProtocolError(
+            "if-watermark was issued before this repository's continuity key changed from "
+            f"the local path key {legacy} to the forge key {identity['key']}; re-read "
+            "'comms status' and retry with the new watermark"
+        )
 
 
 def _fail(error: Exception) -> None:
@@ -141,6 +165,7 @@ def record(
         if payload["from_runtime"] != runtime:
             raise protocol.ProtocolError("record from_runtime does not match --runtime")
         path, identity = _path(repo)
+        _refuse_pre_migration_watermark(path, identity, if_watermark)
         protocol.append_record(
             path, payload, expected_watermark=if_watermark, initialize=initialize
         )

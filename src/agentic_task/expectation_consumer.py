@@ -29,9 +29,14 @@ from agentic_task.continuity import (
     _read_wake_json,
     _recipient_component,
     _session_component,
+    migrate_repository_key,
     repository_identity,
     send_message,
 )
+
+KEY_MIGRATED = ("was issued before this repository's continuity key changed from the "
+                "local path key to the forge key; re-read 'comms consumer status' and "
+                "retry with the new token")
 
 
 class ConsumerError(ValueError):
@@ -135,7 +140,12 @@ class ExpectationConsumer:
         self.repo = repo
         self.root = protocol.CONTINUITY_ROOT if root is None else root
         self.identity = repository_identity(repo)
+        # Fold path-keyed stores into the forge key before any token is read.
+        migrate_repository_key(self.identity, self.root,
+                               need=("comms-protocol", "expectation-consumers"))
         self.ledger = protocol.ledger_path(self.root, self.identity["key"])
+        self.legacy_ledger = protocol.ledger_path(
+            self.root, self.identity.get("legacy_key") or self.identity["key"])
         self.directory = self.root / "expectation-consumers"
         self.filename = self.identity["key"] + ".json"
 
@@ -189,9 +199,26 @@ class ExpectationConsumer:
         records = protocol.load_ledger(self.ledger)
         _require(bool(records), "ledger missing or empty; recover history")
         if watermark is not None:
-            _require(watermark == protocol.ledger_watermark(records, path=self.ledger),
-                     "ledger changed since observation; reload before acting")
+            self._check_watermark(records, watermark)
         return records
+
+    def _check_watermark(self, records: list[dict], watermark: str) -> None:
+        if watermark == protocol.ledger_watermark(records, path=self.ledger):
+            return
+        # The watermark binds the ledger path, which the key migration moved.
+        _require(self.legacy_ledger == self.ledger or
+                 watermark != protocol.ledger_watermark(records, path=self.legacy_ledger),
+                 "ledger watermark " + KEY_MIGRATED)
+        raise ConsumerError("ledger changed since observation; reload before acting")
+
+    def _check_revision(self, value: dict, revision: str) -> None:
+        if revision == _digest(value):
+            return
+        legacy = self.identity.get("legacy_key") or self.identity["key"]
+        _require(legacy == self.identity["key"] or
+                 revision != _digest({**value, "repository_key": legacy}),
+                 "consumer revision " + KEY_MIGRATED)
+        raise ConsumerError("consumer revision changed; reload")
 
     def _result(self, value: dict, records: list[dict], **extra) -> dict:
         return {"repository_key": self.identity["key"], "revision": _digest(value),
@@ -212,8 +239,7 @@ class ExpectationConsumer:
         """
         with protocol.ledger_write_lock(self.ledger), self._journal(create=True) as fd:
             records = protocol.load_ledger(self.ledger)
-            _require(watermark == protocol.ledger_watermark(records, path=self.ledger),
-                     "ledger changed since observation; reload")
+            self._check_watermark(records, watermark)
             _require(self._read(fd) is None, "consumer journal already exists; do not reinitialize")
             recovery = sorted(protocol.replay_expectations(records))
             value = {"schema_version": 1, "repository_key": self.identity["key"],
@@ -262,7 +288,7 @@ class ExpectationConsumer:
             _require(action["next_runtime"] == recipient_runtime, "recipient is not next runtime")
             value = self._read(fd)
             _require(value is not None, "consumer history missing; recover or explicitly initialize")
-            _require(revision == _digest(value), "consumer revision changed; reload")
+            self._check_revision(value, revision)
             _require(not any(
                 entry["expectation_id"] == expectation_id
                 and entry["binding"]["action_fingerprint"] == action["fingerprint"]
