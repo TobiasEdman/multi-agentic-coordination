@@ -13,7 +13,12 @@ from pathlib import Path
 import typer
 
 from agentic_task import comms_protocol as protocol
-from agentic_task.continuity import ContinuityError, repository_identity
+from agentic_task.continuity import (
+    ContinuityError,
+    migrate_repository_key,
+    repository_identity,
+    store_identity,
+)
 from agentic_task.expectation_consumer import ExpectationConsumer
 
 comms_app = typer.Typer(
@@ -82,8 +87,56 @@ def expectation_summary(records: list[dict], now: datetime) -> dict:
 
 
 def _path(repo: Path) -> tuple[Path, dict]:
-    identity = repository_identity(repo)
+    identity = store_identity(repository_identity(repo), protocol.CONTINUITY_ROOT)
+    # A path-keyed ledger is folded into the forge key before it is written.
+    migrate_repository_key(identity, protocol.CONTINUITY_ROOT, need=("comms-protocol",))
     return protocol.ledger_path(protocol.CONTINUITY_ROOT, identity["key"]), identity
+
+
+def _read_path(repo: Path) -> tuple[Path, dict, str | None]:
+    """Locate the ledger for a read without migrating or writing anything.
+
+    Status stays read-only. Until the first writer (or hook) folds the
+    path-keyed ledger into the forge key, status reads the legacy ledger
+    and says so; its watermark is then refused by the next write with a
+    re-read instruction. Two unreconciled ledgers are reported, not chosen.
+    """
+    identity = store_identity(repository_identity(repo), protocol.CONTINUITY_ROOT)
+    path = protocol.ledger_path(protocol.CONTINUITY_ROOT, identity["key"])
+    legacy = identity.get("legacy_key") or identity["key"]
+    legacy_path = protocol.ledger_path(protocol.CONTINUITY_ROOT, legacy)
+    if legacy == identity["key"] or not legacy_path.exists():
+        return path, identity, None
+    if path.exists():
+        raise protocol.ProtocolError(
+            f"ledgers exist under both the local path key {legacy} and the forge key "
+            f"{identity['key']}; history is unknown until a comms write or continuity "
+            "hook combines them. If combining fails, the write names the conflict; "
+            "reconcile the two ledgers by hand"
+        )
+    return legacy_path, identity, "pending"
+
+
+def _refuse_pre_migration_watermark(path: Path, identity: dict, watermark: str) -> None:
+    """Name the key migration when a token was issued for the legacy ledger.
+
+    The watermark binds the ledger path, so a token observed before the
+    path-keyed ledger moved to the forge key can never match again. It is
+    refused like any stale token, but with the reason and the remedy.
+    """
+    legacy = identity.get("legacy_key") or identity["key"]
+    if legacy == identity["key"]:
+        return
+    records = protocol.load_ledger(path)
+    if watermark == protocol.ledger_watermark(records, path=path):
+        return
+    legacy_path = protocol.ledger_path(protocol.CONTINUITY_ROOT, legacy)
+    if watermark == protocol.ledger_watermark(records, path=legacy_path):
+        raise protocol.ProtocolError(
+            "if-watermark was issued before this repository's continuity key changed from "
+            f"the local path key {legacy} to the forge key {identity['key']}; re-read "
+            "'comms status' and retry with the new watermark"
+        )
 
 
 def _fail(error: Exception) -> None:
@@ -95,7 +148,7 @@ def _fail(error: Exception) -> None:
 def status(repo: Path = typer.Argument(...)) -> None:
     """Read local coordination state. Missing history is unknown, never clear."""
     try:
-        path, identity = _path(repo)
+        path, identity, key_migration = _read_path(repo)
         present = path.exists()
         records = protocol.load_ledger(path)
         now = datetime.now(timezone.utc)
@@ -111,6 +164,9 @@ def status(repo: Path = typer.Argument(...)) -> None:
             "authority": "local-coordination-only",
             **summary,
         }
+        if key_migration is not None:
+            result["key_migration"] = key_migration
+            result["legacy_key"] = identity["legacy_key"]
     except (OSError, ValueError, ContinuityError) as error:
         _fail(error)
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))
@@ -141,6 +197,7 @@ def record(
         if payload["from_runtime"] != runtime:
             raise protocol.ProtocolError("record from_runtime does not match --runtime")
         path, identity = _path(repo)
+        _refuse_pre_migration_watermark(path, identity, if_watermark)
         protocol.append_record(
             path, payload, expected_watermark=if_watermark, initialize=initialize
         )

@@ -9,7 +9,7 @@ from typer.testing import CliRunner
 
 from agentic_task import comms_protocol as cp
 from agentic_task.cli import app
-from agentic_task.continuity import repository_identity
+from agentic_task.continuity import enable_forge_key_scheme, repository_identity
 
 NOW = datetime.now(timezone.utc) - timedelta(minutes=30)
 WORK = "Example/project#3"
@@ -391,3 +391,88 @@ def test_ack_intent_digest_serialization_contract_stays_unchanged():
     assert cp.intent_digest({"intent_id": "i1", "payload": "Granska å"}) == (
         "7928609f368eb3b5c531eb677f549eff05f95ba0852e78f66e3aeaba196e5045"
     )
+
+
+def test_status_reads_pending_legacy_ledger_and_write_migrates_it(cli, tmp_path):
+    call, write, legacy_path = cli
+    registered = _record("registered", "codex", work_object=WORK,
+                         addressee_runtime="claude", what="Review")
+    assert write(registered, cp.ledger_watermark([], path=legacy_path),
+                 initialize=True).exit_code == 0
+    before = _status(call)
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "https://git.example.org/team/project.git"], check=True)
+    enable_forge_key_scheme(root=cp.CONTINUITY_ROOT)
+    identity = repository_identity(repo)
+    legacy_bytes = legacy_path.read_bytes()
+    tree = sorted(str(path) for path in cp.CONTINUITY_ROOT.rglob("*"))
+
+    pending = _status(call)
+
+    # Status stays read-only: it reads the legacy ledger and says so.
+    assert pending["key_migration"] == "pending"
+    assert pending["legacy_key"] == identity["legacy_key"] == before["repository_key"]
+    assert pending["repository_key"] == identity["key"] != before["repository_key"]
+    assert pending["source"] == str(legacy_path) and pending["watermark"] == before["watermark"]
+    assert legacy_path.read_bytes() == legacy_bytes
+    assert sorted(str(path) for path in cp.CONTINUITY_ROOT.rglob("*")) == tree
+
+    refused = write(_record("addressed", "claude"), pending["watermark"])
+    assert refused.exit_code == 2
+    assert "re-read 'comms status'" in refused.output and identity["key"] in refused.output
+    assert not legacy_path.exists()
+    after = _status(call)
+    assert "key_migration" not in after and after["source"] != pending["source"]
+    assert after["record_count"] == 1 and after["watermark"] != pending["watermark"]
+    accepted = write(_record("addressed", "claude"), after["watermark"])
+    assert accepted.exit_code == 0, accepted.output
+    assert json.loads(accepted.output)["repository_key"] == identity["key"]
+
+
+def test_key_migration_combines_both_ledgers_in_timestamp_order(cli, tmp_path):
+    call, write, legacy_path = cli
+    repo = tmp_path / "repo"
+    first = _record("registered", "codex", work_object=WORK, addressee_runtime="claude",
+                    what="Review", expectation_id="one", ts=NOW.isoformat())
+    second = _record("registered", "claude", work_object=WORK, addressee_runtime="codex",
+                     what="Review back", expectation_id="two",
+                     ts=(NOW + timedelta(minutes=1)).isoformat())
+    third = _record("addressed", "claude", expectation_id="one",
+                    ts=(NOW + timedelta(minutes=2)).isoformat())
+    cp.append_record(legacy_path, first, initialize=True)
+    cp.append_record(legacy_path, third)
+    stale = cp.ledger_watermark(cp.load_ledger(legacy_path), path=legacy_path)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "git@git.example.org:team/project.git"], check=True)
+    enable_forge_key_scheme(root=cp.CONTINUITY_ROOT)
+    current = cp.ledger_path(cp.CONTINUITY_ROOT, repository_identity(repo)["key"])
+    cp.append_record(current, first, initialize=True)
+    cp.append_record(current, second)
+
+    unknown = call("status")
+    assert unknown.exit_code == 2 and "both" in unknown.output
+    assert write(_record("addressed", "codex", expectation_id="two"), stale).exit_code == 2
+
+    assert cp.load_ledger(current) == [first, second, third]
+    assert _status(call)["record_count"] == 3 and not legacy_path.exists()
+
+
+def test_without_the_scheme_marker_status_and_record_keep_the_path_ledger(cli, tmp_path):
+    call, write, legacy_path = cli
+    registered = _record("registered", "codex", work_object=WORK,
+                         addressee_runtime="claude", what="Review")
+    assert write(registered, cp.ledger_watermark([], path=legacy_path),
+                 initialize=True).exit_code == 0
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "https://git.example.org/team/project.git"], check=True)
+
+    current = _status(call)
+    recorded = write(_record("addressed", "claude"), current["watermark"])
+
+    assert "key_migration" not in current and current["source"] == str(legacy_path)
+    assert current["repository_key"] == repository_identity(repo)["legacy_key"]
+    assert recorded.exit_code == 0, recorded.output
+    assert len(cp.load_ledger(legacy_path)) == 2
+    assert not (cp.CONTINUITY_ROOT / "key-migrations").exists()

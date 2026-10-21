@@ -1,8 +1,10 @@
 # Inspect and record the next coordination step
 
 `agentic-task comms` consumes the existing US-COMMS-07/08 ledger under
-`~/.agents/continuity/comms-protocol/`. All worktrees of one repository use
-the same common-directory identity. Run `agentic-task doctor .` before
+`~/.agents/continuity/comms-protocol/`. All worktrees of one clone share its
+ledger. Once a release enables the forge key scheme, every clone and machine
+of one repository uses the same ledger name (see
+[Repository key](#repository-key)). Run `agentic-task doctor .` before
 coordinating so the participant/channel inventory is visible.
 
 ```sh
@@ -51,6 +53,94 @@ The watermark hashes a versioned envelope of the resolved ledger path and
 ordered, validated JSON records. A token from another repository cannot be reused. Whitespace, JSON
 key order and trailing line separators do not change it. It binds the observed
 protocol state; it is not a byte-integrity checksum or authentication proof.
+
+## Repository key
+
+Every clone, worktree and machine of one repository computes the same
+*forge key*: `<repository name>--<12 hex>`, where the hex is a SHA-256 prefix
+of the normalised URL of the remote named `origin` (or of the only remote when
+there is exactly one). Normalisation is forge-neutral: the scheme,
+credentials, any port, a trailing `.git` or `/` and the case of the host and
+of the path are ignored. The https, `ssh://` and scp-like
+(`git@host:owner/repo`) forms of one repository therefore give one key on
+GitHub, GitLab (including nested groups), Gitea, Bitbucket Cloud and
+self-hosted forges. Azure DevOps ssh URLs (`ssh.dev.azure.com:v3/org/project/repo`,
+`vs-ssh.visualstudio.com`) and legacy `<org>.visualstudio.com` https URLs
+normalise to the `dev.azure.com/org/project/_git/repo` form. The URL is read
+from the repository's own `config` file. A repository without a usable remote
+(none, several without `origin`, a local path, `file://` or loopback) keeps
+the *path key*, a hash of the local Git common directory, and its identity
+reports `basis: path`.
+
+### The key-scheme switch
+
+Handoffs carry the forge key now. Local store files (this ledger, the session
+inbox, the consumer journal, corrections and checkpoints) keep the path key
+until the continuity root contains the scheme marker
+`~/.agents/continuity/key-scheme.json` with `{"schema_version": 1, "scheme":
+"forge"}`. Without the marker nothing is migrated, not even by new code from a
+source checkout, and every store stays where the installed hooks of the
+previous release read it. An unreadable or different marker counts as absent.
+
+The release that ships this code must, after it has installed the new hooks
+and `~/.agents/lib`, run once:
+
+```sh
+agentic-continuity key-scheme enable --repo /absolute/path/to/repo
+```
+
+The command writes the marker atomically, then migrates the given
+repository's stores; other repositories migrate on their next use. It is
+idempotent: a second run leaves the marker and every store unchanged. The
+installed copy and the hooks must be upgraded together, in that one release.
+A machine running old hooks with an enabled scheme would write under the path
+key while the new code reads the forge key, splitting every store in two. New
+code folds a legacy store that reappears into the forge key on its next use,
+but old code never reads the forge-keyed store.
+
+### Migration
+
+With the scheme enabled, the first comms write, consumer command or
+continuity hook for a repository moves a lone path-keyed ledger to the forge
+name. If both exist, it combines them record by record in timestamp order and
+replays the result. If the combined history is not valid, nothing moves, and
+the write fails closed until the ledgers are reconciled by hand. A marker
+under `key-migrations/` records the completed migration.
+
+`comms status` stays read-only. Until the path-keyed ledger has been moved,
+status reads it and adds `"key_migration": "pending"` and `legacy_key` to its
+output. When ledgers exist under both keys, status exits 2: history is unknown
+until a write or hook combines them. A watermark is bound to the ledger path,
+so a watermark read before the move can never match afterwards. `comms record`
+refuses it and says that it predates the key change; re-read `comms status`
+and retry with the new watermark.
+
+### Known limits
+
+These are not handled yet and are left for a follow-up task:
+
+- **Changing the remote orphans the stores.** Renaming or transferring the
+  repository, or `git remote set-url` to another owner or name, changes the
+  forge key. Migration only moves path-keyed stores, so stores under the
+  previous forge key are no longer read. Comms writes then fail closed with
+  "ledger missing or empty". The marker under `key-migrations/` records the
+  key and remote that each migration used.
+- **`insteadOf` aliases.** The configured URL is hashed as written. An alias
+  such as `gh:owner/repo` with `url.git@github.com:.insteadOf=gh:` gives a
+  different key from the URL it expands to.
+- **Bitbucket Server / Data Center.** https URLs carry an extra `/scm/`
+  segment that ssh URLs lack (`host/scm/proj/repo` vs `host:7999/proj/repo`),
+  so the two forms give different keys.
+- **Case-sensitive self-hosted forges.** Because path case is ignored, two
+  repositories that differ only in case on such a forge would share one key.
+- **Ports.** Every port is ignored, so two services on one host with the same
+  owner/repo path (for example GitLab on 443 and Gitea on 3000) share a key.
+- **Remotes outside the repository config.** A remote defined only through
+  `include`, `includeIf` or `config.worktree` is not seen; the key then falls
+  back to the path key, or to the only remote that is visible. `basis` reports
+  which applies, but nothing warns.
+- **Retries.** A migration step that fails is retried on every later use, for
+  example on each hook call, until the store is repaired.
 
 The next step is derived from the existing roles:
 

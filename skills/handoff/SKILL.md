@@ -23,6 +23,24 @@ reasoning fields, and creates a new immutable file under
 intended for another machine. Never maintain a shared `LATEST.md`: concurrent
 tasks and worktrees would race on one mutable pointer.
 
+The record's `repository_key` is derived from the repository's remote, not
+from the local checkout path. It hashes the normalised URL of `origin` (or of
+the only remote), ignoring scheme, credentials, port, a trailing `.git` and
+the case of host and path. Every clone of the repository, on any machine and
+any forge, therefore computes the same key, and `validate-handoff` accepts the
+handoff there. A repository without a usable remote keeps the older key based
+on the local Git directory, which only that clone accepts.
+
+`validate-handoff` accepts a handoff carrying either the forge key or this
+clone's own path key, and refuses any other key. Handoffs written by older
+tools on another machine carry that machine's path key and are refused here;
+ask for a new handoff written with an upgraded tool. Handoffs use the forge
+key at once. Local stores switch only when a release enables the key scheme
+(`agentic-continuity key-scheme enable`) after installing its hooks and
+`~/.agents/lib` together, because old hooks with new stores would split them.
+Changing the remote (rename, transfer, `set-url`, an `insteadOf` alias)
+changes the key; see `docs/comms-cli.md` for the known limits.
+
 This is a compact execution handoff, not a conversation export. Do not include
 secrets, credentials, raw environment dumps, transcripts, or private reasoning.
 

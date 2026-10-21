@@ -482,3 +482,104 @@ def test_consumer_refuses_a_derived_id_of_another_runtime(flow):
     append(flow)
     with pytest.raises(ContinuityError, match="is a codex session id"):
         bind(flow, recipient_session=_derived("codex", "receiver"))
+
+
+# ---------------------------------------------------------------------------
+# Forge-neutral repository key (task 0083): journal migration and tokens.
+# ---------------------------------------------------------------------------
+def _path_keyed_consumer(tmp_path):
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    consumer = ExpectationConsumer(repo, root=tmp_path / "state")
+    consumer.initialize(watermark=cp.ledger_watermark([], path=consumer.ledger))
+    return repo, consumer
+
+
+def _add_remote(repo, root, *, enable=True):
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
+                    "git@gitlab.example.org:team/sub/repo.git"], check=True)
+    if enable:
+        from agentic_task.continuity import enable_forge_key_scheme
+
+        enable_forge_key_scheme(root=root)
+
+
+def test_key_migration_moves_journal_and_names_pre_migration_tokens(tmp_path):
+    repo, old = _path_keyed_consumer(tmp_path)
+    append(old)
+    before = status(old)
+    _add_remote(repo, tmp_path / "state")
+
+    new = ExpectationConsumer(repo, root=tmp_path / "state")
+
+    assert new.identity["key"] != old.identity["key"]
+    assert new.identity["legacy_key"] == old.identity["key"]
+    assert not old.ledger.exists() and new.ledger.exists()
+    journals = tmp_path / "state" / "expectation-consumers"
+    assert not (journals / f"{old.identity['key']}.json").exists()
+    assert json.loads((journals / f"{new.identity['key']}.json").read_text())[
+        "repository_key"] == new.identity["key"]
+    arguments = dict(runtime="codex", recipient_runtime="claude", recipient_session="receiver")
+    with pytest.raises(ConsumerError, match=r"ledger watermark was issued before .*re-read"):
+        new.bind("review", watermark=before["watermark"], revision=before["revision"],
+                 **arguments)
+    fresh = status(new)
+    assert fresh["repository_key"] == new.identity["key"]
+    with pytest.raises(ConsumerError, match=r"consumer revision was issued before .*re-read"):
+        new.bind("review", watermark=fresh["watermark"], revision=before["revision"],
+                 **arguments)
+    stale = cp.ledger_watermark(cp.load_ledger(new.ledger)[:0], path=new.ledger)
+    with pytest.raises(ConsumerError, match="ledger changed since observation"):
+        new.bind("review", watermark=stale, revision=fresh["revision"], **arguments)
+    bound = new.bind("review", watermark=fresh["watermark"], revision=fresh["revision"],
+                     **arguments)
+    assert bound["changed"] and bound["repository_key"] == new.identity["key"]
+
+
+def test_key_migration_merges_journals_without_rearming_an_attempt(tmp_path):
+    repo, old = _path_keyed_consumer(tmp_path)
+    started(old)
+    journals = tmp_path / "state" / "expectation-consumers"
+    legacy_value = json.loads((journals / f"{old.identity['key']}.json").read_text())
+    attempted = legacy_value["bindings"]["review"]
+    assert attempted["state"] == "started"
+    _add_remote(repo, tmp_path / "state")
+    from agentic_task.continuity import repository_identity
+
+    key = repository_identity(repo)["key"]
+    rival = {**attempted, "generation": "b" * 32, "state": "bound", "attempt_id": None,
+             "observation": None}
+    current = {**legacy_value, "repository_key": key, "bindings": {"review": rival},
+               "recovery_required": ["elsewhere"],
+               "initialized_at": "2026-01-01T00:00:00+00:00"}
+    descriptor = os.open(journals / f"{key}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(json.dumps(current, sort_keys=True) + "\n")
+
+    new = ExpectationConsumer(repo, root=tmp_path / "state")
+
+    journal = json.loads((journals / f"{key}.json").read_text())
+    assert journal["bindings"] == {"review": rival}
+    assert {"expectation_id": "review", "binding": attempted} in journal["history"]
+    assert journal["recovery_required"] == ["elsewhere", "review"]
+    assert journal["initialized_at"] == legacy_value["initialized_at"]
+    assert not (journals / f"{old.identity['key']}.json").exists()
+    with pytest.raises(ConsumerError, match="previously attempted"):
+        bind(new)
+
+
+def test_without_the_scheme_marker_the_journal_and_tokens_stay_on_the_path_key(tmp_path):
+    repo, old = _path_keyed_consumer(tmp_path)
+    append(old)
+    before = status(old)
+    _add_remote(repo, tmp_path / "state", enable=False)
+
+    new = ExpectationConsumer(repo, root=tmp_path / "state")
+
+    assert new.identity["key"] == old.identity["key"] == new.identity["legacy_key"]
+    assert new.identity["forge_key"] != new.identity["key"]
+    assert new.ledger == old.ledger and old.ledger.exists()
+    bound = new.bind("review", runtime="codex", recipient_runtime="claude",
+                     recipient_session="receiver", watermark=before["watermark"],
+                     revision=before["revision"])
+    assert bound["changed"] and bound["repository_key"] == old.identity["key"]
