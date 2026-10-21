@@ -64,8 +64,8 @@
     {
       "id": "local-inbox",
       "status": "local-only",
-      "how": "agentic-continuity tell --repo <path> --runtime <r> --session <RAW uuid>",
-      "note": "Reaches local sessions through the shared inbox. --session takes the raw session UUID; the derived <runtime>-<hash> component double-hashes. The returned wake counters cover Codex queue attempts only. The candidate installer uses a separate Stop asyncRewake hook and inbox hooks for Claude; installed configuration and native execution must be verified independently; absence of session-wake/ or wake 0/0 does not establish Claude delivery failure. Verify the specific inbox receipt and runtime state. Receipt proves message consumption, not review completion or merge authority.",
+      "how": "agentic-continuity tell --repo <path> --runtime <r> --session <own native id> [--to-runtime <r> --to-session <derived or native id> [--allow-offline]]",
+      "note": "Reaches local sessions through the shared inbox. --session is the sender's own native id. Since task 0082 (source; reaches a machine only through a release or the installer) --to-session accepts the derived <runtime>-<16 hex> id agents see as is, or a native id derived once; an addressee without an active-session record for the repository is refused with a non-zero exit and nothing appended, unless --allow-offline is given for a well-formed id. Installed copies predating 0082 still hash a derived --to-session a second time and silently store an unmatched address; with those, address by native id. The returned wake counters cover Codex queue attempts only. The candidate installer uses a separate Stop asyncRewake hook and inbox hooks for Claude; installed configuration and native execution must be verified independently; absence of session-wake/ or wake 0/0 does not establish Claude delivery failure. Verify the specific inbox receipt and runtime state. Receipt proves message consumption, not review completion or merge authority.",
       "evidence_path": null
     }
   ]

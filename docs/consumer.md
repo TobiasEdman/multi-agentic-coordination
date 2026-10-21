@@ -34,7 +34,7 @@ watermark, then binds the next protocol action:
 ```sh
 agentic-task comms consumer bind /path/to/repo \
   --expectation EXPECTATION_ID --runtime codex \
-  --to-runtime claude --to-session RECIPIENT_NATIVE_SESSION_ID \
+  --to-runtime claude --to-session RECIPIENT_SESSION_ID \
   --if-watermark LEDGER_TOKEN --if-revision CONSUMER_REVISION
 agentic-task comms consumer notify /path/to/repo \
   --expectation EXPECTATION_ID --runtime codex --session SENDER_NATIVE_SESSION_ID \
@@ -42,7 +42,12 @@ agentic-task comms consumer notify /path/to/repo \
 ```
 
 Only the registrant may bind or notify; the recipient must match the next
-runtime derived from the existing protocol. Runtime/session arguments are
+runtime derived from the existing protocol. `RECIPIENT_SESSION_ID` and every
+consumer `--session` accept the derived `<runtime>-<16 hex>` id agents see
+(used as is, never hashed again) or the native id (derived once); a derived
+id of another runtime is refused. Notify delivers to the bound session even
+when it has no active-session record: the binding is the explicit address,
+so it is sent as `tell --allow-offline` would be. Runtime/session arguments are
 local declarations, not authenticated identities or permission grants.
 Both stores are locked during binding and attempt reservation. Rebinding an
 unstarted action changes its generation and fences the prior recipient.
@@ -150,7 +155,7 @@ The existing continuity inbox can carry an explicitly addressed message:
 ```sh
 agentic-continuity tell --repo /path/to/repo \
   --runtime codex --session SENDER_NATIVE_SESSION_ID \
-  --to-runtime claude --to-session RECIPIENT_NATIVE_SESSION_ID \
+  --to-runtime claude --to-session RECIPIENT_SESSION_ID \
   --message 'Read the existing work reference and verify its current state'
 ```
 
@@ -162,8 +167,16 @@ work can be signalled after the current turn.
 Only the designated runtime/session is eligible for a Codex queue wake, a
 Claude inbox wake, or the message body offered by the inbox hook. Partial or
 malformed stored addresses are ignored, never treated as broadcasts. The
-session ID is an opaque native ID; the stored recipient is its runtime-scoped
-hash. A matching raw session name in another runtime is a different recipient.
+stored recipient is the runtime-scoped derived id. `--to-session` accepts that
+derived id as shown in inbox `from` and `active-sessions/` records (used as
+is) or the native id (derived once); a derived id must match `--to-runtime`.
+A matching raw session name in another runtime is a different recipient.
+
+The recipient must have an active-session record for this repository, which
+both runtimes write at SessionStart and on cadence and remove at SessionEnd.
+Otherwise `tell` exits non-zero, names the recipient and appends nothing.
+`--allow-offline` stores the message for a well-formed id of a session known
+to be idle or unregistered.
 
 Wake messages remain body-free pointers, and offered message bodies remain
 untrusted coordination data. Addressing creates no task claim, approval,
