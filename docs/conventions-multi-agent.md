@@ -108,10 +108,18 @@ A claim ends in one of two ways, and only its claimant ends it: the same
 - `agentic-task abandon <repo> <id> --remote <name> --reason "<one line>"` —
   the claim is given up. The record becomes `status: abandoned` with
   `abandoned_at` and `abandon_reason`. Publication is the same
-  compare-and-swap from the claim SHA as `complete`: Git
-  `--force-with-lease`, or under the verified launcher the App-backed
-  prepare, push, `abandon <id> --remote <name> --resume`, with the same
-  durable reservation, recovery and tombstone replay. It refuses, changing
+  compare-and-swap from the claim SHA as `complete`.
+  - Through the ordinary CLI it uses Git `--force-with-lease`. This is the
+    path for repositories without `.agents/toolchain-lock.json`, including
+    multi-agentic itself.
+  - The CLI also implements the App-backed path: prepare, push,
+    `abandon <id> --remote <name> --resume`, with the same durable
+    reservation, recovery and tombstone replay. **The verified launcher does
+    not dispatch `abandon` yet**, so repositories bound to the toolchain lock
+    cannot abandon a claim until a follow-up task extends the launcher's
+    dispatch.
+
+  It refuses, changing
   nothing, when the caller is not the claimant, the task is not claimed or in
   progress, the claim ref is not an ancestor of the worktree, or the reason is
   missing; a ref that moves after it was read is never overwritten.
