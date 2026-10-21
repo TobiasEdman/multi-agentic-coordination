@@ -28,44 +28,52 @@ the journal, its retired bindings and the existing ledger together.
 
 ## Repository key and migration
 
-`<repository-key>` is shared by every clone, worktree and machine of one
-repository: `<repository name>--<12 hex>`, hashing the normalised URL of the
-`origin` remote (or of the only remote). Scheme, credentials, port, a trailing
-`.git` and host case are ignored; path case is kept. A repository without a
-usable remote keeps the earlier key, which hashes the local Git common
-directory. [`comms-cli.md`](comms-cli.md#repository-key) gives the full
-normalisation rules.
+`<repository-key>` is the store key. Every clone, worktree and machine of one
+repository computes the same forge key, `<repository name>--<12 hex>`, from
+the normalised URL of the `origin` remote (or of the only remote). Scheme,
+credentials, port, a trailing `.git` and the case of host and path are
+ignored. A repository without a usable remote keeps the path key, which
+hashes the local Git common directory.
+[`comms-cli.md`](comms-cli.md#repository-key) gives the full normalisation
+rules and the known limits (remote renames, `insteadOf` aliases, Bitbucket
+Server, case-sensitive forges, ports).
 
-Stores written under the earlier path key are migrated the first time new
-code uses the repository: the session inbox and its archive, the comms ledger,
-this journal, the corrections log and the checkpoint directory. A lone legacy
-store is renamed. When both exist, records are combined by id in timestamp
-order; for this journal, a binding present in only one journal is kept, and
-when both journals bound the same expectation differently the current binding
-stays, the other is kept in the retained history and the expectation becomes
-recovery-only, so a started attempt never becomes runnable again. The later
-`initialized_at` is kept. Each step holds the store's own lock and a per-key
-migration lock, is idempotent and leaves a marker under
+Stores keep the path key until the continuity root holds the marker
+`~/.agents/continuity/key-scheme.json` (`{"schema_version": 1, "scheme":
+"forge"}`). Until then nothing migrates, even from a source checkout, so the
+hooks of the installed release keep finding every store. The release that
+installs new hooks and `~/.agents/lib` together then runs
+`agentic-continuity key-scheme enable --repo <path>` once. That command is
+idempotent. Old hooks with an enabled scheme would split every store in two.
+
+Once the scheme is enabled, path-keyed stores are migrated the first time new
+code uses the repository: the session inbox and its archive, the comms
+ledger, this journal, the corrections log and the checkpoint directory. A lone
+legacy store is renamed. When both exist, records are combined by id in
+timestamp order. For this journal, a binding present in only one journal is
+kept. When both journals bound the same expectation differently, the current
+binding stays, the other is kept in the retained history, and the expectation
+becomes recovery-only, so a started attempt never becomes runnable again. The
+later `initialized_at` is kept.
+
+The inbox, ledger, journal and corrections steps hold the store's own locks.
+The checkpoint step holds only the per-key migration lock, which every step
+also holds; it links and then unlinks files and never overwrites one. Each
+step is idempotent, and a completed migration leaves a marker under
 `~/.agents/continuity/key-migrations/`. A step that cannot complete leaves the
-legacy store untouched, and a consumer command then fails rather than act on
-half its history.
+legacy store untouched. A consumer command then fails rather than act on half
+its history. Hooks never fail on it, not even for a malformed journal.
 
 Liveness records under `active-sessions/` and Codex wake registrations are
-not rewritten; their readers accept both this clone's legacy key and the new
-key, and the next hook run writes the new one. Inbox delivery cursors are kept
-per session and stay valid because migrated messages keep their ids.
+not rewritten. Their readers accept both this clone's path key and the forge
+key, and the next hook run writes the current store key. Inbox delivery
+cursors are kept per session and stay valid, because migrated messages keep
+their ids.
 
-The ledger watermark binds the ledger path and the journal revision covers
-the journal's repository key, so tokens read before the migration no longer
-match. They are refused with a message naming the key change; re-read
+The ledger watermark binds the ledger path, and the journal revision covers
+the journal's repository key. Tokens read before the migration therefore no
+longer match. They are refused with a message naming the key change; re-read
 `comms consumer status` and retry with the new watermark and revision.
-
-The installed copy under `~/.agents/lib` and the runtime hooks must be
-upgraded together, in one release. A machine running old hooks with a new
-CLI would keep writing under the path key while the CLI reads the forge key,
-splitting every store in two. New code folds such a reappearing legacy store
-in again on its next use, but old code never sees records written under the
-new key.
 
 ## Route and accept an action
 
