@@ -190,6 +190,68 @@
       ],
       "format": "date-time"
     },
+    "abandoned_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "abandon_reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000,
+      "pattern": "\\S"
+    },
+    "claim_history": {
+      "type": "array",
+      "description": "append-only record of earlier claims, oldest first; a re-claim of an abandoned task appends the claim it replaces",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "claimed_by",
+          "runtime",
+          "claimed_at",
+          "abandoned_at",
+          "abandon_reason"
+        ],
+        "properties": {
+          "claimed_by": {
+            "type": "string",
+            "minLength": 1
+          },
+          "runtime": {
+            "enum": [
+              "claude",
+              "codex",
+              "mistral"
+            ]
+          },
+          "claimed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "abandoned_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "abandon_reason": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000,
+                "pattern": "\\S"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
     "blocked_by": {
       "type": "array",
       "items": {
@@ -420,6 +482,51 @@
             }
           }
         ]
+      }
+    },
+    {
+      "if": {
+        "anyOf": [
+          {
+            "required": [
+              "abandoned_at"
+            ]
+          },
+          {
+            "required": [
+              "abandon_reason"
+            ]
+          }
+        ]
+      },
+      "then": {
+        "required": [
+          "abandoned_at",
+          "abandon_reason",
+          "claimed_by",
+          "runtime",
+          "claimed_at"
+        ],
+        "properties": {
+          "status": {
+            "const": "abandoned"
+          },
+          "claimed_by": {
+            "type": "string",
+            "minLength": 1
+          },
+          "runtime": {
+            "enum": [
+              "claude",
+              "codex",
+              "mistral"
+            ]
+          },
+          "claimed_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
       }
     }
   ]

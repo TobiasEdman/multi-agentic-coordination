@@ -1458,3 +1458,90 @@ def test_claim_explicit_unavailable_never_falls_back(repo, monkeypatch, unavaila
     assert _git_log(repo) == before
     assert all(p.read_bytes() == data for p, data in files.items())
     assert subprocess.check_output(["git", "-C", str(repo), "show-ref"]) == refs
+
+
+# ── abandon / re-claim record shape (task 0085) ─────────────────────────────
+
+
+def _claimed_record(**overrides: Any) -> dict[str, Any]:
+    task: dict[str, Any] = {
+        "id": "0001",
+        "subject": "task 0001",
+        "status": "claimed",
+        "claimed_by": "te-claude",
+        "runtime": "claude",
+        "claimed_at": "2026-10-01T08:00:00Z",
+        "completed_at": None,
+        "created_at": "2026-10-01T07:00:00Z",
+        "updated_at": "2026-10-01T08:00:00Z",
+    }
+    task.update(overrides)
+    return task
+
+
+def _history_entry(**overrides: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "claimed_by": "te-codex",
+        "runtime": "codex",
+        "claimed_at": "2026-09-01T08:00:00Z",
+        "abandoned_at": "2026-09-20T08:00:00Z",
+        "abandon_reason": "superseded by 0002",
+    }
+    entry.update(overrides)
+    return entry
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        # Records written before task 0085 carry none of the new fields.
+        _claimed_record(status="abandoned"),
+        _claimed_record(status="pending", claimed_by=None, runtime=None, claimed_at=None),
+        _claimed_record(
+            status="abandoned",
+            abandoned_at="2026-10-02T08:00:00Z",
+            abandon_reason="superseded by 0002",
+        ),
+        _claimed_record(claim_history=[_history_entry()]),
+        _claimed_record(
+            status="completed",
+            completed_at="2026-10-03T08:00:00Z",
+            claim_history=[_history_entry(abandoned_at=None, abandon_reason=None)],
+        ),
+    ],
+)
+def test_task_schema_accepts_abandon_fields_and_legacy_records(task: dict[str, Any]) -> None:
+    cli.validate_task(task)
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        _claimed_record(status="abandoned", abandoned_at="2026-10-02T08:00:00Z"),
+        _claimed_record(status="abandoned", abandon_reason="no time"),
+        _claimed_record(abandoned_at="2026-10-02T08:00:00Z", abandon_reason="still claimed"),
+        _claimed_record(
+            status="abandoned",
+            claimed_by=None,
+            runtime=None,
+            claimed_at=None,
+            abandoned_at="2026-10-02T08:00:00Z",
+            abandon_reason="no claimant",
+        ),
+        _claimed_record(
+            status="abandoned", abandoned_at="2026-10-02T08:00:00Z", abandon_reason=" \n\t"
+        ),
+        _claimed_record(
+            status="abandoned", abandoned_at="2026-10-02T08:00:00Z", abandon_reason="x" * 1001
+        ),
+        _claimed_record(claim_history=[{**_history_entry(), "extra": True}]),
+        _claimed_record(
+            claim_history=[{k: v for k, v in _history_entry().items() if k != "abandoned_at"}]
+        ),
+        _claimed_record(claim_history=[_history_entry(abandon_reason="")]),
+        _claimed_record(claim_history=_history_entry()),
+    ],
+)
+def test_task_schema_rejects_malformed_abandon_fields(task: dict[str, Any]) -> None:
+    with pytest.raises(cli.ValidationError):
+        cli.validate_task(task)

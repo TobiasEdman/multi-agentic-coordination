@@ -53,6 +53,25 @@ def test_v4_source_binding_matches_repository() -> None:
         assert actual == expected, relative
 
 
+def test_v4_source_binding_pins_every_migration_snapshot() -> None:
+    """The pinned installer archive carries every legacy snapshot it migrates from.
+
+    A snapshot registered in _LEGACY_RESOURCE_MIGRATIONS but missing from the
+    pin set (schema-installer-v4.json, task 0085) would leave the pinned
+    installer unable to recognise the bytes it is meant to replace.
+    """
+    pinned = {
+        relative.removeprefix("agentic_task/resources/")
+        for relative in upgrade.V4_INSTALLER_FILES
+        if relative.startswith("agentic_task/resources/")
+    }
+    snapshots = {
+        name for names in source_installer._LEGACY_RESOURCE_MIGRATIONS.values() for name in names
+    }
+    assert "schema-installer-v4.json" in snapshots
+    assert snapshots <= pinned, sorted(snapshots - pinned)
+
+
 def test_plan_upgrade_and_repeat_preserve_primary_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

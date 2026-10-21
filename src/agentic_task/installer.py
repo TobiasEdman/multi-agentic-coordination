@@ -203,7 +203,11 @@ _LEGACY_RESOURCE_MIGRATIONS = {
         "agents-readme-installer-v4-initial.md",
         "agents-readme-installer-v4.md",
     ),
-    Path(".agents/schema.json"): ("schema-installer-v1.json", "schema-installer-v3.json"),
+    Path(".agents/schema.json"): (
+        "schema-installer-v1.json",
+        "schema-installer-v3.json",
+        "schema-installer-v4.json",
+    ),
     Path(".agents/handoff-schema.json"): (
         "handoff-schema-installer-v3.json",
         "handoff-schema-installer-v4.json",
