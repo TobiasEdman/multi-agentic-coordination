@@ -237,7 +237,9 @@ def claim(
         help="Canonical remote used for atomic task-claim arbitration.",
     ),
     task_id: Optional[str] = typer.Option(
-        None, "--task-id", help="Claim this pending task only; never fall back to another task."
+        None,
+        "--task-id",
+        help="Claim this pending or abandoned task only; never fall back to another task.",
     ),
     resume: Optional[str] = typer.Option(
         None,
@@ -246,6 +248,10 @@ def claim(
     ),
 ) -> None:
     """Claim the first pending task, or the task selected by --task-id.
+
+    --task-id may also name an abandoned task. The re-claim swaps the existing
+    authority ref from the abandonment (never creates it), moves the abandoned
+    claim into claim_history, and records a fresh writer goal acknowledgement.
 
     Writes status=claimed, claimed_by=$AGENT_ID, runtime=$AGENT_RUNTIME,
     claimed_at=now. Commits and compare-and-swap publishes a per-task ref. On
@@ -302,23 +308,18 @@ def claim(
                     typer.echo("pending task filename does not match its task id", err=True)
                     raise typer.Exit(1)
                 _require_task_authority(repo, remote, task)
+                replaced_sha: Optional[str] = None
+                if task.get("status") == "abandoned":
+                    replaced_sha = _require_abandoned_authority(
+                        repo,
+                        remote,
+                        task,
+                        claimed,
+                        lambda sha: _task_at_claim(repo, remote, record.task_id, sha),
+                    )
                 for warning in _scope_overlap_warnings(directory, task):
                     typer.echo(warning, err=True)
-                now = _utcnow_iso()
-                task["status"] = "claimed"
-                task["claimed_by"] = agent_id
-                task["runtime"] = agent_runtime
-                task["claimed_at"] = now
-                task["updated_at"] = now
-                if "goal" in task:
-                    task["writer_goal_acknowledgement"] = {
-                        "agent_id": agent_id,
-                        "runtime": agent_runtime,
-                        "vendor": _RUNTIME_VENDORS[agent_runtime],
-                        "goal_sha256": task["goal_sha256"],
-                        "acknowledged_at": now,
-                    }
-                validate_task(task)
+                _mutate_task("claim", task, agent_id, agent_runtime, _utcnow_iso())
                 expected = _write_task(directory, record, task)
 
                 _commit_task(
@@ -339,7 +340,7 @@ def claim(
             remote,
             task["id"],
             commit_sha,
-            expected_sha=None,
+            expected_sha=replaced_sha,
         )
         if not publication.confirmed:
             _report_unconfirmed_publication("claim", task["id"], commit_sha, publication)
@@ -528,7 +529,7 @@ def list_tasks(
     status: Optional[str] = typer.Option(
         None,
         "--status",
-        help="Filter to tasks with this status (pending|claimed|in_progress|completed).",
+        help="Filter to tasks with this status (pending|claimed|in_progress|completed|abandoned).",
     ),
     coordination_remote: Optional[str] = typer.Option(
         None,
@@ -1905,6 +1906,15 @@ def _verified_prepare_claim(
                     typer.echo("pending task filename does not match its task id", err=True)
                     raise typer.Exit(1)
                 _require_task_authority(repo, remote, task)
+                replaced_sha: Optional[str] = None
+                if task.get("status") == "abandoned":
+                    replaced_sha = _require_abandoned_authority(
+                        repo,
+                        remote,
+                        task,
+                        claims,
+                        lambda sha: _transport_task(transport, record.task_id, sha),
+                    )
                 for warning in _scope_overlap_warnings(directory, task):
                     typer.echo(warning, err=True)
                 reservation = _new_reservation(
@@ -1912,7 +1922,7 @@ def _verified_prepare_claim(
                     task_id=record.task_id,
                     repo=repo,
                     remote=remote,
-                    expected_authority_sha=claims.get(record.task_id),
+                    expected_authority_sha=replaced_sha,
                     agent_id=agent_id,
                     agent_runtime=agent_runtime,
                     agent_model=agent_model,
@@ -2706,14 +2716,66 @@ def _find_first_pending(
 ) -> Optional[TaskRecord]:
     """Select the lowest pending id, excluding archive/, or only the explicit id.
 
-    An explicit id never falls back to another task.
+    An explicit id never falls back to another task. It may also name an
+    abandoned task, which keeps its authority ref: the caller must then
+    verify the authoritative abandonment and swap the ref from it.
     """
     for record in _task_records(directory):
         if task_id is not None and record.task_id != task_id:
             continue
         if record.value.get("status") == "pending" and record.task_id not in claimed_ids:
             return record
+        if task_id is not None and record.value.get("status") == "abandoned":
+            return record
     return None
+
+
+def _require_abandoned_authority(
+    repo: Path,
+    remote: Optional[str],
+    task: Mapping[str, Any],
+    claims: Mapping[str, str],
+    read_authoritative: Any,
+) -> str:
+    """The authority SHA a re-claim swaps from; refuses anything but its abandonment.
+
+    A re-claim never creates the ref: the abandoned claim's ref must exist,
+    carry this exact abandoned record, and be an ancestor of HEAD so the new
+    claim commit builds on it.
+    """
+    task_id = str(task["id"])
+    authority_sha = claims.get(task_id)
+    if authority_sha is None:
+        typer.echo(
+            f"task {task_id} is abandoned but has no authority ref to swap from; "
+            "it is not available to claim",
+            err=True,
+        )
+        raise typer.Exit(1)
+    authoritative = read_authoritative(authority_sha)
+    _require_task_authority(repo, remote, authoritative)
+    if authoritative.get("status") != "abandoned":
+        typer.echo(
+            f"task {task_id} is not available to claim: its authority ref records "
+            f"{authoritative.get('status')}, not an abandonment",
+            err=True,
+        )
+        raise typer.Exit(1)
+    _require_same_claim_identity(dict(task), authoritative)
+    if any(
+        task.get(field) != authoritative.get(field)
+        for field in ("status", "abandoned_at", "abandon_reason")
+    ):
+        typer.echo("local task record differs from its authoritative abandonment", err=True)
+        raise typer.Exit(1)
+    ancestor = _git(repo, "merge-base", "--is-ancestor", authority_sha, "HEAD", check=False)
+    if ancestor.returncode != 0:
+        typer.echo(
+            "authoritative abandonment is not an ancestor of this worktree; refuse claim",
+            err=True,
+        )
+        raise typer.Exit(1)
+    return authority_sha
 
 
 def _goal_scope(task: Mapping[str, object]) -> list[str]:

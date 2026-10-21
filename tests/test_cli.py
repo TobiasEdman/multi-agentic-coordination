@@ -1724,3 +1724,136 @@ def test_abandon_lease_refuses_a_ref_that_moved_after_it_was_read(
     assert result.exit_code == 1, result.output
     assert "did not confirm abandonment" in result.output
     assert moved and _remote_claim_sha(clone_a, "0001") == moved[0] != claim_sha
+
+
+# ── re-claim of an abandoned task (task 0085) ───────────────────────────────
+
+
+def _goal_fields() -> dict[str, Any]:
+    from agentic_task.goal_contract import goal_digest
+
+    goal = {
+        "schema_version": "1",
+        "objective": "Exercise re-claim.",
+        "scope": [".agents/tasks/0001.json"],
+        "acceptance_criteria": ["The task can be claimed again."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    return {"goal": goal, "goal_sha256": goal_digest(goal)}
+
+
+def test_reclaim_swaps_from_the_abandonment_and_appends_history(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001", **_goal_fields())
+    clone_a, _clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch, "te-codex", "codex")
+    assert runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"]).exit_code == 0
+    first = _read_task(clone_a, "0001")
+    assert _abandon(clone_a, "0001", "--remote", "origin").exit_code == 0
+    abandoned = _read_task(clone_a, "0001")
+    abandon_sha = _remote_claim_sha(clone_a, "0001")
+
+    _set_identity(monkeypatch, "te-claude", "claude")
+    result = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin", "--task-id", "0001"])
+
+    assert result.exit_code == 0, result.output
+    head = _head_sha(clone_a)
+    assert _remote_claim_sha(clone_a, "0001") == head
+    assert _latest_commit_format(clone_a, "%P").strip() == abandon_sha
+    task = _read_task(clone_a, "0001")
+    assert task["status"] == "claimed" and task["claimed_by"] == "te-claude"
+    assert "abandoned_at" not in task and "abandon_reason" not in task
+    assert task["claim_history"] == [
+        {
+            "claimed_by": "te-codex",
+            "runtime": "codex",
+            "claimed_at": first["claimed_at"],
+            "abandoned_at": abandoned["abandoned_at"],
+            "abandon_reason": REASON,
+        }
+    ]
+    assert task["writer_goal_acknowledgement"] == {
+        "agent_id": "te-claude",
+        "runtime": "claude",
+        "vendor": "anthropic",
+        "goal_sha256": task["goal_sha256"],
+        "acknowledged_at": task["claimed_at"],
+    }
+
+    # A second abandonment and re-claim appends; earlier entries are kept as they were.
+    assert _abandon(clone_a, "0001", "--remote", "origin", reason="blocked on 0003").exit_code == 0
+    second = _read_task(clone_a, "0001")
+    _set_identity(monkeypatch, "te-codex", "codex")
+    result = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin", "--task-id", "0001"])
+    assert result.exit_code == 0, result.output
+    history = _read_task(clone_a, "0001")["claim_history"]
+    assert history[0] == task["claim_history"][0]
+    assert history[1] == {
+        "claimed_by": "te-claude",
+        "runtime": "claude",
+        "claimed_at": task["claimed_at"],
+        "abandoned_at": second["abandoned_at"],
+        "abandon_reason": "blocked on 0003",
+    }
+    assert _read_task(clone_a, "0001")["writer_goal_acknowledgement"]["agent_id"] == "te-codex"
+
+
+def test_default_claim_never_selects_an_abandoned_task(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    assert _abandon(repo).exit_code == 0
+    before = _state(repo)
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 1 and "no pending tasks" in result.output
+    assert _state(repo) == before
+    _add_pending(repo, "0002")
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip().splitlines()[-1] == "0002"
+    assert _read_task(repo, "0001")["status"] == "abandoned"
+
+
+@pytest.mark.parametrize("case", ["authority-claimed", "no-authority", "local-drift"])
+def test_reclaim_refuses_without_an_exact_authoritative_abandonment(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _set_identity(monkeypatch)
+    if case == "no-authority":
+        _add_pending(
+            repo,
+            "0001",
+            status="abandoned",
+            claimed_by="te-codex",
+            runtime="codex",
+            claimed_at="2026-04-27T13:00:00Z",
+        )
+        message = "no authority ref to swap from"
+    else:
+        _add_pending(repo, "0001")
+        assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+        claim_sha = cli._local_claims(repo)["0001"]
+        assert _abandon(repo).exit_code == 0
+        if case == "authority-claimed":
+            subprocess.run(
+                ["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0001", claim_sha],
+                check=True,
+            )
+            message = "its authority ref records claimed"
+        else:
+            task = _read_task(repo, "0001")
+            task["abandon_reason"] = "rewritten locally"
+            (repo / ".agents/tasks/0001.json").write_text(json.dumps(task, indent=2) + "\n")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "drift"], check=True)
+            message = "differs from its authoritative abandonment"
+    before = _state(repo)
+
+    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0001"])
+
+    assert result.exit_code == 1, result.output
+    assert message in result.output
+    assert _state(repo) == before

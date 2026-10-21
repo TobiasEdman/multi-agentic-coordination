@@ -930,3 +930,39 @@ def test_abandon_prepare_refuses_without_changing_anything(repo, verified, monke
     assert _head(repo) == head and verified.refs == refs
     assert _store(repo).load("0001") is None and _pin(repo) is None
     assert _git(repo, "status", "--porcelain").stdout == ""
+
+
+def test_reclaim_after_abandon_swaps_from_the_abandonment_and_keeps_history(
+    repo, verified, monkeypatch
+):
+    claim_sha = _published_claim(repo, verified)
+    first = json.loads(_git(repo, "show", f"{claim_sha}:.agents/tasks/0001.json").stdout)
+    abandon_sha = _published_abandon(repo, verified)
+    abandoned = json.loads((repo / ".agents/tasks/0001.json").read_text())
+
+    # Default selection never picks an abandoned task.
+    result = _claim(repo)
+    assert result.exit_code == 1 and "no pending tasks" in _text(result)
+
+    monkeypatch.setenv("AGENT_ID", "te-claude-2")
+    result = _claim(repo, "--task-id", "0001")
+    assert result.exit_code == 3, _text(result)
+    record = _store(repo).load("0001")
+    assert record["operation"] == "claim" and record["expected_authority_sha"] == abandon_sha
+    verified.pushed.add(record["new_sha"])
+    result = _claim(repo, "--resume", "0001")
+    assert result.exit_code == 0, _text(result)
+    assert verified.calls[-1] == ("cas", "0001", abandon_sha, record["new_sha"])
+    assert verified.refs == {"0001": record["new_sha"]}
+    task = json.loads((repo / ".agents/tasks/0001.json").read_text())
+    assert task["status"] == "claimed" and task["claimed_by"] == "te-claude-2"
+    assert "abandoned_at" not in task and "abandon_reason" not in task
+    assert task["claim_history"] == [
+        {
+            "claimed_by": first["claimed_by"],
+            "runtime": first["runtime"],
+            "claimed_at": first["claimed_at"],
+            "abandoned_at": abandoned["abandoned_at"],
+            "abandon_reason": REASON,
+        }
+    ]
