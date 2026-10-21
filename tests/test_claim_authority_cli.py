@@ -799,3 +799,170 @@ def test_explicit_claim_unavailable_has_no_fallback_or_reservation(repo, verifie
     assert all(p.read_bytes() == data for p, data in files.items())
     assert _store(repo).load("0001") is None and _store(repo).load("0039") is None
     assert verified.calls == [("list",)]
+
+
+# --- abandon and re-claim (task 0085) ------------------------------------------
+
+REASON = "superseded by 0002"
+
+
+def _abandon(repo: Path, task_id: str, *extra: str, reason: str | None = REASON):
+    arguments = ["abandon", str(repo), task_id, "--remote", "origin", *extra]
+    if reason is not None:
+        arguments += ["--reason", reason]
+    return runner.invoke(app, arguments)
+
+
+def _published_claim(repo: Path, verified: FakeTransport) -> str:
+    claim = _prepare_claim(repo)
+    verified.pushed.add(claim["new_sha"])
+    assert _claim(repo, "--resume", "0001").exit_code == 0
+    return claim["new_sha"]
+
+
+def _published_abandon(repo: Path, verified: FakeTransport) -> str:
+    result = _abandon(repo, "0001")
+    assert result.exit_code == 3, _text(result)
+    record = _store(repo).load("0001")
+    verified.pushed.add(record["new_sha"])
+    result = _abandon(repo, "0001", "--resume", reason=None)
+    assert result.exit_code == 0, _text(result)
+    return record["new_sha"]
+
+
+def test_abandon_is_two_phase_and_swaps_the_claim_ref(repo, verified):
+    claim_sha = _published_claim(repo, verified)
+    result = _abandon(repo, "0001")
+    assert result.exit_code == 3, _text(result)
+    assert "abandon prepared on branch refs/heads/main" in _text(result)
+    assert "agentic-task abandon <repo> 0001 --remote <name> --resume" in _text(result)
+    record = _store(repo).load("0001")
+    assert record["operation"] == "abandon" and record["expected_authority_sha"] == claim_sha
+    assert record["abandon_reason"] == REASON
+    assert _git(repo, "rev-parse", f"{record['new_sha']}^").stdout.strip() == claim_sha
+    task = json.loads((repo / ".agents/tasks/0001.json").read_text())
+    assert task["status"] == "abandoned" and task["abandon_reason"] == REASON
+    assert task["abandoned_at"] == record["prepared_at"]
+
+    result = _abandon(repo, "0001", "--resume", reason=None)
+    assert result.exit_code == 1 and "not on the coordination remote" in _text(result)
+    assert verified.refs == {"0001": claim_sha}
+    verified.pushed.add(record["new_sha"])
+    result = _abandon(repo, "0001", "--resume", reason=None)
+    assert result.exit_code == 0, _text(result)
+    assert verified.refs == {"0001": record["new_sha"]}
+    assert verified.calls[-1] == ("cas", "0001", claim_sha, record["new_sha"])
+    assert [t["operation"] for t in _store(repo).tombstones("0001")] == ["claim", "abandon"]
+    assert _pin(repo) is None
+
+    result = _abandon(repo, "0001", "--resume", reason=None)
+    assert result.exit_code == 0 and "already published" in _text(result)
+    result = _claim(repo, "--resume", "0001")
+    assert result.exit_code == 0 and "since superseded by abandonment" in _text(result)
+
+
+def test_abandon_resume_refuses_a_reason(repo, verified):
+    _published_claim(repo, verified)
+    result = _abandon(repo, "0001", "--resume")
+    assert result.exit_code == 2 and "--resume publishes it unchanged" in _text(result)
+
+
+@pytest.mark.parametrize(
+    "boundary", ["after-reserve", "after-write", "after-commit-tree", "after-pin", "after-committed", "after-advance"]
+)
+def test_abandon_interrupted_at_each_prepare_boundary_is_recovered_by_resume(
+    repo, verified, boundary, monkeypatch
+):
+    claim_sha = _published_claim(repo, verified)
+    monkeypatch.setattr(cli, "_FAULT_INJECTION", {boundary})
+    with pytest.raises(cli._InjectedFault):
+        runner.invoke(
+            app,
+            ["abandon", str(repo), "0001", "--remote", "origin", "--reason", REASON],
+            catch_exceptions=False,
+        )
+    assert _store(repo).load("0001")["operation"] == "abandon"
+    monkeypatch.setattr(cli, "_FAULT_INJECTION", set())
+    result = _abandon(repo, "0001", "--resume", reason=None)
+    assert result.exit_code == 1 and "not on the coordination remote" in _text(result), _text(result)
+    record = _store(repo).load("0001")
+    assert record["phase"] == "prepared"
+    assert _git(repo, "rev-parse", f"{record['new_sha']}^").stdout.strip() == claim_sha
+    task = json.loads(_git(repo, "show", f"{record['new_sha']}:.agents/tasks/0001.json").stdout)
+    assert task["status"] == "abandoned" and task["abandon_reason"] == REASON
+    assert _git(repo, "status", "--porcelain").stdout == ""
+    verified.pushed.add(record["new_sha"])
+    result = _abandon(repo, "0001", "--resume", reason=None)
+    assert result.exit_code == 0, _text(result)
+    assert verified.refs == {"0001": record["new_sha"]}
+
+
+@pytest.mark.parametrize("how", ["contended", "moved-before-resume"])
+def test_abandon_publication_refuses_a_moved_ref_and_keeps_everything(repo, verified, how):
+    _published_claim(repo, verified)
+    assert _abandon(repo, "0001").exit_code == 3
+    record = _store(repo).load("0001")
+    verified.pushed.add(record["new_sha"])
+    if how == "contended":
+        verified.winner = "c" * 40
+    else:
+        # The ref moved between prepare and resume: the swap must be from the
+        # recorded claim, never from whatever the ref holds now.
+        verified.refs["0001"] = "c" * 40
+    result = _abandon(repo, "0001", "--resume", reason=None)
+    assert result.exit_code == 1 and f"held by {'c' * 40}" in _text(result)
+    assert _store(repo).load("0001")["phase"] == "prepared" and _pin(repo) == record["new_sha"]
+    assert [t["operation"] for t in _store(repo).tombstones("0001")] == ["claim"]
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [("other-agent", "owned by another"), ("pending", "has no authoritative claim")],
+)
+def test_abandon_prepare_refuses_without_changing_anything(repo, verified, monkeypatch, case, message):
+    if case == "other-agent":
+        _published_claim(repo, verified)
+        monkeypatch.setenv("AGENT_ID", "someone-else")
+    head = _head(repo)
+    refs = dict(verified.refs)
+    result = _abandon(repo, "0001")
+    assert result.exit_code == 1 and message in _text(result)
+    assert _head(repo) == head and verified.refs == refs
+    assert _store(repo).load("0001") is None and _pin(repo) is None
+    assert _git(repo, "status", "--porcelain").stdout == ""
+
+
+def test_reclaim_after_abandon_swaps_from_the_abandonment_and_keeps_history(
+    repo, verified, monkeypatch
+):
+    claim_sha = _published_claim(repo, verified)
+    first = json.loads(_git(repo, "show", f"{claim_sha}:.agents/tasks/0001.json").stdout)
+    abandon_sha = _published_abandon(repo, verified)
+    abandoned = json.loads((repo / ".agents/tasks/0001.json").read_text())
+
+    # Default selection never picks an abandoned task.
+    result = _claim(repo)
+    assert result.exit_code == 1 and "no pending tasks" in _text(result)
+
+    monkeypatch.setenv("AGENT_ID", "te-claude-2")
+    result = _claim(repo, "--task-id", "0001")
+    assert result.exit_code == 3, _text(result)
+    record = _store(repo).load("0001")
+    assert record["operation"] == "claim" and record["expected_authority_sha"] == abandon_sha
+    verified.pushed.add(record["new_sha"])
+    result = _claim(repo, "--resume", "0001")
+    assert result.exit_code == 0, _text(result)
+    assert verified.calls[-1] == ("cas", "0001", abandon_sha, record["new_sha"])
+    assert verified.refs == {"0001": record["new_sha"]}
+    task = json.loads((repo / ".agents/tasks/0001.json").read_text())
+    assert task["status"] == "claimed" and task["claimed_by"] == "te-claude-2"
+    assert "abandoned_at" not in task and "abandon_reason" not in task
+    assert task["claim_history"] == [
+        {
+            "claimed_by": first["claimed_by"],
+            "runtime": first["runtime"],
+            "claimed_at": first["claimed_at"],
+            "abandoned_at": abandoned["abandoned_at"],
+            "abandon_reason": REASON,
+        }
+    ]

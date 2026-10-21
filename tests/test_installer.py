@@ -659,6 +659,30 @@ def test_known_legacy_readme_migrates_and_uninit_restores_it(
     assert readme.read_bytes() == legacy
 
 
+def test_previous_v4_task_schema_migrates_and_uninit_restores_it(repo: Path) -> None:
+    """A repository installed before task 0085 carries the earlier v4 task schema."""
+    legacy = files("agentic_task.resources").joinpath("schema-installer-v4.json").read_bytes()
+    canonical = files("agentic_task.resources").joinpath("schema.json").read_bytes()
+    assert legacy != canonical
+    schema = repo / ".agents/schema.json"
+    schema.parent.mkdir()
+    schema.write_bytes(legacy)
+    _commit_all(repo, "earlier v4 task schema")
+
+    preview = plan_init(repo)
+    migration = next(action for action in preview.actions if action["path"] == ".agents/schema.json")
+    assert migration["action"] == "migrate"
+
+    applied = runner.invoke(app, ["init", str(repo), "--apply"])
+    assert applied.exit_code == 0, applied.output
+    assert schema.read_bytes() == canonical
+    assert json.loads(schema.read_text()) == TASK_SCHEMA
+
+    removed = runner.invoke(app, ["uninit", str(repo), "--apply"])
+    assert removed.exit_code == 0, removed.output
+    assert schema.read_bytes() == legacy
+
+
 @pytest.mark.parametrize("dirty_kind", ["untracked", "tracked", "staged", "conflicted"])
 def test_init_refuses_dirty_target(repo: Path, dirty_kind: str) -> None:
     _make_dirty(repo, dirty_kind)
@@ -1379,6 +1403,7 @@ def test_review_resources_are_available_via_package_api() -> None:
         "schema.json",
         "schema-installer-v1.json",
         "schema-installer-v3.json",
+        "schema-installer-v4.json",
         "tasks.gitkeep",
         "handoff-schema.json",
         "handoff-schema-installer-v3.json",
@@ -1459,6 +1484,10 @@ def test_installer_v4_snapshots_match_integrated_rollout_bytes() -> None:
         ),
         "handoff-schema-installer-v4.json": (
             "cc0bb7bafda1da5388a61563ef45b89a93f97fa1e149eecadb86d7eeece0e46c"
+        ),
+        # Task schema as installed by v4 before abandon/claim_history (task 0085).
+        "schema-installer-v4.json": (
+            "25e3e2211422a560381bf23b4364c8bdeccee46ec37e96bcf80bcd952dc809c4"
         ),
     }
     for name, expected in published.items():

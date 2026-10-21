@@ -134,6 +134,22 @@ def test_publish_moves_the_record_to_an_operation_scoped_tombstone(store):
         ({"branch": "main"}, "branch is invalid"),
         ({"expected_authority_sha": "nope"}, "expected authority is invalid"),
         ({"operation": "complete"}, "completion must record"),
+        ({"operation": "abandon", "abandon_reason": "gone"}, "abandonment must record the claim"),
+        ({"operation": "abandon", "expected_authority_sha": A}, "must record its reason"),
+        (
+            {"operation": "abandon", "expected_authority_sha": A, "abandon_reason": " \t"},
+            "must record its reason",
+        ),
+        (
+            {"operation": "abandon", "expected_authority_sha": A, "abandon_reason": " padded "},
+            "must record its reason",
+        ),
+        (
+            {"operation": "abandon", "expected_authority_sha": A, "abandon_reason": "x" * 1001},
+            "must record its reason",
+        ),
+        ({"operation": "abandon", "expected_authority_sha": A, "abandon_reason": 7}, "must record its reason"),
+        ({"abandon_reason": "claims carry no reason"}, "only an abandonment records a reason"),
         ({"repository_identity": {"dev_ino": "1:2"}}, "repository identity is invalid"),
         ({"actor": {"agent_id": "x"}}, "actor is invalid"),
         ({"new_sha": A}, "reserved record cannot carry"),
@@ -210,3 +226,41 @@ def test_publish_accepts_its_own_tombstone_and_rejects_a_different_outcome(store
     store.reserve(_record())
     with pytest.raises(PreparedStateError, match="different published record"):
         store.publish(prepared, "d" * 40, "2026-09-18T09:20:00Z")
+
+
+def test_tombstones_published_in_the_same_second_keep_publication_order(store):
+    # published_at has one-second resolution; CI published a claim and its
+    # abandon in the same second and name order put "abandon" first.
+    claim = store.reserve(_record())
+    claim = store.rewrite({**claim, "phase": "prepared", "new_sha": B})
+    store.publish(claim, B, "2026-09-18T08:05:00Z")
+    abandon = store.reserve(_record(operation="abandon", operation_id="3" * 32,
+                                    expected_authority_sha=B, abandon_reason="same second"))
+    abandon = store.rewrite({**abandon, "phase": "prepared", "new_sha": "e" * 40})
+    store.publish(abandon, "e" * 40, "2026-09-18T08:05:00Z")
+    assert [t["operation"] for t in store.tombstones("0001")] == ["claim", "abandon"]
+
+
+def test_abandon_is_an_operation_with_its_own_tombstone_and_reason(store):
+    claim = store.reserve(_record())
+    claim = store.rewrite({**claim, "phase": "prepared", "new_sha": B})
+    store.publish(claim, B, "2026-09-18T08:05:00Z")
+    abandon = store.reserve(
+        _record(
+            operation="abandon",
+            operation_id="3" * 32,
+            expected_authority_sha=B,
+            abandon_reason="superseded by 0002",
+        )
+    )
+    assert store.load("0001")["abandon_reason"] == "superseded by 0002"
+    abandon = store.rewrite({**abandon, "phase": "prepared", "new_sha": "e" * 40})
+    tombstone = store.publish(abandon, "e" * 40, "2026-09-18T09:00:00Z")
+    assert f"0001.abandon.{'3' * 32}.json" in _names(store, "published")
+    assert [t["operation"] for t in store.tombstones("0001")] == ["claim", "abandon"]
+    assert tombstone["abandon_reason"] == "superseded by 0002"
+    # A replay of the same operation id under another reason is a different outcome.
+    store.reserve(_record(operation="abandon", operation_id="3" * 32, expected_authority_sha=B,
+                          abandon_reason="other"))
+    with pytest.raises(PreparedStateError, match="differs in abandon_reason"):
+        store.publish({**abandon, "abandon_reason": "other"}, "e" * 40, "2026-09-18T09:10:00Z")

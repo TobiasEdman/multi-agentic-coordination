@@ -26,6 +26,14 @@ from agentic_task.goal_contract import (
     goal_digest,
 )
 
+MAX_ABANDON_REASON_CHARS = 1000
+ABANDON_REASON_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "minLength": 1,
+    "maxLength": MAX_ABANDON_REASON_CHARS,
+    "pattern": "\\S",
+}
+
 TASK_SCHEMA: dict[str, Any] = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "title": "agentic-task",
@@ -150,6 +158,35 @@ TASK_SCHEMA: dict[str, Any] = {
         },
         "claimed_at": {"type": ["string", "null"], "format": "date-time"},
         "completed_at": {"type": ["string", "null"], "format": "date-time"},
+        "abandoned_at": {"type": "string", "format": "date-time"},
+        "abandon_reason": ABANDON_REASON_SCHEMA,
+        "claim_history": {
+            "type": "array",
+            "description": (
+                "append-only record of earlier claims, oldest first; a re-claim"
+                " of an abandoned task appends the claim it replaces"
+            ),
+            "items": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": [
+                    "claimed_by",
+                    "runtime",
+                    "claimed_at",
+                    "abandoned_at",
+                    "abandon_reason",
+                ],
+                "properties": {
+                    "claimed_by": {"type": "string", "minLength": 1},
+                    "runtime": {"enum": ["claude", "codex", "mistral"]},
+                    "claimed_at": {"type": "string", "format": "date-time"},
+                    "abandoned_at": {"type": ["string", "null"], "format": "date-time"},
+                    "abandon_reason": {
+                        "anyOf": [ABANDON_REASON_SCHEMA, {"type": "null"}]
+                    },
+                },
+            },
+        },
         "blocked_by": {"type": "array", "items": {"type": "string"}},
         "blocks": {"type": "array", "items": {"type": "string"}},
         "branch": {
@@ -240,6 +277,32 @@ TASK_SCHEMA: dict[str, Any] = {
                         },
                     },
                 ],
+            },
+        },
+        {
+            # An abandonment is recorded on the abandoned claim itself: both
+            # fields together, only while the record still names its claimant.
+            # Re-claiming moves them into claim_history.
+            "if": {
+                "anyOf": [
+                    {"required": ["abandoned_at"]},
+                    {"required": ["abandon_reason"]},
+                ]
+            },
+            "then": {
+                "required": [
+                    "abandoned_at",
+                    "abandon_reason",
+                    "claimed_by",
+                    "runtime",
+                    "claimed_at",
+                ],
+                "properties": {
+                    "status": {"const": "abandoned"},
+                    "claimed_by": {"type": "string", "minLength": 1},
+                    "runtime": {"enum": ["claude", "codex", "mistral"]},
+                    "claimed_at": {"type": "string", "format": "date-time"},
+                },
             },
         },
     ],
