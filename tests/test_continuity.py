@@ -2812,6 +2812,7 @@ def _corrections_add(repo: Path, root: Path, what: str) -> dict[str, object]:
 
 def test_lone_path_keyed_stores_move_to_the_forge_key_once(repo: Path, tmp_path: Path) -> None:
     root = tmp_path / "continuity"
+    continuity.enable_forge_key_scheme(root=root)
     legacy = repository_identity(repo)["key"]
     sent = send_message(repo, "claude", "sender", "before migration", root=root)
     checkpoint = write_checkpoint(repo, "codex", "s", "slug", "drift", "body", root=root)
@@ -2848,6 +2849,7 @@ def test_lone_path_keyed_stores_move_to_the_forge_key_once(repo: Path, tmp_path:
 
 def test_both_stores_are_merged_by_id_in_timestamp_order(repo: Path, tmp_path: Path) -> None:
     root = tmp_path / "continuity"
+    continuity.enable_forge_key_scheme(root=root)
     legacy = repository_identity(repo)["key"]
     _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
     key = repository_identity(repo)["key"]
@@ -2897,6 +2899,7 @@ def test_legacy_store_written_after_migration_is_folded_in_again(
     repo: Path, tmp_path: Path
 ) -> None:
     root = tmp_path / "continuity"
+    continuity.enable_forge_key_scheme(root=root)
     legacy = repository_identity(repo)["key"]
     _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
     first = send_message(repo, "claude", "s", "new code", root=root)
@@ -2915,6 +2918,7 @@ def test_delivery_cursor_survives_migration_without_redelivery(
     repo: Path, tmp_path: Path
 ) -> None:
     root = tmp_path / "continuity"
+    continuity.enable_forge_key_scheme(root=root)
     transcript = tmp_path / "codex.jsonl"
     transcript.write_text("")
     send_message(repo, "claude", "sender", "deliver once", root=root)
@@ -2933,6 +2937,7 @@ def test_old_liveness_and_wake_records_still_resolve_after_migration(
     repo: Path, tmp_path: Path
 ) -> None:
     root = tmp_path / "continuity"
+    continuity.enable_forge_key_scheme(root=root)
     hook_cadence({"session_id": "peer", "cwd": str(repo)}, "codex", root=root)
     payload = {"session_id": "thread-1", "cwd": str(repo)}
     continuity._register_wake_target(payload, "codex", repository_identity(repo), root)
@@ -2957,6 +2962,7 @@ def test_unmergeable_ledgers_fail_closed_and_keep_the_legacy_store(
     from agentic_task import comms_protocol as cp
 
     root = tmp_path / "continuity"
+    continuity.enable_forge_key_scheme(root=root)
     legacy = repository_identity(repo)["key"]
     _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
     identity = repository_identity(repo)
@@ -3036,3 +3042,109 @@ def test_recall_still_finds_runtime_migrated_checkpoints_under_the_local_name(
 
     assert repository_identity(repo)["name"] == "remote-name"
     assert [Path(item["path"]).name for item in recalled["checkpoints"]] == ["codex-old.md"]
+
+
+def _path_keyed_stores(repo: Path, root: Path) -> dict[str, Path]:
+    """Write every store kind under the path key, as installed 0.7.7 hooks do."""
+    from agentic_task import comms_protocol as cp
+
+    legacy = repository_identity(repo)["key"]
+    send_message(repo, "claude", "sender", "written by the old layout", root=root)
+    write_checkpoint(repo, "codex", "s", "slug", "drift", "body", root=root)
+    _corrections_add(repo, root, "old layout")
+    registration = {"schema_version": "1", "kind": "expectation", "event": "registered",
+                    "ts": datetime.now(timezone.utc).isoformat(), "from_runtime": "codex",
+                    "expectation_id": "review", "work_object": "Example/project#1",
+                    "what": "Review", "addressee_runtime": "claude"}
+    cp.append_record(cp.ledger_path(root, legacy), registration, initialize=True)
+    return {
+        "inbox": root / "session-inbox" / f"{legacy}.jsonl",
+        "checkpoints": root / "checkpoints" / legacy,
+        "corrections": root / "corrections" / f"{legacy}.jsonl",
+        "ledger": cp.ledger_path(root, legacy),
+    }
+
+
+def test_without_the_scheme_marker_stores_keep_the_path_key_and_never_move(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "continuity"
+    stores = _path_keyed_stores(repo, root)
+    legacy = repository_identity(repo)["key"]
+    _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
+    identity = repository_identity(repo)
+    assert identity["basis"] == "remote" and identity["key"] != legacy
+
+    sent = send_message(repo, "codex", "other", "written by new code", root=root)
+    write_checkpoint(repo, "claude", "s2", "slug", "drift", "body", root=root)
+    _corrections_add(repo, root, "new code")
+    hook_cadence({"session_id": "s3", "cwd": str(repo)}, "claude", root=root)
+    offered = hook_inbox({"session_id": "s4", "cwd": str(repo)}, "codex", root=root)
+    report = continuity.migrate_repository_key(identity, root)
+
+    assert report["migrated"] is False and "not enabled" in report["reason"]
+    assert sent["message"]["repository_key"] == legacy
+    assert sent["path"] == str(stores["inbox"])
+    context = offered["hookSpecificOutput"]["additionalContext"]
+    assert "written by the old layout" in context and "written by new code" in context
+    for path in stores.values():
+        assert path.exists(), path
+    assert len(list(stores["checkpoints"].glob("*.md"))) == 2
+    assert len(continuity.list_corrections(repo, root=root)["corrections"]) == 2
+    state = json.loads(next((root / "active-sessions").glob("*.json")).read_text())
+    assert state["repository_key"] == legacy
+    leaked = [path for path in root.rglob("*") if identity["key"] in path.name]
+    assert leaked == []
+    assert not (root / "key-migrations").exists()
+    assert recall(repo, root=root)["repository"]["key"] == legacy
+
+    handoff = validate_handoff(_handoff(repo), repo)
+    assert handoff["repository_key"] == identity["key"]
+    assert validate_received_handoff(handoff, repo)["repository_key"] == identity["key"]
+
+
+def test_enabling_the_scheme_migrates_once_and_is_idempotent(
+    repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    root = tmp_path / "continuity"
+    stores = _path_keyed_stores(repo, root)
+    _git(repo, "remote", "add", "origin", "git@github.com:Owner/demo.git")
+    key = repository_identity(repo)["key"]
+
+    first = continuity.enable_forge_key_scheme(repo, root=root)
+
+    assert first["changed"] is True and first["migration"]["migrated"] is True
+    assert first["repository"]["key"] == key
+    assert json.loads((root / "key-scheme.json").read_text())["scheme"] == "forge"
+    for path in stores.values():
+        assert not path.exists(), path
+    assert (root / "session-inbox" / f"{key}.jsonl").exists()
+    assert (root / "comms-protocol" / f"{key}.jsonl").exists()
+    assert send_message(repo, "claude", "s", "after", root=root)["message"]["repository_key"] == key
+
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert continuity_main(["key-scheme", "enable", "--repo", str(repo), "--root", str(root)]) == 0
+    again = json.loads(capsys.readouterr().out)
+    assert again["ok"] is True and again["changed"] is False
+    assert again["migration"]["migrated"] is False
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ['{"schema_version": 1, "scheme": "path"}', '{"scheme": "forge"}', "forge", "[]"],
+)
+def test_an_invalid_scheme_marker_keeps_the_path_key(
+    repo: Path, tmp_path: Path, marker: str
+) -> None:
+    root = tmp_path / "continuity"
+    root.mkdir()
+    (root / "key-scheme.json").write_text(marker)
+    legacy = repository_identity(repo)["key"]
+    _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
+
+    sent = send_message(repo, "claude", "s", "hello", root=root)
+
+    assert sent["message"]["repository_key"] == legacy
+    assert continuity.forge_key_scheme_enabled(root) is False
+

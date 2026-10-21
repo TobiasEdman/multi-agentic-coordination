@@ -32,6 +32,7 @@ from agentic_task.continuity import (
     migrate_repository_key,
     repository_identity,
     send_message,
+    store_identity,
 )
 
 KEY_MIGRATED = ("was issued before this repository's continuity key changed from the "
@@ -139,7 +140,7 @@ class ExpectationConsumer:
     def __init__(self, repo: Path, *, root: Path | None = None):
         self.repo = repo
         self.root = protocol.CONTINUITY_ROOT if root is None else root
-        self.identity = repository_identity(repo)
+        self.identity = store_identity(repository_identity(repo), self.root)
         # Fold path-keyed stores into the forge key before any token is read.
         migrate_repository_key(self.identity, self.root,
                                need=("comms-protocol", "expectation-consumers"))

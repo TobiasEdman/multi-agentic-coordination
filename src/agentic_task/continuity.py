@@ -582,6 +582,12 @@ def _json_bytes(value: Mapping[str, Any]) -> bytes:
 # ---------------------------------------------------------------------------
 KEY_MIGRATION_DIR = "key-migrations"
 KEY_MIGRATION_SCHEMA_VERSION = "1"
+# Store files keep the path key until this marker exists in the continuity
+# root. Hooks of an older release read only path-keyed stores, so the switch
+# is made once, by the release installer, after new hooks and lib are in
+# place (``agentic-continuity key-scheme enable``).
+KEY_SCHEME_FILE = "key-scheme.json"
+KEY_SCHEME_SCHEMA_VERSION = 1
 KEY_MIGRATION_STORES = (
     "session-inbox",
     "comms-protocol",
@@ -593,7 +599,82 @@ KEY_MIGRATION_STORES = (
 
 def repository_keys(identity: Mapping[str, str]) -> tuple[str, ...]:
     """Keys under which records of this clone may have been written."""
-    return tuple(dict.fromkeys(key for key in (identity["key"], identity.get("legacy_key")) if key))
+    candidates = (identity["key"], identity.get("legacy_key"), identity.get("forge_key"))
+    return tuple(dict.fromkeys(key for key in candidates if key))
+
+
+def forge_key_scheme_enabled(base: Path | None = None) -> bool:
+    """True only when the continuity root carries a valid forge-scheme marker."""
+    path = (base if base is not None else continuity_root()) / KEY_SCHEME_FILE
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(value, dict)
+        and value.get("schema_version") == KEY_SCHEME_SCHEMA_VERSION
+        and value.get("scheme") == "forge"
+    )
+
+
+def store_identity(identity: Mapping[str, str], base: Path | None = None) -> dict[str, str]:
+    """Return the identity whose ``key`` names this repository's local stores.
+
+    ``repository_identity`` always computes the forge key (handoffs carry
+    it). Local store files use it only after the forge scheme is enabled in
+    this continuity root; until then they keep the path key, the name and
+    the layout that installed hooks of the previous release read and write.
+    """
+    legacy = identity.get("legacy_key") or identity["key"]
+    if forge_key_scheme_enabled(base):
+        return {**identity, "forge_key": identity["key"], "key_scheme": "forge"}
+    return {
+        **identity,
+        "key": legacy,
+        "name": legacy.rsplit("--", 1)[0],
+        "forge_key": identity["key"],
+        "key_scheme": "path",
+    }
+
+
+def _store_identity(
+    repo: Path, base: Path | None = None, *, need: Sequence[str] | None = None
+) -> dict[str, str]:
+    """Resolve the store identity and fold path-keyed stores if enabled."""
+    identity = store_identity(repository_identity(repo), base)
+    migrate_repository_key(identity, base, need=need)
+    return identity
+
+
+def enable_forge_key_scheme(repo: Path | None = None, *, root: Path | None = None) -> dict[str, Any]:
+    """Switch this continuity root to forge-keyed stores; idempotent.
+
+    Writes the scheme marker atomically (only if it is not already valid),
+    then migrates the given repository's path-keyed stores. Other
+    repositories migrate on their next use. Call it only after the hooks
+    and the installed lib of the same release are in place.
+    """
+    base = root if root is not None else continuity_root()
+    marker = base / KEY_SCHEME_FILE
+    with _locked(base / KEY_MIGRATION_DIR / ".scheme.lock"):
+        changed = not forge_key_scheme_enabled(base)
+        if changed:
+            _atomic_write(
+                marker,
+                _json_bytes(
+                    {
+                        "schema_version": KEY_SCHEME_SCHEMA_VERSION,
+                        "scheme": "forge",
+                        "enabled_at": utc_now(),
+                    }
+                ),
+            )
+    result: dict[str, Any] = {"scheme": "forge", "marker": str(marker), "changed": changed}
+    if repo is not None:
+        identity = store_identity(repository_identity(repo), base)
+        result["repository"] = identity
+        result["migration"] = migrate_repository_key(identity, base)
+    return result
 
 
 def _legacy_store_paths(base: Path, legacy_key: str) -> list[Path]:
@@ -625,6 +706,11 @@ def migrate_repository_key(
     legacy = identity.get("legacy_key") or key
     result: dict[str, Any] = {"from": legacy, "to": key, "migrated": False, "stores": {}}
     if identity.get("basis") != "remote" or legacy == key:
+        return result
+    if not forge_key_scheme_enabled(root):
+        # Until the release enables the forge scheme, installed hooks read
+        # only path-keyed stores; moving them would blind those hooks.
+        result["reason"] = "forge key scheme not enabled"
         return result
     marker = root / KEY_MIGRATION_DIR / f"{legacy}.json"
     pending = [path for path in _legacy_store_paths(root, legacy) if os.path.lexists(path)]
@@ -1022,7 +1108,7 @@ def checkpoint_path(
     turn: int | None = None,
     root: Path | None = None,
 ) -> Path:
-    identity = repository_identity(repo)
+    identity = store_identity(repository_identity(repo), root)
     runtime = _runtime(runtime)
     if mode not in {"drift", "milestone"}:
         raise ContinuityError("checkpoint mode must be drift or milestone")
@@ -1047,8 +1133,7 @@ def write_checkpoint(
 ) -> dict[str, Any]:
     if not content.strip():
         raise ContinuityError("checkpoint content must not be empty")
-    identity = repository_identity(repo)
-    migrate_repository_key(identity, root, need=("checkpoints",))
+    identity = _store_identity(repo, root, need=("checkpoints",))
     path = checkpoint_path(repo, runtime, session_id, slug, mode=mode, turn=turn, root=root)
     if path.exists():
         raise ContinuityError(f"checkpoint already exists: {path}")
@@ -1105,9 +1190,7 @@ def recall(
     since: str | None = None,
 ) -> dict[str, Any]:
     base = root or continuity_root()
-    identity = repository_identity(repo) if repo is not None else None
-    if identity is not None:
-        migrate_repository_key(identity, base, need=("checkpoints",))
+    identity = _store_identity(repo, base, need=("checkpoints",)) if repo is not None else None
     files = _checkpoint_files(base, _checkpoint_directories(identity) if identity else None)
     if since:
         try:
@@ -1167,7 +1250,11 @@ def _snapshot_matches_repository(text: str, identity: Mapping[str, str]) -> bool
         return False
     try:
         recorded_cwd = match.group(1) or match.group(2)
-        return repository_identity(Path(recorded_cwd))["key"] == identity["key"]
+        other = repository_identity(Path(recorded_cwd))
+        # Compare store keys: under the path scheme a different clone of the
+        # same remote is a different store, exactly as before the forge key.
+        forge = identity.get("key_scheme") == "forge"
+        return (other["key"] if forge else other["legacy_key"]) == identity["key"]
     except (ContinuityError, OSError):
         return False
 
@@ -1205,10 +1292,9 @@ def send_message(
     recipient_session: str | None = None,
     allow_offline: bool = False,
 ) -> dict[str, Any]:
-    identity = repository_identity(repo)
     runtime = _runtime(runtime)
     base = root or continuity_root()
-    migrate_repository_key(identity, base, need=("session-inbox",))
+    identity = _store_identity(repo, base, need=("session-inbox",))
     if not message.strip():
         raise ContinuityError("message must not be empty")
     if len(message) > 2000:
@@ -2083,9 +2169,8 @@ def hook_inbox(
     payload: Mapping[str, Any], runtime: str, *, root: Path | None = None
 ) -> dict[str, Any] | None:
     session_id, repo = _hook_session(payload, runtime)
-    identity = repository_identity(repo)
     base = root or continuity_root()
-    migrate_repository_key(identity, base, need=())
+    identity = _store_identity(repo, base, need=())
     try:
         _register_wake_target(payload, runtime, identity, base)
     except (ContinuityError, OSError, TypeError, ValueError):
@@ -2147,9 +2232,8 @@ def wait_for_inbox_wake(
     if parent_pid == 1:
         return None
     session_id, repo = _hook_session(payload, runtime)
-    identity = repository_identity(repo)
     base = root or continuity_root()
-    migrate_repository_key(identity, base, need=())
+    identity = _store_identity(repo, base, need=())
     receiver = _session_component(runtime, session_id)
     wake_root = Path(os.path.abspath(base / "session-inbox" / ".wake"))
     directory_fd = _open_nofollow_directory_fd(wake_root, create=True)
@@ -2462,8 +2546,7 @@ def hook_snapshot(
     event = str(payload.get("hook_event_name") or "Stop")
     if event == "Stop" and target.exists() and time.time() - target.stat().st_mtime < 30:
         return None
-    identity = repository_identity(repo)
-    migrate_repository_key(identity, base, need=())
+    identity = _store_identity(repo, base, need=())
     branch, dirty_count, last_commit = _git_snapshot(repo)
     transcript_text = str(payload.get("transcript_path") or "").strip()
     turns, last_user = _last_user_turn(Path(transcript_text) if transcript_text else None)
@@ -2886,9 +2969,8 @@ def hook_post_compact(
     if source != "compact":
         return None
     _, repo = _hook_session(payload, runtime)
-    identity = repository_identity(repo)
     base = root or continuity_root()
-    migrate_repository_key(identity, base, need=())
+    identity = _store_identity(repo, base, need=())
     checkpoints = _checkpoint_files(base, _checkpoint_directories(identity))
     if checkpoints:
         latest = checkpoints[0]
@@ -2963,8 +3045,7 @@ def hook_cadence(
 ) -> dict[str, Any] | None:
     session_id, repo = _hook_session(payload, runtime)
     base = root or continuity_root()
-    identity = repository_identity(repo)
-    migrate_repository_key(identity, base, need=())
+    identity = _store_identity(repo, base, need=())
     state_path = _session_state_path(base, runtime, session_id)
     state: dict[str, Any] = {}
     if state_path.exists():
@@ -3022,7 +3103,7 @@ def hook_concurrent(
 ) -> dict[str, Any] | None:
     session_id, repo = _hook_session(payload, runtime)
     base = root or continuity_root()
-    identity = repository_identity(repo)
+    identity = store_identity(repository_identity(repo), base)
     current = _session_component(runtime, session_id)
     now = time.time()
     matches: list[tuple[dict[str, Any], float]] = []
@@ -3698,7 +3779,6 @@ def record_correction(
     root: Path | None = None,
 ) -> dict[str, Any]:
     """Append one typed correction to the per-repository append-only log."""
-    identity = repository_identity(repo)
     runtime = _runtime(runtime)
     if CORRECTION_SESSION_ID.fullmatch(session_id or "") is None:
         raise ContinuityError("session id must be a plain native session identifier")
@@ -3707,7 +3787,7 @@ def record_correction(
     if turn is not None and (isinstance(turn, bool) or turn < 0):
         raise ContinuityError("turn must be a non-negative integer")
     base = root or continuity_root()
-    migrate_repository_key(identity, base, need=("corrections",))
+    identity = _store_identity(repo, base, need=("corrections",))
     derived_turn, derived_transcript = _active_session_pointer(base, runtime, session_id)
     turn_source: str | None = None
     if turn is not None:
@@ -3767,8 +3847,7 @@ def list_corrections(
     if repo is None:
         files = sorted((base / "corrections").glob("*.jsonl"))
     else:
-        identity = repository_identity(repo)
-        migrate_repository_key(identity, base, need=("corrections",))
+        identity = _store_identity(repo, base, need=("corrections",))
         files = [corrections_path(base, identity["key"])]
     records: list[dict[str, Any]] = []
     malformed = 0
@@ -3969,6 +4048,20 @@ def build_parser() -> argparse.ArgumentParser:
     corrections_list.add_argument("--since")
     corrections_list.add_argument("--json", action="store_true")
 
+    key_scheme = sub.add_parser(
+        "key-scheme", help="Switch local stores from path keys to forge keys (release step)"
+    )
+    key_scheme_sub = key_scheme.add_subparsers(dest="key_scheme_command", required=True)
+    key_scheme_enable = key_scheme_sub.add_parser(
+        "enable",
+        help=(
+            "Write the forge key-scheme marker, then migrate --repo's path-keyed stores. "
+            "Run only after the hooks and lib of the same release are installed."
+        ),
+    )
+    key_scheme_enable.add_argument("--repo", type=Path)
+    key_scheme_enable.add_argument("--root", type=Path)
+
     migrate = sub.add_parser("migrate")
     migrate.add_argument("--home", type=Path)
     migrate.add_argument("--apply", action="store_true")
@@ -4107,6 +4200,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                             f"skipped {listing['malformed']} malformed line(s)",
                             file=sys.stderr,
                         )
+        elif args.command == "key-scheme":
+            _emit({"ok": True, **enable_forge_key_scheme(args.repo, root=args.root)})
         elif args.command == "migrate":
             _emit(migration_plan(args.home, apply=args.apply))
         elif args.command == "verify":

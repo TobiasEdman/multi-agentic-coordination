@@ -495,16 +495,20 @@ def _path_keyed_consumer(tmp_path):
     return repo, consumer
 
 
-def _add_remote(repo):
+def _add_remote(repo, root, *, enable=True):
     subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
                     "git@gitlab.example.org:team/sub/repo.git"], check=True)
+    if enable:
+        from agentic_task.continuity import enable_forge_key_scheme
+
+        enable_forge_key_scheme(root=root)
 
 
 def test_key_migration_moves_journal_and_names_pre_migration_tokens(tmp_path):
     repo, old = _path_keyed_consumer(tmp_path)
     append(old)
     before = status(old)
-    _add_remote(repo)
+    _add_remote(repo, tmp_path / "state")
 
     new = ExpectationConsumer(repo, root=tmp_path / "state")
 
@@ -539,7 +543,7 @@ def test_key_migration_merges_journals_without_rearming_an_attempt(tmp_path):
     legacy_value = json.loads((journals / f"{old.identity['key']}.json").read_text())
     attempted = legacy_value["bindings"]["review"]
     assert attempted["state"] == "started"
-    _add_remote(repo)
+    _add_remote(repo, tmp_path / "state")
     from agentic_task.continuity import repository_identity
 
     key = repository_identity(repo)["key"]
@@ -562,3 +566,20 @@ def test_key_migration_merges_journals_without_rearming_an_attempt(tmp_path):
     assert not (journals / f"{old.identity['key']}.json").exists()
     with pytest.raises(ConsumerError, match="previously attempted"):
         bind(new)
+
+
+def test_without_the_scheme_marker_the_journal_and_tokens_stay_on_the_path_key(tmp_path):
+    repo, old = _path_keyed_consumer(tmp_path)
+    append(old)
+    before = status(old)
+    _add_remote(repo, tmp_path / "state", enable=False)
+
+    new = ExpectationConsumer(repo, root=tmp_path / "state")
+
+    assert new.identity["key"] == old.identity["key"] == new.identity["legacy_key"]
+    assert new.identity["forge_key"] != new.identity["key"]
+    assert new.ledger == old.ledger and old.ledger.exists()
+    bound = new.bind("review", runtime="codex", recipient_runtime="claude",
+                     recipient_session="receiver", watermark=before["watermark"],
+                     revision=before["revision"])
+    assert bound["changed"] and bound["repository_key"] == old.identity["key"]

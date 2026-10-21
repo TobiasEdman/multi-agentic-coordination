@@ -13,7 +13,12 @@ from pathlib import Path
 import typer
 
 from agentic_task import comms_protocol as protocol
-from agentic_task.continuity import ContinuityError, migrate_repository_key, repository_identity
+from agentic_task.continuity import (
+    ContinuityError,
+    migrate_repository_key,
+    repository_identity,
+    store_identity,
+)
 from agentic_task.expectation_consumer import ExpectationConsumer
 
 comms_app = typer.Typer(
@@ -82,7 +87,7 @@ def expectation_summary(records: list[dict], now: datetime) -> dict:
 
 
 def _path(repo: Path) -> tuple[Path, dict]:
-    identity = repository_identity(repo)
+    identity = store_identity(repository_identity(repo), protocol.CONTINUITY_ROOT)
     # A path-keyed ledger is folded into the forge key before it is written.
     migrate_repository_key(identity, protocol.CONTINUITY_ROOT, need=("comms-protocol",))
     return protocol.ledger_path(protocol.CONTINUITY_ROOT, identity["key"]), identity
@@ -96,7 +101,7 @@ def _read_path(repo: Path) -> tuple[Path, dict, str | None]:
     and says so; its watermark is then refused by the next write with a
     re-read instruction. Two unreconciled ledgers are reported, not chosen.
     """
-    identity = repository_identity(repo)
+    identity = store_identity(repository_identity(repo), protocol.CONTINUITY_ROOT)
     path = protocol.ledger_path(protocol.CONTINUITY_ROOT, identity["key"])
     legacy = identity.get("legacy_key") or identity["key"]
     legacy_path = protocol.ledger_path(protocol.CONTINUITY_ROOT, legacy)
@@ -106,7 +111,8 @@ def _read_path(repo: Path) -> tuple[Path, dict, str | None]:
         raise protocol.ProtocolError(
             f"ledgers exist under both the local path key {legacy} and the forge key "
             f"{identity['key']}; history is unknown until a comms write or continuity "
-            "hook combines them"
+            "hook combines them. If combining fails, the write names the conflict; "
+            "reconcile the two ledgers by hand"
         )
     return legacy_path, identity, "pending"
 
