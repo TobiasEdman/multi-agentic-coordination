@@ -1545,3 +1545,182 @@ def test_task_schema_accepts_abandon_fields_and_legacy_records(task: dict[str, A
 def test_task_schema_rejects_malformed_abandon_fields(task: dict[str, Any]) -> None:
     with pytest.raises(cli.ValidationError):
         cli.validate_task(task)
+
+
+# ── abandon (task 0085) ─────────────────────────────────────────────────────
+
+REASON = "superseded by 0002"
+
+
+def _abandon(repo: Path, task_id: str = "0001", *extra: str, reason: str | None = REASON):
+    arguments = ["abandon", str(repo), task_id, *extra]
+    if reason is not None:
+        arguments += ["--reason", reason]
+    return runner.invoke(app, arguments)
+
+
+def _refs(repo: Path) -> bytes:
+    """Every ref except remote-tracking ones, which reading the authority fetches into."""
+    shown = subprocess.run(
+        ["git", "-C", str(repo), "show-ref"], capture_output=True, check=False
+    ).stdout
+    return b"".join(
+        line for line in shown.splitlines(keepends=True) if b" refs/remotes/" not in line
+    )
+
+
+def _state(repo: Path) -> tuple[str, bytes, bytes, str]:
+    task = repo / ".agents/tasks/0001.json"
+    return _head_sha(repo), _refs(repo), task.read_bytes(), _git_status(repo)
+
+
+def test_abandon_remote_records_reason_and_swaps_the_claim_ref(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, _clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch, "te-claude", "claude")
+    assert runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"]).exit_code == 0
+    claim_sha = _remote_claim_sha(clone_a, "0001")
+    claimed = _read_task(clone_a, "0001")
+
+    result = _abandon(clone_a, "0001", "--remote", "origin", reason=f"  {REASON}  ")
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip().splitlines()[-1] == "0001"
+    task = _read_task(clone_a, "0001")
+    assert task["status"] == "abandoned"
+    assert task["abandon_reason"] == REASON
+    assert task["abandoned_at"].endswith("Z") and task["updated_at"] == task["abandoned_at"]
+    for field in ("claimed_by", "runtime", "claimed_at", "created_at"):
+        assert task[field] == claimed[field]
+    head = _head_sha(clone_a)
+    assert _remote_claim_sha(clone_a, "0001") == head
+    assert _latest_commit_format(clone_a, "%P").strip() == claim_sha
+    assert _latest_commit_format(clone_a, "%s").strip() == "task 0001: abandoned"
+    assert _latest_commit_format(clone_a, "%an <%ae>").strip() == "claude-agent <noreply@anthropic.com>"
+    assert "Verified-by: agentic-task abandon — task schema validated" in _parsed_trailers(clone_a)
+    assert _git_status(clone_a) == ""
+
+
+def test_abandon_local_only_swaps_the_common_directory_ref(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    claim_sha = cli._local_claims(repo)["0001"]
+
+    result = _abandon(repo)
+
+    assert result.exit_code == 0, result.output
+    assert cli._local_claims(repo)["0001"] == _head_sha(repo) != claim_sha
+    assert _read_task(repo, "0001")["status"] == "abandoned"
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("other-agent", "owned by another"),
+        ("other-runtime", "owned by another"),
+        ("pending", "has no authoritative claim"),
+        ("abandoned", "not in a claimed state"),
+        ("completed", "not in a claimed state"),
+    ],
+)
+def test_abandon_refuses_without_changing_anything(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, "te-codex", "codex")
+    if case != "pending":
+        assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    if case == "abandoned":
+        assert _abandon(repo).exit_code == 0
+    if case == "completed":
+        assert runner.invoke(app, ["complete", str(repo), "0001"]).exit_code == 0
+    if case == "other-agent":
+        _set_identity(monkeypatch, "other-codex", "codex")
+    if case == "other-runtime":
+        _set_identity(monkeypatch, "te-codex", "claude")
+    before = _state(repo)
+
+    result = _abandon(repo)
+
+    assert result.exit_code == 1, result.output
+    assert message in result.output
+    assert _state(repo) == before
+
+
+@pytest.mark.parametrize("reason", [None, "", "   ", "two\nlines", "x" * 1001])
+def test_abandon_refuses_a_missing_or_malformed_reason_before_anything(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, reason: str | None
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    before = _state(repo)
+
+    result = _abandon(repo, reason=reason)
+
+    assert result.exit_code == 2, result.output
+    assert "--reason" in result.output
+    assert _state(repo) == before
+
+
+def _move_remote_claim(repo: Path, clone: Path) -> str:
+    """Advance the remote claim ref past what ``repo`` has, keeping the claim record."""
+    subprocess.run(
+        ["git", "-C", str(clone), "fetch", "-q", "origin", "refs/heads/agentic-task/claims/0001"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(clone), "switch", "-q", "-c", "moved", "FETCH_HEAD"], check=True)
+    subprocess.run(
+        ["git", "-C", str(clone), "commit", "-q", "--allow-empty", "-m", "claim ref moved"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(clone), "push", "-q", "--force", "origin", "HEAD:refs/heads/agentic-task/claims/0001"],
+        check=True,
+    )
+    return _head_sha(clone)
+
+
+def test_abandon_refuses_a_moved_claim_ref_without_changing_anything(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"]).exit_code == 0
+    moved = _move_remote_claim(clone_a, clone_b)
+    before = _state(clone_a)
+
+    result = _abandon(clone_a, "0001", "--remote", "origin")
+
+    assert result.exit_code == 1, result.output
+    assert "not an ancestor of this worktree; refuse abandonment" in result.output
+    assert _state(clone_a) == before
+    assert _remote_claim_sha(clone_a, "0001") == moved
+
+
+def test_abandon_lease_refuses_a_ref_that_moved_after_it_was_read(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"]).exit_code == 0
+    claim_sha = _remote_claim_sha(clone_a, "0001")
+    original_publish = cli._publish_claim
+    moved: list[str] = []
+
+    def move_then_publish(*args: Any, **kwargs: Any) -> cli.PushResult:
+        moved.append(_move_remote_claim(clone_a, clone_b))
+        return original_publish(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_publish_claim", move_then_publish)
+    result = _abandon(clone_a, "0001", "--remote", "origin")
+
+    assert result.exit_code == 1, result.output
+    assert "did not confirm abandonment" in result.output
+    assert moved and _remote_claim_sha(clone_a, "0001") == moved[0] != claim_sha
