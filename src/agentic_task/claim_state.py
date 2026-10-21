@@ -272,7 +272,7 @@ class PreparedStore:
             directory_fd = self._open_state_directory("published", create=False)
         except PreparedStateError:
             return []
-        records: list[dict[str, Any]] = []
+        ordered: list[tuple[str, int, dict[str, Any]]] = []
         try:
             for name in sorted(os.listdir(directory_fd)):
                 match = _TOMBSTONE.fullmatch(name)
@@ -285,11 +285,16 @@ class PreparedStore:
                     or record["operation_id"] != match.group("id")
                 ):
                     raise PreparedStateError(f"tombstone names another operation: {name}")
-                records.append(record)
+                written = os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mtime_ns
+                ordered.append((str(record.get("published_at", "")), written, record))
         finally:
             os.close(directory_fd)
-        records.sort(key=lambda value: str(value.get("published_at", "")))
-        return records
+        # published_at has one-second resolution, so a claim and its abandon
+        # can share it. Tombstones are written in publication order on this
+        # host, so the file's write time breaks the tie. Name order would put
+        # "abandon" before "claim".
+        ordered.sort(key=lambda item: (item[0], item[1]))
+        return [record for _, _, record in ordered]
 
     # -- writing ------------------------------------------------------------
 

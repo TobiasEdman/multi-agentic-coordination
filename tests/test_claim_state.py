@@ -228,6 +228,19 @@ def test_publish_accepts_its_own_tombstone_and_rejects_a_different_outcome(store
         store.publish(prepared, "d" * 40, "2026-09-18T09:20:00Z")
 
 
+def test_tombstones_published_in_the_same_second_keep_publication_order(store):
+    # published_at has one-second resolution; CI published a claim and its
+    # abandon in the same second and name order put "abandon" first.
+    claim = store.reserve(_record())
+    claim = store.rewrite({**claim, "phase": "prepared", "new_sha": B})
+    store.publish(claim, B, "2026-09-18T08:05:00Z")
+    abandon = store.reserve(_record(operation="abandon", operation_id="3" * 32,
+                                    expected_authority_sha=B, abandon_reason="same second"))
+    abandon = store.rewrite({**abandon, "phase": "prepared", "new_sha": "e" * 40})
+    store.publish(abandon, "e" * 40, "2026-09-18T08:05:00Z")
+    assert [t["operation"] for t in store.tombstones("0001")] == ["claim", "abandon"]
+
+
 def test_abandon_is_an_operation_with_its_own_tombstone_and_reason(store):
     claim = store.reserve(_record())
     claim = store.rewrite({**claim, "phase": "prepared", "new_sha": B})
