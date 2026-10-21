@@ -83,9 +83,32 @@ def expectation_summary(records: list[dict], now: datetime) -> dict:
 
 def _path(repo: Path) -> tuple[Path, dict]:
     identity = repository_identity(repo)
-    # A path-keyed ledger is folded into the forge key before it is read.
+    # A path-keyed ledger is folded into the forge key before it is written.
     migrate_repository_key(identity, protocol.CONTINUITY_ROOT, need=("comms-protocol",))
     return protocol.ledger_path(protocol.CONTINUITY_ROOT, identity["key"]), identity
+
+
+def _read_path(repo: Path) -> tuple[Path, dict, str | None]:
+    """Locate the ledger for a read without migrating or writing anything.
+
+    Status stays read-only. Until the first writer (or hook) folds the
+    path-keyed ledger into the forge key, status reads the legacy ledger
+    and says so; its watermark is then refused by the next write with a
+    re-read instruction. Two unreconciled ledgers are reported, not chosen.
+    """
+    identity = repository_identity(repo)
+    path = protocol.ledger_path(protocol.CONTINUITY_ROOT, identity["key"])
+    legacy = identity.get("legacy_key") or identity["key"]
+    legacy_path = protocol.ledger_path(protocol.CONTINUITY_ROOT, legacy)
+    if legacy == identity["key"] or not legacy_path.exists():
+        return path, identity, None
+    if path.exists():
+        raise protocol.ProtocolError(
+            f"ledgers exist under both the local path key {legacy} and the forge key "
+            f"{identity['key']}; history is unknown until a comms write or continuity "
+            "hook combines them"
+        )
+    return legacy_path, identity, "pending"
 
 
 def _refuse_pre_migration_watermark(path: Path, identity: dict, watermark: str) -> None:
@@ -119,7 +142,7 @@ def _fail(error: Exception) -> None:
 def status(repo: Path = typer.Argument(...)) -> None:
     """Read local coordination state. Missing history is unknown, never clear."""
     try:
-        path, identity = _path(repo)
+        path, identity, key_migration = _read_path(repo)
         present = path.exists()
         records = protocol.load_ledger(path)
         now = datetime.now(timezone.utc)
@@ -135,6 +158,9 @@ def status(repo: Path = typer.Argument(...)) -> None:
             "authority": "local-coordination-only",
             **summary,
         }
+        if key_migration is not None:
+            result["key_migration"] = key_migration
+            result["legacy_key"] = identity["legacy_key"]
     except (OSError, ValueError, ContinuityError) as error:
         _fail(error)
     typer.echo(json.dumps(result, ensure_ascii=False, sort_keys=True))

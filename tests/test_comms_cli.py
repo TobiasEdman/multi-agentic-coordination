@@ -393,7 +393,7 @@ def test_ack_intent_digest_serialization_contract_stays_unchanged():
     )
 
 
-def test_key_migration_moves_ledger_and_names_pre_migration_watermark(cli, tmp_path):
+def test_status_reads_pending_legacy_ledger_and_write_migrates_it(cli, tmp_path):
     call, write, legacy_path = cli
     registered = _record("registered", "codex", work_object=WORK,
                          addressee_runtime="claude", what="Review")
@@ -403,16 +403,26 @@ def test_key_migration_moves_ledger_and_names_pre_migration_watermark(cli, tmp_p
     repo = tmp_path / "repo"
     subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
                     "https://git.example.org/team/project.git"], check=True)
-
-    after = _status(call)
-
     identity = repository_identity(repo)
-    assert after["repository_key"] == identity["key"] != before["repository_key"]
-    assert after["source"] != before["source"] and not legacy_path.exists()
-    assert after["record_count"] == 1 and after["watermark"] != before["watermark"]
-    refused = write(_record("addressed", "claude"), before["watermark"])
+    legacy_bytes = legacy_path.read_bytes()
+
+    pending = _status(call)
+
+    # Status stays read-only: it reads the legacy ledger and says so.
+    assert pending["key_migration"] == "pending"
+    assert pending["legacy_key"] == identity["legacy_key"] == before["repository_key"]
+    assert pending["repository_key"] == identity["key"] != before["repository_key"]
+    assert pending["source"] == str(legacy_path) and pending["watermark"] == before["watermark"]
+    assert legacy_path.read_bytes() == legacy_bytes
+    assert not (cp.CONTINUITY_ROOT / "key-migrations").exists()
+
+    refused = write(_record("addressed", "claude"), pending["watermark"])
     assert refused.exit_code == 2
     assert "re-read 'comms status'" in refused.output and identity["key"] in refused.output
+    assert not legacy_path.exists()
+    after = _status(call)
+    assert "key_migration" not in after and after["source"] != pending["source"]
+    assert after["record_count"] == 1 and after["watermark"] != pending["watermark"]
     accepted = write(_record("addressed", "claude"), after["watermark"])
     assert accepted.exit_code == 0, accepted.output
     assert json.loads(accepted.output)["repository_key"] == identity["key"]
@@ -430,13 +440,16 @@ def test_key_migration_combines_both_ledgers_in_timestamp_order(cli, tmp_path):
                     ts=(NOW + timedelta(minutes=2)).isoformat())
     cp.append_record(legacy_path, first, initialize=True)
     cp.append_record(legacy_path, third)
+    stale = cp.ledger_watermark(cp.load_ledger(legacy_path), path=legacy_path)
     subprocess.run(["git", "-C", str(repo), "remote", "add", "origin",
                     "git@git.example.org:team/project.git"], check=True)
     current = cp.ledger_path(cp.CONTINUITY_ROOT, repository_identity(repo)["key"])
     cp.append_record(current, first, initialize=True)
     cp.append_record(current, second)
 
-    status = _status(call)
+    unknown = call("status")
+    assert unknown.exit_code == 2 and "both" in unknown.output
+    assert write(_record("addressed", "codex", expectation_id="two"), stale).exit_code == 2
 
     assert cp.load_ledger(current) == [first, second, third]
-    assert status["record_count"] == 3 and not legacy_path.exists()
+    assert _status(call)["record_count"] == 3 and not legacy_path.exists()

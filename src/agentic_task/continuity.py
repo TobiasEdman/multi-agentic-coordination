@@ -176,7 +176,7 @@ _URL_SCHEME = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<rest>.*)", 
 # scp-like syntax: [user@]host:path, where no slash precedes the first colon.
 _SCP_LIKE = re.compile(r"(?:(?P<user>[^@/]*)@)?(?P<host>[^:/\[\]]+|\[[^\]/]+\]):(?P<path>.*)")
 _NETWORK_SCHEMES = frozenset({"ssh", "git+ssh", "ssh+git", "git", "http", "https"})
-_REMOTE_CONFIG_LINE = re.compile(r"remote\.(?P<name>.+)\.url\s+(?P<url>.+)")
+_CONFIG_SECTION = re.compile(r'\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)')
 
 
 def normalize_remote_url(url: str) -> str | None:
@@ -221,30 +221,70 @@ def normalize_remote_url(url: str) -> str | None:
     return "/".join([host, *segments])
 
 
-def _remote_url(top: Path) -> str | None:
-    """Return the configured URL of ``origin``, or of the only remote."""
-    result = subprocess.run(
-        [
-            os.environ.get("AGENTIC_GIT_EXECUTABLE", "git"),
-            "-C",
-            str(top),
-            "config",
-            "--local",
-            "--get-regexp",
-            r"^remote\..*\.url$",
-        ],
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=False,
-    )
-    if result.returncode not in (0, 1):
-        raise ContinuityError(f"not a readable Git repository: {top}")
+def _config_value(text: str) -> str:
+    """Decode one Git config value: quotes, escapes and trailing comments."""
+    out: list[str] = []
+    quoted = False
+    index = 0
+    text = text.strip()
+    while index < len(text):
+        character = text[index]
+        if character == '"':
+            quoted = not quoted
+        elif character == "\\" and index + 1 < len(text):
+            index += 1
+            out.append({"n": "\n", "t": "\t", "b": "\b"}.get(text[index], text[index]))
+        elif character in "#;" and not quoted:
+            break
+        else:
+            out.append(character)
+        index += 1
+    return "".join(out).strip()
+
+
+def _remote_urls(config: Path) -> dict[str, list[str]]:
+    """Read ``remote.<name>.url`` entries from a repository config file.
+
+    The file is parsed directly instead of running ``git config``: hooks
+    call this on every tool use, and read-only status admits only its two
+    ``rev-parse`` calls. Both ``[remote "name"]`` and the legacy
+    ``[remote.name]`` section forms are read; ``include`` directives are
+    not followed. An unreadable file yields no remotes (the path key).
+    """
+    try:
+        text = config.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
     urls: dict[str, list[str]] = {}
-    for line in result.stdout.splitlines():
-        parsed = _REMOTE_CONFIG_LINE.fullmatch(line.strip())
-        if parsed is not None:
-            urls.setdefault(parsed["name"], []).append(parsed["url"])
+    remote: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped[0] in "#;":
+            continue
+        if stripped.startswith("["):
+            header = _CONFIG_SECTION.match(stripped)
+            remote = None
+            if header is None:
+                continue
+            section, subsection, rest = header.group(1), header.group(2), header.group(3)
+            if subsection is not None and section.lower() == "remote":
+                remote = re.sub(r"\\(.)", r"\1", subsection)
+            elif subsection is None and section.lower().startswith("remote."):
+                remote = section.split(".", 1)[1].lower()
+            stripped = rest.strip()
+            if not stripped or stripped[0] in "#;":
+                continue
+        if remote is None:
+            continue
+        name, separator, value = stripped.partition("=")
+        if separator and name.strip().lower() == "url":
+            urls.setdefault(remote, []).append(_config_value(value))
+    return urls
+
+
+def _remote_url(common: Path) -> str | None:
+    """Return the configured URL of ``origin``, or of the only remote."""
+    urls = _remote_urls(common / "config")
     if "origin" in urls:
         selected = urls["origin"]
     elif len(urls) == 1:
@@ -274,7 +314,7 @@ def repository_identity(repo: Path) -> dict[str, str]:
     local_name = common.parent.name if common.name == ".git" else top.name
     legacy_name = _safe_component(local_name, fallback="repository")
     legacy_key = f"{legacy_name}--{hashlib.sha256(str(common).encode()).hexdigest()[:12]}"
-    raw_remote = _remote_url(top)
+    raw_remote = _remote_url(common)
     remote = normalize_remote_url(raw_remote) if raw_remote is not None else None
     if remote is None:
         safe_name, key, basis = legacy_name, legacy_key, "path"
@@ -1035,6 +1075,16 @@ def write_checkpoint(
     return {"path": str(path), "repository": identity, "runtime": _runtime(runtime)}
 
 
+def _checkpoint_directories(identity: Mapping[str, str]) -> tuple[str, ...]:
+    """Checkpoint directories of one repository, including runtime-migrated ones.
+
+    Runtime-store migration filed checkpoints under the local directory name,
+    which can differ from the remote repository name the forge key uses.
+    """
+    legacy = identity.get("legacy_key") or identity["key"]
+    return tuple(dict.fromkeys((identity["key"], identity["name"], legacy.rsplit("--", 1)[0])))
+
+
 def _checkpoint_files(root: Path, repo_names: str | Sequence[str] | None = None) -> list[Path]:
     base = root / "checkpoints"
     if repo_names is None:
@@ -1058,7 +1108,7 @@ def recall(
     identity = repository_identity(repo) if repo is not None else None
     if identity is not None:
         migrate_repository_key(identity, base, need=("checkpoints",))
-    files = _checkpoint_files(base, (identity["key"], identity["name"]) if identity else None)
+    files = _checkpoint_files(base, _checkpoint_directories(identity) if identity else None)
     if since:
         try:
             threshold = datetime.fromisoformat(since).replace(tzinfo=timezone.utc).timestamp()
@@ -2417,7 +2467,7 @@ def hook_snapshot(
     branch, dirty_count, last_commit = _git_snapshot(repo)
     transcript_text = str(payload.get("transcript_path") or "").strip()
     turns, last_user = _last_user_turn(Path(transcript_text) if transcript_text else None)
-    checkpoints = _checkpoint_files(base, (identity["key"], identity["name"]))
+    checkpoints = _checkpoint_files(base, _checkpoint_directories(identity))
     newest = str(checkpoints[0]) if checkpoints else "(none)"
     reason = str(payload.get("reason") or "")
     lines = [
@@ -2839,7 +2889,7 @@ def hook_post_compact(
     identity = repository_identity(repo)
     base = root or continuity_root()
     migrate_repository_key(identity, base, need=())
-    checkpoints = _checkpoint_files(base, (identity["key"], identity["name"]))
+    checkpoints = _checkpoint_files(base, _checkpoint_directories(identity))
     if checkpoints:
         latest = checkpoints[0]
         checkpoint_text = latest.read_text(encoding="utf-8", errors="replace")[:4000]

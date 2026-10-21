@@ -3000,3 +3000,39 @@ def test_received_handoff_accepts_forge_key_and_own_legacy_key_only(
     assert validate_received_handoff(forge_record, clone)["repository_key"] == identity["key"]
     with pytest.raises(ContinuityError, match="identity"):
         validate_received_handoff(legacy_record, clone)
+
+
+def test_remote_url_is_read_from_config_like_git_reads_it(tmp_path: Path) -> None:
+    repo = _bare_repo(tmp_path, "configured")
+    config = repo / ".git" / "config"
+    config.write_text(
+        config.read_text()
+        + '[Remote "up\\"stream"] url = "git@github.com:Owner/project.git" # note\n'
+        + "[remote.Origin]\n\tURL = https://gitlab.com/owner/other ; comment\n"
+        + '[branch "main"]\n\turl = https://example.org/not/a-remote\n'
+    )
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "config", "--get-regexp", r"^remote\..*\.url$"],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+
+    parsed = continuity._remote_urls(config)
+
+    assert sorted(f"remote.{name}.url {url}" for name, urls in parsed.items()
+                  for url in urls) == sorted(listed)
+    assert repository_identity(repo)["remote"] == "gitlab.com/owner/other"
+
+
+def test_recall_still_finds_runtime_migrated_checkpoints_under_the_local_name(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "continuity"
+    repo = _bare_repo(tmp_path, "local-name", ("origin", "https://github.com/Owner/remote-name"))
+    by_local_name = root / "checkpoints" / "local-name"
+    by_local_name.mkdir(parents=True)
+    (by_local_name / "codex-old.md").write_text("migrated from a runtime store\n")
+
+    recalled = recall(repo, root=root)
+
+    assert repository_identity(repo)["name"] == "remote-name"
+    assert [Path(item["path"]).name for item in recalled["checkpoints"]] == ["codex-old.md"]
