@@ -1917,11 +1917,11 @@ def test_doctor_reports_stale_claims_by_claimant_and_age_without_mutation(
     assert all(f["severity"] == "warning" for f in stale)
     assert "task 0001 claimed by te-codex (codex) has shown no progress for 293 days" in stale[0]["message"]
     assert "from claimed_at" in stale[0]["message"]
-    assert "remote claim refs not consulted" in stale[0]["message"]
+    assert "record from the working tree (no claim ref available)" in stale[0]["message"]
     assert "for 20 days" in stale[1]["message"]
     assert human.exit_code == 0, human.output
     assert "stale claims: threshold 14 days" in human.output
-    assert "remote claim refs not consulted" in human.output
+    assert "the live remote was not queried" in human.output
     assert "WARNING stale-claim: task 0001 claimed by te-codex" in human.output
     assert (_head_sha(repo), _refs(repo), _git_status(repo)) == before
     assert {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")} == files
@@ -1980,3 +1980,101 @@ def test_doctor_counts_later_progress_on_the_record_or_a_local_claim_ref(
 def test_doctor_without_task_records_reports_no_stale_claims(tmp_path: Path) -> None:
     result = runner.invoke(app, ["doctor", str(tmp_path), "--json"])
     assert [f for f in json.loads(result.output) if f["code"].startswith("stale-claim")] == []
+
+
+def _commit_record_off_branch(repo: Path, task: dict[str, Any], date: str) -> str:
+    """A commit carrying ``task`` on top of HEAD, dated ``date``; worktree and index untouched."""
+    environment = {
+        **os.environ,
+        "GIT_INDEX_FILE": str(repo / ".git" / "doctor-test-index"),
+        "GIT_AUTHOR_DATE": date,
+        "GIT_COMMITTER_DATE": date,
+    }
+
+    def git(*arguments: str, stdin: str | None = None) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *arguments],
+            capture_output=True, text=True, check=True, env=environment, input=stdin,
+        ).stdout.strip()
+
+    blob = git("hash-object", "-w", "--stdin", stdin=json.dumps(task, indent=2) + "\n")
+    git("read-tree", "HEAD")
+    git("update-index", "--add", "--cacheinfo", f"100644,{blob},.agents/tasks/{task['id']}.json")
+    tree = git("write-tree")
+    commit = git("commit-tree", tree, "-p", "HEAD", "-m", f"claim {task['id']}")
+    os.unlink(environment["GIT_INDEX_FILE"])
+    return commit
+
+
+def _record(task_id: str, status: str, **overrides: Any) -> dict[str, Any]:
+    task: dict[str, Any] = {
+        "id": task_id,
+        "subject": f"task {task_id}",
+        "status": status,
+        "claimed_by": "te-codex",
+        "runtime": "codex",
+        "claimed_at": "2026-09-01T00:00:00Z",
+        "completed_at": None,
+        "created_at": "2026-08-31T00:00:00Z",
+        "updated_at": "2026-09-01T00:00:00Z",
+    }
+    task.update(overrides)
+    return task
+
+
+@pytest.mark.parametrize("ref", ["refs/agentic-task/claims/0007", "refs/remotes/origin/agentic-task/claims/0007"])
+def test_doctor_reports_a_claim_whose_record_exists_only_on_its_claim_ref(
+    repo: Path, _doctor_clock: None, ref: str
+) -> None:
+    claim = _commit_record_off_branch(repo, _record("0007", "claimed"), "2026-09-01T00:00:00+0000")
+    subprocess.run(["git", "-C", str(repo), "update-ref", ref, claim], check=True)
+    before = (_head_sha(repo), _refs(repo), _git_status(repo))
+    assert not (repo / ".agents/tasks/0007.json").exists()
+
+    (stale,) = _stale(repo)
+
+    assert stale["message"].startswith("task 0007 claimed by te-codex (codex) has shown no progress for 50 days")
+    assert f"record from claim ref {ref}" in stale["message"]
+    assert (_head_sha(repo), _refs(repo), _git_status(repo)) == before
+
+
+def test_doctor_trusts_the_claim_ref_over_a_disagreeing_working_tree(
+    repo: Path, _doctor_clock: None
+) -> None:
+    # The branch says blocked, the claim ref says claimed: the claim stands.
+    _add_pending(repo, "0008", **_record("0008", "blocked"))
+    blocked_claim = _commit_record_off_branch(repo, _record("0008", "claimed"), "2026-09-01T00:00:00+0000")
+    # The branch says claimed, the claim ref says completed: nothing is live.
+    _add_pending(repo, "0009", **_record("0009", "claimed"))
+    done = _record("0009", "completed", completed_at="2026-09-02T00:00:00Z")
+    completed_claim = _commit_record_off_branch(repo, done, "2026-09-02T00:00:00+0000")
+    for task_id, sha in (("0008", blocked_claim), ("0009", completed_claim)):
+        subprocess.run(
+            ["git", "-C", str(repo), "update-ref", f"refs/agentic-task/claims/{task_id}", sha], check=True
+        )
+
+    stale = _stale(repo)
+
+    assert [f["message"].split()[1] for f in stale] == ["0008"]
+    assert "record from claim ref refs/agentic-task/claims/0008" in stale[0]["message"]
+
+
+def test_doctor_falls_back_to_the_working_tree_only_without_a_claim_ref(
+    repo: Path, _doctor_clock: None
+) -> None:
+    _add_pending(repo, "0010", **_record("0010", "claimed"))
+    (stale,) = _stale(repo)
+    assert "record from the working tree (no claim ref available)" in stale["message"]
+    # Once a claim ref exists, its record decides, even when it is newer and live.
+    fresh = _record("0010", "claimed", claimed_at="2026-10-20T00:00:00Z", updated_at="2026-10-20T00:00:00Z")
+    sha = _commit_record_off_branch(repo, fresh, "2026-10-20T00:00:00+0000")
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0010", sha], check=True)
+    assert _stale(repo) == []
+
+
+def test_doctor_names_a_claim_ref_without_a_valid_record(repo: Path, _doctor_clock: None) -> None:
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0011", "HEAD"], check=True)
+    result = runner.invoke(app, ["doctor", str(repo), "--json"])
+    assert result.exit_code == 0, result.output
+    unread = [f for f in json.loads(result.output) if f["code"] == "stale-claims-unread"]
+    assert unread and "refs/agentic-task/claims/0011" in unread[0]["message"]

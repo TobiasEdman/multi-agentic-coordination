@@ -520,8 +520,9 @@ def doctor(
         typer.echo(render_inventory(load_inventory(repo)))
         typer.echo(_claim_authority_binding_line())
         typer.echo(
-            f"stale claims: threshold {threshold} days; offline from task records and local "
-            "claim refs (remote claim refs not consulted)"
+            f"stale claims: threshold {threshold} days; records read from local claim refs "
+            "(remote-tracking refs as of the last fetch), else from the working tree; "
+            "the live remote was not queried"
         )
         for finding in findings:
             typer.echo(f"{finding.severity.upper():7} {finding.code}: {finding.message}")
@@ -566,17 +567,27 @@ def _parse_utc(value: object) -> Optional[datetime]:
     return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
 
 
-def _local_claim_ref_times(repo: Path) -> dict[str, datetime]:
-    """Newest committer time per task over local and remote-tracking claim refs.
+@dataclass(frozen=True)
+class _LocalClaimRef:
+    ref: str
+    sha: str
+    committed: datetime
 
-    Offline by design: only refs already present locally are read. A
-    repository that is not a Git checkout simply has none.
+
+def _local_claim_refs(repo: Path) -> dict[str, _LocalClaimRef]:
+    """The newest locally present claim ref per task.
+
+    Local mirrors (refs/agentic-task/claims/<id>) and remote-tracking refs
+    (refs/remotes/<remote>/agentic-task/claims/<id>) both count; between
+    several for one task the newest commit wins. Offline by design: only refs
+    already present locally are read, and a directory that is not a Git
+    checkout simply has none.
     """
     try:
         listed = _git(
             repo,
             "for-each-ref",
-            "--format=%(refname) %(committerdate:unix)",
+            "--format=%(refname) %(objectname) %(committerdate:unix)",
             f"{_LOCAL_CLAIM_PREFIX}/",
             "refs/remotes/",
             check=False,
@@ -585,51 +596,93 @@ def _local_claim_ref_times(repo: Path) -> dict[str, datetime]:
         return {}
     if listed.returncode != 0:
         return {}
-    times: dict[str, datetime] = {}
+    refs: dict[str, _LocalClaimRef] = {}
     for line in listed.stdout.splitlines():
-        ref, _, stamp = line.rpartition(" ")
+        fields = line.split(" ")
+        if len(fields) != 3 or not fields[2].isdigit():
+            continue
+        ref, sha, stamp = fields
         match = re.fullmatch(
             r"(?:refs/agentic-task/claims|refs/remotes/[^/]+/agentic-task/claims)/([0-9]{4})", ref
         )
-        if match is None or not stamp.isdigit():
+        if match is None or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha) is None:
             continue
-        when = datetime.fromtimestamp(int(stamp), timezone.utc)
+        claim = _LocalClaimRef(ref, sha, datetime.fromtimestamp(int(stamp), timezone.utc))
         task_id = match.group(1)
-        if task_id not in times or when > times[task_id]:
-            times[task_id] = when
-    return times
+        if task_id not in refs or claim.committed > refs[task_id].committed:
+            refs[task_id] = claim
+    return refs
+
+
+def _claim_record_at(repo: Path, sha: str, task_id: str) -> Optional[dict[str, Any]]:
+    """The validated task record a claim commit carries, or None. Read-only, no fetch."""
+    shown = _git(repo, "show", f"{sha}:.agents/tasks/{task_id}.json", check=False)
+    if shown.returncode != 0:
+        return None
+    try:
+        task = json.loads(shown.stdout)
+        validate_task(task)
+    except (json.JSONDecodeError, ValidationError):
+        return None
+    if not isinstance(task, dict) or task.get("id") != task_id:
+        return None
+    return task
 
 
 def _stale_claim_findings(repo: Path, threshold_days: int, now: datetime) -> list[Finding]:
-    """Warn about claimed tasks with no progress for longer than the threshold.
+    """Warn about live claims with no progress for longer than the threshold.
 
-    Progress is the newest of claimed_at, updated_at and the commit time of a
-    local claim ref for the task. Nothing is mutated and nothing is expired:
-    the claimant releases a claim with ``agentic-task abandon``.
+    The record that decides is the one on the task's claim ref when a local
+    or remote-tracking claim ref exists: the checked-out branch may say
+    something else (blocked, or no record at all) while the claim stands.
+    Only tasks with no claim ref available fall back to the working-tree
+    record, and every finding names its source. Progress is the newest of
+    claimed_at, updated_at and the claim ref's commit time. Nothing is
+    mutated, nothing is fetched, and nothing is expired: the claimant
+    releases a claim with ``agentic-task abandon``.
     """
-    if not (repo / ".agents" / "tasks").is_dir():
-        return []
-    try:
-        with _task_directory(repo) as directory:
-            records = _task_records(directory)
-    except TaskPathError as exc:
-        return [Finding("warning", "stale-claims-unread", f"task records were not read: {exc}")]
-    ref_times = _local_claim_ref_times(repo)
     findings: list[Finding] = []
-    for record in records:
-        task = record.value
+    refs = _local_claim_refs(repo)
+    candidates: list[tuple[str, Mapping[str, Any], str, Optional[datetime]]] = []
+    for task_id, claim in refs.items():
+        record = _claim_record_at(repo, claim.sha, task_id)
+        if record is None:
+            findings.append(
+                Finding(
+                    "warning",
+                    "stale-claims-unread",
+                    f"claim ref {claim.ref} does not carry a valid record for task {task_id}",
+                )
+            )
+            continue
+        candidates.append((task_id, record, f"claim ref {claim.ref}", claim.committed))
+    if (repo / ".agents" / "tasks").is_dir():
+        try:
+            with _task_directory(repo) as directory:
+                records = _task_records(directory)
+        except TaskPathError as exc:
+            findings.append(
+                Finding("warning", "stale-claims-unread", f"task records were not read: {exc}")
+            )
+            records = []
+        for local in records:
+            if local.task_id not in refs:
+                candidates.append(
+                    (local.task_id, local.value, "the working tree (no claim ref available)", None)
+                )
+    for task_id, task, source, ref_time in sorted(candidates, key=lambda item: item[0]):
         if task.get("status") not in {"claimed", "in_progress"}:
             continue
         claimed_at = _parse_utc(task.get("claimed_at"))
         if claimed_at is None:
             continue
-        progress, source = claimed_at, "claimed_at"
-        for candidate, label in (
+        progress, label = claimed_at, "claimed_at"
+        for candidate, candidate_label in (
             (_parse_utc(task.get("updated_at")), "updated_at"),
-            (ref_times.get(record.task_id), "local claim ref"),
+            (ref_time, "the claim ref commit"),
         ):
             if candidate is not None and candidate > progress:
-                progress, source = candidate, label
+                progress, label = candidate, candidate_label
         age = now - progress
         if age <= timedelta(days=threshold_days):
             continue
@@ -637,10 +690,10 @@ def _stale_claim_findings(repo: Path, threshold_days: int, now: datetime) -> lis
             Finding(
                 "warning",
                 "stale-claim",
-                f"task {record.task_id} claimed by {task.get('claimed_by')} "
+                f"task {task_id} claimed by {task.get('claimed_by')} "
                 f"({task.get('runtime')}) has shown no progress for {age.days} days "
-                f"(last progress {progress.strftime('%Y-%m-%dT%H:%M:%SZ')} from {source}; "
-                f"threshold {threshold_days} days; remote claim refs not consulted). "
+                f"(last progress {progress.strftime('%Y-%m-%dT%H:%M:%SZ')} from {label}; "
+                f"record from {source}; threshold {threshold_days} days). "
                 "Only the claimant can release it, with agentic-task abandon.",
             )
         )
