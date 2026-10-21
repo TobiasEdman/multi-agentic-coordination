@@ -2078,3 +2078,49 @@ def test_doctor_names_a_claim_ref_without_a_valid_record(repo: Path, _doctor_clo
     assert result.exit_code == 0, result.output
     unread = [f for f in json.loads(result.output) if f["code"] == "stale-claims-unread"]
     assert unread and "refs/agentic-task/claims/0011" in unread[0]["message"]
+
+
+@pytest.mark.parametrize("tamper", ["goal", "claim_history"])
+def test_reclaim_refuses_a_local_record_whose_claim_identity_was_rewritten(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, tamper: str
+) -> None:
+    """Goals are immutable once claimed; a re-claim must not launder a rewrite.
+
+    The local record is schema-valid and still abandoned with the same
+    reason, so only the claim-identity comparison against the authoritative
+    abandonment can refuse it (review of #232, P2-2).
+    """
+    from agentic_task.goal_contract import goal_digest
+
+    _add_pending(repo, "0001", **_goal_fields())
+    _set_identity(monkeypatch, "te-codex", "codex")
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    assert _abandon(repo).exit_code == 0
+    task = _read_task(repo, "0001")
+    if tamper == "goal":
+        task["goal"] = {**task["goal"], "objective": "A different, wider objective."}
+        task["goal_sha256"] = goal_digest(task["goal"])
+        task["writer_goal_acknowledgement"]["goal_sha256"] = task["goal_sha256"]
+    else:
+        task["claim_history"] = [
+            {
+                "claimed_by": "someone-else",
+                "runtime": "claude",
+                "claimed_at": "2026-04-01T00:00:00Z",
+                "abandoned_at": None,
+                "abandon_reason": None,
+            }
+        ]
+    cli.validate_task(task)
+    (repo / ".agents/tasks/0001.json").write_text(json.dumps(task, indent=2) + "\n")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", f"rewrite {tamper}"], check=True)
+    authority_before = cli._local_claims(repo)["0001"]
+    before = _state(repo)
+
+    _set_identity(monkeypatch, "te-claude", "claude")
+    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0001"])
+
+    assert result.exit_code == 1, result.output
+    assert "local task identity differs from its authoritative claim" in result.output
+    assert _state(repo) == before
+    assert cli._local_claims(repo)["0001"] == authority_before
