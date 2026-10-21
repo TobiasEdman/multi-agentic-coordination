@@ -52,3 +52,20 @@ def test_on_disk_handoff_schema_matches_python_source() -> None:
     text = _HANDOFF_ON_DISK.read_text()
     assert json.loads(text) == HANDOFF_SCHEMA
     assert text == json.dumps(HANDOFF_SCHEMA, indent=2) + "\n"
+
+
+def test_packaged_schema_is_byte_identical_to_the_repository_mirror() -> None:
+    """The installer ships resources/schema.json; it must be the same bytes.
+
+    A value-equal copy with other formatting would change the installed
+    file's digest, which installer manifests and the V4 source pins record.
+    The previous packaged bytes are kept as schema-installer-v4.json for
+    migration and must never equal the current schema (task 0085).
+    """
+    resources = _REPO_ROOT / "src" / "agentic_task" / "resources"
+    packaged = (resources / "schema.json").read_bytes()
+    assert packaged == _ON_DISK.read_bytes()
+    assert packaged == (json.dumps(TASK_SCHEMA, indent=2) + "\n").encode()
+    previous = (resources / "schema-installer-v4.json").read_bytes()
+    assert previous != packaged
+    assert set(json.loads(previous)["properties"]) < set(TASK_SCHEMA["properties"])
