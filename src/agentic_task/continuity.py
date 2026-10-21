@@ -187,9 +187,15 @@ def normalize_remote_url(url: str) -> str | None:
     forms of one repository normalise equally on any forge. Every port is
     ignored, not only the default one: self-hosted forges commonly serve
     ssh on a non-standard port and https on 443 for the same repository.
-    The path keeps its case because path case is significant on some
-    forges; two clones must therefore use the same path casing. Local
-    paths and ``file://`` remotes identify no shared repository.
+    The path is lowercased too: GitHub, GitLab, Bitbucket, Gitea and Azure
+    DevOps resolve owner and repository names case-insensitively, so clones
+    that spell them differently share one key. On a self-hosted forge that
+    is case-sensitive, two repositories differing only in case would share
+    a key; that is accepted as rare. Azure DevOps ssh forms
+    (``ssh.dev.azure.com:v3/org/project/repo``, ``vs-ssh.visualstudio.com``)
+    and legacy ``<org>.visualstudio.com`` https URLs are written in the
+    ``dev.azure.com/org/project/_git/repo`` form. Local paths and
+    ``file://`` remotes identify no shared repository.
     """
     text = url.strip()
     if not text or any(ord(character) < 32 or ord(character) == 127 for character in text):
@@ -213,11 +219,16 @@ def normalize_remote_url(url: str) -> str | None:
     # A loopback remote names a repository on whichever machine runs Git.
     if not host or host in {"localhost", "[::1]"} or host.startswith("127.") or "%" in host:
         return None
-    segments = [segment for segment in path.split("/") if segment]
+    segments = [segment.lower() for segment in path.split("/") if segment]
     if segments and segments[-1].endswith(".git"):
         segments[-1] = segments[-1][: -len(".git")]
     if not segments or not segments[-1] or any(segment in {".", ".."} for segment in segments):
         return None
+    azure_ssh = host in {"ssh.dev.azure.com", "vs-ssh.visualstudio.com"}
+    if azure_ssh and len(segments) == 4 and segments[0] == "v3":
+        host, segments = "dev.azure.com", [segments[1], segments[2], "_git", segments[3]]
+    elif host.endswith(".visualstudio.com") and len(segments) == 3 and segments[1] == "_git":
+        host, segments = "dev.azure.com", [host.split(".", 1)[0], *segments]
     return "/".join([host, *segments])
 
 

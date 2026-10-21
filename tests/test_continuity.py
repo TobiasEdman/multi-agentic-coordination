@@ -2733,8 +2733,15 @@ def _path_key(repo: Path) -> str:
             "ssh://git@git.example.org:2222/team/project.git",
             "git://git.example.org/team/project",
         ),
+        (
+            "https://dev.azure.com/Org/Team/_git/project",
+            "https://org@dev.azure.com/Org/Team/_git/project",
+            "git@ssh.dev.azure.com:v3/Org/Team/project",
+            "Org@vs-ssh.visualstudio.com:v3/Org/Team/project",
+            "https://org.visualstudio.com/Team/_git/project",
+        ),
     ],
-    ids=["github", "gitlab-nested", "self-hosted"],
+    ids=["github", "gitlab-nested", "self-hosted", "azure-devops"],
 )
 def test_https_and_ssh_forms_of_one_repository_share_one_key(
     tmp_path: Path, forms: tuple[str, ...]
@@ -2755,10 +2762,10 @@ def test_https_and_ssh_forms_of_one_repository_share_one_key(
     assert "@" not in identity["remote"] and "token" not in identity["remote"]
 
 
-def test_remote_normalisation_keeps_path_case_and_rejects_local_remotes() -> None:
+def test_remote_normalisation_lowercases_the_path_and_rejects_local_remotes() -> None:
     normalize = continuity.normalize_remote_url
-    assert normalize("git@HOST.example:Team/Repo.git") == "host.example/Team/Repo"
-    assert normalize("https://host.example/team/repo") != normalize("https://host.example/Team/Repo")
+    assert normalize("git@HOST.example:Team/Repo.GIT") == "host.example/team/repo"
+    assert normalize("https://host.example/team/repo") == normalize("https://host.example/Team/Repo")
     for local in ("/srv/git/repo.git", "../repo", "file:///srv/git/repo.git",
                   "ssh://localhost/repo", "https://127.0.0.1/a/b", "https://host.example/",
                   "https://host.example/a/../b", ""):
@@ -2794,10 +2801,11 @@ def test_clones_and_worktrees_share_the_key_but_namesakes_do_not(tmp_path: Path)
          "-m", "init")
     worktree = tmp_path / "first-worktree"
     _git(first, "worktree", "add", "-q", "-b", "side", str(worktree))
+    recased = _bare_repo(tmp_path, "recased", ("origin", "https://GitHub.com/OWNER/Project.git"))
     namesake = _bare_repo(tmp_path, "namesake", ("origin", "https://github.com/Other/project"))
     other_forge = _bare_repo(tmp_path, "forge", ("origin", "https://gitlab.com/Owner/project"))
 
-    keys = {repository_identity(path)["key"] for path in (first, second, worktree)}
+    keys = {repository_identity(path)["key"] for path in (first, second, worktree, recased)}
     assert len(keys) == 1
     assert repository_identity(first)["legacy_key"] != repository_identity(second)["legacy_key"]
     assert repository_identity(namesake)["key"] not in keys
@@ -3015,6 +3023,7 @@ def test_remote_url_is_read_from_config_like_git_reads_it(tmp_path: Path) -> Non
         config.read_text()
         + '[Remote "up\\"stream"] url = "git@github.com:Owner/project.git" # note\n'
         + "[remote.Origin]\n\tURL = https://gitlab.com/owner/other ; comment\n"
+        + "\turl = https://gitlab.com/owner/second-url\n"
         + '[branch "main"]\n\turl = https://example.org/not/a-remote\n'
     )
     listed = subprocess.run(
