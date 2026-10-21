@@ -27,7 +27,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator, Mapping, NoReturn, Optional
@@ -50,7 +50,7 @@ from agentic_task.coordination import paths_overlap
 from agentic_task.channels import load_inventory, render_inventory
 from agentic_task.comms_cli import comms_app
 from agentic_task.verdict_publication import verdict_app
-from agentic_task.doctor import findings_as_json, run_doctor
+from agentic_task.doctor import Finding, findings_as_json, run_doctor
 from agentic_task.dryrun import dry_run
 from agentic_task.github_integration import GitHubError, GitHubTargetMoved
 from agentic_task.governance_cli import register_governance_cli
@@ -135,6 +135,8 @@ _LOCAL_CLAIM_PREFIX = "refs/agentic-task/claims"
 _AGENT_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _TASK_FILE_PATTERN = re.compile(r"(?P<id>[0-9]{4})\.json")
 _MAX_TASK_BYTES = 1024 * 1024
+_STALE_CLAIM_DAYS_DEFAULT = 14
+_STALE_CLAIM_DAYS_ENV = "AGENTIC_STALE_CLAIM_DAYS"
 
 
 @dataclass(frozen=True)
@@ -471,6 +473,15 @@ def doctor(
         dir_okay=False,
         help="Explicit CLI to inspect, avoiding PATH changes by uv; requires --runtime-home.",
     ),
+    stale_days: Optional[int] = typer.Option(
+        None,
+        "--stale-days",
+        min=1,
+        help=(
+            "Report claims with no progress for more than this many days as stale "
+            f"(default {_STALE_CLAIM_DAYS_DEFAULT}, or ${_STALE_CLAIM_DAYS_ENV})."
+        ),
+    ),
 ) -> None:
     """Verify agent-collaboration posture mechanically (task 0012).
 
@@ -485,10 +496,17 @@ def doctor(
     each one is reachable — because that is the orientation a fresh session
     needs before it coordinates. ``--json`` stays a findings array so existing
     consumers keep working.
+
+    Claimed tasks whose last progress is older than the stale threshold are
+    reported as ``stale-claim`` warnings naming claimant and age (task 0085).
+    The report is offline and read-only: it uses the task records and local
+    claim refs, never the remote, and changes nothing.
     """
     if runtime_cli is not None and runtime_home is None:
         raise typer.BadParameter("requires --runtime-home", param_hint="--runtime-cli")
+    threshold = _stale_claim_threshold(stale_days)
     findings = run_doctor(repo)
+    findings.extend(_stale_claim_findings(repo, threshold, _doctor_now()))
     if runtime_home is not None:
         from agentic_task.runtime_doctor import inspect_runtime
 
@@ -501,6 +519,10 @@ def doctor(
     else:
         typer.echo(render_inventory(load_inventory(repo)))
         typer.echo(_claim_authority_binding_line())
+        typer.echo(
+            f"stale claims: threshold {threshold} days; offline from task records and local "
+            "claim refs (remote claim refs not consulted)"
+        )
         for finding in findings:
             typer.echo(f"{finding.severity.upper():7} {finding.code}: {finding.message}")
         errors = sum(1 for f in findings if f.severity == "error")
@@ -514,6 +536,115 @@ def doctor(
         # inspection returns 3 for incomplete evidence. Exit 2 is reserved
         # for argument/usage errors where the inspection did not run.
         raise typer.Exit(3)
+
+
+def _doctor_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _stale_claim_threshold(option: Optional[int]) -> int:
+    """--stale-days, else $AGENTIC_STALE_CLAIM_DAYS, else 14; whole days >= 1."""
+    if option is not None:
+        return option
+    raw = os.environ.get(_STALE_CLAIM_DAYS_ENV, "").strip()
+    if not raw:
+        return _STALE_CLAIM_DAYS_DEFAULT
+    if re.fullmatch(r"[0-9]{1,5}", raw) is None or int(raw) < 1:
+        raise typer.BadParameter(
+            "must be a whole number of days, at least 1", param_hint=_STALE_CLAIM_DAYS_ENV
+        )
+    return int(raw)
+
+
+def _parse_utc(value: object) -> Optional[datetime]:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+
+
+def _local_claim_ref_times(repo: Path) -> dict[str, datetime]:
+    """Newest committer time per task over local and remote-tracking claim refs.
+
+    Offline by design: only refs already present locally are read. A
+    repository that is not a Git checkout simply has none.
+    """
+    try:
+        listed = _git(
+            repo,
+            "for-each-ref",
+            "--format=%(refname) %(committerdate:unix)",
+            f"{_LOCAL_CLAIM_PREFIX}/",
+            "refs/remotes/",
+            check=False,
+        )
+    except (OSError, VerifiedContextError):
+        return {}
+    if listed.returncode != 0:
+        return {}
+    times: dict[str, datetime] = {}
+    for line in listed.stdout.splitlines():
+        ref, _, stamp = line.rpartition(" ")
+        match = re.fullmatch(
+            r"(?:refs/agentic-task/claims|refs/remotes/[^/]+/agentic-task/claims)/([0-9]{4})", ref
+        )
+        if match is None or not stamp.isdigit():
+            continue
+        when = datetime.fromtimestamp(int(stamp), timezone.utc)
+        task_id = match.group(1)
+        if task_id not in times or when > times[task_id]:
+            times[task_id] = when
+    return times
+
+
+def _stale_claim_findings(repo: Path, threshold_days: int, now: datetime) -> list[Finding]:
+    """Warn about claimed tasks with no progress for longer than the threshold.
+
+    Progress is the newest of claimed_at, updated_at and the commit time of a
+    local claim ref for the task. Nothing is mutated and nothing is expired:
+    the claimant releases a claim with ``agentic-task abandon``.
+    """
+    if not (repo / ".agents" / "tasks").is_dir():
+        return []
+    try:
+        with _task_directory(repo) as directory:
+            records = _task_records(directory)
+    except TaskPathError as exc:
+        return [Finding("warning", "stale-claims-unread", f"task records were not read: {exc}")]
+    ref_times = _local_claim_ref_times(repo)
+    findings: list[Finding] = []
+    for record in records:
+        task = record.value
+        if task.get("status") not in {"claimed", "in_progress"}:
+            continue
+        claimed_at = _parse_utc(task.get("claimed_at"))
+        if claimed_at is None:
+            continue
+        progress, source = claimed_at, "claimed_at"
+        for candidate, label in (
+            (_parse_utc(task.get("updated_at")), "updated_at"),
+            (ref_times.get(record.task_id), "local claim ref"),
+        ):
+            if candidate is not None and candidate > progress:
+                progress, source = candidate, label
+        age = now - progress
+        if age <= timedelta(days=threshold_days):
+            continue
+        findings.append(
+            Finding(
+                "warning",
+                "stale-claim",
+                f"task {record.task_id} claimed by {task.get('claimed_by')} "
+                f"({task.get('runtime')}) has shown no progress for {age.days} days "
+                f"(last progress {progress.strftime('%Y-%m-%dT%H:%M:%SZ')} from {source}; "
+                f"threshold {threshold_days} days; remote claim refs not consulted). "
+                "Only the claimant can release it, with agentic-task abandon.",
+            )
+        )
+    return findings
 
 
 @app.command(name="list")

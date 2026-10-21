@@ -1857,3 +1857,126 @@ def test_reclaim_refuses_without_an_exact_authoritative_abandonment(
     assert result.exit_code == 1, result.output
     assert message in result.output
     assert _state(repo) == before
+
+
+# ── doctor: stale claims (task 0085) ────────────────────────────────────────
+
+DOCTOR_NOW = "2026-10-21T00:00:00Z"
+
+
+def _claimed_task(repo: Path, task_id: str, claimed_at: str, **overrides: Any) -> None:
+    fields: dict[str, Any] = {
+        "status": "claimed",
+        "claimed_by": "te-codex",
+        "runtime": "codex",
+        "claimed_at": claimed_at,
+        "updated_at": claimed_at,
+    }
+    fields.update(overrides)
+    _add_pending(repo, task_id, **fields)
+
+
+def _stale(repo: Path, *extra: str) -> list[dict[str, str]]:
+    result = runner.invoke(app, ["doctor", str(repo), "--json", *extra])
+    assert result.exit_code == 0, result.output
+    return [f for f in json.loads(result.output) if f["code"] == "stale-claim"]
+
+
+@pytest.fixture
+def _doctor_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime
+
+    fixed = datetime.fromisoformat(DOCTOR_NOW.replace("Z", "+00:00"))
+    monkeypatch.setattr(cli, "_doctor_now", lambda: fixed)
+    monkeypatch.delenv("AGENTIC_STALE_CLAIM_DAYS", raising=False)
+
+
+def test_doctor_reports_stale_claims_by_claimant_and_age_without_mutation(
+    repo: Path, _doctor_clock: None
+) -> None:
+    _claimed_task(repo, "0001", "2026-01-01T00:00:00Z")
+    _claimed_task(repo, "0002", "2026-10-19T00:00:00Z")
+    _claimed_task(repo, "0003", "2026-10-01T00:00:00Z", status="in_progress")
+    _add_pending(repo, "0004")
+    _add_pending(
+        repo,
+        "0005",
+        status="completed",
+        claimed_by="te-codex",
+        runtime="codex",
+        claimed_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-02T00:00:00Z",
+    )
+    before = (_head_sha(repo), _refs(repo), _git_status(repo))
+    files = {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")}
+
+    stale = _stale(repo)
+    human = runner.invoke(app, ["doctor", str(repo)])
+
+    assert [f["message"].split()[1] for f in stale] == ["0001", "0003"]
+    assert all(f["severity"] == "warning" for f in stale)
+    assert "task 0001 claimed by te-codex (codex) has shown no progress for 293 days" in stale[0]["message"]
+    assert "from claimed_at" in stale[0]["message"]
+    assert "remote claim refs not consulted" in stale[0]["message"]
+    assert "for 20 days" in stale[1]["message"]
+    assert human.exit_code == 0, human.output
+    assert "stale claims: threshold 14 days" in human.output
+    assert "remote claim refs not consulted" in human.output
+    assert "WARNING stale-claim: task 0001 claimed by te-codex" in human.output
+    assert (_head_sha(repo), _refs(repo), _git_status(repo)) == before
+    assert {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")} == files
+
+
+def test_doctor_stale_threshold_option_and_environment(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, _doctor_clock: None
+) -> None:
+    _claimed_task(repo, "0001", "2026-10-01T00:00:00Z")  # 20 days
+    assert len(_stale(repo)) == 1
+    assert _stale(repo, "--stale-days", "21") == []
+    assert len(_stale(repo, "--stale-days", "19")) == 1
+    monkeypatch.setenv("AGENTIC_STALE_CLAIM_DAYS", "30")
+    assert _stale(repo) == []
+    assert len(_stale(repo, "--stale-days", "5")) == 1  # the option wins
+    for bad in ("0", "-3", "two weeks"):
+        monkeypatch.setenv("AGENTIC_STALE_CLAIM_DAYS", bad)
+        result = runner.invoke(app, ["doctor", str(repo), "--json"])
+        assert result.exit_code == 2, result.output
+        assert "AGENTIC_STALE_CLAIM_DAYS" in result.output
+    monkeypatch.delenv("AGENTIC_STALE_CLAIM_DAYS")
+    assert runner.invoke(app, ["doctor", str(repo), "--stale-days", "0"]).exit_code == 2
+
+
+def test_doctor_counts_later_progress_on_the_record_or_a_local_claim_ref(
+    repo: Path, _doctor_clock: None
+) -> None:
+    _claimed_task(repo, "0001", "2026-01-01T00:00:00Z", updated_at="2026-10-15T00:00:00Z")
+    _claimed_task(repo, "0002", "2026-01-01T00:00:00Z")
+    assert [f["message"].split()[1] for f in _stale(repo)] == ["0002"]
+    environment = {
+        **os.environ,
+        "GIT_COMMITTER_DATE": "2026-10-18T00:00:00+0000",
+        "GIT_AUTHOR_DATE": "2026-10-18T00:00:00+0000",
+    }
+    progress = subprocess.run(
+        ["git", "-C", str(repo), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "progress"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=environment,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0002", progress], check=True
+    )
+    assert _stale(repo) == []
+    # A remote-tracking claim ref fetched earlier counts the same way, offline.
+    subprocess.run(["git", "-C", str(repo), "update-ref", "-d", "refs/agentic-task/claims/0002"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/agentic-task/claims/0002", progress],
+        check=True,
+    )
+    assert _stale(repo) == []
+
+
+def test_doctor_without_task_records_reports_no_stale_claims(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["doctor", str(tmp_path), "--json"])
+    assert [f for f in json.loads(result.output) if f["code"].startswith("stale-claim")] == []
