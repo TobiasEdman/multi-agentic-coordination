@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -2678,3 +2679,324 @@ def test_wake_cursor_can_reread_long_ids_and_expire_them(tmp_path):
         assert len(json.loads((directory / "receiver.json").read_text())["seen"]) == 1
     finally:
         os.close(descriptor)
+
+
+# ---------------------------------------------------------------------------
+# Forge-neutral repository key (task 0083).
+# ---------------------------------------------------------------------------
+_KEY_SHAPE = r"[A-Za-z0-9._-]+--[0-9a-f]{12}"
+
+
+def _git(repo: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(repo), *args], check=True, capture_output=True)
+
+
+def _bare_repo(tmp_path: Path, name: str, *remotes: tuple[str, str]) -> Path:
+    root = tmp_path / name
+    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+    for remote, url in remotes:
+        _git(root, "remote", "add", remote, url)
+    return root
+
+
+def _path_key(repo: Path) -> str:
+    common = Path(
+        subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    ).resolve()
+    return f"{common.parent.name}--{hashlib.sha256(str(common).encode()).hexdigest()[:12]}"
+
+
+@pytest.mark.parametrize(
+    "forms",
+    [
+        (
+            "https://github.com/Owner/project.git",
+            "https://github.com/Owner/project",
+            "https://token:x-oauth@GitHub.com:443/Owner/project.git/",
+            "git@github.com:Owner/project.git",
+            "ssh://git@github.com/Owner/project",
+            "ssh://git@github.com:22/Owner/project.git",
+        ),
+        (
+            "https://gitlab.com/group/subgroup/project.git",
+            "git@gitlab.com:group/subgroup/project.git",
+            "ssh://git@GITLAB.COM/group/subgroup/project/",
+            "https://user@gitlab.com/group/subgroup/project",
+        ),
+        (
+            "https://git.example.org/team/project.git",
+            "http://git.example.org:8080/team/project",
+            "git@git.example.org:team/project.git",
+            "ssh://git@git.example.org:2222/team/project.git",
+            "git://git.example.org/team/project",
+        ),
+    ],
+    ids=["github", "gitlab-nested", "self-hosted"],
+)
+def test_https_and_ssh_forms_of_one_repository_share_one_key(
+    tmp_path: Path, forms: tuple[str, ...]
+) -> None:
+    repo = _bare_repo(tmp_path, "local-dir-name", ("origin", forms[0]))
+    identities = []
+    for url in forms:
+        _git(repo, "remote", "set-url", "origin", url)
+        identities.append(repository_identity(repo))
+
+    assert {identity["key"] for identity in identities} == {identities[0]["key"]}
+    identity = identities[0]
+    assert identity["basis"] == "remote"
+    assert identity["name"] == "project"
+    assert identity["key"].startswith("project--")
+    assert re.fullmatch(_KEY_SHAPE, identity["key"])
+    assert identity["legacy_key"] == _path_key(repo)
+    assert "@" not in identity["remote"] and "token" not in identity["remote"]
+
+
+def test_remote_normalisation_keeps_path_case_and_rejects_local_remotes() -> None:
+    normalize = continuity.normalize_remote_url
+    assert normalize("git@HOST.example:Team/Repo.git") == "host.example/Team/Repo"
+    assert normalize("https://host.example/team/repo") != normalize("https://host.example/Team/Repo")
+    for local in ("/srv/git/repo.git", "../repo", "file:///srv/git/repo.git",
+                  "ssh://localhost/repo", "https://127.0.0.1/a/b", "https://host.example/",
+                  "https://host.example/a/../b", ""):
+        assert normalize(local) is None, local
+
+
+def test_repository_without_usable_remote_keeps_the_path_key(repo: Path, tmp_path: Path) -> None:
+    identity = repository_identity(repo)
+    assert identity["basis"] == "path"
+    assert identity["key"] == identity["legacy_key"] == _path_key(repo)
+    assert identity["remote"] == ""
+
+    local = _bare_repo(tmp_path, "local", ("origin", str(repo)))
+    assert repository_identity(local)["basis"] == "path"
+    ambiguous = _bare_repo(
+        tmp_path, "ambiguous",
+        ("upstream", "https://github.com/a/project"), ("fork", "https://github.com/b/project"),
+    )
+    assert repository_identity(ambiguous)["key"] == _path_key(ambiguous)
+    single = _bare_repo(tmp_path, "single", ("upstream", "https://github.com/a/project"))
+    with_origin = _bare_repo(
+        tmp_path, "with-origin",
+        ("upstream", "https://github.com/b/project"), ("origin", "https://github.com/a/project"),
+    )
+    assert repository_identity(single)["basis"] == "remote"
+    assert repository_identity(single)["key"] == repository_identity(with_origin)["key"]
+
+
+def test_clones_and_worktrees_share_the_key_but_namesakes_do_not(tmp_path: Path) -> None:
+    first = _bare_repo(tmp_path, "first", ("origin", "git@github.com:Owner/project.git"))
+    second = _bare_repo(tmp_path, "elsewhere", ("origin", "https://github.com/Owner/project"))
+    _git(first, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty",
+         "-m", "init")
+    worktree = tmp_path / "first-worktree"
+    _git(first, "worktree", "add", "-q", "-b", "side", str(worktree))
+    namesake = _bare_repo(tmp_path, "namesake", ("origin", "https://github.com/Other/project"))
+    other_forge = _bare_repo(tmp_path, "forge", ("origin", "https://gitlab.com/Owner/project"))
+
+    keys = {repository_identity(path)["key"] for path in (first, second, worktree)}
+    assert len(keys) == 1
+    assert repository_identity(first)["legacy_key"] != repository_identity(second)["legacy_key"]
+    assert repository_identity(namesake)["key"] not in keys
+    assert repository_identity(other_forge)["key"] not in keys
+    assert repository_identity(namesake)["name"] == repository_identity(first)["name"]
+
+
+def _corrections_add(repo: Path, root: Path, what: str) -> dict[str, object]:
+    return continuity.record_correction(repo, "claude", "sess-1", severity="nit", what=what,
+                                        root=root)
+
+
+def test_lone_path_keyed_stores_move_to_the_forge_key_once(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    legacy = repository_identity(repo)["key"]
+    sent = send_message(repo, "claude", "sender", "before migration", root=root)
+    checkpoint = write_checkpoint(repo, "codex", "s", "slug", "drift", "body", root=root)
+    correction = _corrections_add(repo, root, "before migration")
+    (root / "session-inbox" / f"{legacy}.archive.jsonl").write_text('{"id": "old-archived"}\n')
+
+    _git(repo, "remote", "add", "origin", "git@github.com:Owner/demo.git")
+    identity = repository_identity(repo)
+    assert identity["legacy_key"] == legacy and identity["key"] != legacy
+    report = continuity.migrate_repository_key(identity, root)
+
+    key = identity["key"]
+    assert report["migrated"] is True
+    assert report["stores"]["session-inbox"]["live"]["action"] == "moved"
+    for old in continuity._legacy_store_paths(root, legacy):
+        assert not os.path.lexists(old), old
+    inbox = [json.loads(line) for line in
+             (root / "session-inbox" / f"{key}.jsonl").read_text().splitlines()]
+    assert [record["id"] for record in inbox] == [sent["message"]["id"]]
+    assert "old-archived" in (root / "session-inbox" / f"{key}.archive.jsonl").read_text()
+    moved = root / "checkpoints" / key / Path(checkpoint["path"]).name
+    assert moved.is_file() and moved.read_text().endswith("body\n")
+    listing = continuity.list_corrections(repo, root=root)
+    assert [item["id"] for item in listing["corrections"]] == [correction["correction"]["id"]]
+    marker = json.loads((root / "key-migrations" / f"{legacy}.json").read_text())
+    assert marker["from"] == legacy and marker["to"] == key
+
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    again = continuity.migrate_repository_key(identity, root)
+    assert again["migrated"] is False
+    assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+    assert recall(repo, root=root)["checkpoints"][0]["path"] == str(moved)
+
+
+def test_both_stores_are_merged_by_id_in_timestamp_order(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    legacy = repository_identity(repo)["key"]
+    _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
+    key = repository_identity(repo)["key"]
+    inbox = root / "session-inbox"
+    inbox.mkdir(parents=True)
+    expiry = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+
+    def line(record_id: str, ts: str, message: str = "m") -> str:
+        return json.dumps({"id": record_id, "ts": ts, "expires_at": expiry, "message": message})
+
+    (inbox / f"{legacy}.jsonl").write_text("\n".join([
+        line("a", "2026-10-20T10:00:00Z"), line("c", "2026-10-20T12:00:00Z"),
+        line("dup", "2026-10-20T13:00:00Z"), line("clash", "2026-10-20T14:00:00Z", "old"),
+    ]) + "\n")
+    (inbox / f"{key}.jsonl").write_text("\n".join([
+        line("b", "2026-10-20T11:00:00Z"), line("dup", "2026-10-20T13:00:00Z"),
+        line("clash", "2026-10-20T14:00:00Z", "new"), line("d", "2026-10-20T15:00:00Z"),
+    ]) + "\n")
+    checkpoints = root / "checkpoints"
+    (checkpoints / legacy).mkdir(parents=True)
+    (checkpoints / key).mkdir()
+    (checkpoints / legacy / "same.md").write_text("same\n")
+    (checkpoints / key / "same.md").write_text("same\n")
+    (checkpoints / legacy / "clash.md").write_text("legacy\n")
+    (checkpoints / key / "clash.md").write_text("current\n")
+    (checkpoints / legacy / "only-old.md").write_text("old\n")
+
+    report = send_message(repo, "codex", "sender", "after", root=root)
+
+    records = [json.loads(text) for text in (inbox / f"{key}.jsonl").read_text().splitlines()]
+    ids = [record["id"] for record in records]
+    assert ids == ["a", "b", "c", "dup", "clash", "d", report["message"]["id"]]
+    assert next(r for r in records if r["id"] == "clash")["message"] == "old"
+    archived = (inbox / f"{key}.archive.jsonl").read_text()
+    assert '"message": "new"' in archived
+    assert not (inbox / f"{legacy}.jsonl").exists()
+    names = sorted(path.name for path in (checkpoints / key).iterdir())
+    assert names == ["clash.from-" + legacy + ".md", "clash.md", "only-old.md", "same.md"]
+    assert not (checkpoints / legacy).exists()
+
+    snapshot = (inbox / f"{key}.jsonl").read_bytes()
+    assert continuity.migrate_repository_key(repository_identity(repo), root)["migrated"] is False
+    assert (inbox / f"{key}.jsonl").read_bytes() == snapshot
+
+
+def test_legacy_store_written_after_migration_is_folded_in_again(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "continuity"
+    legacy = repository_identity(repo)["key"]
+    _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
+    first = send_message(repo, "claude", "s", "new code", root=root)
+    old_hook_record = {**first["message"], "id": "1-deadbeef", "message": "old hook"}
+    continuity._append_jsonl(root / "session-inbox" / f"{legacy}.jsonl", old_hook_record)
+
+    payload = {"session_id": "receiver", "cwd": str(repo), "transcript_path": ""}
+    offered = hook_inbox(payload, "codex", root=root)
+
+    context = offered["hookSpecificOutput"]["additionalContext"]
+    assert "new code" in context and "old hook" in context
+    assert not (root / "session-inbox" / f"{legacy}.jsonl").exists()
+
+
+def test_delivery_cursor_survives_migration_without_redelivery(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "continuity"
+    transcript = tmp_path / "codex.jsonl"
+    transcript.write_text("")
+    send_message(repo, "claude", "sender", "deliver once", root=root)
+    payload = {"session_id": "receiver", "cwd": str(repo), "transcript_path": str(transcript)}
+    offered = hook_inbox(payload, "codex", root=root)
+    transcript.write_text(offered["hookSpecificOutput"]["additionalContext"])
+    hook_inbox_ack(payload, "codex", root=root)
+
+    _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
+    assert hook_inbox(payload, "codex", root=root) is None
+    key = repository_identity(repo)["key"]
+    assert "deliver once" in (root / "session-inbox" / f"{key}.jsonl").read_text()
+
+
+def test_old_liveness_and_wake_records_still_resolve_after_migration(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "continuity"
+    hook_cadence({"session_id": "peer", "cwd": str(repo)}, "codex", root=root)
+    payload = {"session_id": "thread-1", "cwd": str(repo)}
+    continuity._register_wake_target(payload, "codex", repository_identity(repo), root)
+    legacy = repository_identity(repo)["key"]
+    _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
+    identity = repository_identity(repo)
+    assert identity["key"] != legacy
+
+    sent = send_message(repo, "claude", "me", "hello", root=root,
+                        recipient_runtime="codex", recipient_session="peer")
+    assert sent["message"]["to"] == continuity._session_component("codex", "peer")
+    broadcast = {"id": "x", "from": "claude-0000000000000000"}
+    targets = continuity._read_codex_wake_targets(identity, broadcast, root)
+    assert [target["thread_id"] for target in targets] == ["thread-1"]
+    stranger = {**identity, "key": "other--000000000000", "legacy_key": "other--000000000001"}
+    assert continuity._read_codex_wake_targets(stranger, broadcast, root) == []
+
+
+def test_unmergeable_ledgers_fail_closed_and_keep_the_legacy_store(
+    repo: Path, tmp_path: Path
+) -> None:
+    from agentic_task import comms_protocol as cp
+
+    root = tmp_path / "continuity"
+    legacy = repository_identity(repo)["key"]
+    _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
+    identity = repository_identity(repo)
+    ts = datetime.now(timezone.utc).isoformat()
+    registration = {"schema_version": "1", "kind": "expectation", "event": "registered",
+                    "ts": ts, "from_runtime": "codex", "expectation_id": "review",
+                    "work_object": "Example/project#1", "what": "Review",
+                    "addressee_runtime": "claude"}
+    cp.append_record(cp.ledger_path(root, legacy), registration, initialize=True)
+    cp.append_record(cp.ledger_path(root, identity["key"]),
+                     {**registration, "what": "Review again"}, initialize=True)
+
+    with pytest.raises(ContinuityError, match="comms-protocol.*reconcile"):
+        continuity.migrate_repository_key(identity, root, need=("comms-protocol",))
+    assert cp.ledger_path(root, legacy).exists()
+    assert not (root / "key-migrations" / f"{legacy}.json").exists()
+    report = continuity.migrate_repository_key(identity, root, need=("session-inbox",))
+    assert "comms-protocol" in report["failures"]
+    assert hook_cadence({"session_id": "s", "cwd": str(repo)}, "claude", root=root) is None
+
+
+def test_received_handoff_accepts_forge_key_and_own_legacy_key_only(
+    repo: Path, tmp_path: Path
+) -> None:
+    legacy_record = validate_handoff(_handoff(repo), repo)
+    _git(repo, "remote", "add", "origin", "git@gitlab.example.org:team/demo.git")
+    identity = repository_identity(repo)
+    forge_record = validate_handoff(_handoff(repo), repo)
+
+    assert legacy_record["repository_key"] == identity["legacy_key"]
+    assert forge_record["repository_key"] == identity["key"] != identity["legacy_key"]
+    assert validate_received_handoff(forge_record, repo)["repository_key"] == identity["key"]
+    assert validate_received_handoff(legacy_record, repo)
+    for other in ("demo--000000000000", "other--" + identity["key"].rsplit("--", 1)[1]):
+        with pytest.raises(ContinuityError, match="identity"):
+            validate_received_handoff({**forge_record, "repository_key": other}, repo)
+
+    clone = tmp_path / "other-machine" / "checkout"
+    subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
+    _git(clone, "remote", "set-url", "origin", "https://gitlab.example.org/team/demo")
+    assert validate_received_handoff(forge_record, clone)["repository_key"] == identity["key"]
+    with pytest.raises(ContinuityError, match="identity"):
+        validate_received_handoff(legacy_record, clone)

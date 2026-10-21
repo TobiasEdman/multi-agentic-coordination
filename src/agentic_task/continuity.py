@@ -172,20 +172,122 @@ def _run_git(repo: Path, *args: str) -> str:
     return result.stdout.strip()
 
 
+_URL_SCHEME = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<rest>.*)", re.DOTALL)
+# scp-like syntax: [user@]host:path, where no slash precedes the first colon.
+_SCP_LIKE = re.compile(r"(?:(?P<user>[^@/]*)@)?(?P<host>[^:/\[\]]+|\[[^\]/]+\]):(?P<path>.*)")
+_NETWORK_SCHEMES = frozenset({"ssh", "git+ssh", "ssh+git", "git", "http", "https"})
+_REMOTE_CONFIG_LINE = re.compile(r"remote\.(?P<name>.+)\.url\s+(?P<url>.+)")
+
+
+def normalize_remote_url(url: str) -> str | None:
+    """Return ``host/owner/.../repo`` for a forge URL, or None if unusable.
+
+    Scheme, credentials, port, a trailing ``.git`` and trailing slashes are
+    ignored and the host is lowercased, so the https, ssh:// and scp-like
+    forms of one repository normalise equally on any forge. Every port is
+    ignored, not only the default one: self-hosted forges commonly serve
+    ssh on a non-standard port and https on 443 for the same repository.
+    The path keeps its case because path case is significant on some
+    forges; two clones must therefore use the same path casing. Local
+    paths and ``file://`` remotes identify no shared repository.
+    """
+    text = url.strip()
+    if not text or any(ord(character) < 32 or ord(character) == 127 for character in text):
+        return None
+    match = _URL_SCHEME.fullmatch(text)
+    if match is not None:
+        if match["scheme"].lower() not in _NETWORK_SCHEMES:
+            return None
+        authority, _, path = match["rest"].partition("/")
+        host = authority.rpartition("@")[2]
+        if host.startswith("["):
+            host = host[: host.find("]") + 1] if "]" in host else ""
+        else:
+            host = host.partition(":")[0]
+    else:
+        scp = _SCP_LIKE.fullmatch(text)
+        if scp is None or "/" in text.split(":", 1)[0]:
+            return None
+        host, path = scp["host"], scp["path"]
+    host = host.strip().rstrip(".").lower()
+    # A loopback remote names a repository on whichever machine runs Git.
+    if not host or host in {"localhost", "[::1]"} or host.startswith("127.") or "%" in host:
+        return None
+    segments = [segment for segment in path.split("/") if segment]
+    if segments and segments[-1].endswith(".git"):
+        segments[-1] = segments[-1][: -len(".git")]
+    if not segments or not segments[-1] or any(segment in {".", ".."} for segment in segments):
+        return None
+    return "/".join([host, *segments])
+
+
+def _remote_url(top: Path) -> str | None:
+    """Return the configured URL of ``origin``, or of the only remote."""
+    result = subprocess.run(
+        [
+            os.environ.get("AGENTIC_GIT_EXECUTABLE", "git"),
+            "-C",
+            str(top),
+            "config",
+            "--local",
+            "--get-regexp",
+            r"^remote\..*\.url$",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if result.returncode not in (0, 1):
+        raise ContinuityError(f"not a readable Git repository: {top}")
+    urls: dict[str, list[str]] = {}
+    for line in result.stdout.splitlines():
+        parsed = _REMOTE_CONFIG_LINE.fullmatch(line.strip())
+        if parsed is not None:
+            urls.setdefault(parsed["name"], []).append(parsed["url"])
+    if "origin" in urls:
+        selected = urls["origin"]
+    elif len(urls) == 1:
+        selected = next(iter(urls.values()))
+    else:
+        return None
+    # A remote with several URLs is ambiguous; Git fetches from the first.
+    return selected[0]
+
+
 def repository_identity(repo: Path) -> dict[str, str]:
-    """Return a stable local identity shared by all worktrees of one repo."""
+    """Return the identity shared by every clone and worktree of one repo.
+
+    The key hashes the normalised URL of the ``origin`` remote (or of the
+    only remote), so every clone on every machine agrees on it. Without a
+    usable remote the key falls back to the historical hash of the local
+    Git common directory. ``legacy_key`` is always that path-based key, so
+    stores written before the forge key existed can be migrated and
+    handoffs written under it can still be validated by this clone.
+    """
     requested = require_verified_repo(repo)
     top = Path(_run_git(requested, "rev-parse", "--show-toplevel")).resolve()
     if top != requested:
         raise ContinuityError("repository path must be its exact Git top-level")
     common_text = _run_git(top, "rev-parse", "--path-format=absolute", "--git-common-dir")
     common = Path(common_text).resolve()
-    name = common.parent.name if common.name == ".git" else top.name
-    safe_name = _safe_component(name, fallback="repository")
-    digest = hashlib.sha256(str(common).encode()).hexdigest()[:12]
+    local_name = common.parent.name if common.name == ".git" else top.name
+    legacy_name = _safe_component(local_name, fallback="repository")
+    legacy_key = f"{legacy_name}--{hashlib.sha256(str(common).encode()).hexdigest()[:12]}"
+    raw_remote = _remote_url(top)
+    remote = normalize_remote_url(raw_remote) if raw_remote is not None else None
+    if remote is None:
+        safe_name, key, basis = legacy_name, legacy_key, "path"
+    else:
+        safe_name = _safe_component(remote.rsplit("/", 1)[-1], fallback="repository")
+        key = f"{safe_name}--{hashlib.sha256(remote.encode()).hexdigest()[:12]}"
+        basis = "remote"
     return {
         "name": safe_name,
-        "key": f"{safe_name}--{digest}",
+        "key": key,
+        "basis": basis,
+        "remote": remote or "",
+        "legacy_key": legacy_key,
         "root": str(top),
         "common_dir": str(common),
     }
@@ -274,7 +376,7 @@ def _active_session_record(
         not isinstance(value, dict)
         or value.get("runtime") != runtime
         or value.get("session") != component
-        or value.get("repository_key") != identity["key"]
+        or value.get("repository_key") not in repository_keys(identity)
     ):
         return None
     return value
@@ -420,6 +522,456 @@ def _json_bytes(value: Mapping[str, Any]) -> bytes:
     return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode()
 
 
+# ---------------------------------------------------------------------------
+# Repository-key migration (task 0083).
+#
+# The key used to hash the local Git common directory; it now hashes the
+# normalised remote URL. Stores named after the old path-based key are folded
+# into the forge key the first time new code touches them: a lone legacy store
+# is renamed, two stores are merged by record id in timestamp order, and the
+# legacy file disappears so nothing is read twice. Every step runs under the
+# store's own lock plus one per-key migration lock, is idempotent, and leaves
+# a marker. A legacy store that reappears later (an old hook on the same
+# machine) is folded in again on the next use.
+#
+# Per-session records (active sessions, Codex wake registrations, session
+# snapshots) are not rewritten: their readers accept this clone's legacy key,
+# and the next hook run rewrites them under the forge key. Delivery cursors in
+# session-inbox/.seen and .wake are keyed by session, not repository, and stay
+# valid because migrated inbox records keep their ids.
+# ---------------------------------------------------------------------------
+KEY_MIGRATION_DIR = "key-migrations"
+KEY_MIGRATION_SCHEMA_VERSION = "1"
+KEY_MIGRATION_STORES = (
+    "session-inbox",
+    "comms-protocol",
+    "expectation-consumers",
+    "corrections",
+    "checkpoints",
+)
+
+
+def repository_keys(identity: Mapping[str, str]) -> tuple[str, ...]:
+    """Keys under which records of this clone may have been written."""
+    return tuple(dict.fromkeys(key for key in (identity["key"], identity.get("legacy_key")) if key))
+
+
+def _legacy_store_paths(base: Path, legacy_key: str) -> list[Path]:
+    return [
+        base / "session-inbox" / f"{legacy_key}.jsonl",
+        base / "session-inbox" / f"{legacy_key}.archive.jsonl",
+        base / "comms-protocol" / f"{legacy_key}.jsonl",
+        base / "expectation-consumers" / f"{legacy_key}.json",
+        base / "corrections" / f"{legacy_key}.jsonl",
+        base / "checkpoints" / legacy_key,
+    ]
+
+
+def migrate_repository_key(
+    identity: Mapping[str, str],
+    base: Path | None = None,
+    *,
+    need: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Fold this clone's path-keyed stores into the forge key; idempotent.
+
+    ``need`` names the stores the caller is about to use. A failed step for
+    one of them raises, so the caller never acts on half its history; other
+    failures leave the legacy store in place, withhold the marker and are
+    retried on the next use. ``need=()`` never raises (advisory hooks).
+    """
+    root = Path(base) if base is not None else continuity_root()
+    key = identity["key"]
+    legacy = identity.get("legacy_key") or key
+    result: dict[str, Any] = {"from": legacy, "to": key, "migrated": False, "stores": {}}
+    if identity.get("basis") != "remote" or legacy == key:
+        return result
+    marker = root / KEY_MIGRATION_DIR / f"{legacy}.json"
+    pending = [path for path in _legacy_store_paths(root, legacy) if os.path.lexists(path)]
+    if not pending and marker.is_file():
+        return result
+    failures: dict[str, str] = {}
+    steps: tuple[tuple[str, Callable[[Path, str, str], dict[str, Any]]], ...] = (
+        ("session-inbox", _migrate_inbox_store),
+        ("comms-protocol", _migrate_ledger_store),
+        ("expectation-consumers", _migrate_consumer_store),
+        ("corrections", _migrate_corrections_store),
+        ("checkpoints", _migrate_checkpoint_store),
+    )
+    try:
+        with _locked(root / KEY_MIGRATION_DIR / f"{key}.lock"):
+            for store, step in steps:
+                try:
+                    result["stores"][store] = step(root, legacy, key)
+                except (ContinuityError, OSError, ValueError) as exc:
+                    failures[store] = f"{type(exc).__name__}: {exc}"
+            result["migrated"] = True
+            if not failures:
+                _atomic_write(
+                    marker,
+                    _json_bytes(
+                        {
+                            "schema_version": KEY_MIGRATION_SCHEMA_VERSION,
+                            "from": legacy,
+                            "to": key,
+                            "remote": identity.get("remote", ""),
+                            "migrated_at": utc_now(),
+                            "stores": result["stores"],
+                        }
+                    ),
+                )
+    except OSError as exc:
+        failures = {store: f"{type(exc).__name__}: {exc}" for store, _ in steps}
+    if failures:
+        result["failures"] = failures
+        required = set(KEY_MIGRATION_STORES if need is None else need)
+        blocking = sorted(required & set(failures))
+        if blocking:
+            detail = "; ".join(f"{store}: {failures[store]}" for store in blocking)
+            raise ContinuityError(
+                f"repository key migration from {legacy} to {key} is incomplete ({detail}). "
+                "The legacy store was left in place; repair or reconcile it and retry."
+            )
+    return result
+
+
+def _require_regular_store_file(path: Path) -> None:
+    marker = os.lstat(path)
+    if not stat.S_ISREG(marker.st_mode) or marker.st_uid != os.geteuid():
+        raise ContinuityError(f"refuse to migrate a non-regular or foreign store file: {path}")
+
+
+def _read_store_lines(path: Path) -> list[str]:
+    if not os.path.lexists(path):
+        return []
+    _require_regular_store_file(path)
+    return path.read_bytes().decode("utf-8", errors="surrogateescape").splitlines()
+
+
+def _timestamp(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.timestamp()
+
+
+def _record_id(record: Mapping[str, Any]) -> str | None:
+    value = record.get("id")
+    return value if isinstance(value, str) and value else None
+
+
+def _record_fingerprint(record: Mapping[str, Any]) -> str:
+    return json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _merge_record_lines(
+    legacy_lines: Sequence[str],
+    current_lines: Sequence[str],
+    *,
+    identify: Callable[[Mapping[str, Any]], str | None],
+    keep_conflicts: bool,
+) -> tuple[list[str], list[str]]:
+    """Union two JSONL record sequences by id, ordered by record timestamp.
+
+    Identical records collapse. A second, different record with an already
+    seen id is kept when ``keep_conflicts`` is set and returned separately
+    otherwise, so nothing is silently dropped. Equal timestamps keep legacy
+    records first and each source's own order. Lines that are not records
+    with an id are kept verbatim after the ordered records.
+    """
+    entries: list[tuple[float, int, int, str, str, str]] = []
+    unparsed: list[str] = []
+    unparsed_seen: set[str] = set()
+    for rank, lines in enumerate((legacy_lines, current_lines)):
+        for index, line in enumerate(lines):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except ValueError:
+                record = None
+            identity = identify(record) if isinstance(record, dict) else None
+            if identity is None or not isinstance(record, dict):
+                if line not in unparsed_seen:
+                    unparsed_seen.add(line)
+                    unparsed.append(line)
+                continue
+            moment = _timestamp(record.get("ts"))
+            entries.append(
+                (
+                    moment if moment is not None else float("inf"),
+                    rank,
+                    index,
+                    identity,
+                    _record_fingerprint(record),
+                    line,
+                )
+            )
+    entries.sort(key=lambda entry: entry[:3])
+    merged: list[str] = []
+    conflicts: list[str] = []
+    seen: dict[str, set[str]] = {}
+    for _, _, _, identity, fingerprint, line in entries:
+        variants = seen.setdefault(identity, set())
+        if fingerprint in variants:
+            continue
+        first = not variants
+        variants.add(fingerprint)
+        if first or keep_conflicts:
+            merged.append(line)
+        else:
+            conflicts.append(line)
+    return merged + unparsed, conflicts
+
+
+def _move_or_merge_lines(
+    old: Path,
+    new: Path,
+    *,
+    identify: Callable[[Mapping[str, Any]], str | None],
+    keep_conflicts: bool,
+    extra: Sequence[str] = (),
+    validate: Callable[[list[str]], None] | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Rename a lone legacy JSONL store or merge it into the current one."""
+    old_present = os.path.lexists(old)
+    if not old_present and not extra:
+        return {"action": "absent"}, []
+    if old_present:
+        _require_regular_store_file(old)
+    new_present = os.path.lexists(new)
+    if new_present:
+        _require_regular_store_file(new)
+    if old_present and not new_present and not extra:
+        legacy_lines = _read_store_lines(old)
+        if validate is not None:
+            validate([line for line in legacy_lines if line.strip()])
+        os.rename(old, new)
+        return {"action": "moved", "records": sum(1 for line in legacy_lines if line.strip())}, []
+    legacy_lines = [*_read_store_lines(old), *extra]
+    current_lines = _read_store_lines(new)
+    merged, conflicts = _merge_record_lines(
+        legacy_lines, current_lines, identify=identify, keep_conflicts=keep_conflicts
+    )
+    if validate is not None:
+        validate(merged)
+    content = ("\n".join(merged) + "\n") if merged else ""
+    _atomic_write(new, content.encode("utf-8", errors="surrogateescape"))
+    if old_present:
+        os.unlink(old)
+    return {"action": "merged", "records": len(merged), "conflicts": len(conflicts)}, conflicts
+
+
+def _migrate_inbox_store(base: Path, legacy: str, key: str) -> dict[str, Any]:
+    directory = base / "session-inbox"
+    old, new = directory / f"{legacy}.jsonl", directory / f"{key}.jsonl"
+    old_archive = directory / f"{legacy}.archive.jsonl"
+    new_archive = directory / f"{key}.archive.jsonl"
+    if not (os.path.lexists(old) or os.path.lexists(old_archive)):
+        return {"action": "absent"}
+    # The live lock also guards the archive: rotation writes it under that lock.
+    with _locked(directory / f"{old.name}.lock"), _locked(directory / f"{new.name}.lock"):
+        live, conflicts = _move_or_merge_lines(
+            old, new, identify=_record_id, keep_conflicts=False
+        )
+        # A same-id record with different content stays as archived evidence.
+        archive, _ = _move_or_merge_lines(
+            old_archive,
+            new_archive,
+            identify=_record_fingerprint,
+            keep_conflicts=True,
+            extra=conflicts,
+        )
+    return {"live": live, "archive": archive}
+
+
+def _migrate_ledger_store(base: Path, legacy: str, key: str) -> dict[str, Any]:
+    directory = base / "comms-protocol"
+    old, new = directory / f"{legacy}.jsonl", directory / f"{key}.jsonl"
+    if not os.path.lexists(old):
+        return {"action": "absent"}
+    from agentic_task import comms_protocol as protocol
+
+    def validate(lines: list[str]) -> None:
+        records = [json.loads(line) for line in lines]
+        for record in records:
+            protocol.validate_record(record)
+        protocol.check_references(records)
+        protocol.replay_expectations(records)
+
+    # Same lock files as comms_protocol.ledger_write_lock for both ledgers.
+    with _locked(directory / f"{old.name}.lock"), _locked(directory / f"{new.name}.lock"):
+        try:
+            report, _ = _move_or_merge_lines(
+                old, new, identify=_record_fingerprint, keep_conflicts=True, validate=validate
+            )
+        except ValueError as exc:
+            raise ContinuityError(
+                "legacy and current comms ledgers cannot be combined into one valid "
+                f"history ({exc}); reconcile them by hand"
+            ) from exc
+    return report
+
+
+def _consumer_journal_shape(value: Any, expected_key: str) -> dict[str, Any]:
+    if (
+        not isinstance(value, dict)
+        or value.get("schema_version") != 1
+        or value.get("repository_key") != expected_key
+        or not isinstance(value.get("bindings"), dict)
+        or not isinstance(value.get("history"), list)
+        or not isinstance(value.get("recovery_required"), list)
+        or _timestamp(value.get("initialized_at")) is None
+    ):
+        raise ContinuityError(f"consumer journal for {expected_key} is malformed; recover it")
+    return value
+
+
+def _merge_consumer_journals(
+    legacy: Mapping[str, Any], current: Mapping[str, Any], key: str
+) -> dict[str, Any]:
+    """Union two progress journals without making any attempt runnable again.
+
+    A binding present in only one journal is kept. When both journals bound
+    the same expectation differently, the current binding stays, the legacy
+    one is retained as history and the expectation becomes recovery-only.
+    The later ``initialized_at`` wins, which only widens recovery-only work.
+    """
+    merged = json.loads(json.dumps(current))
+    merged["repository_key"] = key
+    history = list(merged["history"])
+    recovery = set(merged["recovery_required"]) | set(legacy["recovery_required"])
+    for entry in legacy["history"]:
+        if entry not in history:
+            history.append(entry)
+    for expectation_id, binding in legacy["bindings"].items():
+        mine = merged["bindings"].get(expectation_id)
+        if mine is None:
+            merged["bindings"][expectation_id] = binding
+        elif mine != binding:
+            entry = {"expectation_id": expectation_id, "binding": binding}
+            if entry not in history:
+                history.append(entry)
+            recovery.add(expectation_id)
+    merged["history"] = history
+    merged["recovery_required"] = sorted(recovery)
+    if (_timestamp(legacy["initialized_at"]) or 0) > (_timestamp(current["initialized_at"]) or 0):
+        merged["initialized_at"] = legacy["initialized_at"]
+    return merged
+
+
+def _migrate_consumer_store(base: Path, legacy: str, key: str) -> dict[str, Any]:
+    directory = base / "expectation-consumers"
+    if not os.path.lexists(directory / f"{legacy}.json"):
+        return {"action": "absent"}
+    directory_fd = _open_nofollow_directory_fd(Path(os.path.abspath(directory)))
+    locks: list[int] = []
+    try:
+        marker = os.fstat(directory_fd)
+        if marker.st_uid != os.geteuid() or stat.S_IMODE(marker.st_mode) & 0o077:
+            raise ContinuityError("unsafe consumer journal directory")
+        # The consumer's own journal locks, taken in a fixed order.
+        for name in sorted({f"{legacy}.json.lock", f"{key}.json.lock"}):
+            lock = _private_wake_file(directory_fd, name, os.O_RDWR | os.O_CREAT)
+            locks.append(lock)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        missing = object()
+        old_value = _read_wake_json(directory_fd, f"{legacy}.json", missing)
+        if old_value is missing:
+            return {"action": "absent"}
+        old_value = _consumer_journal_shape(old_value, legacy)
+        current = _read_wake_json(directory_fd, f"{key}.json", missing)
+        if current is missing:
+            value = {**old_value, "repository_key": key}
+            action = "moved"
+        else:
+            value = _merge_consumer_journals(old_value, _consumer_journal_shape(current, key), key)
+            action = "merged"
+        raw = json.dumps(value, sort_keys=True).encode() + b"\n"
+        if len(raw) > 1024 * 1024:
+            raise ContinuityError("combined consumer journal exceeds 1 MiB; reconcile by hand")
+        _atomic_write_at(directory_fd, f"{key}.json", raw)
+        os.unlink(f"{legacy}.json", dir_fd=directory_fd)
+        return {"action": action, "bindings": len(value["bindings"])}
+    finally:
+        for lock in locks:
+            os.close(lock)
+        os.close(directory_fd)
+
+
+def _migrate_corrections_store(base: Path, legacy: str, key: str) -> dict[str, Any]:
+    directory = base / "corrections"
+    old, new = directory / f"{legacy}.jsonl", directory / f"{key}.jsonl"
+    if not os.path.lexists(old):
+        return {"action": "absent"}
+    with _locked(directory / f"{old.name}.lock"), _locked(directory / f"{new.name}.lock"):
+        report, _ = _move_or_merge_lines(old, new, identify=_record_id, keep_conflicts=True)
+    return report
+
+
+def _migrate_checkpoint_store(base: Path, legacy: str, key: str) -> dict[str, Any]:
+    directory = base / "checkpoints"
+    old, new = directory / legacy, directory / key
+    if not os.path.lexists(old):
+        return {"action": "absent"}
+    if old.is_symlink() or not old.is_dir():
+        raise ContinuityError(f"refuse to migrate a non-directory checkpoint store: {old}")
+    if not os.path.lexists(new):
+        files = len(os.listdir(old))
+        os.rename(old, new)
+        return {"action": "moved", "files": files}
+    if new.is_symlink() or not new.is_dir():
+        raise ContinuityError(f"refuse to migrate into a non-directory checkpoint store: {new}")
+    moved = deduplicated = renamed = 0
+    for name in sorted(os.listdir(old)):
+        source = old / name
+        if (
+            not source.is_symlink()
+            and source.is_file()
+            and (new / name).is_file()
+            and source.read_bytes() == (new / name).read_bytes()
+        ):
+            source.unlink()
+            deduplicated += 1
+            continue
+        stem, dot, suffix = name.rpartition(".")
+        if not dot:
+            stem, suffix = name, ""
+        candidates = [name] + [
+            f"{stem}.from-{legacy}{'-' + str(count) if count else ''}{dot}{suffix}"
+            for count in range(1000)
+        ]
+        for candidate in candidates:
+            target = new / candidate
+            try:
+                if source.is_file() and not source.is_symlink():
+                    os.link(source, target)
+                    os.unlink(source)
+                elif not os.path.lexists(target):
+                    os.rename(source, target)
+                else:
+                    continue
+            except FileExistsError:
+                continue
+            moved += 1
+            renamed += candidate != name
+            break
+        else:  # pragma: no cover - a thousand colliding copies
+            raise ContinuityError(f"cannot place legacy checkpoint {source} without overwriting")
+    os.rmdir(old)
+    return {
+        "action": "merged",
+        "files": moved,
+        "deduplicated": deduplicated,
+        "renamed": renamed,
+    }
+
+
 def checkpoint_path(
     repo: Path,
     runtime: str,
@@ -456,6 +1008,7 @@ def write_checkpoint(
     if not content.strip():
         raise ContinuityError("checkpoint content must not be empty")
     identity = repository_identity(repo)
+    migrate_repository_key(identity, root, need=("checkpoints",))
     path = checkpoint_path(repo, runtime, session_id, slug, mode=mode, turn=turn, root=root)
     if path.exists():
         raise ContinuityError(f"checkpoint already exists: {path}")
@@ -503,6 +1056,8 @@ def recall(
 ) -> dict[str, Any]:
     base = root or continuity_root()
     identity = repository_identity(repo) if repo is not None else None
+    if identity is not None:
+        migrate_repository_key(identity, base, need=("checkpoints",))
     files = _checkpoint_files(base, (identity["key"], identity["name"]) if identity else None)
     if since:
         try:
@@ -549,7 +1104,7 @@ def recall(
 
 
 def _snapshot_matches_repository(text: str, identity: Mapping[str, str]) -> bool:
-    if f"**Repository key:** `{identity['key']}`" in text:
+    if any(f"**Repository key:** `{key}`" in text for key in repository_keys(identity)):
         return True
     # Legacy snapshots predate repository keys. Resolve their recorded cwd
     # through Git so a snapshot made in another worktree still matches safely.
@@ -603,6 +1158,7 @@ def send_message(
     identity = repository_identity(repo)
     runtime = _runtime(runtime)
     base = root or continuity_root()
+    migrate_repository_key(identity, base, need=("session-inbox",))
     if not message.strip():
         raise ContinuityError("message must not be empty")
     if len(message) > 2000:
@@ -852,7 +1408,7 @@ def _read_codex_wake_targets(
                 if (
                     value.get("schema_version") != SCHEMA_VERSION
                     or value.get("runtime") != "codex"
-                    or value.get("repository_key") != identity["key"]
+                    or value.get("repository_key") not in repository_keys(identity)
                     or value.get("session") != component
                     or name != f"{component}.json"
                     or not _inbox_record_targets(record, component)
@@ -1479,6 +2035,7 @@ def hook_inbox(
     session_id, repo = _hook_session(payload, runtime)
     identity = repository_identity(repo)
     base = root or continuity_root()
+    migrate_repository_key(identity, base, need=())
     try:
         _register_wake_target(payload, runtime, identity, base)
     except (ContinuityError, OSError, TypeError, ValueError):
@@ -1542,6 +2099,7 @@ def wait_for_inbox_wake(
     session_id, repo = _hook_session(payload, runtime)
     identity = repository_identity(repo)
     base = root or continuity_root()
+    migrate_repository_key(identity, base, need=())
     receiver = _session_component(runtime, session_id)
     wake_root = Path(os.path.abspath(base / "session-inbox" / ".wake"))
     directory_fd = _open_nofollow_directory_fd(wake_root, create=True)
@@ -1855,6 +2413,7 @@ def hook_snapshot(
     if event == "Stop" and target.exists() and time.time() - target.stat().st_mtime < 30:
         return None
     identity = repository_identity(repo)
+    migrate_repository_key(identity, base, need=())
     branch, dirty_count, last_commit = _git_snapshot(repo)
     transcript_text = str(payload.get("transcript_path") or "").strip()
     turns, last_user = _last_user_turn(Path(transcript_text) if transcript_text else None)
@@ -2279,6 +2838,7 @@ def hook_post_compact(
     _, repo = _hook_session(payload, runtime)
     identity = repository_identity(repo)
     base = root or continuity_root()
+    migrate_repository_key(identity, base, need=())
     checkpoints = _checkpoint_files(base, (identity["key"], identity["name"]))
     if checkpoints:
         latest = checkpoints[0]
@@ -2354,6 +2914,7 @@ def hook_cadence(
     session_id, repo = _hook_session(payload, runtime)
     base = root or continuity_root()
     identity = repository_identity(repo)
+    migrate_repository_key(identity, base, need=())
     state_path = _session_state_path(base, runtime, session_id)
     state: dict[str, Any] = {}
     if state_path.exists():
@@ -2425,7 +2986,7 @@ def hook_concurrent(
             continue
         if (
             not isinstance(state, dict)
-            or state.get("repository_key") != identity["key"]
+            or state.get("repository_key") not in repository_keys(identity)
             or state.get("cwd") != identity["root"]
         ):
             continue
@@ -2808,7 +3369,9 @@ def validate_received_handoff(record: Mapping[str, Any], repo: Path) -> dict[str
     """Fail closed on a committed handoff before a receiver acts on it."""
     _validate_final_handoff(record)
     identity = repository_identity(repo)
-    if record.get("repository_key") != identity["key"]:
+    # The forge key is shared by every clone; this clone's legacy path key is
+    # accepted for handoffs committed before the forge key existed.
+    if record.get("repository_key") not in repository_keys(identity):
         raise ContinuityError("handoff repository identity does not match this worktree")
     root = Path(identity["root"])
     for path_text in record["changed_paths"]:
@@ -3094,6 +3657,7 @@ def record_correction(
     if turn is not None and (isinstance(turn, bool) or turn < 0):
         raise ContinuityError("turn must be a non-negative integer")
     base = root or continuity_root()
+    migrate_repository_key(identity, base, need=("corrections",))
     derived_turn, derived_transcript = _active_session_pointer(base, runtime, session_id)
     turn_source: str | None = None
     if turn is not None:
@@ -3153,7 +3717,9 @@ def list_corrections(
     if repo is None:
         files = sorted((base / "corrections").glob("*.jsonl"))
     else:
-        files = [corrections_path(base, repository_identity(repo)["key"])]
+        identity = repository_identity(repo)
+        migrate_repository_key(identity, base, need=("corrections",))
+        files = [corrections_path(base, identity["key"])]
     records: list[dict[str, Any]] = []
     malformed = 0
     for path in files:
