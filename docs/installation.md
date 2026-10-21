@@ -273,6 +273,68 @@ verifier, or install an unverified local build — each defeats the verification
 path by design. A build that predates #79 cannot perform this migration, whatever
 its version string says.
 
+#### Recovering a receipt the installer cannot match
+
+The machine-local receipt binds an installation to the absolute path where it
+was applied. A placeholder-lock repository can therefore be refused for reasons
+unrelated to its contents: a fresh clone or linked worktree has no receipt for
+its own path (often no receipts directory at all), and an original checkout may
+hold a valid receipt from an earlier, uncommitted run that records a different
+manifest digest.
+
+The same exact `init --apply` rebuilds trust from what the package can vouch
+for, and only under these conditions, all checked before any write:
+
+- the manifest is installer v4, in the canonical byte form every v4 installer
+  writes, and the repository lock is byte-identical to the packaged
+  installer-v4 placeholder;
+- every managed artifact equals the current packaged rendering or a byte-exact
+  pinned snapshot such as `agents-readme-installer-v4-initial.md` and
+  `handoff-schema-installer-v4.json` from the first installer-v4 release; for a
+  managed block only the block itself is compared, since the text above it
+  belongs to the repository, but that text must be UTF-8 and free of block
+  markers;
+- the working tree and index are clean, and the manifest and every managed
+  artifact are tracked at `HEAD`.
+
+A one-byte difference in the lock falls through to the ordinary receipt
+refusal. Every other failed condition is refused before any write, and the
+message also carries the receipt refusal that triggered recovery:
+
+- a managed file or block that differs from every packaged rendering:
+  `managed artifact is not a packaged rendering: <path>`;
+- a manifest whose file digest or block fragment does not match the working
+  tree: `managed artifact drifted: <path>` or `managed block is not the
+  expected suffix: <path>`;
+- a non-canonical manifest: `installer manifest is not in canonical form`;
+- uncommitted changes to the installation: `working tree has unmanaged
+  changes: <path>` (unrelated untracked files are refused earlier by `init`'s
+  own clean check, without the receipt context);
+- an artifact that is ignored and untracked: `installed artifact is not
+  tracked at HEAD: <path>`;
+- an artifact whose status is hidden but differs from `HEAD`: `installed
+  artifact differs from HEAD: <path>`.
+
+A block's recorded digests are not compared. They cannot vouch for the text
+above the block, so recovery re-derives them from the current bytes, as a
+refresh does. A corrupt receipt, or one for another
+path, keeps its own refusal. A stale receipt is never discarded: its bytes are
+preserved as `<identity>.superseded.<sha256 of its bytes>.json`, a name the
+identity check rejects. Output reports `recover trusted receipt (missing)`, or
+`(stale)` with `preserve superseded trusted receipt` unless an identical copy
+already exists. A repeated `init` must then report `unchanged`.
+
+Accepted limit: a recovered receipt vouches for content, not for rollback
+history. The manifest's rollback fields are constrained to packaged resources
+and the file's own prefix, so a later `uninit` can only restore or remove
+packaged bytes. Three things are taken from the committed manifest as written:
+which legacy resource it restores, whether an artifact is `owned` (and is
+therefore deleted rather than restored), and which allowlisted empty
+directories it removes.
+Receipts for published release locks are out of scope; `receipt materialize`
+covers them when a trusted source receipt exists in the same Git common
+directory.
+
 The optional review profile is explicit because CI configuration can affect
 repository policy:
 

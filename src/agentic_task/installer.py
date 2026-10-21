@@ -42,6 +42,8 @@ INSTALLER_VERSION = "4"
 SUPPORTED_INSTALLER_VERSIONS = {"1", "2", "3", INSTALLER_VERSION}
 MANIFEST_PATH = Path(".agents/install-manifest.json")
 PROFILES = {"coordination", "review"}
+_TOOLCHAIN_LOCK_PATH = Path(".agents/toolchain-lock.json")
+_INSTALLER_V4_PLACEHOLDER_LOCK = "toolchain-lock-installer-v4.json"
 BLOCK_START = "<!-- agentic-task:coordination:start -->"
 BLOCK_END = "<!-- agentic-task:coordination:end -->"
 _OS_MANAGED_XATTRS = frozenset({"com.apple.provenance"})
@@ -126,7 +128,7 @@ _COORDINATION_RESOURCES = {
     Path(".agents/tasks/.gitkeep"): "tasks.gitkeep",
     Path(".agents/handoff-schema.json"): "handoff-schema.json",
     Path(".agents/handoffs/.gitkeep"): "handoffs.gitkeep",
-    Path(".agents/toolchain-lock.json"): "toolchain-lock.json",
+    _TOOLCHAIN_LOCK_PATH: "toolchain-lock.json",
 }
 _REVIEW_RESOURCES = {
     Path(".agents/prompts/pragmatic-reviewer.md"): "pragmatic-reviewer.md",
@@ -198,10 +200,14 @@ _LEGACY_RESOURCE_MIGRATIONS = {
         "agents-readme-installer-v1.md",
         "agents-readme-installer-v2.md",
         "agents-readme-installer-v3.md",
+        "agents-readme-installer-v4-initial.md",
         "agents-readme-installer-v4.md",
     ),
     Path(".agents/schema.json"): ("schema-installer-v1.json", "schema-installer-v3.json"),
-    Path(".agents/handoff-schema.json"): ("handoff-schema-installer-v3.json",),
+    Path(".agents/handoff-schema.json"): (
+        "handoff-schema-installer-v3.json",
+        "handoff-schema-installer-v4.json",
+    ),
     Path(".agents/prompts/pragmatic-reviewer.md"): (
         "pragmatic-reviewer-installer-v3.md", "pragmatic-reviewer-installer-v4.md",
     ),
@@ -216,7 +222,7 @@ _LEGACY_RESOURCE_MIGRATIONS = {
     ),
     Path(".agents/review-resource-check.py"): ("review-resource-check-installer-v4.py",),
     Path(".agents/review-resources.json"): ("review-resources-installer-v4.json",),
-    Path(".agents/toolchain-lock.json"): ("toolchain-lock-installer-v4.json",),
+    _TOOLCHAIN_LOCK_PATH: (_INSTALLER_V4_PLACEHOLDER_LOCK,),
 }
 _COORDINATION_PATHS = {path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES}
 _REVIEW_PATHS = {path.as_posix() for path in _REVIEW_RESOURCES}
@@ -298,6 +304,14 @@ class Change:
     scope: str = "repo"
     before_metadata: FileMetadata | None = None
     after_metadata: FileMetadata | None = None
+
+
+@dataclass(frozen=True)
+class _ReceiptRecovery:
+    """Receipt trust rebuilt from packaged bytes; see _plan_receipt_recovery."""
+
+    superseded_relative: Path | None
+    preconditions: tuple[FilePrecondition, ...]
 
 
 @dataclass(frozen=True)
@@ -390,9 +404,23 @@ def _plan_init(repo: Path, profile: str) -> InstallPlan:
                 f"installed={installed_profile}, requested={profile}; "
                 "run uninit before changing profiles"
             )
-        receipt_bytes, receipt_metadata, trusted_created_directories = _require_trusted_receipt(
-            repo, trusted_root, receipt_relative, manifest, manifest_bytes
-        )
+        recovery: _ReceiptRecovery | None = None
+        receipt_bytes: bytes | None
+        receipt_metadata: FileMetadata | None
+        try:
+            receipt_bytes, receipt_metadata, trusted_created_directories = _require_trusted_receipt(
+                repo, trusted_root, receipt_relative, manifest, manifest_bytes
+            )
+        except InstallerError as refusal:
+            try:
+                recovered = _plan_receipt_recovery(
+                    repo, trusted_root, receipt_relative, manifest, manifest_bytes
+                )
+            except InstallerError as exc:
+                raise InstallerError(f"{refusal}; receipt recovery refused: {exc}") from exc
+            if recovered is None:
+                raise
+            recovery, receipt_bytes, receipt_metadata, trusted_created_directories = recovered
         _verify_manifest(repo, manifest)
         return _plan_upgrade(
             repo,
@@ -404,6 +432,7 @@ def _plan_init(repo: Path, profile: str) -> InstallPlan:
             receipt_metadata,
             trusted_created_directories,
             repository_precondition,
+            recovery=recovery,
         )
 
     if _path_exists(trusted_root / receipt_relative):
@@ -518,10 +547,12 @@ def _plan_upgrade(
     receipt_relative: Path,
     old_manifest: Mapping[str, Any],
     old_manifest_bytes: bytes,
-    old_receipt_bytes: bytes,
-    old_receipt_metadata: FileMetadata,
+    old_receipt_bytes: bytes | None,
+    old_receipt_metadata: FileMetadata | None,
     trusted_created_directories: tuple[Path, ...],
     repository_precondition: RepositoryPrecondition,
+    *,
+    recovery: _ReceiptRecovery | None = None,
 ) -> InstallPlan:
     """Upgrade or refresh a verified install.
 
@@ -650,7 +681,7 @@ def _plan_upgrade(
     }
     _validate_manifest(manifest, Path("<planned upgrade manifest>"))
     manifest_bytes = _canonical_json(manifest)
-    if not changes and manifest_bytes == old_manifest_bytes:
+    if recovery is None and not changes and manifest_bytes == old_manifest_bytes:
         return InstallPlan(
             "init",
             repo,
@@ -687,20 +718,66 @@ def _plan_upgrade(
             trusted_created_directories,
         )
     )
-    receipt_change = Change(
-        receipt_relative,
-        old_receipt_bytes,
-        receipt_bytes,
-        f"{operation} trusted receipt",
-        scope="trusted",
-        before_metadata=old_receipt_metadata,
-        after_metadata=old_receipt_metadata,
-    )
+    receipt_action = f"{operation} trusted receipt"
+    receipt_metadata = old_receipt_metadata
+    trusted_directories: tuple[DirectoryRef, ...] = ()
+    if recovery is not None:
+        reason = "missing" if old_receipt_bytes is None else "stale"
+        receipt_action = f"recover trusted receipt ({reason})"
+        # The recovered anchor gets fresh metadata; the stale file's only role
+        # is the precondition, and its bytes are preserved under a name the
+        # identity check rejects, so it stays auditable without being trusted.
+        receipt_metadata = _default_metadata(0o600)
+        preconditions += recovery.preconditions
+        trusted_directories = tuple(
+            DirectoryRef(path, "trusted") for path in trusted_created_directories
+        )
+        if recovery.superseded_relative is not None:
+            preserve_action = "preserve superseded trusted receipt"
+            changes.append(
+                _new_change(
+                    recovery.superseded_relative,
+                    None,
+                    old_receipt_bytes,
+                    preserve_action,
+                    scope="trusted",
+                    mode=0o600,
+                )
+            )
+            actions.append(
+                _operation_action(
+                    recovery.superseded_relative,
+                    preserve_action,
+                    "trusted",
+                    trusted_root,
+                    before=None,
+                    after=old_receipt_bytes,
+                )
+            )
+    if old_receipt_bytes is None:
+        receipt_change = _new_change(
+            receipt_relative,
+            None,
+            receipt_bytes,
+            receipt_action,
+            scope="trusted",
+            mode=0o600,
+        )
+    else:
+        receipt_change = Change(
+            receipt_relative,
+            old_receipt_bytes,
+            receipt_bytes,
+            receipt_action,
+            scope="trusted",
+            before_metadata=old_receipt_metadata,
+            after_metadata=receipt_metadata,
+        )
     changes.append(receipt_change)
     actions.append(
         _operation_action(
             receipt_relative,
-            f"{operation} trusted receipt",
+            receipt_action,
             "trusted",
             trusted_root,
             before=old_receipt_bytes,
@@ -709,8 +786,8 @@ def _plan_upgrade(
     )
     repo_directories = tuple(DirectoryRef(path) for path in added_directories)
     directory_actions = [
-        _operation_action(directory.path, "create directory", "repo", repo)
-        for directory in repo_directories
+        _operation_action(directory.path, "create directory", directory.scope, trusted_root)
+        for directory in repo_directories + trusted_directories
     ]
     return InstallPlan(
         "init",
@@ -720,7 +797,7 @@ def _plan_upgrade(
         "planned",
         tuple(changes),
         tuple(directory_actions + actions),
-        create_directories=repo_directories,
+        create_directories=repo_directories + trusted_directories,
         preconditions=preconditions,
         repository_preconditions=(repository_precondition,),
     )
@@ -1707,6 +1784,101 @@ def _receipt_document(
             for artifact in manifest["artifacts"]
         ],
     }
+
+
+def _plan_receipt_recovery(
+    repo: Path,
+    trusted_root: Path,
+    receipt_relative: Path,
+    manifest: Mapping[str, Any],
+    manifest_bytes: bytes,
+) -> tuple[_ReceiptRecovery, bytes | None, FileMetadata | None, tuple[Path, ...]] | None:
+    """Rebuild receipt trust from packaged bytes under the installer-v4 placeholder lock.
+
+    A missing receipt (a fresh clone or linked worktree) or a valid receipt for
+    this path that records another manifest leaves the repository unable to
+    vouch for its own manifest. Only under the byte-exact placeholder lock, which
+    the launcher admits for exactly init --apply, is trust rebuilt from what the
+    package can vouch for instead. Returns None when that does not apply, so the
+    original refusal stands; any other failure is raised.
+    """
+    if manifest["installer_version"] != INSTALLER_VERSION:
+        return None
+    if _TOOLCHAIN_LOCK_PATH.as_posix() not in _manifest_paths(manifest):
+        return None
+    lock_bytes, _ = _read_file(repo, _TOOLCHAIN_LOCK_PATH)
+    if lock_bytes != _resource_bytes(_INSTALLER_V4_PLACEHOLDER_LOCK):
+        return None
+    # Every v4 installer writes the manifest canonically, so any other byte
+    # form was edited. Block digests are not compared: the text above a block
+    # belongs to the repository, and the refresh re-records them.
+    if manifest_bytes != _canonical_json(manifest):
+        raise InstallerError("installer manifest is not in canonical form")
+    _require_clean_except(repo, set())
+    _verify_manifest(repo, manifest)
+    _require_packaged_artifact_bytes(repo, manifest)
+    _require_installation_tracked_at_head(repo, manifest, manifest_bytes)
+    stale_bytes: bytes | None = None
+    stale_metadata: FileMetadata | None = None
+    superseded_relative: Path | None = None
+    preconditions: tuple[FilePrecondition, ...] = ()
+    if _path_exists(trusted_root / receipt_relative):
+        stale_bytes, stale_metadata, _, _ = _read_trusted_receipt(trusted_root, receipt_relative)
+        superseded_relative = receipt_relative.with_name(
+            f"{receipt_relative.stem}.superseded.{_sha256(stale_bytes)}.json"
+        )
+        if _path_exists(trusted_root / superseded_relative):
+            preserved, preserved_metadata = _read_file(trusted_root, superseded_relative)
+            if preserved != stale_bytes:
+                raise InstallerError(
+                    "superseded trusted receipt already exists with different content"
+                )
+            preconditions = (
+                FilePrecondition(superseded_relative, preserved, preserved_metadata, "trusted"),
+            )
+            superseded_relative = None
+    trusted_created_directories = tuple(
+        _missing_parent_directories(
+            trusted_root,
+            [receipt_relative],
+            enforce_repo_metadata=False,
+        )
+    )
+    return (
+        _ReceiptRecovery(superseded_relative, preconditions),
+        stale_bytes,
+        stale_metadata,
+        trusted_created_directories,
+    )
+
+
+def _require_packaged_artifact_bytes(repo: Path, manifest: Mapping[str, Any]) -> None:
+    """Require every managed file to equal the current packaged rendering or a pinned snapshot."""
+    blocks = _instruction_blocks()
+    resources = _profile_resources(str(manifest["profile"]))
+    for artifact in manifest["artifacts"]:
+        relative = _artifact_path(artifact["path"])
+        content, _ = _read_file(repo, relative)
+        if relative in blocks:
+            prefix = b""
+            if not artifact["owned"]:
+                prefix = content[: max(len(content) - len(artifact["fragment"].encode()), 0)]
+            try:
+                text = prefix.decode("utf-8")
+            except UnicodeDecodeError:
+                accepted = False
+            else:
+                accepted = (
+                    BLOCK_START not in text
+                    and BLOCK_END not in text
+                    and content == prefix + _managed_fragment(text, blocks[relative]).encode()
+                )
+        else:
+            accepted = content == resources.get(relative) or (
+                _matching_legacy_resource(relative, content) is not None
+            )
+        if not accepted:
+            raise InstallerError(f"managed artifact is not a packaged rendering: {relative}")
 
 
 def _require_trusted_receipt(

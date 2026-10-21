@@ -1453,6 +1453,13 @@ def test_installer_v4_snapshots_match_integrated_rollout_bytes() -> None:
         "review-resource-check-installer-v4.py": "129b8d95ae3493b9b44a317394156cfb40ebf9aef13f49bd5cb69ecea9619ac5",
         "review-resources-installer-v4.json": "cc4fc27252530407127d32fa71f8521cfaf6ffb6c6ef0bcaec0aa55dc2ce0482",
         "agent-review-installer-v4.yml": "20c96927fc3f26f93b65b668ab2bcf1a260f897c6527dc4d56b3b6addbb3eff1",
+        # First installer-v4 release (86ced2818), before the README and handoff schema changed.
+        "agents-readme-installer-v4-initial.md": (
+            "97e1f5782e0178d2fafd30d4d366d7968632eaa3b010d62784ac6e6e1ad15509"
+        ),
+        "handoff-schema-installer-v4.json": (
+            "cc0bb7bafda1da5388a61563ef45b89a93f97fa1e149eecadb86d7eeece0e46c"
+        ),
     }
     for name, expected in published.items():
         assert hashlib.sha256(root.joinpath(name).read_bytes()).hexdigest() == expected
