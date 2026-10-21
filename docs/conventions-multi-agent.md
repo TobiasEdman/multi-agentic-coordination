@@ -92,12 +92,54 @@ and handoff binding — which only the service database can issue.
 Spec: [`.agents/README.md`](../.agents/README.md). Schema: [`.agents/schema.json`](../.agents/schema.json), generated from [`agentic_task.schema.TASK_SCHEMA`](../src/agentic_task/schema.py).
 
 Reference implementation: the `agentic-task` CLI in this repo (`agentic-task
-authority|claim|list|complete <repo-path>`). Mutations require `AGENT_ID`,
+authority|claim|list|complete|abandon <repo-path>`). Mutations require `AGENT_ID`,
 `AGENT_RUNTIME`, and an explicit canonical `--remote` whenever the repository
 has remotes. Other runtimes call it via their shell-tool equivalent rather than
 reimplementing the protocol.
 
 The earlier v1 phrasing of "file-lock convention via `.agents/<agent-id>.json`" (per-agent file) was rejected in plan v2 in favour of the per-task model — it scales to multi-vendor and matches the C-compiler pattern.
+
+### Ending a claim: complete, abandon, re-claim
+
+A claim ends in one of two ways, and only its claimant ends it: the same
+`AGENT_ID` and `AGENT_RUNTIME` that the authoritative record names.
+
+- `agentic-task complete <repo> <id> --remote <name>` — the work is done.
+- `agentic-task abandon <repo> <id> --remote <name> --reason "<one line>"` —
+  the claim is given up. The record becomes `status: abandoned` with
+  `abandoned_at` and `abandon_reason`. Publication is the same
+  compare-and-swap from the claim SHA as `complete`: Git
+  `--force-with-lease`, or under the verified launcher the App-backed
+  prepare, push, `abandon <id> --remote <name> --resume`, with the same
+  durable reservation, recovery and tombstone replay. It refuses, changing
+  nothing, when the caller is not the claimant, the task is not claimed or in
+  progress, the claim ref is not an ancestor of the worktree, or the reason is
+  missing; a ref that moves after it was read is never overwritten.
+
+An abandoned task can be claimed again, by anyone, only by naming it:
+`agentic-task claim <repo> --remote <name> --task-id <id>`. Plain `claim`
+still selects pending tasks only. A re-claim swaps the existing claim ref from
+the abandonment — it never creates one — and refuses unless that ref carries
+exactly the local abandoned record and is an ancestor of the worktree. The
+previous claimant, runtime, `claimed_at`, `abandoned_at` and `abandon_reason`
+are appended to the record's `claim_history`, which only grows, and the new
+claimant writes a fresh writer goal acknowledgement.
+
+### Stale claims are reported, not expired
+
+`agentic-task doctor <repo>` warns `stale-claim` for every claimed or
+in-progress task whose last progress — the newest of `claimed_at`,
+`updated_at` and the commit time of a local claim ref — is older than the
+threshold, naming the claimant and the age. The threshold is 14 days, set with
+`--stale-days N` or `AGENTIC_STALE_CLAIM_DAYS`. The report is offline: it
+reads the task records and locally present claim refs and says that remote
+claim refs were not consulted. It changes nothing.
+
+Claims still have **no automatic expiry and no takeover**. A stale claim is a
+prompt to ask its claimant to abandon it, not permission to claim over it.
+Expiry and takeover need server time and fencing, which arrive with the shared
+coordination service (phase P1); until then the claim ref is the only lock,
+and only its owner releases it.
 
 ### Trivial lane — when claim + handoff are skipped
 
