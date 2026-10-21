@@ -26,6 +26,47 @@ progress for ledger identities, not a second queue of work. A missing,
 malformed or unsafe journal never means that the action has not run. Preserve
 the journal, its retired bindings and the existing ledger together.
 
+## Repository key and migration
+
+`<repository-key>` is shared by every clone, worktree and machine of one
+repository: `<repository name>--<12 hex>`, hashing the normalised URL of the
+`origin` remote (or of the only remote). Scheme, credentials, port, a trailing
+`.git` and host case are ignored; path case is kept. A repository without a
+usable remote keeps the earlier key, which hashes the local Git common
+directory. [`comms-cli.md`](comms-cli.md#repository-key) gives the full
+normalisation rules.
+
+Stores written under the earlier path key are migrated the first time new
+code uses the repository: the session inbox and its archive, the comms ledger,
+this journal, the corrections log and the checkpoint directory. A lone legacy
+store is renamed. When both exist, records are combined by id in timestamp
+order; for this journal, a binding present in only one journal is kept, and
+when both journals bound the same expectation differently the current binding
+stays, the other is kept in the retained history and the expectation becomes
+recovery-only, so a started attempt never becomes runnable again. The later
+`initialized_at` is kept. Each step holds the store's own lock and a per-key
+migration lock, is idempotent and leaves a marker under
+`~/.agents/continuity/key-migrations/`. A step that cannot complete leaves the
+legacy store untouched, and a consumer command then fails rather than act on
+half its history.
+
+Liveness records under `active-sessions/` and Codex wake registrations are
+not rewritten; their readers accept both this clone's legacy key and the new
+key, and the next hook run writes the new one. Inbox delivery cursors are kept
+per session and stay valid because migrated messages keep their ids.
+
+The ledger watermark binds the ledger path and the journal revision covers
+the journal's repository key, so tokens read before the migration no longer
+match. They are refused with a message naming the key change; re-read
+`comms consumer status` and retry with the new watermark and revision.
+
+The installed copy under `~/.agents/lib` and the runtime hooks must be
+upgraded together, in one release. A machine running old hooks with a new
+CLI would keep writing under the path key while the CLI reads the forge key,
+splitting every store in two. New code folds such a reappearing legacy store
+in again on its next use, but old code never sees records written under the
+new key.
+
 ## Route and accept an action
 
 The registrant uses `consumer status` to read the journal revision and ledger
@@ -141,8 +182,9 @@ timestamp is always real UTC stamped by the command.
 
 Records go to `~/.agents/continuity/corrections/<repository-key>.jsonl`, one
 append-only file per canonical repository identity, written under a lock with
-fsync and never rewritten. The command never touches the session inbox, the
-comms-protocol ledger, hooks, rules or memory. Read them back with:
+fsync and never rewritten except by the one-time repository key migration,
+which combines a path-keyed log into it by record id. The command never
+touches the session inbox, the comms-protocol ledger, hooks, rules or memory. Read them back with:
 
 ```sh
 agentic-continuity corrections list --repo /path/to/repo [--since 2026-10-01] [--json]

@@ -23,6 +23,22 @@ reasoning fields, and creates a new immutable file under
 intended for another machine. Never maintain a shared `LATEST.md`: concurrent
 tasks and worktrees would race on one mutable pointer.
 
+The record's `repository_key` is derived from the repository's remote, not
+from the local checkout path: it hashes the normalised URL of `origin` (or of
+the only remote), ignoring scheme, credentials, port, a trailing `.git` and
+host case. Every clone of the repository, on any machine and any forge,
+therefore computes the same key, and `validate-handoff` accepts the handoff
+there. A repository without a usable remote keeps the older key based on the
+local Git directory, which only that clone accepts.
+
+During the transition `validate-handoff` accepts a handoff carrying either
+the forge key or this clone's own legacy path key; any other key is refused.
+Handoffs written by older tools on another machine carry that machine's path
+key and are refused here; ask for a new handoff written with an upgraded tool.
+Upgrade the installed copy (`~/.agents/lib`) and the runtime hooks together
+in one release: old hooks with a new CLI would keep two keys on one machine
+and split its local stores.
+
 This is a compact execution handoff, not a conversation export. Do not include
 secrets, credentials, raw environment dumps, transcripts, or private reasoning.
 

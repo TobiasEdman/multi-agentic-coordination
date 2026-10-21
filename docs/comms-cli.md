@@ -1,8 +1,9 @@
 # Inspect and record the next coordination step
 
 `agentic-task comms` consumes the existing US-COMMS-07/08 ledger under
-`~/.agents/continuity/comms-protocol/`. All worktrees of one repository use
-the same common-directory identity. Run `agentic-task doctor .` before
+`~/.agents/continuity/comms-protocol/`. Every clone, worktree and machine of
+one repository uses the same forge-based repository key (see
+[Repository key](#repository-key)). Run `agentic-task doctor .` before
 coordinating so the participant/channel inventory is visible.
 
 ```sh
@@ -51,6 +52,44 @@ The watermark hashes a versioned envelope of the resolved ledger path and
 ordered, validated JSON records. A token from another repository cannot be reused. Whitespace, JSON
 key order and trailing line separators do not change it. It binds the observed
 protocol state; it is not a byte-integrity checksum or authentication proof.
+
+## Repository key
+
+The ledger file is `comms-protocol/<repository-key>.jsonl`. The key is
+`<repository name>--<12 hex>`, where the hex is a SHA-256 prefix of the
+normalised URL of the remote named `origin` (or of the only remote when there
+is exactly one). Normalisation is forge-neutral: the scheme, credentials, any
+port, a trailing `.git` or `/` and the case of the host are ignored, so the
+https, `ssh://` and scp-like (`git@host:owner/repo`) forms of one repository
+give one key on GitHub, GitLab (including nested groups) and self-hosted
+forges. The path keeps its case, because some forges treat path case as
+significant; clones must use the same path casing. Every port is ignored
+because self-hosted forges often serve ssh on a non-standard port. The URL is
+read from the repository's own `config`; `include` directives are not
+followed. A repository without a usable remote (none, several without
+`origin`, a local path, `file://` or loopback) keeps the earlier key, a hash
+of the local Git common directory, and the identity reports `basis: path`.
+
+Before this key existed, the ledger was named after that path key. The first
+comms write or continuity hook that runs under the new key moves a lone legacy
+ledger to the new name, or combines both ledgers by record in timestamp order
+and replays the result; if the combined history is not valid, nothing moves
+and the write fails closed until the ledgers are reconciled by hand. A marker
+under `key-migrations/` records the completed migration.
+
+`comms status` stays read-only. While the legacy ledger has not yet been
+moved it reads that ledger and adds `"key_migration": "pending"` and
+`legacy_key` to its output. When ledgers exist under both keys it exits 2:
+history is unknown until a write or hook combines them. A watermark is bound
+to the ledger path, so a watermark read before the move can never match
+afterwards. `comms record` refuses it and says that it predates the key
+change; re-read `comms status` and retry with the new watermark.
+
+The installed copy under `~/.agents/lib` and the runtime hooks must be
+upgraded together, in one release. Old hooks and a new CLI on one machine
+would write under two keys and split each store in two. New code folds a
+legacy store that reappears into the forge key on its next use, but old code
+never reads the forge-keyed store.
 
 The next step is derived from the existing roles:
 
