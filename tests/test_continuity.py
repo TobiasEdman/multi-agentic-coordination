@@ -3197,3 +3197,73 @@ def test_a_malformed_legacy_journal_never_breaks_an_advisory_hook(
     assert not (root / "key-migrations" / f"{legacy}.json").exists()
     with pytest.raises(ContinuityError, match="expectation-consumers"):
         continuity.migrate_repository_key(identity, root, need=("expectation-consumers",))
+
+
+def _conflicting_inboxes(root):
+    continuity.enable_forge_key_scheme(root=root)
+    legacy, key = "repo--legacy", "repo--forge"
+    identity = {"key": key, "legacy_key": legacy, "basis": "remote", "remote": "github.com/acme/repo"}
+    inbox = root / "session-inbox"
+    inbox.mkdir(mode=0o700, parents=True)
+    old, new = inbox / f"{legacy}.jsonl", inbox / f"{key}.jsonl"
+    old.write_text(json.dumps({"id": "collision", "ts": "2026-10-01T00:00:00Z", "message": "legacy evidence"}) + "\n")
+    new.write_text(json.dumps({"id": "collision", "ts": "2026-10-02T00:00:00Z", "message": "current evidence"}) + "\n")
+    return identity, inbox, old, new, inbox / f"{key}.archive.jsonl"
+
+
+def _all_text(root):
+    return "\n".join(p.read_text() for p in root.rglob("*.jsonl") if p.is_file())
+
+
+def test_inbox_conflict_survives_a_failed_archive_and_retry_recovers_it(tmp_path):
+    # Codex review of #233 (P1): the live inbox used to be replaced and the
+    # legacy copy deleted before the conflicting variant reached the archive.
+    root = tmp_path / "continuity"
+    identity, inbox, old, new, archive = _conflicting_inboxes(root)
+    archive.mkdir()  # an invalid archive makes the migration step fail
+    with pytest.raises(ContinuityError):
+        continuity.migrate_repository_key(identity, root, need=("session-inbox",))
+    assert old.exists() and "current evidence" in new.read_text()
+    assert not (root / "key-migrations" / "repo--legacy.json").exists()
+    archive.rmdir()
+    retry = continuity.migrate_repository_key(identity, root, need=("session-inbox",))
+    assert "failures" not in retry
+    text = _all_text(root)
+    assert "legacy evidence" in text and "current evidence" in text
+
+
+def test_inbox_conflict_survives_an_interruption_before_the_live_write(tmp_path, monkeypatch):
+    root = tmp_path / "continuity"
+    identity, inbox, old, new, archive = _conflicting_inboxes(root)
+    real = continuity._atomic_write
+
+    def interrupted(path, content, **kwargs):
+        if Path(path) == new:
+            raise OSError("interrupted before the live inbox was replaced")
+        return real(path, content, **kwargs)
+
+    monkeypatch.setattr(continuity, "_atomic_write", interrupted)
+    with pytest.raises(ContinuityError):
+        continuity.migrate_repository_key(identity, root, need=("session-inbox",))
+    assert old.exists() and "current evidence" in archive.read_text() + new.read_text()
+    monkeypatch.setattr(continuity, "_atomic_write", real)
+    continuity.migrate_repository_key(identity, root, need=("session-inbox",))
+    text = _all_text(root)
+    assert "legacy evidence" in text and "current evidence" in text
+    archived = [line for line in archive.read_text().splitlines() if line.strip()]
+    assert len(archived) == len(set(archived)), "a retry must not duplicate archived variants"
+    assert not old.exists()
+
+
+@pytest.mark.parametrize("kind", ["nested", "fifo", "oversized"])
+def test_a_corrupt_key_scheme_marker_reads_as_absent(tmp_path, kind):
+    root = tmp_path / "continuity"
+    root.mkdir()
+    marker = root / continuity.KEY_SCHEME_FILE
+    if kind == "nested":
+        marker.write_text("[" * 100000 + "]" * 100000)
+    elif kind == "fifo":
+        os.mkfifo(marker)
+    else:
+        marker.write_text(json.dumps({"schema_version": 1, "scheme": "forge", "pad": "x" * 8192}))
+    assert continuity.forge_key_scheme_enabled(root) is False

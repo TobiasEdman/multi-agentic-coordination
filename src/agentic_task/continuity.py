@@ -618,8 +618,14 @@ def forge_key_scheme_enabled(base: Path | None = None) -> bool:
     """True only when the continuity root carries a valid forge-scheme marker."""
     path = (base if base is not None else continuity_root()) / KEY_SCHEME_FILE
     try:
+        # Read only a small regular file: every hook in every repository
+        # passes through here, so a FIFO or a deeply nested document must
+        # read as "no marker", never hang or raise.
+        marker = os.lstat(path)
+        if not stat.S_ISREG(marker.st_mode) or marker.st_size > 4096:
+            return False
         value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
     return (
         isinstance(value, dict)
@@ -913,18 +919,47 @@ def _migrate_inbox_store(base: Path, legacy: str, key: str) -> dict[str, Any]:
         return {"action": "absent"}
     # The live lock also guards the archive: rotation writes it under that lock.
     with _locked(directory / f"{old.name}.lock"), _locked(directory / f"{new.name}.lock"):
-        live, conflicts = _move_or_merge_lines(
-            old, new, identify=_record_id, keep_conflicts=False
+        for path in (old, new, old_archive, new_archive):
+            if os.path.lexists(path):
+                _require_regular_store_file(path)
+        old_present, new_present = os.path.lexists(old), os.path.lexists(new)
+        archive_present = os.path.lexists(old_archive) or os.path.lexists(new_archive)
+        # Compute everything before writing anything. A same-id record with
+        # different content is archive evidence, and that evidence is made
+        # durable BEFORE the live inbox is replaced or any legacy file is
+        # removed: a failure or interruption at any step leaves every variant
+        # on disk, and a retry converges because identical records collapse.
+        legacy_live = _read_store_lines(old)
+        merged, conflicts = _merge_record_lines(
+            legacy_live, _read_store_lines(new), identify=_record_id, keep_conflicts=False
         )
-        # A same-id record with different content stays as archived evidence.
-        archive, _ = _move_or_merge_lines(
-            old_archive,
-            new_archive,
+        archived, _ = _merge_record_lines(
+            [*_read_store_lines(old_archive), *conflicts],
+            _read_store_lines(new_archive),
             identify=_record_fingerprint,
             keep_conflicts=True,
-            extra=conflicts,
         )
+        if archived or archive_present:
+            _atomic_write(new_archive, _jsonl_bytes(archived))
+        if old_present:
+            _atomic_write(new, _jsonl_bytes(merged))
+        for path in (old, old_archive):
+            if os.path.lexists(path):
+                os.unlink(path)
+    if old_present and not new_present:
+        live = {"action": "moved", "records": sum(1 for line in legacy_live if line.strip())}
+    elif old_present:
+        live = {"action": "merged", "records": len(merged), "conflicts": len(conflicts)}
+    else:
+        live = {"action": "absent"}
+    archive = {"action": "merged", "records": len(archived)} if archived or archive_present else {
+        "action": "absent"
+    }
     return {"live": live, "archive": archive}
+
+
+def _jsonl_bytes(lines: Sequence[str]) -> bytes:
+    return (("\n".join(lines) + "\n") if lines else "").encode("utf-8", errors="surrogateescape")
 
 
 def _migrate_ledger_store(base: Path, legacy: str, key: str) -> dict[str, Any]:
