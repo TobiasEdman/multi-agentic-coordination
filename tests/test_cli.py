@@ -1458,3 +1458,669 @@ def test_claim_explicit_unavailable_never_falls_back(repo, monkeypatch, unavaila
     assert _git_log(repo) == before
     assert all(p.read_bytes() == data for p, data in files.items())
     assert subprocess.check_output(["git", "-C", str(repo), "show-ref"]) == refs
+
+
+# ── abandon / re-claim record shape (task 0085) ─────────────────────────────
+
+
+def _claimed_record(**overrides: Any) -> dict[str, Any]:
+    task: dict[str, Any] = {
+        "id": "0001",
+        "subject": "task 0001",
+        "status": "claimed",
+        "claimed_by": "te-claude",
+        "runtime": "claude",
+        "claimed_at": "2026-10-01T08:00:00Z",
+        "completed_at": None,
+        "created_at": "2026-10-01T07:00:00Z",
+        "updated_at": "2026-10-01T08:00:00Z",
+    }
+    task.update(overrides)
+    return task
+
+
+def _history_entry(**overrides: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "claimed_by": "te-codex",
+        "runtime": "codex",
+        "claimed_at": "2026-09-01T08:00:00Z",
+        "abandoned_at": "2026-09-20T08:00:00Z",
+        "abandon_reason": "superseded by 0002",
+    }
+    entry.update(overrides)
+    return entry
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        # Records written before task 0085 carry none of the new fields.
+        _claimed_record(status="abandoned"),
+        _claimed_record(status="pending", claimed_by=None, runtime=None, claimed_at=None),
+        _claimed_record(
+            status="abandoned",
+            abandoned_at="2026-10-02T08:00:00Z",
+            abandon_reason="superseded by 0002",
+        ),
+        _claimed_record(claim_history=[_history_entry()]),
+        _claimed_record(
+            status="completed",
+            completed_at="2026-10-03T08:00:00Z",
+            claim_history=[_history_entry(abandoned_at=None, abandon_reason=None)],
+        ),
+    ],
+)
+def test_task_schema_accepts_abandon_fields_and_legacy_records(task: dict[str, Any]) -> None:
+    cli.validate_task(task)
+
+
+@pytest.mark.parametrize(
+    "task",
+    [
+        _claimed_record(status="abandoned", abandoned_at="2026-10-02T08:00:00Z"),
+        _claimed_record(status="abandoned", abandon_reason="no time"),
+        _claimed_record(abandoned_at="2026-10-02T08:00:00Z", abandon_reason="still claimed"),
+        _claimed_record(
+            status="abandoned",
+            claimed_by=None,
+            runtime=None,
+            claimed_at=None,
+            abandoned_at="2026-10-02T08:00:00Z",
+            abandon_reason="no claimant",
+        ),
+        _claimed_record(
+            status="abandoned", abandoned_at="2026-10-02T08:00:00Z", abandon_reason=" \n\t"
+        ),
+        _claimed_record(
+            status="abandoned", abandoned_at="2026-10-02T08:00:00Z", abandon_reason="x" * 1001
+        ),
+        _claimed_record(claim_history=[{**_history_entry(), "extra": True}]),
+        _claimed_record(
+            claim_history=[{k: v for k, v in _history_entry().items() if k != "abandoned_at"}]
+        ),
+        _claimed_record(claim_history=[_history_entry(abandon_reason="")]),
+        _claimed_record(claim_history=_history_entry()),
+    ],
+)
+def test_task_schema_rejects_malformed_abandon_fields(task: dict[str, Any]) -> None:
+    with pytest.raises(cli.ValidationError):
+        cli.validate_task(task)
+
+
+# ── abandon (task 0085) ─────────────────────────────────────────────────────
+
+REASON = "superseded by 0002"
+
+
+def _abandon(repo: Path, task_id: str = "0001", *extra: str, reason: str | None = REASON):
+    arguments = ["abandon", str(repo), task_id, *extra]
+    if reason is not None:
+        arguments += ["--reason", reason]
+    return runner.invoke(app, arguments)
+
+
+def _refs(repo: Path) -> bytes:
+    """Every ref except remote-tracking ones, which reading the authority fetches into."""
+    shown = subprocess.run(
+        ["git", "-C", str(repo), "show-ref"], capture_output=True, check=False
+    ).stdout
+    return b"".join(
+        line for line in shown.splitlines(keepends=True) if b" refs/remotes/" not in line
+    )
+
+
+def _state(repo: Path) -> tuple[str, bytes, bytes, str]:
+    task = repo / ".agents/tasks/0001.json"
+    return _head_sha(repo), _refs(repo), task.read_bytes(), _git_status(repo)
+
+
+def test_abandon_remote_records_reason_and_swaps_the_claim_ref(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, _clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch, "te-claude", "claude")
+    assert runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"]).exit_code == 0
+    claim_sha = _remote_claim_sha(clone_a, "0001")
+    claimed = _read_task(clone_a, "0001")
+
+    result = _abandon(clone_a, "0001", "--remote", "origin", reason=f"  {REASON}  ")
+
+    assert result.exit_code == 0, result.output
+    assert result.output.strip().splitlines()[-1] == "0001"
+    task = _read_task(clone_a, "0001")
+    assert task["status"] == "abandoned"
+    assert task["abandon_reason"] == REASON
+    assert task["abandoned_at"].endswith("Z") and task["updated_at"] == task["abandoned_at"]
+    for field in ("claimed_by", "runtime", "claimed_at", "created_at"):
+        assert task[field] == claimed[field]
+    head = _head_sha(clone_a)
+    assert _remote_claim_sha(clone_a, "0001") == head
+    assert _latest_commit_format(clone_a, "%P").strip() == claim_sha
+    assert _latest_commit_format(clone_a, "%s").strip() == "task 0001: abandoned"
+    assert _latest_commit_format(clone_a, "%an <%ae>").strip() == "claude-agent <noreply@anthropic.com>"
+    assert "Verified-by: agentic-task abandon — task schema validated" in _parsed_trailers(clone_a)
+    assert _git_status(clone_a) == ""
+
+
+def test_abandon_local_only_swaps_the_common_directory_ref(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    claim_sha = cli._local_claims(repo)["0001"]
+
+    result = _abandon(repo)
+
+    assert result.exit_code == 0, result.output
+    assert cli._local_claims(repo)["0001"] == _head_sha(repo) != claim_sha
+    assert _read_task(repo, "0001")["status"] == "abandoned"
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("other-agent", "owned by another"),
+        ("other-runtime", "owned by another"),
+        ("pending", "has no authoritative claim"),
+        ("abandoned", "not in a claimed state"),
+        ("completed", "not in a claimed state"),
+    ],
+)
+def test_abandon_refuses_without_changing_anything(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, case: str, message: str
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch, "te-codex", "codex")
+    if case != "pending":
+        assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    if case == "abandoned":
+        assert _abandon(repo).exit_code == 0
+    if case == "completed":
+        assert runner.invoke(app, ["complete", str(repo), "0001"]).exit_code == 0
+    if case == "other-agent":
+        _set_identity(monkeypatch, "other-codex", "codex")
+    if case == "other-runtime":
+        _set_identity(monkeypatch, "te-codex", "claude")
+    before = _state(repo)
+
+    result = _abandon(repo)
+
+    assert result.exit_code == 1, result.output
+    assert message in result.output
+    assert _state(repo) == before
+
+
+@pytest.mark.parametrize("reason", [None, "", "   ", "two\nlines", "x" * 1001])
+def test_abandon_refuses_a_missing_or_malformed_reason_before_anything(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, reason: str | None
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    before = _state(repo)
+
+    result = _abandon(repo, reason=reason)
+
+    assert result.exit_code == 2, result.output
+    assert "--reason" in result.output
+    assert _state(repo) == before
+
+
+def _move_remote_claim(repo: Path, clone: Path) -> str:
+    """Advance the remote claim ref past what ``repo`` has, keeping the claim record."""
+    subprocess.run(
+        ["git", "-C", str(clone), "fetch", "-q", "origin", "refs/heads/agentic-task/claims/0001"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(clone), "switch", "-q", "-c", "moved", "FETCH_HEAD"], check=True)
+    subprocess.run(
+        ["git", "-C", str(clone), "commit", "-q", "--allow-empty", "-m", "claim ref moved"], check=True
+    )
+    subprocess.run(
+        ["git", "-C", str(clone), "push", "-q", "--force", "origin", "HEAD:refs/heads/agentic-task/claims/0001"],
+        check=True,
+    )
+    return _head_sha(clone)
+
+
+def test_abandon_refuses_a_moved_claim_ref_without_changing_anything(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"]).exit_code == 0
+    moved = _move_remote_claim(clone_a, clone_b)
+    before = _state(clone_a)
+
+    result = _abandon(clone_a, "0001", "--remote", "origin")
+
+    assert result.exit_code == 1, result.output
+    assert "not an ancestor of this worktree; refuse abandonment" in result.output
+    assert _state(clone_a) == before
+    assert _remote_claim_sha(clone_a, "0001") == moved
+
+
+def test_abandon_lease_refuses_a_ref_that_moved_after_it_was_read(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    clone_a, clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"]).exit_code == 0
+    claim_sha = _remote_claim_sha(clone_a, "0001")
+    original_publish = cli._publish_claim
+    moved: list[str] = []
+
+    def move_then_publish(*args: Any, **kwargs: Any) -> cli.PushResult:
+        moved.append(_move_remote_claim(clone_a, clone_b))
+        return original_publish(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "_publish_claim", move_then_publish)
+    result = _abandon(clone_a, "0001", "--remote", "origin")
+
+    assert result.exit_code == 1, result.output
+    assert "did not confirm abandonment" in result.output
+    assert moved and _remote_claim_sha(clone_a, "0001") == moved[0] != claim_sha
+
+
+# ── re-claim of an abandoned task (task 0085) ───────────────────────────────
+
+
+def _goal_fields() -> dict[str, Any]:
+    from agentic_task.goal_contract import goal_digest
+
+    goal = {
+        "schema_version": "1",
+        "objective": "Exercise re-claim.",
+        "scope": [".agents/tasks/0001.json"],
+        "acceptance_criteria": ["The task can be claimed again."],
+        "non_goals": [],
+        "constraints": [],
+    }
+    return {"goal": goal, "goal_sha256": goal_digest(goal)}
+
+
+def test_reclaim_swaps_from_the_abandonment_and_appends_history(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001", **_goal_fields())
+    clone_a, _clone_b = _remote_clones(repo)
+    _set_identity(monkeypatch, "te-codex", "codex")
+    assert runner.invoke(app, ["claim", str(clone_a), "--remote", "origin"]).exit_code == 0
+    first = _read_task(clone_a, "0001")
+    assert _abandon(clone_a, "0001", "--remote", "origin").exit_code == 0
+    abandoned = _read_task(clone_a, "0001")
+    abandon_sha = _remote_claim_sha(clone_a, "0001")
+
+    _set_identity(monkeypatch, "te-claude", "claude")
+    result = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin", "--task-id", "0001"])
+
+    assert result.exit_code == 0, result.output
+    head = _head_sha(clone_a)
+    assert _remote_claim_sha(clone_a, "0001") == head
+    assert _latest_commit_format(clone_a, "%P").strip() == abandon_sha
+    task = _read_task(clone_a, "0001")
+    assert task["status"] == "claimed" and task["claimed_by"] == "te-claude"
+    assert "abandoned_at" not in task and "abandon_reason" not in task
+    assert task["claim_history"] == [
+        {
+            "claimed_by": "te-codex",
+            "runtime": "codex",
+            "claimed_at": first["claimed_at"],
+            "abandoned_at": abandoned["abandoned_at"],
+            "abandon_reason": REASON,
+        }
+    ]
+    assert task["writer_goal_acknowledgement"] == {
+        "agent_id": "te-claude",
+        "runtime": "claude",
+        "vendor": "anthropic",
+        "goal_sha256": task["goal_sha256"],
+        "acknowledged_at": task["claimed_at"],
+    }
+
+    # A second abandonment and re-claim appends; earlier entries are kept as they were.
+    assert _abandon(clone_a, "0001", "--remote", "origin", reason="blocked on 0003").exit_code == 0
+    second = _read_task(clone_a, "0001")
+    _set_identity(monkeypatch, "te-codex", "codex")
+    result = runner.invoke(app, ["claim", str(clone_a), "--remote", "origin", "--task-id", "0001"])
+    assert result.exit_code == 0, result.output
+    history = _read_task(clone_a, "0001")["claim_history"]
+    assert history[0] == task["claim_history"][0]
+    assert history[1] == {
+        "claimed_by": "te-claude",
+        "runtime": "claude",
+        "claimed_at": task["claimed_at"],
+        "abandoned_at": second["abandoned_at"],
+        "abandon_reason": "blocked on 0003",
+    }
+    assert _read_task(clone_a, "0001")["writer_goal_acknowledgement"]["agent_id"] == "te-codex"
+
+
+def test_default_claim_never_selects_an_abandoned_task(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _add_pending(repo, "0001")
+    _set_identity(monkeypatch)
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    assert _abandon(repo).exit_code == 0
+    before = _state(repo)
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 1 and "no pending tasks" in result.output
+    assert _state(repo) == before
+    _add_pending(repo, "0002")
+    result = runner.invoke(app, ["claim", str(repo)])
+    assert result.exit_code == 0, result.output
+    assert result.output.strip().splitlines()[-1] == "0002"
+    assert _read_task(repo, "0001")["status"] == "abandoned"
+
+
+@pytest.mark.parametrize("case", ["authority-claimed", "no-authority", "local-drift"])
+def test_reclaim_refuses_without_an_exact_authoritative_abandonment(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    _set_identity(monkeypatch)
+    if case == "no-authority":
+        _add_pending(
+            repo,
+            "0001",
+            status="abandoned",
+            claimed_by="te-codex",
+            runtime="codex",
+            claimed_at="2026-04-27T13:00:00Z",
+        )
+        message = "no authority ref to swap from"
+    else:
+        _add_pending(repo, "0001")
+        assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+        claim_sha = cli._local_claims(repo)["0001"]
+        assert _abandon(repo).exit_code == 0
+        if case == "authority-claimed":
+            subprocess.run(
+                ["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0001", claim_sha],
+                check=True,
+            )
+            message = "its authority ref records claimed"
+        else:
+            task = _read_task(repo, "0001")
+            task["abandon_reason"] = "rewritten locally"
+            (repo / ".agents/tasks/0001.json").write_text(json.dumps(task, indent=2) + "\n")
+            subprocess.run(["git", "-C", str(repo), "commit", "-qam", "drift"], check=True)
+            message = "differs from its authoritative abandonment"
+    before = _state(repo)
+
+    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0001"])
+
+    assert result.exit_code == 1, result.output
+    assert message in result.output
+    assert _state(repo) == before
+
+
+# ── doctor: stale claims (task 0085) ────────────────────────────────────────
+
+DOCTOR_NOW = "2026-10-21T00:00:00Z"
+
+
+def _claimed_task(repo: Path, task_id: str, claimed_at: str, **overrides: Any) -> None:
+    fields: dict[str, Any] = {
+        "status": "claimed",
+        "claimed_by": "te-codex",
+        "runtime": "codex",
+        "claimed_at": claimed_at,
+        "updated_at": claimed_at,
+    }
+    fields.update(overrides)
+    _add_pending(repo, task_id, **fields)
+
+
+def _stale(repo: Path, *extra: str) -> list[dict[str, str]]:
+    result = runner.invoke(app, ["doctor", str(repo), "--json", *extra])
+    assert result.exit_code == 0, result.output
+    return [f for f in json.loads(result.output) if f["code"] == "stale-claim"]
+
+
+@pytest.fixture
+def _doctor_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import datetime
+
+    fixed = datetime.fromisoformat(DOCTOR_NOW.replace("Z", "+00:00"))
+    monkeypatch.setattr(cli, "_doctor_now", lambda: fixed)
+    monkeypatch.delenv("AGENTIC_STALE_CLAIM_DAYS", raising=False)
+
+
+def test_doctor_reports_stale_claims_by_claimant_and_age_without_mutation(
+    repo: Path, _doctor_clock: None
+) -> None:
+    _claimed_task(repo, "0001", "2026-01-01T00:00:00Z")
+    _claimed_task(repo, "0002", "2026-10-19T00:00:00Z")
+    _claimed_task(repo, "0003", "2026-10-01T00:00:00Z", status="in_progress")
+    _add_pending(repo, "0004")
+    _add_pending(
+        repo,
+        "0005",
+        status="completed",
+        claimed_by="te-codex",
+        runtime="codex",
+        claimed_at="2026-01-01T00:00:00Z",
+        completed_at="2026-01-02T00:00:00Z",
+    )
+    before = (_head_sha(repo), _refs(repo), _git_status(repo))
+    files = {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")}
+
+    stale = _stale(repo)
+    human = runner.invoke(app, ["doctor", str(repo)])
+
+    assert [f["message"].split()[1] for f in stale] == ["0001", "0003"]
+    assert all(f["severity"] == "warning" for f in stale)
+    assert "task 0001 claimed by te-codex (codex) has shown no progress for 293 days" in stale[0]["message"]
+    assert "from claimed_at" in stale[0]["message"]
+    assert "record from the working tree (no claim ref available)" in stale[0]["message"]
+    assert "for 20 days" in stale[1]["message"]
+    assert human.exit_code == 0, human.output
+    assert "stale claims: threshold 14 days" in human.output
+    assert "the live remote was not queried" in human.output
+    assert "WARNING stale-claim: task 0001 claimed by te-codex" in human.output
+    assert (_head_sha(repo), _refs(repo), _git_status(repo)) == before
+    assert {p: p.read_bytes() for p in (repo / ".agents/tasks").glob("*.json")} == files
+
+
+def test_doctor_stale_threshold_option_and_environment(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, _doctor_clock: None
+) -> None:
+    _claimed_task(repo, "0001", "2026-10-01T00:00:00Z")  # 20 days
+    assert len(_stale(repo)) == 1
+    assert _stale(repo, "--stale-days", "21") == []
+    assert len(_stale(repo, "--stale-days", "19")) == 1
+    monkeypatch.setenv("AGENTIC_STALE_CLAIM_DAYS", "30")
+    assert _stale(repo) == []
+    assert len(_stale(repo, "--stale-days", "5")) == 1  # the option wins
+    for bad in ("0", "-3", "two weeks"):
+        monkeypatch.setenv("AGENTIC_STALE_CLAIM_DAYS", bad)
+        result = runner.invoke(app, ["doctor", str(repo), "--json"])
+        assert result.exit_code == 2, result.output
+        assert "AGENTIC_STALE_CLAIM_DAYS" in result.output
+    monkeypatch.delenv("AGENTIC_STALE_CLAIM_DAYS")
+    assert runner.invoke(app, ["doctor", str(repo), "--stale-days", "0"]).exit_code == 2
+
+
+def test_doctor_counts_later_progress_on_the_record_or_a_local_claim_ref(
+    repo: Path, _doctor_clock: None
+) -> None:
+    _claimed_task(repo, "0001", "2026-01-01T00:00:00Z", updated_at="2026-10-15T00:00:00Z")
+    _claimed_task(repo, "0002", "2026-01-01T00:00:00Z")
+    assert [f["message"].split()[1] for f in _stale(repo)] == ["0002"]
+    environment = {
+        **os.environ,
+        "GIT_COMMITTER_DATE": "2026-10-18T00:00:00+0000",
+        "GIT_AUTHOR_DATE": "2026-10-18T00:00:00+0000",
+    }
+    progress = subprocess.run(
+        ["git", "-C", str(repo), "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "progress"],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=environment,
+    ).stdout.strip()
+    subprocess.run(
+        ["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0002", progress], check=True
+    )
+    assert _stale(repo) == []
+    # A remote-tracking claim ref fetched earlier counts the same way, offline.
+    subprocess.run(["git", "-C", str(repo), "update-ref", "-d", "refs/agentic-task/claims/0002"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "update-ref", "refs/remotes/origin/agentic-task/claims/0002", progress],
+        check=True,
+    )
+    assert _stale(repo) == []
+
+
+def test_doctor_without_task_records_reports_no_stale_claims(tmp_path: Path) -> None:
+    result = runner.invoke(app, ["doctor", str(tmp_path), "--json"])
+    assert [f for f in json.loads(result.output) if f["code"].startswith("stale-claim")] == []
+
+
+def _commit_record_off_branch(repo: Path, task: dict[str, Any], date: str) -> str:
+    """A commit carrying ``task`` on top of HEAD, dated ``date``; worktree and index untouched."""
+    environment = {
+        **os.environ,
+        "GIT_INDEX_FILE": str(repo / ".git" / "doctor-test-index"),
+        "GIT_AUTHOR_DATE": date,
+        "GIT_COMMITTER_DATE": date,
+    }
+
+    def git(*arguments: str, stdin: str | None = None) -> str:
+        return subprocess.run(
+            ["git", "-C", str(repo), *arguments],
+            capture_output=True, text=True, check=True, env=environment, input=stdin,
+        ).stdout.strip()
+
+    blob = git("hash-object", "-w", "--stdin", stdin=json.dumps(task, indent=2) + "\n")
+    git("read-tree", "HEAD")
+    git("update-index", "--add", "--cacheinfo", f"100644,{blob},.agents/tasks/{task['id']}.json")
+    tree = git("write-tree")
+    commit = git("commit-tree", tree, "-p", "HEAD", "-m", f"claim {task['id']}")
+    os.unlink(environment["GIT_INDEX_FILE"])
+    return commit
+
+
+def _record(task_id: str, status: str, **overrides: Any) -> dict[str, Any]:
+    task: dict[str, Any] = {
+        "id": task_id,
+        "subject": f"task {task_id}",
+        "status": status,
+        "claimed_by": "te-codex",
+        "runtime": "codex",
+        "claimed_at": "2026-09-01T00:00:00Z",
+        "completed_at": None,
+        "created_at": "2026-08-31T00:00:00Z",
+        "updated_at": "2026-09-01T00:00:00Z",
+    }
+    task.update(overrides)
+    return task
+
+
+@pytest.mark.parametrize("ref", ["refs/agentic-task/claims/0007", "refs/remotes/origin/agentic-task/claims/0007"])
+def test_doctor_reports_a_claim_whose_record_exists_only_on_its_claim_ref(
+    repo: Path, _doctor_clock: None, ref: str
+) -> None:
+    claim = _commit_record_off_branch(repo, _record("0007", "claimed"), "2026-09-01T00:00:00+0000")
+    subprocess.run(["git", "-C", str(repo), "update-ref", ref, claim], check=True)
+    before = (_head_sha(repo), _refs(repo), _git_status(repo))
+    assert not (repo / ".agents/tasks/0007.json").exists()
+
+    (stale,) = _stale(repo)
+
+    assert stale["message"].startswith("task 0007 claimed by te-codex (codex) has shown no progress for 50 days")
+    assert f"record from claim ref {ref}" in stale["message"]
+    assert (_head_sha(repo), _refs(repo), _git_status(repo)) == before
+
+
+def test_doctor_trusts_the_claim_ref_over_a_disagreeing_working_tree(
+    repo: Path, _doctor_clock: None
+) -> None:
+    # The branch says blocked, the claim ref says claimed: the claim stands.
+    _add_pending(repo, "0008", **_record("0008", "blocked"))
+    blocked_claim = _commit_record_off_branch(repo, _record("0008", "claimed"), "2026-09-01T00:00:00+0000")
+    # The branch says claimed, the claim ref says completed: nothing is live.
+    _add_pending(repo, "0009", **_record("0009", "claimed"))
+    done = _record("0009", "completed", completed_at="2026-09-02T00:00:00Z")
+    completed_claim = _commit_record_off_branch(repo, done, "2026-09-02T00:00:00+0000")
+    for task_id, sha in (("0008", blocked_claim), ("0009", completed_claim)):
+        subprocess.run(
+            ["git", "-C", str(repo), "update-ref", f"refs/agentic-task/claims/{task_id}", sha], check=True
+        )
+
+    stale = _stale(repo)
+
+    assert [f["message"].split()[1] for f in stale] == ["0008"]
+    assert "record from claim ref refs/agentic-task/claims/0008" in stale[0]["message"]
+
+
+def test_doctor_falls_back_to_the_working_tree_only_without_a_claim_ref(
+    repo: Path, _doctor_clock: None
+) -> None:
+    _add_pending(repo, "0010", **_record("0010", "claimed"))
+    (stale,) = _stale(repo)
+    assert "record from the working tree (no claim ref available)" in stale["message"]
+    # Once a claim ref exists, its record decides, even when it is newer and live.
+    fresh = _record("0010", "claimed", claimed_at="2026-10-20T00:00:00Z", updated_at="2026-10-20T00:00:00Z")
+    sha = _commit_record_off_branch(repo, fresh, "2026-10-20T00:00:00+0000")
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0010", sha], check=True)
+    assert _stale(repo) == []
+
+
+def test_doctor_names_a_claim_ref_without_a_valid_record(repo: Path, _doctor_clock: None) -> None:
+    subprocess.run(["git", "-C", str(repo), "update-ref", "refs/agentic-task/claims/0011", "HEAD"], check=True)
+    result = runner.invoke(app, ["doctor", str(repo), "--json"])
+    assert result.exit_code == 0, result.output
+    unread = [f for f in json.loads(result.output) if f["code"] == "stale-claims-unread"]
+    assert unread and "refs/agentic-task/claims/0011" in unread[0]["message"]
+
+
+@pytest.mark.parametrize("tamper", ["goal", "claim_history"])
+def test_reclaim_refuses_a_local_record_whose_claim_identity_was_rewritten(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, tamper: str
+) -> None:
+    """Goals are immutable once claimed; a re-claim must not launder a rewrite.
+
+    The local record is schema-valid and still abandoned with the same
+    reason, so only the claim-identity comparison against the authoritative
+    abandonment can refuse it (review of #232, P2-2).
+    """
+    from agentic_task.goal_contract import goal_digest
+
+    _add_pending(repo, "0001", **_goal_fields())
+    _set_identity(monkeypatch, "te-codex", "codex")
+    assert runner.invoke(app, ["claim", str(repo)]).exit_code == 0
+    assert _abandon(repo).exit_code == 0
+    task = _read_task(repo, "0001")
+    if tamper == "goal":
+        task["goal"] = {**task["goal"], "objective": "A different, wider objective."}
+        task["goal_sha256"] = goal_digest(task["goal"])
+        task["writer_goal_acknowledgement"]["goal_sha256"] = task["goal_sha256"]
+    else:
+        task["claim_history"] = [
+            {
+                "claimed_by": "someone-else",
+                "runtime": "claude",
+                "claimed_at": "2026-04-01T00:00:00Z",
+                "abandoned_at": None,
+                "abandon_reason": None,
+            }
+        ]
+    cli.validate_task(task)
+    (repo / ".agents/tasks/0001.json").write_text(json.dumps(task, indent=2) + "\n")
+    subprocess.run(["git", "-C", str(repo), "commit", "-qam", f"rewrite {tamper}"], check=True)
+    authority_before = cli._local_claims(repo)["0001"]
+    before = _state(repo)
+
+    _set_identity(monkeypatch, "te-claude", "claude")
+    result = runner.invoke(app, ["claim", str(repo), "--task-id", "0001"])
+
+    assert result.exit_code == 1, result.output
+    assert "local task identity differs from its authoritative claim" in result.output
+    assert _state(repo) == before
+    assert cli._local_claims(repo)["0001"] == authority_before

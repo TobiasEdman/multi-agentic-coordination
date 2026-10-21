@@ -27,7 +27,7 @@ import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Iterator, Mapping, NoReturn, Optional
@@ -50,7 +50,7 @@ from agentic_task.coordination import paths_overlap
 from agentic_task.channels import load_inventory, render_inventory
 from agentic_task.comms_cli import comms_app
 from agentic_task.verdict_publication import verdict_app
-from agentic_task.doctor import findings_as_json, run_doctor
+from agentic_task.doctor import Finding, findings_as_json, run_doctor
 from agentic_task.dryrun import dry_run
 from agentic_task.github_integration import GitHubError, GitHubTargetMoved
 from agentic_task.governance_cli import register_governance_cli
@@ -62,7 +62,7 @@ from agentic_task.installer import (
     plan_materialize_receipt,
     plan_uninit,
 )
-from agentic_task.schema import validate_task
+from agentic_task.schema import MAX_ABANDON_REASON_CHARS, validate_task
 from agentic_task.verified_context import (
     VerifiedContextError,
     _reject_fd_access_controls,
@@ -135,6 +135,8 @@ _LOCAL_CLAIM_PREFIX = "refs/agentic-task/claims"
 _AGENT_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 _TASK_FILE_PATTERN = re.compile(r"(?P<id>[0-9]{4})\.json")
 _MAX_TASK_BYTES = 1024 * 1024
+_STALE_CLAIM_DAYS_DEFAULT = 14
+_STALE_CLAIM_DAYS_ENV = "AGENTIC_STALE_CLAIM_DAYS"
 
 
 @dataclass(frozen=True)
@@ -237,7 +239,9 @@ def claim(
         help="Canonical remote used for atomic task-claim arbitration.",
     ),
     task_id: Optional[str] = typer.Option(
-        None, "--task-id", help="Claim this pending task only; never fall back to another task."
+        None,
+        "--task-id",
+        help="Claim this pending or abandoned task only; never fall back to another task.",
     ),
     resume: Optional[str] = typer.Option(
         None,
@@ -246,6 +250,10 @@ def claim(
     ),
 ) -> None:
     """Claim the first pending task, or the task selected by --task-id.
+
+    --task-id may also name an abandoned task. The re-claim swaps the existing
+    authority ref from the abandonment (never creates it), moves the abandoned
+    claim into claim_history, and records a fresh writer goal acknowledgement.
 
     Writes status=claimed, claimed_by=$AGENT_ID, runtime=$AGENT_RUNTIME,
     claimed_at=now. Commits and compare-and-swap publishes a per-task ref. On
@@ -302,23 +310,18 @@ def claim(
                     typer.echo("pending task filename does not match its task id", err=True)
                     raise typer.Exit(1)
                 _require_task_authority(repo, remote, task)
+                replaced_sha: Optional[str] = None
+                if task.get("status") == "abandoned":
+                    replaced_sha = _require_abandoned_authority(
+                        repo,
+                        remote,
+                        task,
+                        claimed,
+                        lambda sha: _task_at_claim(repo, remote, record.task_id, sha),
+                    )
                 for warning in _scope_overlap_warnings(directory, task):
                     typer.echo(warning, err=True)
-                now = _utcnow_iso()
-                task["status"] = "claimed"
-                task["claimed_by"] = agent_id
-                task["runtime"] = agent_runtime
-                task["claimed_at"] = now
-                task["updated_at"] = now
-                if "goal" in task:
-                    task["writer_goal_acknowledgement"] = {
-                        "agent_id": agent_id,
-                        "runtime": agent_runtime,
-                        "vendor": _RUNTIME_VENDORS[agent_runtime],
-                        "goal_sha256": task["goal_sha256"],
-                        "acknowledged_at": now,
-                    }
-                validate_task(task)
+                _mutate_task("claim", task, agent_id, agent_runtime, _utcnow_iso())
                 expected = _write_task(directory, record, task)
 
                 _commit_task(
@@ -339,7 +342,7 @@ def claim(
             remote,
             task["id"],
             commit_sha,
-            expected_sha=None,
+            expected_sha=replaced_sha,
         )
         if not publication.confirmed:
             _report_unconfirmed_publication("claim", task["id"], commit_sha, publication)
@@ -470,6 +473,15 @@ def doctor(
         dir_okay=False,
         help="Explicit CLI to inspect, avoiding PATH changes by uv; requires --runtime-home.",
     ),
+    stale_days: Optional[int] = typer.Option(
+        None,
+        "--stale-days",
+        min=1,
+        help=(
+            "Report claims with no progress for more than this many days as stale "
+            f"(default {_STALE_CLAIM_DAYS_DEFAULT}, or ${_STALE_CLAIM_DAYS_ENV})."
+        ),
+    ),
 ) -> None:
     """Verify agent-collaboration posture mechanically (task 0012).
 
@@ -484,10 +496,17 @@ def doctor(
     each one is reachable — because that is the orientation a fresh session
     needs before it coordinates. ``--json`` stays a findings array so existing
     consumers keep working.
+
+    Claimed tasks whose last progress is older than the stale threshold are
+    reported as ``stale-claim`` warnings naming claimant and age (task 0085).
+    The report is offline and read-only: it uses the task records and local
+    claim refs, never the remote, and changes nothing.
     """
     if runtime_cli is not None and runtime_home is None:
         raise typer.BadParameter("requires --runtime-home", param_hint="--runtime-cli")
+    threshold = _stale_claim_threshold(stale_days)
     findings = run_doctor(repo)
+    findings.extend(_stale_claim_findings(repo, threshold, _doctor_now()))
     if runtime_home is not None:
         from agentic_task.runtime_doctor import inspect_runtime
 
@@ -500,6 +519,11 @@ def doctor(
     else:
         typer.echo(render_inventory(load_inventory(repo)))
         typer.echo(_claim_authority_binding_line())
+        typer.echo(
+            f"stale claims: threshold {threshold} days; records read from local claim refs "
+            "(remote-tracking refs as of the last fetch), else from the working tree; "
+            "the live remote was not queried"
+        )
         for finding in findings:
             typer.echo(f"{finding.severity.upper():7} {finding.code}: {finding.message}")
         errors = sum(1 for f in findings if f.severity == "error")
@@ -515,6 +539,167 @@ def doctor(
         raise typer.Exit(3)
 
 
+def _doctor_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _stale_claim_threshold(option: Optional[int]) -> int:
+    """--stale-days, else $AGENTIC_STALE_CLAIM_DAYS, else 14; whole days >= 1."""
+    if option is not None:
+        return option
+    raw = os.environ.get(_STALE_CLAIM_DAYS_ENV, "").strip()
+    if not raw:
+        return _STALE_CLAIM_DAYS_DEFAULT
+    if re.fullmatch(r"[0-9]{1,5}", raw) is None or int(raw) < 1:
+        raise typer.BadParameter(
+            "must be a whole number of days, at least 1", param_hint=_STALE_CLAIM_DAYS_ENV
+        )
+    return int(raw)
+
+
+def _parse_utc(value: object) -> Optional[datetime]:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+
+
+@dataclass(frozen=True)
+class _LocalClaimRef:
+    ref: str
+    sha: str
+    committed: datetime
+
+
+def _local_claim_refs(repo: Path) -> dict[str, _LocalClaimRef]:
+    """The newest locally present claim ref per task.
+
+    Local mirrors (refs/agentic-task/claims/<id>) and remote-tracking refs
+    (refs/remotes/<remote>/agentic-task/claims/<id>) both count; between
+    several for one task the newest commit wins. Offline by design: only refs
+    already present locally are read, and a directory that is not a Git
+    checkout simply has none.
+    """
+    try:
+        listed = _git(
+            repo,
+            "for-each-ref",
+            "--format=%(refname) %(objectname) %(committerdate:unix)",
+            f"{_LOCAL_CLAIM_PREFIX}/",
+            "refs/remotes/",
+            check=False,
+        )
+    except (OSError, VerifiedContextError):
+        return {}
+    if listed.returncode != 0:
+        return {}
+    refs: dict[str, _LocalClaimRef] = {}
+    for line in listed.stdout.splitlines():
+        fields = line.split(" ")
+        if len(fields) != 3 or not fields[2].isdigit():
+            continue
+        ref, sha, stamp = fields
+        match = re.fullmatch(
+            r"(?:refs/agentic-task/claims|refs/remotes/[^/]+/agentic-task/claims)/([0-9]{4})", ref
+        )
+        if match is None or re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", sha) is None:
+            continue
+        claim = _LocalClaimRef(ref, sha, datetime.fromtimestamp(int(stamp), timezone.utc))
+        task_id = match.group(1)
+        if task_id not in refs or claim.committed > refs[task_id].committed:
+            refs[task_id] = claim
+    return refs
+
+
+def _claim_record_at(repo: Path, sha: str, task_id: str) -> Optional[dict[str, Any]]:
+    """The validated task record a claim commit carries, or None. Read-only, no fetch."""
+    shown = _git(repo, "show", f"{sha}:.agents/tasks/{task_id}.json", check=False)
+    if shown.returncode != 0:
+        return None
+    try:
+        task = json.loads(shown.stdout)
+        validate_task(task)
+    except (json.JSONDecodeError, ValidationError):
+        return None
+    if not isinstance(task, dict) or task.get("id") != task_id:
+        return None
+    return task
+
+
+def _stale_claim_findings(repo: Path, threshold_days: int, now: datetime) -> list[Finding]:
+    """Warn about live claims with no progress for longer than the threshold.
+
+    The record that decides is the one on the task's claim ref when a local
+    or remote-tracking claim ref exists: the checked-out branch may say
+    something else (blocked, or no record at all) while the claim stands.
+    Only tasks with no claim ref available fall back to the working-tree
+    record, and every finding names its source. Progress is the newest of
+    claimed_at, updated_at and the claim ref's commit time. Nothing is
+    mutated, nothing is fetched, and nothing is expired: the claimant
+    releases a claim with ``agentic-task abandon``.
+    """
+    findings: list[Finding] = []
+    refs = _local_claim_refs(repo)
+    candidates: list[tuple[str, Mapping[str, Any], str, Optional[datetime]]] = []
+    for task_id, claim in refs.items():
+        record = _claim_record_at(repo, claim.sha, task_id)
+        if record is None:
+            findings.append(
+                Finding(
+                    "warning",
+                    "stale-claims-unread",
+                    f"claim ref {claim.ref} does not carry a valid record for task {task_id}",
+                )
+            )
+            continue
+        candidates.append((task_id, record, f"claim ref {claim.ref}", claim.committed))
+    if (repo / ".agents" / "tasks").is_dir():
+        try:
+            with _task_directory(repo) as directory:
+                records = _task_records(directory)
+        except TaskPathError as exc:
+            findings.append(
+                Finding("warning", "stale-claims-unread", f"task records were not read: {exc}")
+            )
+            records = []
+        for local in records:
+            if local.task_id not in refs:
+                candidates.append(
+                    (local.task_id, local.value, "the working tree (no claim ref available)", None)
+                )
+    for task_id, task, source, ref_time in sorted(candidates, key=lambda item: item[0]):
+        if task.get("status") not in {"claimed", "in_progress"}:
+            continue
+        claimed_at = _parse_utc(task.get("claimed_at"))
+        if claimed_at is None:
+            continue
+        progress, label = claimed_at, "claimed_at"
+        for candidate, candidate_label in (
+            (_parse_utc(task.get("updated_at")), "updated_at"),
+            (ref_time, "the claim ref commit"),
+        ):
+            if candidate is not None and candidate > progress:
+                progress, label = candidate, candidate_label
+        age = now - progress
+        if age <= timedelta(days=threshold_days):
+            continue
+        findings.append(
+            Finding(
+                "warning",
+                "stale-claim",
+                f"task {task_id} claimed by {task.get('claimed_by')} "
+                f"({task.get('runtime')}) has shown no progress for {age.days} days "
+                f"(last progress {progress.strftime('%Y-%m-%dT%H:%M:%SZ')} from {label}; "
+                f"record from {source}; threshold {threshold_days} days). "
+                "Only the claimant can release it, with agentic-task abandon.",
+            )
+        )
+    return findings
+
+
 @app.command(name="list")
 def list_tasks(
     repo: Path = typer.Argument(
@@ -528,7 +713,7 @@ def list_tasks(
     status: Optional[str] = typer.Option(
         None,
         "--status",
-        help="Filter to tasks with this status (pending|claimed|in_progress|completed).",
+        help="Filter to tasks with this status (pending|claimed|in_progress|completed|abandoned).",
     ),
     coordination_remote: Optional[str] = typer.Option(
         None,
@@ -657,12 +842,123 @@ def complete(
         )
         return
 
+    _release_claim(repo, remote, task_id, "complete", agent_id, agent_runtime)
+
+
+@app.command()
+def abandon(
+    repo: Path = typer.Argument(
+        ...,
+        exists=True,
+        file_okay=False,
+        dir_okay=True,
+        resolve_path=True,
+        help="Path to a git repo containing .agents/tasks/.",
+    ),
+    task_id: str = typer.Argument(..., help="4-digit task id, e.g. 0001."),
+    coordination_remote: Optional[str] = typer.Option(
+        None,
+        "--remote",
+        help="Canonical remote used for atomic task-claim arbitration.",
+    ),
+    reason: Optional[str] = typer.Option(
+        None,
+        "--reason",
+        help="Why the claim is given up (one line); recorded as abandon_reason.",
+    ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help="Publish (or recover) the prepared abandonment through the App transport.",
+    ),
+) -> None:
+    """Abandon an authoritatively claimed task owned by this agent.
+
+    The claim ends without completion: status=abandoned, abandoned_at=now and
+    abandon_reason are committed and published by the same compare-and-swap
+    from the current claim as ``complete``. Under the verified launcher the
+    operation is two-phase: ``abandon <id> --reason ...`` prepares and
+    ``abandon <id> --resume`` publishes through the App transport. An
+    abandoned task can be claimed again with ``claim --task-id``.
+    """
+    agent_id, agent_runtime = _require_agent_identity()
+    agent_model = _require_agent_model(agent_runtime)  # fail before any local mutation
+    if re.fullmatch(r"[0-9]{4}", task_id) is None:
+        typer.echo("task id must be exactly four digits", err=True)
+        raise typer.Exit(2)
+    if resume:
+        if reason is not None:
+            typer.echo(
+                "--reason is recorded when the abandonment is prepared; --resume publishes it unchanged",
+                err=True,
+            )
+            raise typer.Exit(2)
+    else:
+        reason = _require_abandon_reason(reason)
+    remote = _resolve_coordination_remote(repo, coordination_remote)
+    transport = _claim_transport(repo, remote)
+    if resume:
+        if transport is None:
+            typer.echo("--resume applies only to the App-backed claim path", err=True)
+            raise typer.Exit(2)
+        _verified_resume(
+            repo, remote, transport, "abandon", task_id, agent_id, agent_runtime, agent_model
+        )
+        return
+    if transport is not None:
+        _verified_prepare_complete(
+            repo,
+            remote,
+            transport,
+            task_id,
+            agent_id,
+            agent_runtime,
+            agent_model,
+            operation="abandon",
+            reason=reason,
+        )
+        return
+    _release_claim(repo, remote, task_id, "abandon", agent_id, agent_runtime, reason)
+
+
+def _require_abandon_reason(reason: Optional[str]) -> str:
+    """One non-empty line of at most MAX_ABANDON_REASON_CHARS characters."""
+    text = (reason or "").strip()
+    if not text:
+        typer.echo("abandon requires a non-empty --reason", err=True)
+        raise typer.Exit(2)
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        typer.echo("--reason must be a single line without control characters", err=True)
+        raise typer.Exit(2)
+    if len(text) > MAX_ABANDON_REASON_CHARS:
+        typer.echo(f"--reason must be at most {MAX_ABANDON_REASON_CHARS} characters", err=True)
+        raise typer.Exit(2)
+    return text
+
+
+def _release_claim(
+    repo: Path,
+    remote: Optional[str],
+    task_id: str,
+    operation: str,
+    agent_id: str,
+    agent_runtime: str,
+    reason: Optional[str] = None,
+) -> None:
+    """Complete or abandon a claim on the Git path: commit, then CAS from the claim.
+
+    Ownership is checked against the authoritative record and the local one,
+    and the local claim identity must equal the authoritative claim. The ref
+    is published with an exact lease on the claim SHA that was read, so a ref
+    that moved in between is never overwritten.
+    """
+    noun = _OPERATION_NOUN[operation]
     with _coordination_lock(repo):
         _require_clean_worktree(repo)
         authority_sha = _authoritative_claim_sha(repo, remote, task_id)
         authoritative = _task_at_claim(repo, remote, task_id, authority_sha)
         _require_task_authority(repo, remote, authoritative)
-        _require_completion_owner(authoritative, agent_id, agent_runtime)
+        _require_completion_owner(authoritative, agent_id, agent_runtime, operation)
         ancestor = _git(
             repo,
             "merge-base",
@@ -673,7 +969,7 @@ def complete(
         )
         if ancestor.returncode != 0:
             typer.echo(
-                "authoritative claim is not an ancestor of this worktree; refuse completion",
+                f"authoritative claim is not an ancestor of this worktree; refuse {noun}",
                 err=True,
             )
             raise typer.Exit(1)
@@ -693,23 +989,19 @@ def complete(
                     typer.echo("local task record is invalid", err=True)
                     raise typer.Exit(1) from None
                 _require_task_authority(repo, remote, task)
-                _require_completion_owner(task, agent_id, agent_runtime)
+                _require_completion_owner(task, agent_id, agent_runtime, operation)
                 _require_same_claim_identity(task, authoritative)
-                now = _utcnow_iso()
-                task["status"] = "completed"
-                task["completed_at"] = now
-                task["updated_at"] = now
-                validate_task(task)
+                _mutate_task(operation, task, agent_id, agent_runtime, _utcnow_iso(), reason)
                 expected = _write_task(directory, record, task)
-
+                message, verification = _operation_message(operation, task_id, agent_id)
                 _commit_task(
                     repo,
                     directory,
                     record.name,
                     expected,
-                    f"task {task_id}: completed",
+                    message,
                     agent_runtime,
-                    "agentic-task complete — task schema validated",
+                    verification,
                 )
         except TaskPathError as exc:
             typer.echo(str(exc), err=True)
@@ -723,7 +1015,7 @@ def complete(
             expected_sha=authority_sha,
         )
         if not publication.confirmed:
-            _report_unconfirmed_publication("completion", task_id, commit_sha, publication)
+            _report_unconfirmed_publication(noun, task_id, commit_sha, publication)
         typer.echo(task_id)
 
 
@@ -1290,9 +1582,13 @@ def _task_at_claim(repo: Path, remote: Optional[str], task_id: str, sha: str) ->
     return task
 
 
-def _require_completion_owner(task: dict[str, object], agent_id: str, agent_runtime: str) -> None:
+def _require_completion_owner(
+    task: dict[str, object], agent_id: str, agent_runtime: str, operation: str = "complete"
+) -> None:
+    """Only the claimant, under the claiming runtime, ends a live claim."""
     if task.get("status") not in {"claimed", "in_progress"}:
-        typer.echo("task is not in a completable state", err=True)
+        state = "completable" if operation == "complete" else "claimed"
+        typer.echo(f"task is not in a {state} state", err=True)
         raise typer.Exit(1)
     if task.get("claimed_by") != agent_id or task.get("runtime") != agent_runtime:
         typer.echo("task is owned by another agent identity or runtime", err=True)
@@ -1313,6 +1609,7 @@ def _require_same_claim_identity(
         "goal_sha256",
         "writer_goal_acknowledgement",
         "escalation_reasons",
+        "claim_history",
     )
     if any(local.get(field) != authoritative.get(field) for field in immutable):
         typer.echo("local task identity differs from its authoritative claim", err=True)
@@ -1507,9 +1804,21 @@ def _actor(agent_id: str, agent_runtime: str, agent_model: str) -> dict[str, str
 
 
 def _mutate_task(
-    operation: str, task: dict[str, Any], agent_id: str, agent_runtime: str, now: str
+    operation: str,
+    task: dict[str, Any],
+    agent_id: str,
+    agent_runtime: str,
+    now: str,
+    reason: Optional[str] = None,
 ) -> None:
+    """Apply one operation to a task record and validate the result.
+
+    Shared by the Git path and the App-backed path, including recovery from a
+    reservation, so every route writes the same record for the same inputs.
+    """
     if operation == "claim":
+        if task.get("status") == "abandoned":
+            _archive_abandoned_claim(task)
         task["status"] = "claimed"
         task["claimed_by"] = agent_id
         task["runtime"] = agent_runtime
@@ -1523,11 +1832,47 @@ def _mutate_task(
                 "goal_sha256": task["goal_sha256"],
                 "acknowledged_at": now,
             }
-    else:
+    elif operation == "complete":
         task["status"] = "completed"
         task["completed_at"] = now
         task["updated_at"] = now
+    elif operation == "abandon":
+        if reason is None:
+            raise ValueError("an abandonment needs its reason")
+        task["status"] = "abandoned"
+        task["abandoned_at"] = now
+        task["abandon_reason"] = reason
+        task["updated_at"] = now
+    else:
+        raise ValueError(f"unknown task operation: {operation}")
     validate_task(task)
+
+
+def _archive_abandoned_claim(task: dict[str, Any]) -> None:
+    """Move the abandoned claim into the append-only claim history.
+
+    The abandonment fields describe the claim being replaced, so they leave
+    the top level with it. Earlier history entries are kept as they are.
+    """
+    abandoned_at = task.pop("abandoned_at", None)
+    reason = task.pop("abandon_reason", None)
+    if task.get("claimed_by") is None:
+        return  # an abandoned task that was never claimed has no claim to keep
+    history = list(task.get("claim_history", []))
+    history.append(
+        {
+            "claimed_by": task["claimed_by"],
+            "runtime": task["runtime"],
+            "claimed_at": task["claimed_at"],
+            "abandoned_at": abandoned_at,
+            "abandon_reason": reason,
+        }
+    )
+    task["claim_history"] = history
+
+
+_OPERATION_STATUS = {"claim": "claimed", "complete": "completed", "abandon": "abandoned"}
+_OPERATION_NOUN = {"claim": "claim", "complete": "completion", "abandon": "abandonment"}
 
 
 def _operation_message(operation: str, task_id: str, agent_id: str) -> tuple[str, str]:
@@ -1536,6 +1881,8 @@ def _operation_message(operation: str, task_id: str, agent_id: str) -> tuple[str
             f"task {task_id}: claimed by {agent_id}",
             "agentic-task claim — task schema validated",
         )
+    if operation == "abandon":
+        return (f"task {task_id}: abandoned", "agentic-task abandon — task schema validated")
     return (f"task {task_id}: completed", "agentic-task complete — task schema validated")
 
 
@@ -1582,11 +1929,11 @@ def _prepared_commit_contents(repo: Path, sha: str, task_id: str) -> tuple[str, 
 
 def _require_record_matches(record: Mapping[str, Any], task: Mapping[str, Any]) -> None:
     actor = record["actor"]
-    expected_status = "claimed" if record["operation"] == "claim" else "completed"
     if (
-        task.get("status") != expected_status
+        task.get("status") != _OPERATION_STATUS[record["operation"]]
         or task.get("claimed_by") != actor["agent_id"]
         or task.get("runtime") != actor["runtime"]
+        or task.get("abandon_reason") != record.get("abandon_reason")
     ):
         raise TaskPathError("prepared commit does not carry the reserved operation")
 
@@ -1611,7 +1958,7 @@ def _report_prepared(record: Mapping[str, Any]) -> NoReturn:
     resume = (
         f"agentic-task claim <repo> --remote <name> --resume {task_id}"
         if record["operation"] == "claim"
-        else f"agentic-task complete <repo> {task_id} --remote <name> --resume"
+        else f"agentic-task {record['operation']} <repo> {task_id} --remote <name> --resume"
     )
     typer.echo(
         f"{record['operation']} prepared on branch {record['branch']} at {record['new_sha']}; "
@@ -1690,8 +2037,9 @@ def _new_reservation(
     agent_id: str,
     agent_runtime: str,
     agent_model: str,
+    abandon_reason: Optional[str] = None,
 ) -> dict[str, Any]:
-    return {
+    reservation: dict[str, Any] = {
         "schema_version": "1",
         "phase": "reserved",
         "operation_id": new_operation_id(),
@@ -1704,6 +2052,9 @@ def _new_reservation(
         "actor": _actor(agent_id, agent_runtime, agent_model),
         "prepared_at": _utcnow_iso(),
     }
+    if operation == "abandon":
+        reservation["abandon_reason"] = abandon_reason
+    return reservation
 
 
 def _verified_prepare_claim(
@@ -1739,6 +2090,15 @@ def _verified_prepare_claim(
                     typer.echo("pending task filename does not match its task id", err=True)
                     raise typer.Exit(1)
                 _require_task_authority(repo, remote, task)
+                replaced_sha: Optional[str] = None
+                if task.get("status") == "abandoned":
+                    replaced_sha = _require_abandoned_authority(
+                        repo,
+                        remote,
+                        task,
+                        claims,
+                        lambda sha: _transport_task(transport, record.task_id, sha),
+                    )
                 for warning in _scope_overlap_warnings(directory, task):
                     typer.echo(warning, err=True)
                 reservation = _new_reservation(
@@ -1746,7 +2106,7 @@ def _verified_prepare_claim(
                     task_id=record.task_id,
                     repo=repo,
                     remote=remote,
-                    expected_authority_sha=claims.get(record.task_id),
+                    expected_authority_sha=replaced_sha,
                     agent_id=agent_id,
                     agent_runtime=agent_runtime,
                     agent_model=agent_model,
@@ -1774,7 +2134,11 @@ def _verified_prepare_complete(
     agent_id: str,
     agent_runtime: str,
     agent_model: str,
+    *,
+    operation: str = "complete",
+    reason: Optional[str] = None,
 ) -> NoReturn:
+    """Prepare a completion or abandonment of this agent's claim (App path)."""
     with _coordination_lock(repo):
         _require_clean_worktree(repo)
         store = PreparedStore(_common_dir(repo))
@@ -1785,11 +2149,12 @@ def _verified_prepare_complete(
             raise typer.Exit(1)
         authoritative = _transport_task(transport, task_id, authority_sha)
         _require_task_authority(repo, remote, authoritative)
-        _require_completion_owner(authoritative, agent_id, agent_runtime)
+        _require_completion_owner(authoritative, agent_id, agent_runtime, operation)
         ancestor = _git(repo, "merge-base", "--is-ancestor", authority_sha, "HEAD", check=False)
         if ancestor.returncode != 0:
             typer.echo(
-                "authoritative claim is not an ancestor of this worktree; refuse completion",
+                "authoritative claim is not an ancestor of this worktree; "
+                f"refuse {_OPERATION_NOUN[operation]}",
                 err=True,
             )
             raise typer.Exit(1)
@@ -1806,10 +2171,10 @@ def _verified_prepare_complete(
                     typer.echo("local task record is invalid", err=True)
                     raise typer.Exit(1) from None
                 _require_task_authority(repo, remote, task)
-                _require_completion_owner(task, agent_id, agent_runtime)
+                _require_completion_owner(task, agent_id, agent_runtime, operation)
                 _require_same_claim_identity(task, authoritative)
                 reservation = _new_reservation(
-                    operation="complete",
+                    operation=operation,
                     task_id=task_id,
                     repo=repo,
                     remote=remote,
@@ -1817,10 +2182,13 @@ def _verified_prepare_complete(
                     agent_id=agent_id,
                     agent_runtime=agent_runtime,
                     agent_model=agent_model,
+                    abandon_reason=reason,
                 )
                 reservation = store.reserve(reservation)
                 _boundary("after-reserve")
-                _mutate_task("complete", task, agent_id, agent_runtime, reservation["prepared_at"])
+                _mutate_task(
+                    operation, task, agent_id, agent_runtime, reservation["prepared_at"], reason
+                )
                 prepared = _prepare_from_reservation(
                     repo, directory, store, reservation, record, task, agent_runtime
                 )
@@ -1920,7 +2288,14 @@ def _redo_from_reservation(
         record = _read_task_record(directory, f"{task_id}.json")
         assert record is not None
     task = dict(record.value)
-    _mutate_task(reservation["operation"], task, agent_id, agent_runtime, reservation["prepared_at"])
+    _mutate_task(
+        reservation["operation"],
+        task,
+        agent_id,
+        agent_runtime,
+        reservation["prepared_at"],
+        reservation.get("abandon_reason"),
+    )
     return _prepare_from_reservation(repo, directory, store, reservation, record, task, agent_runtime)
 
 
@@ -2016,12 +2391,14 @@ def _publish_prepared(
         )
     _expected_content, _blob, task = _prepared_commit_contents(repo, new_sha, task_id)
     _require_record_matches(record, task)
-    if record["operation"] == "complete":
-        assert expected is not None
+    if expected is not None:
+        # Completion, abandonment and re-claim all replace an existing ref: the
+        # new commit must build on the one it replaces.
         chain = _git(repo, "merge-base", "--is-ancestor", expected, new_sha, check=False)
         if chain.returncode != 0:
             raise TaskPathError(
-                f"completion {new_sha[:12]} does not descend from the claim {expected[:12]}"
+                f"{_OPERATION_NOUN[record['operation']]} {new_sha[:12]} does not descend from "
+                f"the authority {expected[:12]} it replaces"
             )
     if _finish_published_operation(repo, store, transport, record):
         return
@@ -2158,13 +2535,15 @@ def _replay_tombstone(
         typer.echo(task_id)
         return
     if operation == "claim":
-        completions = [
-            t for t in mine if t["operation"] == "complete" and t["confirmed_authority_sha"] == observed
+        successors = [
+            t
+            for t in mine
+            if t["operation"] in {"complete", "abandon"} and t["confirmed_authority_sha"] == observed
         ]
-        if completions:
+        if successors:
             typer.echo(
                 f"claim {tombstone['operation_id']} published at {confirmed} and since superseded "
-                f"by completion {observed}",
+                f"by {_OPERATION_NOUN[successors[-1]['operation']]} {observed}",
                 err=True,
             )
             typer.echo(task_id)
@@ -2521,14 +2900,66 @@ def _find_first_pending(
 ) -> Optional[TaskRecord]:
     """Select the lowest pending id, excluding archive/, or only the explicit id.
 
-    An explicit id never falls back to another task.
+    An explicit id never falls back to another task. It may also name an
+    abandoned task, which keeps its authority ref: the caller must then
+    verify the authoritative abandonment and swap the ref from it.
     """
     for record in _task_records(directory):
         if task_id is not None and record.task_id != task_id:
             continue
         if record.value.get("status") == "pending" and record.task_id not in claimed_ids:
             return record
+        if task_id is not None and record.value.get("status") == "abandoned":
+            return record
     return None
+
+
+def _require_abandoned_authority(
+    repo: Path,
+    remote: Optional[str],
+    task: Mapping[str, Any],
+    claims: Mapping[str, str],
+    read_authoritative: Any,
+) -> str:
+    """The authority SHA a re-claim swaps from; refuses anything but its abandonment.
+
+    A re-claim never creates the ref: the abandoned claim's ref must exist,
+    carry this exact abandoned record, and be an ancestor of HEAD so the new
+    claim commit builds on it.
+    """
+    task_id = str(task["id"])
+    authority_sha = claims.get(task_id)
+    if authority_sha is None:
+        typer.echo(
+            f"task {task_id} is abandoned but has no authority ref to swap from; "
+            "it is not available to claim",
+            err=True,
+        )
+        raise typer.Exit(1)
+    authoritative = read_authoritative(authority_sha)
+    _require_task_authority(repo, remote, authoritative)
+    if authoritative.get("status") != "abandoned":
+        typer.echo(
+            f"task {task_id} is not available to claim: its authority ref records "
+            f"{authoritative.get('status')}, not an abandonment",
+            err=True,
+        )
+        raise typer.Exit(1)
+    _require_same_claim_identity(dict(task), authoritative)
+    if any(
+        task.get(field) != authoritative.get(field)
+        for field in ("status", "abandoned_at", "abandon_reason")
+    ):
+        typer.echo("local task record differs from its authoritative abandonment", err=True)
+        raise typer.Exit(1)
+    ancestor = _git(repo, "merge-base", "--is-ancestor", authority_sha, "HEAD", check=False)
+    if ancestor.returncode != 0:
+        typer.echo(
+            "authoritative abandonment is not an ancestor of this worktree; refuse claim",
+            err=True,
+        )
+        raise typer.Exit(1)
+    return authority_sha
 
 
 def _goal_scope(task: Mapping[str, object]) -> list[str]:

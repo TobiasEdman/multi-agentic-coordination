@@ -1,8 +1,10 @@
 """Durable prepared-operation records for the App-backed claim path.
 
-Inside the verified launcher the toolkit cannot push objects, so a claim or
-completion splits into *prepare* (local commit, branch advance) and *publish*
-(compare-and-swap of the authority ref through the App transport). The state
+Inside the verified launcher the toolkit cannot push objects, so a claim,
+completion or abandonment splits into *prepare* (local commit, branch
+advance) and *publish* (compare-and-swap of the authority ref through the
+App transport). An abandonment also records its reason, so a recovery
+re-derives the same task record from the prepared record alone. The state
 between the two must survive a crash and must be reserved exclusively across
 linked worktrees, so it lives under the repository's Git **common directory**:
 
@@ -33,12 +35,13 @@ import stat
 from typing import Any, Iterator, Mapping
 
 _PHASES = ("reserved", "committed", "prepared", "published")
-_OPERATIONS = ("claim", "complete")
+_OPERATIONS = ("claim", "complete", "abandon")
+_MAX_ABANDON_REASON_CHARS = 1000
 _TASK_ID = re.compile(r"[0-9]{4}")
 _OPERATION_ID = re.compile(r"[0-9a-f]{32}")
 _SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 _BRANCH = re.compile(r"refs/heads/[A-Za-z0-9._/-]+")
-_TOMBSTONE = re.compile(r"(?P<task>[0-9]{4})\.(?P<operation>claim|complete)\.(?P<id>[0-9a-f]{32})\.json")
+_TOMBSTONE = re.compile(r"(?P<task>[0-9]{4})\.(?P<operation>claim|complete|abandon)\.(?P<id>[0-9a-f]{32})\.json")
 _TEMPORARY = re.compile(r"\.[0-9]{4}\.[0-9a-f]{32}\.tmp")
 _MAX_RECORD_BYTES = 64 * 1024
 
@@ -124,8 +127,20 @@ def validate_record(record: Any) -> dict[str, Any]:
     expected = record["expected_authority_sha"]
     if expected is not None and _SHA.fullmatch(expected) is None:
         raise PreparedStateError("prepared record expected authority is invalid")
-    if record["operation"] == "complete" and expected is None:
-        raise PreparedStateError("a completion must record the claim it replaces")
+    if record["operation"] in {"complete", "abandon"} and expected is None:
+        noun = "a completion" if record["operation"] == "complete" else "an abandonment"
+        raise PreparedStateError(f"{noun} must record the claim it replaces")
+    reason = record.get("abandon_reason")
+    if record["operation"] == "abandon":
+        if (
+            not isinstance(reason, str)
+            or not reason.strip()
+            or reason != reason.strip()
+            or len(reason) > _MAX_ABANDON_REASON_CHARS
+        ):
+            raise PreparedStateError("an abandonment must record its reason")
+    elif "abandon_reason" in record:
+        raise PreparedStateError("only an abandonment records a reason")
     identity = record["repository_identity"]
     if set(identity) != {"dev_ino", "authority"} or not all(
         isinstance(value, str) and value for value in identity.values()
@@ -257,7 +272,7 @@ class PreparedStore:
             directory_fd = self._open_state_directory("published", create=False)
         except PreparedStateError:
             return []
-        records: list[dict[str, Any]] = []
+        ordered: list[tuple[str, int, dict[str, Any]]] = []
         try:
             for name in sorted(os.listdir(directory_fd)):
                 match = _TOMBSTONE.fullmatch(name)
@@ -270,11 +285,16 @@ class PreparedStore:
                     or record["operation_id"] != match.group("id")
                 ):
                     raise PreparedStateError(f"tombstone names another operation: {name}")
-                records.append(record)
+                written = os.stat(name, dir_fd=directory_fd, follow_symlinks=False).st_mtime_ns
+                ordered.append((str(record.get("published_at", "")), written, record))
         finally:
             os.close(directory_fd)
-        records.sort(key=lambda value: str(value.get("published_at", "")))
-        return records
+        # published_at has one-second resolution, so a claim and its abandon
+        # can share it. Tombstones are written in publication order on this
+        # host, so the file's write time breaks the tie. Name order would put
+        # "abandon" before "claim".
+        ordered.sort(key=lambda item: (item[0], item[1]))
+        return [record for _, _, record in ordered]
 
     # -- writing ------------------------------------------------------------
 
@@ -393,6 +413,7 @@ class PreparedStore:
                 "branch",
                 "base_head",
                 "expected_authority_sha",
+                "abandon_reason",
             )
             if existing.get(field) != value.get(field)
         ]

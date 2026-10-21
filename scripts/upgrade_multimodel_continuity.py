@@ -30,7 +30,7 @@ SPEC.loader.exec_module(rollout)
 V4_INSTALLER_FILES = {
     "agentic_task/__init__.py": "e50a1a611272e73d85202fda93de8a7ccb4212abdfb2a694a5194e74fcf82280",
     "agentic_task/governance_git.py": "5c9574ba20a94e5d7ed67db4aba23a0a21f6eb7721400f9d4b8134a1ec698b63",
-    "agentic_task/installer.py": "3b158fde836f7375f602b22ef3fb49e486e636becac6e25a9ac3849016081389",
+    "agentic_task/installer.py": "a0ceefd7c8c9e8c4396149448ae3f7d9927eea8b478acadfa22e7917bda9e8bb",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
     "agentic_task/resources/agent-review-installer-v3.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
     "agentic_task/resources/agent-review-installer-v4.yml": "20c96927fc3f26f93b65b668ab2bcf1a260f897c6527dc4d56b3b6addbb3eff1",
@@ -69,7 +69,8 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/reviewer-system-contract.md": "6bebbc4f67204fd6840c1a45f0f24584eb2dd68ab89ff3ba9c8cafe716e45c82",
     "agentic_task/resources/schema-installer-v1.json": "3e0c5f42d05e87decc36fa234336f3c8d161489f09c818cb9bcd865d14f17894",
     "agentic_task/resources/schema-installer-v3.json": "3979a5a7446596622ec7a8f2824b433aaee568ea8e08245c91e3a192fe06481f",
-    "agentic_task/resources/schema.json": "25e3e2211422a560381bf23b4364c8bdeccee46ec37e96bcf80bcd952dc809c4",
+    "agentic_task/resources/schema-installer-v4.json": "25e3e2211422a560381bf23b4364c8bdeccee46ec37e96bcf80bcd952dc809c4",
+    "agentic_task/resources/schema.json": "cf505b5c0fd8e3fe27db503a0cc7479723f207713b1444a4868da62c843d7d2a",
     "agentic_task/resources/security-reviewer-installer-v3.md": "b6f14345ebf2a5c3640310b043e01be99fb95104583b6d3d0a328d1aea8fba20",
     "agentic_task/resources/security-reviewer-installer-v4.md": "8c942781f06dac69f1b27fdaa5a2c1f7b72aaf097144f18b722e5cb0645b20c0",
     "agentic_task/resources/security-reviewer.md": "355d8e86529145c56ad7f5e5a3aaf78b9bf06ab971c0420f1bd856f0d4475ca7",
