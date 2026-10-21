@@ -42,10 +42,16 @@ agentic-task comms consumer notify /path/to/repo \
 ```
 
 Only the registrant may bind or notify; the recipient must match the next
-runtime derived from the existing protocol. `RECIPIENT_SESSION_ID` and every
-consumer `--session` accept the derived `<runtime>-<16 hex>` id agents see
-(used as is, never hashed again) or the native id (derived once); a derived
-id of another runtime is refused. Notify delivers to the bound session even
+runtime derived from the existing protocol. `RECIPIENT_SESSION_ID` and the
+`--session` of bind, status, accept, begin and observe accept the derived
+`<runtime>-<16 hex>` id agents see (used as is, never hashed again) or the
+native id (derived once). A derived id of another runtime is refused, and so
+is a near-miss such as a truncated or upper-cased derived id. The `notify`
+`--session` is the *sender's* id and must be the native one: the sender id is
+derived from it, so a derived id is refused there. Bindings written before
+derived ids were accepted may hold a double-hashed session. `notify` reaches
+the real session, but that session cannot see or accept such a binding, so
+rebind it. Notify delivers to the bound session even
 when it has no active-session record: the binding is the explicit address,
 so it is sent as `tell --allow-offline` would be. Runtime/session arguments are
 local declarations, not authenticated identities or permission grants.

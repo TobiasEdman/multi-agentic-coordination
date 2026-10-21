@@ -79,8 +79,10 @@ def _action(records: list[dict], expectation_id: str) -> dict:
 def _validate_binding(binding: object) -> None:
     _require(isinstance(binding, dict), "invalid consumer binding")
     try:
-        # Journals written before derived ids were accepted stored a second
-        # hash of a derived id; they stay readable but are not rerouted.
+        # Journals written before derived ids were accepted may store a second
+        # hash of a derived id. They stay readable, and notify now reaches the
+        # real session, but that session cannot see or accept the binding
+        # (status/accept compare against the stored double hash): rebind it.
         _require(binding["session"] in (
             _session(binding["runtime"], binding["native_session"]),
             _session_component(binding["runtime"], binding["native_session"]),
@@ -332,6 +334,10 @@ class ExpectationConsumer:
     def notify(self, expectation_id: str, *, runtime: str, session: str,
                generation: str, watermark: str) -> dict:
         _session(runtime, session)
+        # The sender id is derived from a native id inside send_message; a
+        # derived id here would be hashed again into a sender nobody knows.
+        _require(_session(runtime, session) != session,
+                 "notify --session must be the sender's native session id, not a derived id")
         with protocol.ledger_write_lock(self.ledger), self._journal(create=False) as fd:
             records = self._records(watermark)
             value = self._read(fd)

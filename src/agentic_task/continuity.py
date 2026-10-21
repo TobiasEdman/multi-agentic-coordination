@@ -205,8 +205,14 @@ def _session_component(runtime: str, session_id: str) -> str:
 
 
 _DERIVED_SESSION = re.compile(r"(?P<runtime>[a-z]+)-[0-9a-f]{16}")
+# A runtime prefix followed only by hex: shaped like a derived ID. Native
+# Claude and Codex IDs are UUIDs and never carry a runtime prefix.
+_DERIVED_LIKE = re.compile(r"(?P<runtime>[A-Za-z]+)-[0-9A-Fa-f]+")
 _NATIVE_SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}")
 ACTIVE_SESSION_FILE_BYTES = 64 * 1024
+# Same liveness window as the concurrent-session warning: a record not
+# touched for a day belongs to a session that ended without SessionEnd.
+ACTIVE_SESSION_MAX_AGE_SECONDS = 86400
 
 
 def _recipient_component(runtime: str, session_id: str) -> str:
@@ -229,6 +235,14 @@ def _recipient_component(runtime: str, session_id: str) -> str:
                 f"but the recipient runtime is {runtime}"
             )
         return session_id
+    near = _DERIVED_LIKE.fullmatch(session_id)
+    if near is not None and near["runtime"].lower() in RUNTIMES:
+        # Hashing a truncated or re-cased derived ID would store the message
+        # for nobody, which is the misroute this resolver exists to prevent.
+        raise ContinuityError(
+            f"recipient session {session_id[:80]!r} looks like a derived session id but is "
+            f"not exactly '<runtime>-<16 lowercase hex>'; nothing was sent"
+        )
     return _session_component(runtime, session_id)
 
 
@@ -248,6 +262,7 @@ def _active_session_record(
             not stat.S_ISREG(marker.st_mode)
             or marker.st_uid != os.geteuid()
             or marker.st_size > ACTIVE_SESSION_FILE_BYTES
+            or time.time() - marker.st_mtime > ACTIVE_SESSION_MAX_AGE_SECONDS
         ):
             return None
         value = json.loads(os.read(descriptor, ACTIVE_SESSION_FILE_BYTES + 1))

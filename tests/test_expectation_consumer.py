@@ -451,7 +451,7 @@ def test_bind_and_notify_reach_the_bound_session_by_either_id_form(flow, monkeyp
     progress(flow, "accept", session=recipient)
 
 
-def test_legacy_double_hashed_binding_stays_readable_and_notify_reroutes(flow, monkeypatch):
+def test_legacy_double_hashed_binding_stays_readable_and_notify_reaches_session(flow, monkeypatch):
     append(flow)
     bind(flow)
     journal = flow.directory / flow.filename
@@ -466,6 +466,16 @@ def test_legacy_double_hashed_binding_stays_readable_and_notify_reroutes(flow, m
     receipt = flow.notify("review", runtime="codex", session="author",
                           generation=legacy["generation"], watermark=state["watermark"])
     assert receipt["delivery"]["message"]["to"] == _derived("claude", "receiver")
+
+
+def test_notify_refuses_a_derived_sender_id(flow, monkeypatch):
+    append(flow)
+    bound = bind(flow)
+    state = status(flow, session="unrelated")
+    monkeypatch.setattr("agentic_task.continuity._codex_queue_executable", lambda _: None)
+    with pytest.raises(ConsumerError, match="native session id"):
+        flow.notify("review", runtime="codex", session=_derived("codex", "author"),
+                    generation=bound["binding"]["generation"], watermark=state["watermark"])
 
 
 def test_consumer_refuses_a_derived_id_of_another_runtime(flow):

@@ -38,13 +38,23 @@ instead of broadcasting. `--to-session` accepts either id form:
   `native_session` when the hook supplied it.
 
 A derived id must match `--to-runtime`; a `codex-…` id with `--to-runtime
-claude` is refused. The recipient must have an active-session record for this
-repository (written by both runtimes' SessionStart and cadence hooks and
-cleared at SessionEnd). Otherwise `tell` exits non-zero with an error naming
-the recipient and appends nothing — an addressed message is never stored for
-an id nobody will match. For a session known to be idle or unregistered, pass
-`--allow-offline`: a well-formed id is then stored, and the session sees it at
-its next inbox hook if that happens within the TTL. Only the addressee is
+claude` is refused. So is anything that looks like a derived id but is not
+exactly `<runtime>-<16 lowercase hex>`, for example a truncated or upper-cased
+copy, which would otherwise be hashed into an id nobody matches.
+
+The recipient must have an active-session record for this repository that was
+updated within the last 24 hours. Both runtimes' SessionStart and cadence
+hooks write that record, and SessionEnd clears it. Otherwise `tell` exits
+non-zero with an error naming the recipient and appends nothing.
+
+This catches typos and long-dead sessions. It cannot prove that the recipient
+is still running: a session that crashed in the last day still counts as
+active, and a message sent to it is lost when its TTL expires.
+
+For a session known to be idle or unregistered, pass `--allow-offline`. Hosted
+or other-machine Codex sessions often have no local record. A well-formed id
+is then stored, and the session sees it at its next inbox hook if that happens
+within the TTL. Only the addressee is
 eligible for a wake or for the message body; a broadcast (no `--to-*`) is
 unchanged and still excludes the sender.
 

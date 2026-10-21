@@ -780,6 +780,23 @@ def test_unresolvable_recipient_is_refused_and_nothing_is_appended(repo, tmp_pat
     assert inbox.read_bytes() == before
 
 
+@pytest.mark.parametrize("age,resolves", [(3600, True), (2 * 86400, False)])
+def test_only_a_recently_updated_session_record_counts_as_active(repo, tmp_path, age, resolves):
+    root = tmp_path / "continuity"
+    hook_cadence({"session_id": "maybe-dead", "cwd": str(repo)}, "codex", root=root)
+    record = root / "active-sessions" / f"{_derived('codex', 'maybe-dead')}.json"
+    then = time.time() - age
+    os.utime(record, (then, then))
+    send = lambda: send_message(repo, "claude", "sender", "Are you there", root=root,  # noqa: E731
+                                recipient_runtime="codex", recipient_session="maybe-dead",
+                                codex_executable=tmp_path / "absent-codex")
+    if resolves:
+        assert send()["message"]["to"] == _derived("codex", "maybe-dead")
+    else:
+        with pytest.raises(ContinuityError, match="not an active session"):
+            send()
+
+
 @pytest.mark.parametrize("recipient", ["idle-native-id", _derived("codex", "idle-native-id")])
 def test_allow_offline_stores_a_well_formed_unregistered_recipient(repo, tmp_path, recipient):
     root = tmp_path / "continuity"
@@ -797,6 +814,13 @@ def test_allow_offline_stores_a_well_formed_unregistered_recipient(repo, tmp_pat
     ({"recipient_runtime": "claude", "recipient_session": _derived("codex", "x"),
       "allow_offline": True}, "is a codex session id"),
     ({"allow_offline": True}, "only to an addressed recipient"),
+    # Near-misses of a derived id would otherwise be hashed into nobody's id.
+    ({"recipient_runtime": "codex", "recipient_session": _derived("codex", "x")[:-3],
+      "allow_offline": True}, "looks like a derived session id"),
+    ({"recipient_runtime": "codex", "recipient_session": _derived("codex", "x").upper(),
+      "allow_offline": True}, "looks like a derived session id"),
+    ({"recipient_runtime": "claude", "recipient_session": _derived("claude", "x") + "0",
+      "allow_offline": True}, "looks like a derived session id"),
 ])
 def test_allow_offline_still_refuses_malformed_or_crossed_ids(repo, tmp_path, address, match):
     root = tmp_path / "continuity"
