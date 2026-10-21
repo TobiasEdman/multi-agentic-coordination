@@ -3148,3 +3148,43 @@ def test_an_invalid_scheme_marker_keeps_the_path_key(
     assert sent["message"]["repository_key"] == legacy
     assert continuity.forge_key_scheme_enabled(root) is False
 
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"recovery_required": [["x"]]},
+        {"bindings": {"review": ["not", "a", "binding"]}},
+        {"history": ["not-an-entry"]},
+    ],
+    ids=["unhashable-recovery", "list-binding", "string-history"],
+)
+def test_a_malformed_legacy_journal_never_breaks_an_advisory_hook(
+    repo: Path, tmp_path: Path, damage: dict[str, object]
+) -> None:
+    root = tmp_path / "continuity"
+    continuity.enable_forge_key_scheme(root=root)
+    legacy = repository_identity(repo)["key"]
+    journals = root / "expectation-consumers"
+    journals.mkdir(parents=True, mode=0o700)
+    journal = {"schema_version": 1, "repository_key": legacy, "bindings": {}, "history": [],
+               "recovery_required": [], "initialized_at": "2026-10-01T00:00:00+00:00", **damage}
+    descriptor = os.open(journals / f"{legacy}.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(json.dumps(journal) + "\n")
+    send_message(repo, "claude", "sender", "still delivered", root=root)
+    _git(repo, "remote", "add", "origin", "https://github.com/Owner/demo")
+    identity = repository_identity(repo)
+    payload = {"session_id": "receiver", "cwd": str(repo)}
+
+    offered = hook_inbox(payload, "codex", root=root)
+    assert hook_cadence(payload, "codex", root=root) is None
+    assert hook_snapshot({**payload, "hook_event_name": "Stop"}, "codex", root=root)
+    report = continuity.migrate_repository_key(identity, root, need=())
+
+    assert "still delivered" in offered["hookSpecificOutput"]["additionalContext"]
+    assert "malformed" in report["failures"]["expectation-consumers"]
+    assert report["stores"]["session-inbox"] == {"action": "absent"}
+    assert (journals / f"{legacy}.json").exists()
+    assert not (root / "key-migrations" / f"{legacy}.json").exists()
+    with pytest.raises(ContinuityError, match="expectation-consumers"):
+        continuity.migrate_repository_key(identity, root, need=("expectation-consumers",))

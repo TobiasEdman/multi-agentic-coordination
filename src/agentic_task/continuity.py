@@ -729,7 +729,7 @@ def migrate_repository_key(
             for store, step in steps:
                 try:
                     result["stores"][store] = step(root, legacy, key)
-                except (ContinuityError, OSError, ValueError) as exc:
+                except Exception as exc:  # noqa: BLE001 - advisory callers must not raise
                     failures[store] = f"{type(exc).__name__}: {exc}"
             result["migrated"] = True
             if not failures:
@@ -746,7 +746,7 @@ def migrate_repository_key(
                         }
                     ),
                 )
-    except OSError as exc:
+    except Exception as exc:  # noqa: BLE001 - raised below only for needed stores
         failures = {store: f"{type(exc).__name__}: {exc}" for store, _ in steps}
     if failures:
         result["failures"] = failures
@@ -952,6 +952,10 @@ def _consumer_journal_shape(value: Any, expected_key: str) -> dict[str, Any]:
         or not isinstance(value.get("bindings"), dict)
         or not isinstance(value.get("history"), list)
         or not isinstance(value.get("recovery_required"), list)
+        or not all(isinstance(item, str) and item for item in value["recovery_required"])
+        or not all(isinstance(item, str) and item for item in value["bindings"])
+        or not all(isinstance(binding, dict) for binding in value["bindings"].values())
+        or not all(isinstance(entry, dict) for entry in value["history"])
         or _timestamp(value.get("initialized_at")) is None
     ):
         raise ContinuityError(f"consumer journal for {expected_key} is malformed; recover it")
