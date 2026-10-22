@@ -154,7 +154,7 @@ def test_absent_binding_is_none_and_partial_binding_is_refused(launcher):
     assert "AGENTIC_CLAIM_AUTHORITY_BINDING" not in launcher["environment"]
 
 
-def test_binding_is_accepted_for_four_commands_only(launcher, monkeypatch):
+def test_binding_is_accepted_for_five_commands_only(launcher, monkeypatch):
     repo = str(launcher["repo"])
     _install_operator_launcher(launcher)
     monkeypatch.setattr(toolchain, "_run_bounded", _fake_operator_runner)
@@ -164,6 +164,8 @@ def test_binding_is_accepted_for_four_commands_only(launcher, monkeypatch):
         "repo",
     )
     assert _configure(launcher, ["complete", repo, "0001", "--remote=origin"]).mint
+    assert _configure(launcher, ["abandon", repo, "0001", "--remote=origin", "--reason", "x"]).mint
+    assert _configure(launcher, ["abandon", repo, "0001", "--remote", "origin", "--resume"]).mint
     assert _configure(launcher, ["list", repo, "--remote", "origin"]).mint
     assert _configure(launcher, ["doctor", repo]).mint is False
     for refused in (
@@ -798,6 +800,307 @@ def test_doctor_never_mints_and_authority_is_refused(launcher, monkeypatch, caps
     )
     assert status == 1
     assert "accepted only for" in capsys.readouterr().err
+
+
+# --- abandon through the launcher (task 0087) -------------------------------
+#
+# `abandon` ends a claim exactly like `complete`: same repository binding, same
+# claim-authority mint, child and revoke. Its grammar is stricter because the
+# parent picks the repository to mint for from --remote, and the reason is
+# validated by the CLI's own rule before anything is minted.
+
+REASON = "superseded by 0002"
+
+
+def _abandon(context, *options: str) -> list[str]:
+    return ["abandon", str(context["repo"]), "0001", *options]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("--remote", "origin", "--reason", REASON),
+        ("--reason", REASON, "--remote", "origin"),
+        ("--remote=origin", f"--reason={REASON}"),
+        ("--remote", "origin", "--reason", "x" * 1000),
+        ("--remote", "origin", "--resume"),
+        ("--resume", "--remote=origin"),
+    ],
+)
+def test_abandon_is_admitted_as_a_repo_bound_local_command(launcher, options):
+    arguments = _abandon(launcher, *options)
+    assert toolchain._require_bound_repo("agentic-task", arguments, launcher["repo"]) is False
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["abandon"], "outside verified dispatch"),
+        (["abandon", "{repo}"], "four-digit task id"),
+        (["abandon", "{repo}", "1", "--remote", "origin", "--reason", "x"], "four-digit task id"),
+        (["abandon", "{other}", "0001", "--remote", "origin", "--reason", "x"], "must equal"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--reason", "x", "--force"],
+         "unsupported argument"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--reason", "x", "extra"],
+         "unsupported argument"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--resume=1"], "unsupported argument"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--resume", "--reason", "x"],
+         "--reason is refused"),
+        (["abandon", "{repo}", "0001", "--remote", "origin"], "non-empty --reason"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--reason", "  "],
+         "non-empty --reason"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--reason", "a\nb"], "single line"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--reason", "a\x7f"], "single line"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--reason", "x" * 1001],
+         "at most 1000"),
+        (["abandon", "{repo}", "0001", "--reason", "x"], "explicit --remote"),
+        (["abandon", "{repo}", "0001", "--remote", "../evil", "--reason", "x"], "invalid remote"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--remote=evil", "--reason", "x"],
+         "repeated: --remote"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--reason", "x", "--reason", "y"],
+         "repeated: --reason"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--resume", "--resume"],
+         "repeated: --resume"),
+        (["abandon", "{repo}", "0001", "--reason", "x", "--remote"], "no value: --remote"),
+        (["abandon", "{repo}", "0001", "--remote", "origin", "--reason", "--resume"],
+         "no value: --reason"),
+    ],
+)
+def test_abandon_grammar_refuses_everything_else(launcher, tmp_path, arguments, message):
+    other = tmp_path / "other"
+    other.mkdir()
+    concrete = [
+        value.format(repo=launcher["repo"], other=other) if value.startswith("{") else value
+        for value in arguments
+    ]
+    with pytest.raises(toolchain.VerificationError, match=message):
+        toolchain._require_bound_repo("agentic-task", concrete, launcher["repo"])
+
+
+def test_abandon_reason_limit_is_the_cli_limit():
+    from agentic_task import schema
+
+    assert toolchain._MAX_ABANDON_REASON_CHARS == schema.MAX_ABANDON_REASON_CHARS
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        lambda context: ["complete", str(context["repo"]), "0001", "--remote", "origin"],
+        lambda context: _abandon(context, "--remote", "origin", "--reason", REASON),
+        lambda context: _abandon(context, "--remote", "origin", "--resume"),
+    ],
+    ids=["complete", "abandon", "abandon-resume"],
+)
+def test_abandon_binding_refuses_what_complete_refuses(launcher, child):
+    arguments = child(launcher)
+    with pytest.raises(toolchain.VerificationError, match="configured canonical remote"):
+        _configure(launcher, [value.replace("origin", "upstream") for value in arguments])
+    _git(launcher["repo"], "remote", "set-url", "origin", "git@github.com:owner/repo.git")
+    with pytest.raises(toolchain.VerificationError, match="github.com HTTPS"):
+        _configure(launcher, arguments)
+    _git(launcher["repo"], "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+    with pytest.raises(toolchain.VerificationError, match="accepted only for"):
+        _configure(launcher, arguments, service_command=True)
+    with pytest.raises(toolchain.VerificationError, match="accepted only for"):
+        _configure(launcher, arguments, tool="agentic-continuity")
+    with pytest.raises(toolchain.VerificationError, match="separate operator-profile"):
+        _configure(launcher, arguments, operator_prefix=launcher["coordination_prefix"])
+    launcher["credential_root"].chmod(0o755)
+    with pytest.raises(toolchain.VerificationError, match="credential root must be owner-only"):
+        _configure(launcher, arguments)
+
+
+AMBIENT = {
+    "AGENTIC_CLAIM_AUTHORITY_TOKEN": "ghs_" + "z" * 40,
+    "AGENTIC_CLAIM_AUTHORITY_REPOSITORY_ID": "999",
+    "AGENTIC_GITHUB_TOKEN": "ghp_" + "z" * 36,
+    "GH_TOKEN": "ghp_" + "y" * 36,
+    "GITHUB_TOKEN": "ghp_" + "x" * 36,
+}
+
+
+def test_ambient_credentials_never_reach_the_verified_child(launcher, monkeypatch):
+    for key, value in AMBIENT.items():
+        monkeypatch.setenv(key, value)
+    child = toolchain._trusted_environment(
+        launcher["repo"], GIT, "Toolchain Test", "toolchain@example.invalid"
+    )
+    assert not set(AMBIENT) & set(child)
+    assert not any(value in child.values() for value in AMBIENT.values())
+
+
+@pytest.mark.parametrize(
+    "options",
+    [("--remote", "origin", "--reason", REASON), ("--remote", "origin", "--resume")],
+    ids=["prepare", "resume"],
+)
+def test_abandon_mints_then_child_then_revoke_with_exactly_five_child_variables(
+    launcher, monkeypatch, capsys, options
+):
+    _install_operator_launcher(launcher)
+    polluted = _coordination_verify(launcher)
+
+    def verify(*args, **kwargs):
+        # Defence in depth behind _trusted_environment (which drops all of
+        # AMBIENT, tested above): an AGENTIC_* credential that somehow survived
+        # verification is removed and the claim values are the minted ones.
+        lock, environment = polluted(*args, **kwargs)
+        environment.update({k: v for k, v in AMBIENT.items() if k.startswith("AGENTIC_")})
+        return lock, environment
+
+    monkeypatch.setattr(toolchain, "verify", verify)
+    monkeypatch.setattr(toolchain, "_claim_authority_now", lambda: NOW)
+    order: list[str] = []
+    child_command: list[str] = []
+    child_environment: dict[str, str] = {}
+
+    def fake_run(command, *, environment, max_bytes, timeout=5, pass_fds=(), cwd=None):
+        if "config" in command:
+            return _completed(b"https://github.com/owner/repo.git\n")
+        if command[7:9] == ["claim-authority", "mint"]:
+            order.append("mint")
+            return _completed(json.dumps(_envelope()).encode())
+        if command[7:9] == ["claim-authority", "revoke"]:
+            order.append("revoke")
+            (descriptor,) = pass_fds
+            assert os.read(descriptor, 8192) == (TOKEN + "\n").encode()
+            return _completed()
+        assert command[9] == "agentic_task.cli"
+        order.append("child")
+        child_command.extend(command[10:])
+        child_environment.update(environment)
+        return _completed(b"0001\n", returncode=3 if "--reason" in command else 0)
+
+    monkeypatch.setattr(toolchain, "_run_bounded", fake_run)
+    arguments = _abandon(launcher, *options)
+    status = toolchain.main(_launcher_arguments(launcher, *arguments))
+    assert status == (3 if "--reason" in options else 0)
+    assert order == ["mint", "child", "revoke"]
+    assert child_command == arguments
+    claim_keys = {key for key in child_environment if key.startswith("AGENTIC_CLAIM_AUTHORITY_")}
+    assert claim_keys == set(toolchain._CLAIM_AUTHORITY_ENVIRONMENT_KEYS)
+    assert child_environment["AGENTIC_CLAIM_AUTHORITY_TOKEN"] == TOKEN
+    assert child_environment["AGENTIC_CLAIM_AUTHORITY_REPOSITORY_ID"] == "123"
+    assert not any(key.startswith("AGENTIC_GITHUB_") for key in child_environment)
+    assert str(launcher["key_file"]) not in child_environment.values()
+    assert capsys.readouterr().out == "0001\n"
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("--remote", "origin", "--resume", "--reason", REASON),
+        ("--remote", "origin"),
+        ("--remote", "origin", "--reason", REASON, "--force"),
+        ("--remote", "origin", "--remote", "fork", "--resume"),
+    ],
+    ids=["reason-with-resume", "missing-reason", "unknown-option", "repeated-remote"],
+)
+def test_abandon_grammar_refusal_stops_before_verify_and_mint(
+    launcher, monkeypatch, capsys, options
+):
+    _install_operator_launcher(launcher)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a refused abandon must not verify, mint or run the child")
+
+    monkeypatch.setattr(toolchain, "verify", forbidden)
+    monkeypatch.setattr(toolchain, "_run_bounded", forbidden)
+    status = toolchain.main(_launcher_arguments(launcher, *_abandon(launcher, *options)))
+    assert status == 1
+    assert "verified toolchain refused execution: abandon" in capsys.readouterr().err
+
+
+def test_abandon_and_resume_publish_through_the_launcher_child(launcher, monkeypatch):
+    """claim, claim --resume, abandon, abandon --resume, each through main().
+
+    The child is the real CLI in-process, given only the environment the
+    launcher built. FixedTokenClaimTransport is replaced by the CLI suite's
+    synthetic transport after asserting it was built from the minted values,
+    so nothing reaches GitHub and every Git side effect is real.
+    """
+    from typer.testing import CliRunner
+
+    from agentic_task import cli, github_app
+    from agentic_task.claim_state import PreparedStore
+    from tests.test_claim_authority_cli import FakeTransport, _add_pending
+
+    repo = launcher["repo"]
+    (repo / ".agents" / "tasks").mkdir(parents=True)
+    for key in tuple(os.environ):
+        if key.startswith(("AGENTIC_CLAIM_AUTHORITY_", "AGENTIC_GITHUB_")):
+            monkeypatch.delenv(key)
+    identity = {"AGENT_ID": "te-claude", "AGENT_RUNTIME": "claude", "AGENT_MODEL": "Test Model 1"}
+    for key, value in identity.items():
+        monkeypatch.setenv(key, value)
+    _add_pending(repo, "0001")
+    _install_operator_launcher(launcher)
+    coordination = _coordination_verify(launcher)
+
+    def verify(*args, **kwargs):
+        lock, environment = coordination(*args, **kwargs)
+        environment.update(identity)  # _trusted_environment carries AGENT_*
+        return lock, environment
+
+    monkeypatch.setattr(toolchain, "verify", verify)
+    monkeypatch.setattr(toolchain, "_claim_authority_now", lambda: NOW)
+    fake = FakeTransport(repo)
+    built: list[dict[str, object]] = []
+
+    def transport(**values):
+        built.append(values)
+        return fake
+
+    monkeypatch.setattr(github_app, "FixedTokenClaimTransport", transport)
+    runner = CliRunner()
+    order: list[str] = []
+
+    def fake_run(command, *, environment, max_bytes, timeout=5, pass_fds=(), cwd=None):
+        if "config" in command:
+            return _completed(b"https://github.com/owner/repo.git\n")
+        if command[7:9] == ["claim-authority", "mint"]:
+            order.append("mint")
+            return _completed(json.dumps(_envelope()).encode())
+        if command[7:9] == ["claim-authority", "revoke"]:
+            order.append("revoke")
+            return _completed()
+        assert command[9] == "agentic_task.cli"
+        order.append("child")
+        result = runner.invoke(cli.app, command[10:], env=environment)
+        return _completed(result.stdout.encode(), result.stderr.encode(), result.exit_code)
+
+    monkeypatch.setattr(toolchain, "_run_bounded", fake_run)
+    store = PreparedStore(cli._common_dir(repo))
+
+    def run(*child: str) -> int:
+        return toolchain.main(_launcher_arguments(launcher, *child))
+
+    assert run("claim", str(repo), "--remote", "origin") == 3
+    claim_sha = store.load("0001")["new_sha"]
+    fake.pushed.add(claim_sha)
+    assert run("claim", str(repo), "--remote", "origin", "--resume", "0001") == 0
+    assert fake.refs == {"0001": claim_sha}
+
+    assert run(*_abandon(launcher, "--remote", "origin", "--reason", REASON)) == 3
+    record = store.load("0001")
+    assert record["operation"] == "abandon" and record["abandon_reason"] == REASON
+    task = json.loads((repo / ".agents/tasks/0001.json").read_text())
+    assert task["status"] == "abandoned" and task["abandon_reason"] == REASON
+    fake.pushed.add(record["new_sha"])
+    assert run(*_abandon(launcher, "--remote", "origin", "--resume")) == 0
+    assert fake.refs == {"0001": record["new_sha"]}
+    assert fake.calls[-1] == ("cas", "0001", claim_sha, record["new_sha"])
+    assert [t["operation"] for t in store.tombstones("0001")] == ["claim", "abandon"]
+
+    assert order == ["mint", "child", "revoke"] * 4
+    assert built and all(
+        values["token"] == TOKEN
+        and values["repository_id"] == 123
+        and values["repository_node_id"] == NODE
+        and (values["owner"], values["repository"]) == ("owner", "repo")
+        for values in built
+    )
 
 
 # --- the mint entrypoint module itself ---------------------------------------
