@@ -1041,7 +1041,8 @@ def test_minimum_32_byte_key_positive_and_wrong_key_refusal() -> None:
 
 
 @pytest.mark.parametrize(
-    "text,repeats", [("x" * 8192, 256), ("\x00" * 4096, 64), ("😀" * 4096, 32)]
+    "text,repeats", [("x" * 8192, 256), ("\x00" * 4096, 64), ("😀" * 4096, 32)],
+    ids=["ascii-aggregate", "control-aggregate", "astral-aggregate"],
 )
 def test_canonical_aggregate_budget_refuses_before_encoder(
     monkeypatch: pytest.MonkeyPatch,
@@ -1077,6 +1078,7 @@ def test_canonical_string_length_guard_precedes_scanning(monkeypatch: pytest.Mon
         "\x00" * 174762 + "xx",
         "😀" * 87381 + "xx",
     ],
+    ids=["ascii-boundary", "mapping-boundary", "control-boundary", "astral-boundary"],
 )
 def test_canonical_exact_byte_limit_including_escape_expansion(value: object) -> None:
     expected = wire(value)
