@@ -1,6 +1,6 @@
 # Verified cross-runtime review workflow
 
-Proposed downstream contract; no command described here is released yet.
+Admitted source contract; this workflow is not yet a released installation.
 Task 0060 supplies the bounded canonical gate reader. Task 0066 / PR 198
 supplies verdict construction. Their owners retain their tasks and files.
 
@@ -97,7 +97,11 @@ for preparation/publication preflight and uncertain-effect observation, with
 exact permissions `contents:read`, `metadata:read`, `pull_requests:read` and a
 single repository. Identity/token response validation, bounded transport,
 no-proxy/CA-environment mode and cleanup rules reuse the task 0060 mechanisms.
-No profile receives Actions-read or any new write permission.
+No profile receives Actions-read or any new write permission. The new workflow
+child has a separate bounded 600-second launcher deadline, reserving time for
+the reader, its cleanup, subsequent writer calls and their cleanup plus local
+context rechecks. Existing commands retain their deadlines; this does not
+extend the supplemental reader's 120-second evidence budget.
 
 The complete allowed routes at fixed origin `https://api.github.com` are:
 
@@ -274,17 +278,24 @@ from credential cleanup. Keep captured tokens private and attempt bounded
 revocation even after failed envelope validation or exhausted evidence budget.
 Record unknown cleanup honestly; do not report overall success unless effect
 and cleanup are confirmed. Receipt-write failures after a remote effect are
-uncertain, not permission to retry. Diagnostics contain stable error codes,
+uncertain, not permission to retry. That uncertainty is sticky for the invocation,
+even if a later cleanup receipt write succeeds. Diagnostics contain stable error codes,
 never raw exceptions that may contain credentials or request bytes.
 
 Receipt version 1 includes operation, random operation id, request digest,
 runtime, target and App expectations, timestamps, phase, effect state, reader
 cleanup, writer cleanup and stable error code. Include body/intent digests
 for publication; include selected carrier reference/digest, reviewed base,
-gate base and observed merge SHA for integration. Do not include private
+gate base and observed merge SHA for integration. `selected_verdict_sha256`
+is the SHA-256 of the selected verdict serialized as sorted compact JSON plus
+a newline (`selected_digest_kind: normalized-selected-verdict-v1`); it is
+not a digest of the original carrier's body bytes. The carrier reference and
+server timestamp remain in that selected evidence. Do not include private
 paths beyond explicitly selected artifact paths or raw HTTP payloads. Persist
 complete JSON by atomic replacement within the exclusively reserved operation
-directory, with fsync before a mutation. Different invocations using the same
+directory, with fsync before a mutation. Fsync the parent directory after the
+exclusive operation-directory creation as well as the receipt file and its
+containing directory after replacement. Different invocations using the same
 receipt directory must fail exclusivity rather than overwrite one another.
 
 ## Verification and delivery
