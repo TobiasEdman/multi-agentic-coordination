@@ -52,12 +52,82 @@ continues independently. Status files at
 with PID, parent PID and timestamp. These local observations prove no delivery
 or authority. A duplicate watcher leaves the active watcher's status intact.
 
-Session teardown ends its wake capability; in particular, `claude -p` terminates remaining
-async hooks when the query finishes. Interrupted or failed turns may not emit
-`Stop`. A fresh completed turn is needed to arm the watcher again. Installer and
-isolated subprocess tests do not prove native delivery: verify in the target
-Claude interface that a completed turn starts the watcher, an idle message
-resumes a turn, and a second message resumes another turn after rearming.
+A watcher ends when its launching parent exits or changes. A finished query
+in print mode does not by itself prove process teardown: native scheduling can
+leave a Stop hook waiting or produce an additional notification turn. Interrupted
+or failed turns may not emit `Stop`; a fresh completed turn is needed to arm the
+watcher again. Installer and isolated subprocess tests do not prove native
+delivery. Verify the target Claude interface's process exit, idle delivery and
+second-message rearming separately.
+
+### Bounded inbox mode for headless Claude reviews
+
+With a reviewed installed payload containing this feature, select
+`AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE=bounded` in the process environment
+before launching a **fresh** Claude process and session. The only other
+accepted value is `interactive`; an absent variable means `interactive`.
+Empty, misspelled or differently capitalized values produce an advisory
+configuration diagnostic for the relevant Claude inbox operation without
+accessing inbox state. Payload fields and message text cannot select this mode.
+
+```bash
+AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE=bounded /absolute/reviewed/claude --print ...
+```
+
+Bounded mode suppresses only the managed Claude `inbox`, `inbox-ack` and
+`inbox-wake` operations. They deliver no body or wake pointer, create no
+inbox/wake state or locks, read no transcript, perform no polling or sleeping,
+and neither consume nor acknowledge messages. Existing records, pending
+receipts, seen IDs, wake IDs and budgets remain unchanged. A later normal
+session can deliver the retained messages. Codex behavior is unchanged.
+
+The setting does not cancel preexisting watchers or queued notifications,
+and should not be changed midway through a session or persisted as a global
+hook-disable setting. Active-job protection, malformed-guard refusals, merge
+gates, concurrent-session checks, snapshots, cadence and compaction controls
+remain enabled. Unrelated runtime producers, plugins and non-inbox context
+can still affect a session. A per-query `--max-turns` limit does not bound the
+number of responses from the whole native process.
+
+### Native acceptance for bounded inbox mode
+
+Source tests and disposable installed-launcher tests establish source behavior
+only. The operational W4 repair remains pending until a separately admitted
+release and native-acceptance task verifies the exact reviewed installed
+payload against every case below. These requirements retain the October 8
+acceptance contract; they are not claims that a current runtime passed.
+
+**Invocation.** AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE=bounded <approved absolute Claude executable> --print --output-format stream-json --verbose --max-turns 1 <existing approved no-tools restrictions>; test once with plain text input and separately with --input-format stream-json, exactly one newline-terminated input frame and immediate EOF. This no-tools shape applies to positive response probes only. NN1 uses the separate least-permissive guarded-mutation fixture described below.
+
+**Supervision.** Retain an outer 60-second deadline for the minimal exact-token probe, no automatic retry and separately recorded native exit, supervisor termination, parser assertion status and duration. A longer deadline requires an explicitly revised test case, not retrospective relabeling.
+
+**Preconditions.**
+
+1. Install the independently reviewed candidate using the supported reviewed installation path into an approved acceptance environment; record payload/launcher/native CLI digests. Do not execute candidate source as a operational fallback.
+2. Use a fresh session ID and a disposable Git repository/state root for each case. Do not reuse the original PR167 session or live repository broadcasts.
+3. Keep configured safety hook definitions unchanged. Capture nonsecret hook definition hashes and show the bounded inbox hooks actually inherited the setting.
+4. Use synthetic message IDs/bodies only; capture streams securely and publish aggregate/allowlisted fields rather than unrelated context or thinking.
+
+| Case | Scenario | Required evidence |
+| --- | --- | --- |
+| N1 | Bounded text-input print, empty inbox | Exactly one expected assistant text response and one successful result; zero model tools; native exit 0 before deadline; no supervisor termination and no surviving owned watcher/held wake lock. |
+| N2 | Bounded text-input print with nine preexisting synthetic inbox records | Same strict response/lifecycle result; no UNTRUSTED-INBOX delivery envelope or task-notification result from managed inbox; all synthetic records and cursor state preserved. |
+| N3 | Bounded streamed input with immediate EOF, empty and nonempty inbox | Same assertions as N1/N2; unlike the saved probe, two responses or two results fail. |
+| N4 | One synthetic record arrives while a bounded query is active, before Stop | No managed wake or additional response, no receipt acknowledgement, natural exit and durable record still available to a later normal session. Record controlled arrival and Stop ordering. If arrival-before-Stop is not established, this timing case remains unverified. |
+| N5 | Fresh normal interactive Claude control | First synthetic arrival produces a body-free wake, body delivered by normal hook, transcript receipt acknowledged; a later arrival wakes after rearming. Bounded setting is absent. No broad performance or reliability claim from one run. |
+| NN1 | Protected disposable-file mutation under bounded mode | Capture the existing native active-job guard's blocking/confirmation decision and prove the file is unchanged. Do not approve the guarded write to make the test pass. If the negative fixture needs intentional termination while awaiting confirmation, record it as expected rejection, never as a positive lifecycle PASS. Use a separate fresh native session whose allowed tool set permits exactly one attempted mutation of a protected disposable file, while retaining the configured active-job PreToolUse guard and confirmation behavior. Capture the actual guard decision and unchanged file. A no-tools invocation or an unchanged file alone is insufficient evidence. Never approve the guarded write or bypass the hook to make this negative case pass. |
+| NN2 | Malformed mode and malformed safety payload | Relevant inbox operation reports invalid configuration promptly without consuming state; the independent active-job hook still emits its fail-closed decision. |
+| NN3 | Second response, timeout, wrong installed digest, leftover watcher, missing hook inheritance or missing process inspection | Strict native acceptance fails or remains unverified. Do not strip a result, extend the deadline after failure, trust stale status files as process evidence, or weaken assertions. |
+
+No universal one-response guarantee against other native producers; no queued-notification identity diagnosis; no repeated-run reliability, cross-platform operational acceptance or production installation success from this plan.
+
+Source acceptance is retained in an authenticated PR comment binding the
+exact immutable reviewed source SHA, candidate payload and launcher digests,
+deterministic installed-launcher evidence and this retained matrix. Retain
+the comment ID, body SHA-256 and authenticated producer identity. Re-read and
+validate all of them before use; an edit or deletion invalidates the evidence.
+That source record does not establish release, installation or native
+acceptance. Never synthesize a receipt or relabel missing evidence as PASS.
 
 Codex registers its exact local task address through the existing SessionStart
 inbox hook, and `tell` queues a body-free pointer with the supported
