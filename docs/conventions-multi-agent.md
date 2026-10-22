@@ -114,10 +114,14 @@ A claim ends in one of two ways, and only its claimant ends it: the same
     multi-agentic itself.
   - The CLI also implements the App-backed path: prepare, push,
     `abandon <id> --remote <name> --resume`, with the same durable
-    reservation, recovery and tombstone replay. **The verified launcher does
-    not dispatch `abandon` yet**, so repositories bound to the toolchain lock
-    cannot abandon a claim until a follow-up task extends the launcher's
-    dispatch.
+    reservation, recovery and tombstone replay. The verified launcher
+    dispatches both phases with the claim-authority binding exactly as it
+    does `complete`: it mints the App token, runs the child, and revokes the
+    token. Its grammar is strict: `abandon <repo> <id> --remote <name>`
+    with either `--reason <one line>` or `--resume`, each option at most
+    once. A repeated or unknown option, `--reason` together with
+    `--resume`, or a reason the CLI would refuse is rejected before
+    anything is minted.
 
   It refuses, changing
   nothing, when the caller is not the claimant, the task is not claimed or in

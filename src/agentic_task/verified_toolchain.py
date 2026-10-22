@@ -3532,8 +3532,10 @@ def _configure_governance_service(
 # revokes the token in `finally`. The App private key never enters the child;
 # `agentic-task` dispatch itself is unchanged.
 
-_CLAIM_AUTHORITY_COMMANDS = frozenset({"claim", "complete", "doctor", "list"})
-_CLAIM_AUTHORITY_MINTING_COMMANDS = frozenset({"claim", "complete", "list"})
+_CLAIM_AUTHORITY_COMMANDS = frozenset({"abandon", "claim", "complete", "doctor", "list"})
+_CLAIM_AUTHORITY_MINTING_COMMANDS = frozenset({"abandon", "claim", "complete", "list"})
+# agentic_task.schema.MAX_ABANDON_REASON_CHARS; this launcher is stdlib-only.
+_MAX_ABANDON_REASON_CHARS = 1000
 _CLAIM_AUTHORITY_TOKEN_PATTERN = re.compile(r"[A-Za-z0-9_.~+/=-]{1,4096}")
 _CLAIM_AUTHORITY_NODE_ID_PATTERN = re.compile(r"[A-Za-z0-9_=\-]{4,128}")
 _CLAIM_AUTHORITY_REMOTE_NAME_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
@@ -3934,7 +3936,7 @@ def _configure_claim_authority(
     if tool != "agentic-task" or service_command or command not in _CLAIM_AUTHORITY_COMMANDS:
         raise VerificationError(
             "claim-authority binding is accepted only for agentic-task claim, complete, "
-            "list and doctor"
+            "abandon, list and doctor"
         )
     for value, label in (
         (app_id, "app id"),
@@ -6797,6 +6799,61 @@ def _coordinator_comment_arguments(arguments: list[str]) -> dict[str, str]:
     return values
 
 
+def _abandon_arguments(arguments: list[str]) -> None:
+    """Exact `abandon <repo> <id> --remote <name> (--reason <text> | --resume)`.
+
+    Stricter than click on purpose: the parent reads --remote to choose which
+    repository to mint for, so a repeated option (click keeps the last, the
+    parent the first) or an unknown one is refused rather than interpreted.
+    The reason obeys the CLI's own rule, as one argv token.
+    """
+    if len(arguments) < 3 or re.fullmatch(r"[0-9]{4}", arguments[2]) is None:
+        raise VerificationError("abandon requires <repo> and a four-digit task id")
+    values: dict[str, str] = {}
+    index = 3
+    while index < len(arguments):
+        token = arguments[index]
+        option, inline, value = token.partition("=")
+        if option == "--resume" and not inline:
+            if option in values:
+                raise VerificationError("abandon option is repeated: --resume")
+            values[option] = ""
+            index += 1
+            continue
+        if option not in {"--remote", "--reason"}:
+            raise VerificationError("abandon has an unsupported argument")
+        if option in values:
+            raise VerificationError(f"abandon option is repeated: {option}")
+        if not inline:
+            if index + 1 >= len(arguments):
+                raise VerificationError(f"abandon option has no value: {option}")
+            value = arguments[index + 1]
+            index += 1
+        if value.startswith("--"):
+            raise VerificationError(f"abandon option has no value: {option}")
+        values[option] = value
+        index += 1
+    if "--remote" not in values:
+        raise VerificationError("abandon requires an explicit --remote")
+    if _CLAIM_AUTHORITY_REMOTE_NAME_PATTERN.fullmatch(values["--remote"]) is None:
+        raise VerificationError("abandon names an invalid remote")
+    if "--resume" in values:
+        if "--reason" in values:
+            raise VerificationError(
+                "abandon --resume publishes the prepared reason; --reason is refused"
+            )
+        return
+    reason = values.get("--reason")
+    if reason is None or not reason.strip():
+        raise VerificationError("abandon requires a non-empty --reason")
+    if any(ord(char) < 32 or ord(char) == 127 for char in reason):
+        raise VerificationError("abandon --reason must be a single line without control characters")
+    if len(reason.strip()) > _MAX_ABANDON_REASON_CHARS:
+        raise VerificationError(
+            f"abandon --reason must be at most {_MAX_ABANDON_REASON_CHARS} characters"
+        )
+
+
 def _require_bound_repo(
     tool: str, arguments: list[str], repo: Path, trust_root: Path | None = None
 ) -> bool:
@@ -6895,8 +6952,10 @@ def _require_bound_repo(
         # takes the repository as its first positional argument, so the
         # binding check below applies unchanged. `dryrun` stays outside
         # verified dispatch: it executes a caller-supplied test command and is
-        # not a coordination operation.
+        # not a coordination operation. `abandon` (task 0087) ends a claim like
+        # `complete` and additionally has the exact grammar below.
         positions: dict[str, int] = {
+            "abandon": 1,
             "authority": 1,
             "claim": 1,
             "complete": 1,
@@ -6920,6 +6979,8 @@ def _require_bound_repo(
             raise VerificationError(
                 "coordination command repository must equal the verified absolute --repo"
             )
+        if command == "abandon":
+            _abandon_arguments(arguments)
         return service_command
 
     if tool != "agentic-continuity":
