@@ -3855,26 +3855,13 @@ def _claim_authority_operation(arguments: list[str]) -> int:
 def _claim_authority_remote_name(arguments: list[str]) -> str:
     """The child names its canonical remote with --remote; the parent reuses it.
 
-    For commands with a strict grammar the value comes from that same parser,
-    so the remote minted for is the one the child acts on.
+    Every minting command has a strict grammar (tasks 0087, 0093, 0094), and
+    the value comes from that same parser, so the remote minted for is the
+    one the child acts on. The grammar also validates the remote's name.
     """
-    grammar = _STRICT_GRAMMARS.get(arguments[0]) if arguments else None
-    if grammar is not None:
-        name = grammar(arguments).get("--remote")
-        if name is None:
-            raise VerificationError("claim-authority binding requires an explicit --remote")
-    else:
-        for index, value in enumerate(arguments[1:], start=1):
-            if value == "--remote" and index + 1 < len(arguments):
-                name = arguments[index + 1]
-                break
-            if value.startswith("--remote="):
-                name = value.split("=", 1)[1]
-                break
-        else:
-            raise VerificationError("claim-authority binding requires an explicit --remote")
-    if _CLAIM_AUTHORITY_REMOTE_NAME_PATTERN.fullmatch(name) is None:
-        raise VerificationError("claim-authority binding names an invalid remote")
+    name = _STRICT_GRAMMARS[arguments[0]](arguments).get("--remote")
+    if name is None:
+        raise VerificationError("claim-authority binding requires an explicit --remote")
     return name
 
 
@@ -6887,6 +6874,13 @@ def _complete_arguments(arguments: list[str]) -> dict[str, str]:
     return values
 
 
+def _list_arguments(arguments: list[str]) -> dict[str, str]:
+    """Exact `list <repo> [--status <value>] [--remote <name>]`."""
+    values = _strict_options("list", arguments, 2, frozenset({"--status", "--remote"}))
+    _require_valid_remote("list", values)
+    return values
+
+
 def _abandon_arguments(arguments: list[str]) -> dict[str, str]:
     """Exact `abandon <repo> <id> --remote <name> (--reason <text> | --resume)`.
 
@@ -6923,6 +6917,7 @@ _STRICT_GRAMMARS: dict[str, Callable[[list[str]], dict[str, str]]] = {
     "abandon": _abandon_arguments,
     "claim": _claim_arguments,
     "complete": _complete_arguments,
+    "list": _list_arguments,
 }
 
 
@@ -7025,8 +7020,9 @@ def _require_bound_repo(
         # binding check below applies unchanged. `dryrun` stays outside
         # verified dispatch: it executes a caller-supplied test command and is
         # not a coordination operation. `abandon` (task 0087) ends a claim like
-        # `complete`. `abandon`, `claim` and `complete` have the exact grammars
-        # in _STRICT_GRAMMARS (tasks 0087, 0093), checked here before verify.
+        # `complete`. `abandon`, `claim`, `complete` and `list` have the exact
+        # grammars in _STRICT_GRAMMARS (tasks 0087, 0093, 0094), checked here
+        # before verify.
         positions: dict[str, int] = {
             "abandon": 1,
             "authority": 1,
