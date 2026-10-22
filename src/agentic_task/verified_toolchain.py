@@ -6991,13 +6991,25 @@ def _require_bound_repo(
             set(),
         ),
         "recall": ({"--repo", "--limit", "--since"}, set()),
+        # Addressed tell (task 0082) is admitted in its exact form only (task
+        # 0092): --to-runtime and --to-session together, --allow-offline only
+        # alongside them, none repeated. Broadcast is unchanged.
         "tell": (
-            {"--repo", "--runtime", "--session", "--message", "--ttl-seconds"},
-            set(),
+            {
+                "--repo",
+                "--runtime",
+                "--session",
+                "--message",
+                "--ttl-seconds",
+                "--to-runtime",
+                "--to-session",
+            },
+            {"--allow-offline"},
         ),
         "handoff": ({"--repo"}, set()),
         "validate-handoff": ({"--repo"}, set()),
     }
+    addressed_options = {"--to-runtime", "--to-session", "--allow-offline"}
     command = arguments[0]
     if command not in command_options:
         raise VerificationError(
@@ -7005,16 +7017,22 @@ def _require_bound_repo(
         )
     valued, flags = command_options[command]
     repositories: list[str] = []
+    addressed: list[str] = []
     index = 1
     while index < len(arguments):
         value = arguments[index]
         if value in flags:
+            addressed.append(value)
             index += 1
             continue
         if value.startswith("--") and "=" in value:
             option, option_value = value.split("=", 1)
             if option not in valued or not option_value:
                 raise VerificationError("continuity command has an unsupported option")
+            if option in addressed_options:
+                if option_value.startswith("--"):
+                    raise VerificationError("continuity command option has no value")
+                addressed.append(option)
             if option == "--repo":
                 repositories.append(option_value)
             index += 1
@@ -7024,6 +7042,8 @@ def _require_bound_repo(
         option_value = arguments[index + 1]
         if option_value.startswith("--"):
             raise VerificationError("continuity command option has no value")
+        if value in addressed_options:
+            addressed.append(value)
         if value == "--repo":
             repositories.append(option_value)
         index += 2
@@ -7031,6 +7051,12 @@ def _require_bound_repo(
         raise VerificationError(
             "continuity command must contain exactly one verified absolute --repo"
         )
+    if len(addressed) != len(set(addressed)):
+        raise VerificationError("continuity tell recipient option is repeated")
+    if ("--to-runtime" in addressed) != ("--to-session" in addressed):
+        raise VerificationError("continuity tell requires --to-runtime with --to-session")
+    if "--allow-offline" in addressed and "--to-runtime" not in addressed:
+        raise VerificationError("continuity tell --allow-offline requires a recipient")
     return False
 
 
