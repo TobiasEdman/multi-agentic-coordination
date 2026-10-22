@@ -661,3 +661,68 @@ def test_invalid_marker_keeps_the_path_key(tmp_path, stores, monkeypatch):
     assert mod.src_inbox(identity["key"], identity["legacy_key"])[1] == sent["path"]
     assert mod.key_migration(identity, stores) == []
     assert "nyckelschema path" in _render(repo, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "damage", ["group-readable", "symlinked", "lock-mode", "lock-symlink", "lock-hardlink"]
+)
+def test_rejected_wake_registry_reports_no_target_like_continuity(tmp_path, stores, damage):
+    """Codex review of #241 (P2): status must refuse exactly the wake
+    registries continuity refuses, so a failed wake never looks available."""
+    repo = _commit_repo(tmp_path / "demo")
+    _add_remotes(repo, REMOTE_CONFIGS["origin-https"])
+    _write_through_continuity(repo, stores)
+    registry = stores / "session-wake"
+    assert "1 väckningsregistrering" in mod.src_wake(mod._repo_identity(repo, stores)["keys"])[0][0]
+    identity = continuity.store_identity(continuity.repository_identity(repo), stores)
+    broadcast = {"from": "claude-" + "0" * 16, "from_runtime": "claude"}
+    assert len(continuity._read_codex_wake_targets(identity, broadcast, stores)) == 1
+    lock = registry / ".registry.lock"
+    if damage == "group-readable":
+        registry.chmod(0o755)
+    elif damage == "symlinked":
+        real = stores / "real-session-wake"
+        registry.rename(real)
+        registry.symlink_to(real)
+    elif damage == "lock-mode":
+        lock.chmod(0o644)
+    elif damage == "lock-symlink":
+        target = tmp_path / "elsewhere.lock"
+        target.write_text("")
+        target.chmod(0o600)
+        lock.unlink()
+        lock.symlink_to(target)
+    else:
+        os.link(lock, tmp_path / "second-link.lock")
+    assert continuity._read_codex_wake_targets(identity, broadcast, stores) == []
+    rows, _, _ = mod.src_wake(mod._repo_identity(repo, stores)["keys"])
+    assert "väckningsregistrering" not in rows[0]
+    assert "avvisas" in rows[0]
+
+
+def test_identical_unidentified_inbox_lines_count_once_like_the_migration(
+    tmp_path, stores, monkeypatch
+):
+    """Codex review of #241 (P3): an identical line without an id in both
+    inboxes is one record after the real migration, so the pending view
+    must count it once too."""
+    repo = _commit_repo(tmp_path / "demo")
+    _add_remotes(repo, REMOTE_CONFIGS["origin-https"])
+    _write_marker(stores, "valid")
+    identity = mod._repo_identity(repo, stores)
+    inbox = stores / "session-inbox"
+    inbox.mkdir()
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(mod, "_now", lambda: now)
+    same = (
+        json.dumps({"from_runtime": "codex", "ts": (now - timedelta(minutes=3)).isoformat()}) + "\n"
+    )
+    (inbox / f"{identity['legacy_key']}.jsonl").write_text(same)
+    (inbox / f"{identity['key']}.jsonl").write_text(same)
+    before = mod.src_inbox(identity["key"], identity["legacy_key"])
+    continuity.migrate_repository_key(
+        continuity.store_identity(continuity.repository_identity(repo), stores), stores
+    )
+    after = mod.src_inbox(identity["key"], identity["legacy_key"])
+    assert before[0] == after[0]
+    assert "1 st" in " ".join(after[0])

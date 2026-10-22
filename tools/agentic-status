@@ -483,18 +483,23 @@ def _ci_summary(checks: object) -> CIResult:
     return CIResult("green", "CI grön")
 
 
-def _inbox_records(path: Path) -> list[dict]:
-    records: list[dict] = []
+def _inbox_lines(path: Path) -> list[tuple[str, dict]]:
+    """(raw line, record) pairs; raw identity matters for unidentified lines."""
+    pairs: list[tuple[str, dict]] = []
     if not path.exists():
-        return records
+        return pairs
     for line in path.open(errors="ignore"):
         try:
             record = json.loads(line)
         except ValueError:
             continue
         if isinstance(record, dict):
-            records.append(record)
-    return records
+            pairs.append((line.rstrip("\n"), record))
+    return pairs
+
+
+def _inbox_records(path: Path) -> list[dict]:
+    return [record for _, record in _inbox_lines(path)]
 
 
 def _merged_inbox_records(legacy: Path, current: Path) -> list[dict]:
@@ -503,11 +508,16 @@ def _merged_inbox_records(legacy: Path, current: Path) -> list[dict]:
     of an id is live (a differing duplicate goes to the archive)."""
     entries = []
     unidentified = []
+    unidentified_seen: set[str] = set()
     for rank, path in enumerate((legacy, current)):
-        for index, record in enumerate(_inbox_records(path)):
+        for index, (raw, record) in enumerate(_inbox_lines(path)):
             record_id = record.get("id")
             if not isinstance(record_id, str) or not record_id:
-                unidentified.append(record)
+                # continuity._merge_record_lines keeps one copy of an
+                # identical raw unidentified line.
+                if raw not in unidentified_seen:
+                    unidentified_seen.add(raw)
+                    unidentified.append(record)
                 continue
             ts = _parse_ts(str(record.get("ts", "")))
             moment = ts.timestamp() if ts is not None else float("inf")
@@ -567,6 +577,38 @@ def src_inbox(key: str, legacy_key: str | None = None) -> tuple[list[str], str, 
     return rows, source, f"sista-id {last_id}"
 
 
+def _wake_registry_acceptable(directory: Path) -> bool:
+    """Read-only mirror of continuity._wake_registry_directory's checks.
+
+    The directory must be a real (not symlinked) directory owned by this
+    user with no group/other bits. An existing .registry.lock must be an
+    owner-only (0600) regular file with one link; a missing lock is fine,
+    since continuity would create it. Nothing is created here.
+    """
+    try:
+        marker = os.lstat(directory)
+    except OSError:
+        return False
+    if (
+        not stat.S_ISDIR(marker.st_mode)
+        or marker.st_uid != os.geteuid()
+        or stat.S_IMODE(marker.st_mode) & 0o077
+    ):
+        return False
+    try:
+        lock = os.lstat(directory / ".registry.lock")
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(lock.st_mode)
+        and lock.st_uid == os.geteuid()
+        and stat.S_IMODE(lock.st_mode) == 0o600
+        and lock.st_nlink == 1
+    )
+
+
 def src_wake(keys: str | tuple[str, ...]) -> tuple[list[str], str, str]:
     """Codex wake registrations bound to this repository, filtered exactly
     as continuity's wake push filters them (private regular file, at most
@@ -575,6 +617,12 @@ def src_wake(keys: str | tuple[str, ...]) -> tuple[list[str], str, str]:
     directory = CONTINUITY / "session-wake"
     now = _now().timestamp()
     stamps: list[float] = []
+    if not _wake_registry_acceptable(directory):
+        if not os.path.lexists(directory):
+            return ["  (ingen väckningskatalog)"], str(directory), "-"
+        # continuity._wake_registry_directory refuses this registry, so no
+        # target in it can be woken; never report one as available.
+        return ["  (väckningsregistret avvisas: osäker katalog eller lås)"], str(directory), "-"
     try:
         names = sorted(os.listdir(directory))
     except OSError:
