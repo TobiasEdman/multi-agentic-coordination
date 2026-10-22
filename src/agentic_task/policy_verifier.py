@@ -49,6 +49,36 @@ class VerificationError(RuntimeError):
     """Stable fail-closed operator verification error."""
 
 
+def build_personal_fixture_bundle(
+    key: bytes,
+    *,
+    snapshot_json: bytes | str,
+    context: DeploymentProfile,
+    expected_integration_app_id: int,
+    expected_policy_commit: str,
+    expected_policy_blob_sha: str,
+    expected_policy_hash: str,
+    policy_json: bytes | str,
+    now: Callable[[], datetime],
+    ttl_seconds: int = 300,
+) -> bytes:
+    """Build synthetic offline evidence; this cannot authorize live operation."""
+    from agentic_task.personal_ruleset_policy import build_personal_fixture
+
+    return build_personal_fixture(
+        key,
+        snapshot_json=snapshot_json,
+        context=context,
+        expected_integration_app_id=expected_integration_app_id,
+        expected_policy_commit=expected_policy_commit,
+        expected_policy_blob_sha=expected_policy_blob_sha,
+        expected_policy_hash=expected_policy_hash,
+        policy_json=policy_json,
+        now=now,
+        ttl_seconds=ttl_seconds,
+    )
+
+
 def canonical_bytes(value: object) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
