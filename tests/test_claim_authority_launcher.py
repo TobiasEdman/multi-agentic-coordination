@@ -1012,6 +1012,147 @@ def test_abandon_grammar_refusal_stops_before_verify_and_mint(
     assert "verified toolchain refused execution: abandon" in capsys.readouterr().err
 
 
+# Task 0093: claim and complete, both phases, get the same exact grammar.
+ACCEPTED_CLAIM_COMPLETE = [
+    ("claim",),
+    ("claim", "--remote", "origin"),
+    ("claim", "--remote=origin"),
+    ("claim", "--task-id", "0001", "--remote", "origin"),
+    ("claim", "--remote=origin", "--task-id=0001"),
+    ("claim", "--remote", "origin", "--resume", "0001"),
+    ("claim", "--resume=0001", "--remote=origin"),
+    ("complete", "0001"),
+    ("complete", "0001", "--remote", "origin"),
+    ("complete", "0001", "--remote=origin"),
+    ("complete", "0001", "--remote", "origin", "--resume"),
+    ("complete", "0001", "--resume", "--remote=origin"),
+]
+
+
+def _task_command(context, command: str, *rest: str) -> list[str]:
+    return [command, str(context["repo"]), *rest]
+
+
+@pytest.mark.parametrize("form", ACCEPTED_CLAIM_COMPLETE, ids=" ".join)
+def test_claim_and_complete_are_admitted_in_both_option_forms(launcher, form):
+    arguments = _task_command(launcher, *form)
+    assert toolchain._require_bound_repo("agentic-task", arguments, launcher["repo"]) is False
+
+
+@pytest.mark.parametrize(
+    ("form", "message"),
+    [
+        (("claim", "--remote", "origin", "--remote", "fork"), "repeated: --remote"),
+        (("claim", "--remote=origin", "--remote=fork"), "repeated: --remote"),
+        (("claim", "--remote", "origin", "--remote=fork"), "repeated: --remote"),
+        (("claim", "--remote=origin", "--remote", "fork"), "repeated: --remote"),
+        (("claim", "--remote", "origin", "--resume", "0001", "--remote", "fork"),
+         "repeated: --remote"),
+        (("claim", "--task-id", "0001", "--task-id=0002"), "repeated: --task-id"),
+        (("claim", "--resume", "0001", "--resume", "0001"), "repeated: --resume"),
+        (("claim", "--task-id", "0001", "--resume", "0001"), "cannot be combined"),
+        (("claim", "--task-id", "1"), "--task-id must be a four-digit"),
+        (("claim", "--resume=abcd"), "--resume must be a four-digit"),
+        (("claim", "--remote", "../evil"), "invalid remote"),
+        (("claim", "--remote="), "invalid remote"),
+        (("claim", "--remote"), "no value: --remote"),
+        (("claim", "--remote", "--task-id", "0001"), "no value: --remote"),
+        (("claim", "--force"), "unsupported argument"),
+        (("claim", "--", "--remote", "origin"), "unsupported argument"),
+        (("claim", "extra"), "unsupported argument"),
+        (("complete", "0001", "--remote", "origin", "--remote", "fork"), "repeated: --remote"),
+        (("complete", "0001", "--remote=origin", "--remote=fork"), "repeated: --remote"),
+        (("complete", "0001", "--remote", "origin", "--resume", "--remote=fork"),
+         "repeated: --remote"),
+        (("complete", "0001", "--resume", "--resume"), "repeated: --resume"),
+        (("complete", "0001", "--resume=1"), "unsupported argument"),
+        (("complete", "0001", "--task-id", "0001"), "unsupported argument"),
+        (("complete", "0001", "0002"), "unsupported argument"),
+        (("complete", "0001", "--remote", "../evil"), "invalid remote"),
+        (("complete", "0001", "--remote"), "no value: --remote"),
+        (("complete",), "four-digit task id"),
+        (("complete", "1"), "four-digit task id"),
+        (("complete", "--remote", "origin", "0001"), "four-digit task id"),
+    ],
+    ids=lambda value: " ".join(value) if isinstance(value, tuple) else value,
+)
+def test_claim_and_complete_grammars_refuse_everything_else(launcher, form, message):
+    arguments = _task_command(launcher, *form)
+    with pytest.raises(toolchain.VerificationError, match=message):
+        toolchain._require_bound_repo("agentic-task", arguments, launcher["repo"])
+
+
+def _click_values(arguments: list[str]) -> dict[str, object]:
+    """What the real CLI parser binds for this argv."""
+    import typer.main
+
+    from agentic_task import cli
+
+    command = typer.main.get_command(cli.app).commands[arguments[0]]
+    with command.make_context(arguments[0], list(arguments[1:])) as context:
+        return dict(context.params)
+
+
+@pytest.mark.parametrize(
+    "form",
+    [form for form in ACCEPTED_CLAIM_COMPLETE if any("--remote" in part for part in form)],
+    ids=" ".join,
+)
+def test_claim_authority_binds_exactly_what_the_cli_acts_on(launcher, form):
+    arguments = _task_command(launcher, *form)
+    click = _click_values(arguments)
+    assert toolchain._claim_authority_remote_name(arguments) == click["coordination_remote"]
+    grammar = toolchain._STRICT_GRAMMARS[form[0]](arguments)
+    if form[0] == "claim":
+        assert grammar.get("--task-id") == click["task_id"]
+        assert grammar.get("--resume") == click["resume"]
+    else:
+        assert form[1] == click["task_id"]
+        assert ("--resume" in grammar) is click["resume"]
+
+
+@pytest.mark.parametrize("command", [("claim",), ("complete", "0001")], ids=["claim", "complete"])
+def test_repeated_remote_is_refused_where_the_cli_would_keep_the_last(launcher, command):
+    arguments = _task_command(launcher, *command, "--remote", "origin", "--remote", "fork")
+    assert _click_values(arguments)["coordination_remote"] == "fork"
+    with pytest.raises(toolchain.VerificationError, match="repeated: --remote"):
+        toolchain._claim_authority_remote_name(arguments)
+
+
+@pytest.mark.parametrize(
+    "form",
+    [
+        ("claim", "--remote", "origin", "--remote", "fork"),
+        ("claim", "--remote=origin", "--resume", "0001", "--remote", "fork"),
+        ("claim", "--remote", "origin", "--task-id", "0001", "--resume", "0001"),
+        ("complete", "0001", "--remote", "origin", "--remote=fork"),
+        ("complete", "0001", "--remote=origin", "--resume", "--remote", "fork"),
+        ("complete", "0001", "--remote", "origin", "--force"),
+    ],
+    ids=[
+        "claim-repeated-remote",
+        "claim-resume-repeated-remote",
+        "claim-task-id-with-resume",
+        "complete-repeated-remote",
+        "complete-resume-repeated-remote",
+        "complete-unknown-option",
+    ],
+)
+def test_claim_and_complete_grammar_refusal_stops_before_verify_and_mint(
+    launcher, monkeypatch, capsys, form
+):
+    _install_operator_launcher(launcher)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail(f"a refused {form[0]} must not verify, mint or run the child")
+
+    monkeypatch.setattr(toolchain, "verify", forbidden)
+    monkeypatch.setattr(toolchain, "_run_bounded", forbidden)
+    status = toolchain.main(_launcher_arguments(launcher, *_task_command(launcher, *form)))
+    assert status == 1
+    assert f"verified toolchain refused execution: {form[0]}" in capsys.readouterr().err
+
+
 def test_abandon_and_resume_publish_through_the_launcher_child(launcher, monkeypatch):
     """claim, claim --resume, abandon, abandon --resume, each through main().
 
