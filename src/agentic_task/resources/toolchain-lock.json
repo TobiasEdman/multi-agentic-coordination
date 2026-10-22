@@ -9,7 +9,7 @@
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",
       "repository": "https://github.com/TobiasEdman/multi-agentic.git",
-      "uv_lock_sha256": "3afafd3e30fb1bb4eb1c6902d385033edde83b5c1b37b5e3c7dcd5ef9611afb6"
+      "uv_lock_sha256": "53cbd4b23563cf208e5fdb483d7790c62bc672b1423c06eed66a18808433e233"
     },
     "version": "0.7.7",
     "wheel": {
