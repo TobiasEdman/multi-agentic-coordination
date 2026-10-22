@@ -3273,6 +3273,146 @@ def test_verified_continuity_grammar_requires_one_exact_repo(
         )
 
 
+def _tell_arguments(repo: Path) -> list[str]:
+    return [
+        "tell",
+        "--repo",
+        str(repo),
+        "--runtime",
+        "claude",
+        "--session",
+        "sender-session",
+        "--message",
+        "hello",
+        "--ttl-seconds",
+        "300",
+    ]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        [],
+        ["--to-runtime", "codex", "--to-session", "codex-0123456789abcdef"],
+        ["--to-session", "codex-0123456789abcdef", "--to-runtime", "codex"],
+        ["--to-runtime=codex", "--to-session=codex-0123456789abcdef"],
+        ["--to-runtime", "codex", "--to-session", "codex-0123456789abcdef", "--allow-offline"],
+        ["--allow-offline", "--to-runtime", "codex", "--to-session", "native-id"],
+    ],
+    ids=[
+        "broadcast",
+        "addressed",
+        "addressed-reordered",
+        "addressed-inline",
+        "addressed-allow-offline",
+        "allow-offline-first",
+    ],
+)
+def test_verified_continuity_tell_admits_broadcast_and_addressed_form(
+    tmp_path: Path, extra: list[str]
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    assert not toolchain._require_bound_repo(
+        "agentic-continuity", [*_tell_arguments(repo), *extra], repo
+    )
+
+
+@pytest.mark.parametrize(
+    ("extra", "message"),
+    [
+        (["--to-runtime", "codex"], "requires --to-runtime with --to-session"),
+        (["--to-session", "codex-0123456789abcdef"], "requires --to-runtime with --to-session"),
+        (["--allow-offline"], "--allow-offline requires a recipient"),
+        (
+            ["--to-runtime", "codex", "--allow-offline"],
+            "requires --to-runtime with --to-session",
+        ),
+        (
+            [
+                "--to-runtime",
+                "codex",
+                "--to-session",
+                "codex-0123456789abcdef",
+                "--to-session",
+                "codex-fedcba9876543210",
+            ],
+            "recipient option is repeated",
+        ),
+        (
+            [
+                "--to-runtime",
+                "codex",
+                "--to-session=codex-0123456789abcdef",
+                "--to-session",
+                "codex-fedcba9876543210",
+            ],
+            "recipient option is repeated",
+        ),
+        (
+            [
+                "--to-runtime",
+                "codex",
+                "--to-session",
+                "codex-0123456789abcdef",
+                "--allow-offline",
+                "--allow-offline",
+            ],
+            "recipient option is repeated",
+        ),
+        (["--to-runtime", "codex", "--to-session", "--allow-offline"], "option has no value"),
+        (["--to-runtime", "--to-session", "codex-0123456789abcdef"], "option has no value"),
+        (["--to-runtime=codex", "--to-session=--allow-offline"], "option has no value"),
+        (["--to-runtime", "codex", "--to-session"], "unsupported argument"),
+        (
+            ["--to-runtime", "codex", "--to-session", "native-id", "--allow-offline=yes"],
+            "unsupported option",
+        ),
+        (["--to-runtime", "codex", "--to-sessions", "native-id"], "unsupported argument"),
+        (["--to-runtime", "codex", "--to-s", "native-id"], "unsupported argument"),
+        (["--to-runtime=", "--to-session", "native-id"], "unsupported option"),
+        (["--key-scheme", "v2"], "unsupported argument"),
+    ],
+    ids=[
+        "to-runtime-alone",
+        "to-session-alone",
+        "allow-offline-alone",
+        "allow-offline-half-addressed",
+        "repeated-to-session",
+        "repeated-to-session-inline",
+        "repeated-allow-offline",
+        "to-session-value-is-option",
+        "to-runtime-value-is-option",
+        "to-session-inline-value-is-option",
+        "to-session-missing-value",
+        "allow-offline-inline-value",
+        "unknown-option",
+        "abbreviated-option",
+        "empty-inline-value",
+        "key-scheme-not-admitted",
+    ],
+)
+def test_verified_continuity_tell_refuses_malformed_addressed_form(
+    tmp_path: Path, extra: list[str], message: str
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    with pytest.raises(toolchain.VerificationError, match=re.escape(message)):
+        toolchain._require_bound_repo("agentic-continuity", [*_tell_arguments(repo), *extra], repo)
+
+
+@pytest.mark.parametrize("command", ["checkpoint", "recall", "handoff", "validate-handoff"])
+@pytest.mark.parametrize(
+    "extra", [["--allow-offline"], ["--to-runtime", "codex", "--to-session", "native-id"]]
+)
+def test_verified_continuity_addressed_options_are_tell_only(
+    tmp_path: Path, command: str, extra: list[str]
+) -> None:
+    repo = _repository(tmp_path / "repo")
+    with pytest.raises(toolchain.VerificationError, match="unsupported argument"):
+        toolchain._require_bound_repo(
+            "agentic-continuity", [command, "--repo", str(repo), *extra], repo
+        )
+
+
 def test_bounded_subprocess_rejects_timeout_and_output() -> None:
     with pytest.raises(toolchain.VerificationError, match="timed out"):
         toolchain._run_bounded(
