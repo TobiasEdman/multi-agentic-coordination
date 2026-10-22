@@ -726,3 +726,24 @@ def test_identical_unidentified_inbox_lines_count_once_like_the_migration(
     after = mod.src_inbox(identity["key"], identity["legacy_key"])
     assert before[0] == after[0]
     assert "1 st" in " ".join(after[0])
+
+
+def test_wake_registry_behind_a_symlinked_ancestor_is_refused_like_continuity(
+    tmp_path, stores, monkeypatch
+):
+    """Codex re-review of #241 (P2): continuity opens the registry by a
+    no-follow walk of every path component, so a symlink in an ancestor
+    (the continuity root, ~/.agents) refuses there; status must agree."""
+    repo = _commit_repo(tmp_path / "demo")
+    _add_remotes(repo, REMOTE_CONFIGS["origin-https"])
+    _write_through_continuity(repo, stores)
+    identity = continuity.store_identity(continuity.repository_identity(repo), stores)
+    broadcast = {"from": "claude-" + "0" * 16, "from_runtime": "claude"}
+    assert len(continuity._read_codex_wake_targets(identity, broadcast, stores)) == 1
+    linked = tmp_path / "linked-continuity"
+    linked.symlink_to(stores)
+    monkeypatch.setattr(mod, "CONTINUITY", linked)
+    assert continuity._read_codex_wake_targets(identity, broadcast, linked) == []
+    rows, _, _ = mod.src_wake(mod._repo_identity(repo, stores)["keys"])
+    assert "väckningsregistrering" not in rows[0]
+    assert "avvisas" in rows[0]

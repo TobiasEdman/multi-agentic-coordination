@@ -577,16 +577,52 @@ def src_inbox(key: str, legacy_key: str | None = None) -> tuple[list[str], str, 
     return rows, source, f"sista-id {last_id}"
 
 
-def _wake_registry_acceptable(directory: Path) -> bool:
-    """Read-only mirror of continuity._wake_registry_directory's checks.
+_DIRECTORY_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_FILE_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
 
-    The directory must be a real (not symlinked) directory owned by this
-    user with no group/other bits. An existing .registry.lock must be an
-    owner-only (0600) regular file with one link; a missing lock is fine,
-    since continuity would create it. Nothing is created here.
+
+def _open_registry_fd(directory: Path) -> int | None:
+    """Read-only mirror of continuity._open_migration_directory_fd(create=False).
+
+    Open "/" and then every component of the absolute (not resolved) path
+    with O_NOFOLLOW, so a symlink anywhere on the path - the continuity
+    root, ~/.agents, an ancestor - refuses, exactly as in continuity.
+    Returns the registry directory descriptor or None.
     """
+    absolute = Path(os.path.abspath(directory))
     try:
-        marker = os.lstat(directory)
+        descriptor = os.open(os.sep, _DIRECTORY_FLAGS)
+    except OSError:
+        return None
+    try:
+        for component in absolute.parts[1:]:
+            child = os.open(component, _DIRECTORY_FLAGS, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+    except OSError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
+def _wake_registry_acceptable(directory_fd: int) -> bool:
+    """Read-only mirror of continuity._wake_registry_directory's checks on an
+    already no-follow-opened registry: owned by this user, no group/other
+    bits; an existing .registry.lock must be an owner-only (0600) regular
+    file with one link. A missing lock is fine (continuity would create it);
+    nothing is created here."""
+    try:
+        marker = os.fstat(directory_fd)
     except OSError:
         return False
     if (
@@ -596,7 +632,7 @@ def _wake_registry_acceptable(directory: Path) -> bool:
     ):
         return False
     try:
-        lock = os.lstat(directory / ".registry.lock")
+        lock = os.stat(".registry.lock", dir_fd=directory_fd, follow_symlinks=False)
     except FileNotFoundError:
         return True
     except OSError:
@@ -609,62 +645,81 @@ def _wake_registry_acceptable(directory: Path) -> bool:
     )
 
 
+def _read_wake_entry(directory_fd: int, name: str, now: float) -> tuple[dict, float] | None:
+    """One registry file read through the validated directory descriptor."""
+    try:
+        descriptor = os.open(name, _FILE_FLAGS, dir_fd=directory_fd)
+    except OSError:
+        return None
+    try:
+        marker = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(marker.st_mode)
+            or marker.st_uid != os.geteuid()
+            or stat.S_IMODE(marker.st_mode) & 0o077
+            or marker.st_nlink != 1
+            or marker.st_size > WAKE_TARGET_FILE_BYTES
+        ):
+            return None
+        age = now - marker.st_mtime
+        if age < 0 or age > WAKE_TARGET_MAX_AGE_SECONDS:
+            return None
+        value = json.loads(os.read(descriptor, WAKE_TARGET_FILE_BYTES + 1).decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        return None
+    finally:
+        os.close(descriptor)
+    return (value, marker.st_mtime) if isinstance(value, dict) else None
+
+
 def src_wake(keys: str | tuple[str, ...]) -> tuple[list[str], str, str]:
     """Codex wake registrations bound to this repository, filtered exactly
-    as continuity's wake push filters them (private regular file, at most
-    24h old, schema, runtime, session name, repository key)."""
+    as continuity's wake push filters them: the registry opened by a
+    no-follow component walk and validated, then private regular files at
+    most 24h old with matching schema, runtime, session name and key."""
     keys = _as_keys(keys)
     directory = CONTINUITY / "session-wake"
     now = _now().timestamp()
     stamps: list[float] = []
-    if not _wake_registry_acceptable(directory):
+    directory_fd = _open_registry_fd(directory)
+    if directory_fd is None:
         if not os.path.lexists(directory):
             return ["  (ingen väckningskatalog)"], str(directory), "-"
-        # continuity._wake_registry_directory refuses this registry, so no
-        # target in it can be woken; never report one as available.
-        return ["  (väckningsregistret avvisas: osäker katalog eller lås)"], str(directory), "-"
+        # continuity's no-follow walk refuses this path, so no target in it
+        # can be woken; never report one as available.
+        return ["  (väckningsregistret avvisas: osäker sökväg)"], str(directory), "-"
     try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return ["  (ingen väckningskatalog)"], str(directory), "-"
-    for name in names:
-        if re.fullmatch(r"codex-[0-9a-f]{16}\.json", name) is None:
-            continue
-        if len(stamps) >= WAKE_TARGET_SCAN_LIMIT:
-            break
-        path = directory / name
+        if not _wake_registry_acceptable(directory_fd):
+            return ["  (väckningsregistret avvisas: osäker katalog eller lås)"], str(directory), "-"
         try:
-            marker = os.lstat(path)
+            names = sorted(os.listdir(directory_fd))
+        except OSError:
+            return ["  (ingen väckningskatalog)"], str(directory), "-"
+        for name in names:
+            if re.fullmatch(r"codex-[0-9a-f]{16}\.json", name) is None:
+                continue
+            if len(stamps) >= WAKE_TARGET_SCAN_LIMIT:
+                break
+            entry = _read_wake_entry(directory_fd, name, now)
+            if entry is None:
+                continue
+            value, mtime = entry
+            thread_id = str(value.get("thread_id", ""))
+            component = (
+                "codex-" + hashlib.sha256(thread_id.encode()).hexdigest()[:16] if thread_id else ""
+            )
             if (
-                not stat.S_ISREG(marker.st_mode)
-                or marker.st_uid != os.geteuid()
-                or stat.S_IMODE(marker.st_mode) & 0o077
-                or marker.st_nlink != 1
-                or marker.st_size > WAKE_TARGET_FILE_BYTES
+                value.get("schema_version") != CONTINUITY_SCHEMA_VERSION
+                or value.get("runtime") != "codex"
+                or value.get("repository_key") not in keys
+                or value.get("session") != component
+                or name != f"{component}.json"
+                or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", thread_id) is None
             ):
                 continue
-            age = now - marker.st_mtime
-            if age < 0 or age > WAKE_TARGET_MAX_AGE_SECONDS:
-                continue
-            value = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, ValueError):
-            continue
-        if not isinstance(value, dict):
-            continue
-        thread_id = str(value.get("thread_id", ""))
-        component = (
-            "codex-" + hashlib.sha256(thread_id.encode()).hexdigest()[:16] if thread_id else ""
-        )
-        if (
-            value.get("schema_version") != CONTINUITY_SCHEMA_VERSION
-            or value.get("runtime") != "codex"
-            or value.get("repository_key") not in keys
-            or value.get("session") != component
-            or name != f"{component}.json"
-            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", thread_id) is None
-        ):
-            continue
-        stamps.append(marker.st_mtime)
+            stamps.append(mtime)
+    finally:
+        os.close(directory_fd)
     if not stamps:
         return ["  codex   ingen väckningsregistrering för detta repo"], str(directory), "-"
     newest = datetime.fromtimestamp(max(stamps), tz=timezone.utc)
