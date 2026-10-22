@@ -31,8 +31,10 @@ not to text parsing.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -102,17 +104,183 @@ def _parse_ts(value: str) -> datetime | None:
         return None
 
 
-def _repo_key(repo: Path) -> str:
-    """agentic-continuity's repository key, replicated EXACTLY.
+# ---------------------------------------------------------------------------
+# Store key — ported from agentic_task.continuity, not imported.
+#
+# The installed copy of this tool runs under a bare `python3` with no
+# package on its path, so it cannot import agentic_task. Everything below
+# replicates continuity's source (task 0083): normalize_remote_url,
+# _remote_urls/_config_value/_remote_url, repository_identity,
+# forge_key_scheme_enabled, store_identity and repository_keys.
+# tests/test_agentic_status.py asserts agreement with the package on a
+# table of remote URLs and marker states; change both together.
+#
+# The first version of this tool guessed the path-key recipe, hashed the
+# root instead of the .git common dir and reported an empty inbox with
+# full confidence. The lesson stands: replicate a peer's key derivation
+# from its source, never from its observable outputs.
+# ---------------------------------------------------------------------------
 
-    Its `repository_identity` (rad 182) hashes str(common_dir) — the
-    `.git` directory's absolute path — not the repo root. The first
-    version of this tool guessed the recipe, hashed the root, produced
-    `--898be60c` against the real `--f4ea50ce`, and reported an empty
-    inbox. The honesty rules caught it (the watermark said which file
-    was read), but the lesson stands: replicate a peer's key derivation
-    from its source, never from its observable outputs.
+KEY_SCHEME_FILE = "key-scheme.json"
+KEY_SCHEME_SCHEMA_VERSION = 1
+# continuity._legacy_store_paths: stores a forge-key migration folds in.
+LEGACY_STORES = (
+    ("session-inbox", "{key}.jsonl"),
+    ("session-inbox", "{key}.archive.jsonl"),
+    ("comms-protocol", "{key}.jsonl"),
+    ("expectation-consumers", "{key}.json"),
+    ("corrections", "{key}.jsonl"),
+    ("checkpoints", "{key}"),
+)
+WAKE_TARGET_MAX_AGE_SECONDS = 24 * 60 * 60
+WAKE_TARGET_FILE_BYTES = 4096
+WAKE_TARGET_SCAN_LIMIT = 256
+CONTINUITY_SCHEMA_VERSION = "1"
+
+_SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
+_URL_SCHEME = re.compile(r"(?P<scheme>[A-Za-z][A-Za-z0-9+.-]*)://(?P<rest>.*)", re.DOTALL)
+_SCP_LIKE = re.compile(r"(?:(?P<user>[^@/]*)@)?(?P<host>[^:/\[\]]+|\[[^\]/]+\]):(?P<path>.*)")
+_NETWORK_SCHEMES = frozenset({"ssh", "git+ssh", "ssh+git", "git", "http", "https"})
+_CONFIG_SECTION = re.compile(r'\[\s*([A-Za-z0-9.-]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)')
+
+
+def _safe_component(value: str, *, fallback: str) -> str:
+    cleaned = _SAFE_COMPONENT.sub("-", value.strip()).strip("-.")
+    return cleaned[:96] or fallback
+
+
+def normalize_remote_url(url: str) -> str | None:
+    """`host/owner/.../repo` for a forge URL, or None — continuity's rules:
+    scheme, credentials, port, `.git` and trailing slashes ignored; host
+    and path lowercased; Azure DevOps ssh and visualstudio.com forms
+    rewritten to dev.azure.com/org/project/_git/repo; local, file:// and
+    loopback remotes identify no shared repository."""
+    text = url.strip()
+    if not text or any(ord(character) < 32 or ord(character) == 127 for character in text):
+        return None
+    match = _URL_SCHEME.fullmatch(text)
+    if match is not None:
+        if match["scheme"].lower() not in _NETWORK_SCHEMES:
+            return None
+        authority, _, path = match["rest"].partition("/")
+        host = authority.rpartition("@")[2]
+        if host.startswith("["):
+            host = host[: host.find("]") + 1] if "]" in host else ""
+        else:
+            host = host.partition(":")[0]
+    else:
+        scp = _SCP_LIKE.fullmatch(text)
+        if scp is None or "/" in text.split(":", 1)[0]:
+            return None
+        host, path = scp["host"], scp["path"]
+    host = host.strip().rstrip(".").lower()
+    if not host or host in {"localhost", "[::1]"} or host.startswith("127.") or "%" in host:
+        return None
+    segments = [segment.lower() for segment in path.split("/") if segment]
+    if segments and segments[-1].endswith(".git"):
+        segments[-1] = segments[-1][: -len(".git")]
+    if not segments or not segments[-1] or any(segment in {".", ".."} for segment in segments):
+        return None
+    azure_ssh = host in {"ssh.dev.azure.com", "vs-ssh.visualstudio.com"}
+    if azure_ssh and len(segments) == 4 and segments[0] == "v3":
+        host, segments = "dev.azure.com", [segments[1], segments[2], "_git", segments[3]]
+    elif host.endswith(".visualstudio.com") and len(segments) == 3 and segments[1] == "_git":
+        host, segments = "dev.azure.com", [host.split(".", 1)[0], *segments]
+    return "/".join([host, *segments])
+
+
+def _config_value(text: str) -> str:
+    out: list[str] = []
+    quoted = False
+    index = 0
+    text = text.strip()
+    while index < len(text):
+        character = text[index]
+        if character == '"':
+            quoted = not quoted
+        elif character == "\\" and index + 1 < len(text):
+            index += 1
+            out.append({"n": "\n", "t": "\t", "b": "\b"}.get(text[index], text[index]))
+        elif character in "#;" and not quoted:
+            break
+        else:
+            out.append(character)
+        index += 1
+    return "".join(out).strip()
+
+
+def _remote_urls(config: Path) -> dict[str, list[str]]:
+    """`remote.<name>.url` entries, parsed from the config file directly
+    (both section forms, includes not followed) exactly as continuity."""
+    try:
+        text = config.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return {}
+    urls: dict[str, list[str]] = {}
+    remote: str | None = None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped[0] in "#;":
+            continue
+        if stripped.startswith("["):
+            header = _CONFIG_SECTION.match(stripped)
+            remote = None
+            if header is None:
+                continue
+            section, subsection, rest = header.group(1), header.group(2), header.group(3)
+            if subsection is not None and section.lower() == "remote":
+                remote = re.sub(r"\\(.)", r"\1", subsection)
+            elif subsection is None and section.lower().startswith("remote."):
+                remote = section.split(".", 1)[1].lower()
+            stripped = rest.strip()
+            if not stripped or stripped[0] in "#;":
+                continue
+        if remote is None:
+            continue
+        name, separator, value = stripped.partition("=")
+        if separator and name.strip().lower() == "url":
+            urls.setdefault(remote, []).append(_config_value(value))
+    return urls
+
+
+def _remote_url(common: Path) -> str | None:
+    urls = _remote_urls(common / "config")
+    if "origin" in urls:
+        selected = urls["origin"]
+    elif len(urls) == 1:
+        selected = next(iter(urls.values()))
+    else:
+        return None
+    return selected[0]
+
+
+def forge_key_scheme_enabled(base: Path) -> bool:
+    """True only for a small regular key-scheme.json with the forge marker."""
+    path = base / KEY_SCHEME_FILE
+    try:
+        marker = os.lstat(path)
+        if not stat.S_ISREG(marker.st_mode) or marker.st_size > 4096:
+            return False
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return (
+        isinstance(value, dict)
+        and value.get("schema_version") == KEY_SCHEME_SCHEMA_VERSION
+        and value.get("scheme") == "forge"
+    )
+
+
+def _repo_identity(repo: Path, base: Path | None = None) -> dict[str, str]:
+    """continuity's store_identity(repository_identity(repo)), read-only.
+
+    `key` names the local stores: the forge key (hash of the normalised
+    remote URL) once the continuity root carries a valid key-scheme
+    marker, else the legacy path key (hash of the .git common dir path).
+    `keys` is continuity's repository_keys: records written under any of
+    them belong to this clone.
     """
+    base = CONTINUITY if base is None else base
     try:
         top = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--show-toplevel"],
@@ -121,7 +289,7 @@ def _repo_key(repo: Path) -> str:
             check=True,
             timeout=10,
         ).stdout.strip()
-        common = subprocess.run(
+        common_text = subprocess.run(
             ["git", "-C", top, "rev-parse", "--path-format=absolute", "--git-common-dir"],
             capture_output=True,
             text=True,
@@ -130,14 +298,53 @@ def _repo_key(repo: Path) -> str:
         ).stdout.strip()
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
         raise SystemExit(f"not a git repository: {repo}")
-    common_path = Path(common).resolve()
-    name = common_path.parent.name if common_path.name == ".git" else Path(top).resolve().name
-    import hashlib
-    import re as _re
+    common = Path(common_text).resolve()
+    local_name = common.parent.name if common.name == ".git" else Path(top).resolve().name
+    legacy_name = _safe_component(local_name, fallback="repository")
+    legacy_key = f"{legacy_name}--{hashlib.sha256(str(common).encode()).hexdigest()[:12]}"
+    raw_remote = _remote_url(common)
+    remote = normalize_remote_url(raw_remote) if raw_remote is not None else None
+    if remote is None:
+        forge_key, basis = legacy_key, "path"
+    else:
+        forge_name = _safe_component(remote.rsplit("/", 1)[-1], fallback="repository")
+        forge_key = f"{forge_name}--{hashlib.sha256(remote.encode()).hexdigest()[:12]}"
+        basis = "remote"
+    scheme = "forge" if forge_key_scheme_enabled(base) else "path"
+    key = forge_key if scheme == "forge" else legacy_key
+    return {
+        "key": key,
+        "legacy_key": legacy_key,
+        "forge_key": forge_key,
+        "basis": basis,
+        "remote": remote or "",
+        "key_scheme": scheme,
+        "keys": tuple(dict.fromkeys((key, legacy_key, forge_key))),
+    }
 
-    safe = _re.sub(r"[^A-Za-z0-9._-]+", "-", name.strip()).strip("-.")[:96]
-    digest = hashlib.sha256(str(common_path).encode()).hexdigest()[:12]
-    return f"{safe or 'repository'}--{digest}"
+
+def _repo_key(repo: Path) -> str:
+    """The key continuity names this repository's local stores with."""
+    return _repo_identity(repo)["key"]
+
+
+def key_migration(identity: dict, base: Path | None = None) -> list[str]:
+    """Legacy path-keyed stores continuity has not yet folded in.
+
+    Non-empty only when the forge scheme is on and the store key differs
+    from the path key — the state `comms status` reports as
+    `key_migration: pending`. The next continuity writer or hook folds
+    them in; this read-only tool never does.
+    """
+    base = CONTINUITY if base is None else base
+    legacy = identity["legacy_key"]
+    if identity["key_scheme"] != "forge" or identity["key"] == legacy:
+        return []
+    return [
+        f"{store}/{pattern.format(key=legacy)}"
+        for store, pattern in LEGACY_STORES
+        if os.path.lexists(base / store / pattern.format(key=legacy))
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -145,7 +352,16 @@ def _repo_key(repo: Path) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _active_session_files(runtime: str, key: str) -> list[Path]:
+def _as_keys(keys: str | tuple[str, ...]) -> tuple[str, ...]:
+    """A store key, or continuity's repository_keys with the store key first."""
+    return (keys,) if isinstance(keys, str) else tuple(keys)
+
+
+def _active_session_files(runtime: str, keys: str | tuple[str, ...]) -> list[Path]:
+    """Active-session records bound to this repository. Like continuity's
+    readers, a record under any of the clone's keys counts: records are
+    not rewritten when the key scheme changes, the next hook run does."""
+    keys = _as_keys(keys)
     matches = []
     for path in (CONTINUITY / "active-sessions").glob(f"{runtime}-*.json"):
         try:
@@ -159,7 +375,7 @@ def _active_session_files(runtime: str, key: str) -> list[Path]:
             record = json.loads(path.read_text())
         except (OSError, ValueError):
             continue
-        if isinstance(record, dict) and record.get("repository_key") == key:
+        if isinstance(record, dict) and record.get("repository_key") in keys:
             matches.append(path)
     return sorted(matches, key=lambda path: path.stat().st_mtime, reverse=True)
 
@@ -183,6 +399,7 @@ def _codex_session_cwd(path: Path) -> Path | None:
 
 
 def _codex_session_files(key: str) -> list[Path]:
+    """Transcripts whose cwd resolves to the same store key."""
     candidates = sorted(
         CODEX_SESSIONS.glob("*/*/*/*.jsonl"),
         key=lambda path: path.stat().st_mtime,
@@ -201,19 +418,21 @@ def _codex_session_files(key: str) -> list[Path]:
     return matches
 
 
-def src_liveness(repo: Path, key: str) -> tuple[list[str], str, str]:
+def src_liveness(repo: Path, keys: str | tuple[str, ...]) -> tuple[list[str], str, str]:
     """Last observed activity per runtime, from files each runtime's own
     machinery writes as a side effect of running — not from claims."""
+    keys = _as_keys(keys)
+    key = keys[0]
     rows = []
     newest: datetime | None = None
-    claude_files = _active_session_files("claude", key)
+    claude_files = _active_session_files("claude", keys)
     if claude_files:
         ts = datetime.fromtimestamp(claude_files[0].stat().st_mtime, tz=timezone.utc)
         rows.append(f"  claude  senast aktiv {_age(ts)} sedan")
         newest = ts
     else:
         rows.append("  claude  ingen aktivitetsfil")
-    codex_files = _active_session_files("codex", key)
+    codex_files = _active_session_files("codex", keys)
     if codex_files:
         ts = datetime.fromtimestamp(codex_files[0].stat().st_mtime, tz=timezone.utc)
         rows.append(f"  codex   senast aktiv {_age(ts)} sedan")
@@ -264,21 +483,71 @@ def _ci_summary(checks: object) -> CIResult:
     return CIResult("green", "CI grön")
 
 
-def src_inbox(key: str) -> tuple[list[str], str, str]:
-    """Traffic shape per direction. States counts and positions only — never
-    'unanswered', which would be an interpretation of prose."""
-    path = CONTINUITY / "session-inbox" / f"{key}.jsonl"
+def _inbox_records(path: Path) -> list[dict]:
+    records: list[dict] = []
     if not path.exists():
-        return ["  (ingen inbox for detta repo)"], str(path), "-"
-    last: dict[str, dict] = {}
-    count24: dict[str, int] = {}
-    last_id = "-"
-    cutoff = _now().timestamp() - 86400
+        return records
     for line in path.open(errors="ignore"):
         try:
             record = json.loads(line)
         except ValueError:
             continue
+        if isinstance(record, dict):
+            records.append(record)
+    return records
+
+
+def _merged_inbox_records(legacy: Path, current: Path) -> list[dict]:
+    """The inbox continuity's migration would produce: union by id,
+    ordered by record timestamp, legacy first on ties; the first record
+    of an id is live (a differing duplicate goes to the archive)."""
+    entries = []
+    unidentified = []
+    for rank, path in enumerate((legacy, current)):
+        for index, record in enumerate(_inbox_records(path)):
+            record_id = record.get("id")
+            if not isinstance(record_id, str) or not record_id:
+                unidentified.append(record)
+                continue
+            ts = _parse_ts(str(record.get("ts", "")))
+            moment = ts.timestamp() if ts is not None else float("inf")
+            entries.append((moment, rank, index, record_id, record))
+    entries.sort(key=lambda entry: entry[:3])
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for _, _, _, record_id, record in entries:
+        if record_id not in seen:
+            seen.add(record_id)
+            merged.append(record)
+    return merged + unidentified
+
+
+def src_inbox(key: str, legacy_key: str | None = None) -> tuple[list[str], str, str]:
+    """Traffic shape per direction. States counts and positions only — never
+    'unanswered', which would be an interpretation of prose.
+
+    `key` is the store key. While a forge-key migration is pending the
+    path-keyed inbox still holds the history; it is read too and the
+    source stamp names both files, never just the empty new one."""
+    path = CONTINUITY / "session-inbox" / f"{key}.jsonl"
+    legacy = (
+        CONTINUITY / "session-inbox" / f"{legacy_key}.jsonl"
+        if legacy_key and legacy_key != key
+        else None
+    )
+    if legacy is not None and legacy.exists():
+        records = _merged_inbox_records(legacy, path)
+        source = f"{legacy} + {path} (key_migration: pending)"
+    elif path.exists():
+        records = _inbox_records(path)
+        source = str(path)
+    else:
+        return ["  (ingen inbox for detta repo)"], str(path), "-"
+    last: dict[str, dict] = {}
+    count24: dict[str, int] = {}
+    last_id = "-"
+    cutoff = _now().timestamp() - 86400
+    for record in records:
         runtime = record.get("from_runtime", "?")
         last[runtime] = record
         last_id = record.get("id", last_id)
@@ -295,7 +564,64 @@ def src_inbox(key: str) -> tuple[list[str], str, str]:
             f"  {runtime:7s} senaste post {_age(ts)} sedan{expired}, "
             f"{count24.get(runtime, 0)} st senaste dygnet"
         )
-    return rows, str(path), f"sista-id {last_id}"
+    return rows, source, f"sista-id {last_id}"
+
+
+def src_wake(keys: str | tuple[str, ...]) -> tuple[list[str], str, str]:
+    """Codex wake registrations bound to this repository, filtered exactly
+    as continuity's wake push filters them (private regular file, at most
+    24h old, schema, runtime, session name, repository key)."""
+    keys = _as_keys(keys)
+    directory = CONTINUITY / "session-wake"
+    now = _now().timestamp()
+    stamps: list[float] = []
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return ["  (ingen väckningskatalog)"], str(directory), "-"
+    for name in names:
+        if re.fullmatch(r"codex-[0-9a-f]{16}\.json", name) is None:
+            continue
+        if len(stamps) >= WAKE_TARGET_SCAN_LIMIT:
+            break
+        path = directory / name
+        try:
+            marker = os.lstat(path)
+            if (
+                not stat.S_ISREG(marker.st_mode)
+                or marker.st_uid != os.geteuid()
+                or stat.S_IMODE(marker.st_mode) & 0o077
+                or marker.st_nlink != 1
+                or marker.st_size > WAKE_TARGET_FILE_BYTES
+            ):
+                continue
+            age = now - marker.st_mtime
+            if age < 0 or age > WAKE_TARGET_MAX_AGE_SECONDS:
+                continue
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            continue
+        if not isinstance(value, dict):
+            continue
+        thread_id = str(value.get("thread_id", ""))
+        component = (
+            "codex-" + hashlib.sha256(thread_id.encode()).hexdigest()[:16] if thread_id else ""
+        )
+        if (
+            value.get("schema_version") != CONTINUITY_SCHEMA_VERSION
+            or value.get("runtime") != "codex"
+            or value.get("repository_key") not in keys
+            or value.get("session") != component
+            or name != f"{component}.json"
+            or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", thread_id) is None
+        ):
+            continue
+        stamps.append(marker.st_mtime)
+    if not stamps:
+        return ["  codex   ingen väckningsregistrering för detta repo"], str(directory), "-"
+    newest = datetime.fromtimestamp(max(stamps), tz=timezone.utc)
+    rows = [f"  codex   {len(stamps)} väckningsregistrering(ar), senast {_age(newest)} sedan"]
+    return rows, str(directory), newest.strftime("%H:%M:%SZ")
 
 
 def src_github(repo: Path) -> GithubReport:
@@ -443,15 +769,26 @@ def src_locks() -> tuple[list[str], str, str]:
 
 
 def render_full(repo: Path) -> str:
-    key = _repo_key(repo)
+    identity = _repo_identity(repo)
+    key = identity["key"]
     github = src_github(repo)
     sections = [
-        ("LIVENESS", src_liveness(repo, key)),
-        ("INBOX", src_inbox(key)),
+        ("LIVENESS", src_liveness(repo, identity["keys"])),
+        ("INBOX", src_inbox(key, identity["legacy_key"])),
+        ("VÄCKNING", src_wake(identity["keys"])),
         ("GITHUB", (github.rows, github.source, github.watermark)),
         ("LÅS", src_locks()),
     ]
-    lines = [f"{repo.name.upper()}  {key}", f"genererad {_now().isoformat(timespec='seconds')}", ""]
+    lines = [
+        f"{repo.name.upper()}  {key}",
+        f"nyckelschema {identity['key_scheme']} [källa: {CONTINUITY / KEY_SCHEME_FILE}]",
+    ]
+    pending = key_migration(identity)
+    if pending:
+        lines.append(
+            f"key_migration: pending — legacy_key {identity['legacy_key']}: " + ", ".join(pending)
+        )
+    lines += [f"genererad {_now().isoformat(timespec='seconds')}", ""]
     for title, (rows, source, watermark) in sections:
         lines.append(f"{title}   [källa: {source} | per: {watermark}]")
         lines.extend(rows)
