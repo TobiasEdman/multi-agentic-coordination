@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import importlib.util
+import json
 import os
 import shlex
 import signal
@@ -11,9 +12,14 @@ import subprocess
 import sys
 import time
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+
+from agentic_task import installer as installer_module
+from tests import test_installer_receipt_recovery as recovery
+from tests.test_installer_receipt_recovery import placeholder_install as placeholder_install
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts/rollout_coordination_protection.py"
@@ -213,6 +219,138 @@ def test_pinned_installer_runs_from_held_descriptor(tmp_path: Path) -> None:
         rollout.expected_installer_receipt(repo / ".git", repo)
     )
     assert len(str(payload["trusted_receipt_sha256"])) == 64
+
+
+def test_pinned_runner_recovers_stale_receipt_and_preserves_repeat(
+    monkeypatch: pytest.MonkeyPatch,
+    placeholder_install: recovery.PlaceholderInstall,
+) -> None:
+    """Use actual v4 recovery, held archive and child; fixture pins are source-only."""
+    install = placeholder_install
+    stale = recovery._write_stale_receipt(install)
+    plan = installer_module.plan_init(install.repo)
+    trusted = [change for change in plan.changes if change.scope == "trusted"]
+    assert len(trusted) == 2
+    expected = next(
+        change for change in trusted if change.path == installer_module._receipt_path(plan.repo)
+    )
+    assert expected.after is not None
+    source = SCRIPT.parents[1] / "src/agentic_task"
+    monkeypatch.setattr(rollout, "INSTALLER_SOURCE_ROOT", source)
+    monkeypatch.setattr(rollout, "PINNED_INSTALLER_VERSION", "4")
+    monkeypatch.setattr(
+        rollout,
+        "PINNED_INSTALLER_FILES",
+        {
+            name: hashlib.sha256((source.parent / name).read_bytes()).hexdigest()
+            for name in rollout.PINNED_INSTALLER_FILES
+        },
+    )
+    base = recovery._git(install.repo, "rev-parse", "HEAD").strip()
+
+    with rollout.pinned_installer() as binding:
+        applied = rollout.json_command(
+            binding,
+            "init",
+            install.repo,
+            "--apply",
+            "--json",
+            cwd=install.repo,
+            attribute_source=base,
+        )
+        repeated = rollout.json_command(
+            binding,
+            "init",
+            install.repo,
+            "--apply",
+            "--json",
+            cwd=install.repo,
+            attribute_source=base,
+        )
+
+    assert applied["status"] == "applied"
+    assert repeated["status"] == "unchanged"
+    for payload in (applied, repeated):
+        assert payload["trusted_receipt_path"] == str(install.receipt)
+        assert payload["trusted_receipt_sha256"] == hashlib.sha256(expected.after).hexdigest()
+    assert install.receipt.read_bytes() == expected.after
+    assert recovery._superseded_path(install, stale).read_bytes() == stale
+    assert stat.S_IMODE(install.receipt.stat().st_mode) == 0o600
+
+
+@pytest.mark.parametrize(
+    "malformation",
+    [
+        "missing",
+        "empty-planned",
+        "superseded-only",
+        "wrong-scope",
+        "duplicate",
+        "duplicate-deletion",
+        "deletion",
+    ],
+)
+def test_pinned_runner_refuses_missing_or_duplicate_exact_receipt_before_apply(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    placeholder_install: recovery.PlaceholderInstall,
+    malformation: str,
+) -> None:
+    """An existing readable stale receipt cannot rescue a malformed changed plan."""
+    install = placeholder_install
+    stale = recovery._write_stale_receipt(install)
+    plan = installer_module.plan_init(install.repo)
+    expected_path = installer_module._receipt_path(plan.repo)
+    receipt = next(
+        change
+        for change in plan.changes
+        if change.scope == "trusted" and change.path == expected_path
+    )
+    superseded = next(
+        change
+        for change in plan.changes
+        if change.scope == "trusted" and change.path != expected_path
+    )
+    changes = {
+        "missing": tuple(change for change in plan.changes if change.scope == "repo"),
+        "empty-planned": (),
+        "superseded-only": (superseded,),
+        "wrong-scope": (replace(receipt, scope="repo"),),
+        "duplicate": (receipt, receipt),
+        "duplicate-deletion": (receipt, replace(receipt, after=None)),
+        "deletion": (replace(receipt, after=None),),
+    }[malformation]
+    malformed = replace(plan, changes=changes)
+    applied = []
+    monkeypatch.setattr(installer_module, "plan_init", lambda *_args: malformed)
+    monkeypatch.setattr(
+        installer_module,
+        "apply_plan",
+        lambda candidate: applied.append(candidate) or candidate.result(applied=True),
+    )
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "pinned-runner",
+            str(install.repo / "unused-archive"),
+            "init",
+            str(install.repo),
+            "--apply",
+            "--json",
+        ],
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        exec(compile(rollout.INSTALLER_RUNNER, "<actual-pinned-installer-runner>", "exec"), {})
+
+    assert refused.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"status": "error", "error": "ambiguous trusted receipt plan"}
+    assert applied == []
+    assert install.receipt.read_bytes() == stale
+    assert not recovery._superseded_path(install, stale).exists()
 
 
 def test_unsealed_python_runtime_is_rejected(
