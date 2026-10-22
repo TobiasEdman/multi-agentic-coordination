@@ -36,6 +36,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from email import policy
 from email.parser import BytesParser
+from collections.abc import Callable
 from importlib import metadata
 from pathlib import Path, PurePosixPath
 from typing import Any, NamedTuple
@@ -3852,16 +3853,26 @@ def _claim_authority_operation(arguments: list[str]) -> int:
 
 
 def _claim_authority_remote_name(arguments: list[str]) -> str:
-    """The child names its canonical remote with --remote; the parent reuses it."""
-    for index, value in enumerate(arguments[1:], start=1):
-        if value == "--remote" and index + 1 < len(arguments):
-            name = arguments[index + 1]
-            break
-        if value.startswith("--remote="):
-            name = value.split("=", 1)[1]
-            break
+    """The child names its canonical remote with --remote; the parent reuses it.
+
+    For commands with a strict grammar the value comes from that same parser,
+    so the remote minted for is the one the child acts on.
+    """
+    grammar = _STRICT_GRAMMARS.get(arguments[0]) if arguments else None
+    if grammar is not None:
+        name = grammar(arguments).get("--remote")
+        if name is None:
+            raise VerificationError("claim-authority binding requires an explicit --remote")
     else:
-        raise VerificationError("claim-authority binding requires an explicit --remote")
+        for index, value in enumerate(arguments[1:], start=1):
+            if value == "--remote" and index + 1 < len(arguments):
+                name = arguments[index + 1]
+                break
+            if value.startswith("--remote="):
+                name = value.split("=", 1)[1]
+                break
+        else:
+            raise VerificationError("claim-authority binding requires an explicit --remote")
     if _CLAIM_AUTHORITY_REMOTE_NAME_PATTERN.fullmatch(name) is None:
         raise VerificationError("claim-authority binding names an invalid remote")
     return name
@@ -6799,50 +6810,102 @@ def _coordinator_comment_arguments(arguments: list[str]) -> dict[str, str]:
     return values
 
 
-def _abandon_arguments(arguments: list[str]) -> None:
-    """Exact `abandon <repo> <id> --remote <name> (--reason <text> | --resume)`.
+def _strict_options(
+    command: str,
+    arguments: list[str],
+    start: int,
+    valued: frozenset[str],
+    flags: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """Read options from ``arguments[start:]``, each at most once.
 
     Stricter than click on purpose: the parent reads --remote to choose which
     repository to mint for, so a repeated option (click keeps the last, the
     parent the first) or an unknown one is refused rather than interpreted.
+    Both `--opt value` and `--opt=value` are accepted; a flag takes no value.
+    """
+    values: dict[str, str] = {}
+    index = start
+    while index < len(arguments):
+        token = arguments[index]
+        option, inline, value = token.partition("=")
+        if option in flags and not inline:
+            if option in values:
+                raise VerificationError(f"{command} option is repeated: {option}")
+            values[option] = ""
+            index += 1
+            continue
+        if option not in valued:
+            raise VerificationError(f"{command} has an unsupported argument")
+        if option in values:
+            raise VerificationError(f"{command} option is repeated: {option}")
+        if not inline:
+            if index + 1 >= len(arguments):
+                raise VerificationError(f"{command} option has no value: {option}")
+            value = arguments[index + 1]
+            index += 1
+        if value.startswith("--"):
+            raise VerificationError(f"{command} option has no value: {option}")
+        values[option] = value
+        index += 1
+    return values
+
+
+def _require_valid_remote(command: str, values: dict[str, str]) -> None:
+    if "--remote" in values and (
+        _CLAIM_AUTHORITY_REMOTE_NAME_PATTERN.fullmatch(values["--remote"]) is None
+    ):
+        raise VerificationError(f"{command} names an invalid remote")
+
+
+def _claim_arguments(arguments: list[str]) -> dict[str, str]:
+    """Exact `claim <repo> [--remote <name>] [--task-id <id> | --resume <id>]`.
+
+    Both phases (prepare, and --resume publication) go through the same
+    grammar, so the --remote the parent mints for is the one click acts on.
+    """
+    values = _strict_options(
+        "claim", arguments, 2, frozenset({"--remote", "--task-id", "--resume"})
+    )
+    _require_valid_remote("claim", values)
+    for option in ("--task-id", "--resume"):
+        if option in values and re.fullmatch(r"[0-9]{4}", values[option]) is None:
+            raise VerificationError(f"claim {option} must be a four-digit task id")
+    if "--task-id" in values and "--resume" in values:
+        raise VerificationError("claim --task-id cannot be combined with --resume")
+    return values
+
+
+def _complete_arguments(arguments: list[str]) -> dict[str, str]:
+    """Exact `complete <repo> <id> [--remote <name>] [--resume]`, both phases."""
+    if len(arguments) < 3 or re.fullmatch(r"[0-9]{4}", arguments[2]) is None:
+        raise VerificationError("complete requires <repo> and a four-digit task id")
+    values = _strict_options(
+        "complete", arguments, 3, frozenset({"--remote"}), frozenset({"--resume"})
+    )
+    _require_valid_remote("complete", values)
+    return values
+
+
+def _abandon_arguments(arguments: list[str]) -> dict[str, str]:
+    """Exact `abandon <repo> <id> --remote <name> (--reason <text> | --resume)`.
+
     The reason obeys the CLI's own rule, as one argv token.
     """
     if len(arguments) < 3 or re.fullmatch(r"[0-9]{4}", arguments[2]) is None:
         raise VerificationError("abandon requires <repo> and a four-digit task id")
-    values: dict[str, str] = {}
-    index = 3
-    while index < len(arguments):
-        token = arguments[index]
-        option, inline, value = token.partition("=")
-        if option == "--resume" and not inline:
-            if option in values:
-                raise VerificationError("abandon option is repeated: --resume")
-            values[option] = ""
-            index += 1
-            continue
-        if option not in {"--remote", "--reason"}:
-            raise VerificationError("abandon has an unsupported argument")
-        if option in values:
-            raise VerificationError(f"abandon option is repeated: {option}")
-        if not inline:
-            if index + 1 >= len(arguments):
-                raise VerificationError(f"abandon option has no value: {option}")
-            value = arguments[index + 1]
-            index += 1
-        if value.startswith("--"):
-            raise VerificationError(f"abandon option has no value: {option}")
-        values[option] = value
-        index += 1
+    values = _strict_options(
+        "abandon", arguments, 3, frozenset({"--remote", "--reason"}), frozenset({"--resume"})
+    )
     if "--remote" not in values:
         raise VerificationError("abandon requires an explicit --remote")
-    if _CLAIM_AUTHORITY_REMOTE_NAME_PATTERN.fullmatch(values["--remote"]) is None:
-        raise VerificationError("abandon names an invalid remote")
+    _require_valid_remote("abandon", values)
     if "--resume" in values:
         if "--reason" in values:
             raise VerificationError(
                 "abandon --resume publishes the prepared reason; --reason is refused"
             )
-        return
+        return values
     reason = values.get("--reason")
     if reason is None or not reason.strip():
         raise VerificationError("abandon requires a non-empty --reason")
@@ -6852,6 +6915,15 @@ def _abandon_arguments(arguments: list[str]) -> None:
         raise VerificationError(
             f"abandon --reason must be at most {_MAX_ABANDON_REASON_CHARS} characters"
         )
+    return values
+
+
+# Commands whose whole argv the launcher parses itself, before verify or mint.
+_STRICT_GRAMMARS: dict[str, Callable[[list[str]], dict[str, str]]] = {
+    "abandon": _abandon_arguments,
+    "claim": _claim_arguments,
+    "complete": _complete_arguments,
+}
 
 
 def _require_bound_repo(
@@ -6953,7 +7025,8 @@ def _require_bound_repo(
         # binding check below applies unchanged. `dryrun` stays outside
         # verified dispatch: it executes a caller-supplied test command and is
         # not a coordination operation. `abandon` (task 0087) ends a claim like
-        # `complete` and additionally has the exact grammar below.
+        # `complete`. `abandon`, `claim` and `complete` have the exact grammars
+        # in _STRICT_GRAMMARS (tasks 0087, 0093), checked here before verify.
         positions: dict[str, int] = {
             "abandon": 1,
             "authority": 1,
@@ -6979,8 +7052,8 @@ def _require_bound_repo(
             raise VerificationError(
                 "coordination command repository must equal the verified absolute --repo"
             )
-        if command == "abandon":
-            _abandon_arguments(arguments)
+        if command in _STRICT_GRAMMARS:
+            _STRICT_GRAMMARS[command](arguments)
         return service_command
 
     if tool != "agentic-continuity":

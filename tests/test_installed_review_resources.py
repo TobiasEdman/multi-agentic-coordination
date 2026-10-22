@@ -2513,13 +2513,21 @@ def test_verified_dispatch_allows_repo_bound_local_coordination_commands(
     """
     repo = _repository(tmp_path / "repo")
     other = _repository(tmp_path / "other")
-    for local in ("authority", "claim", "complete", "doctor"):
+    # complete takes its task id positionally; without it the CLI cannot act,
+    # so the exact grammar refuses it before verify (task 0093).
+    for local, required in (
+        ("authority", ()),
+        ("claim", ()),
+        ("complete", ("0001",)),
+        ("doctor", ()),
+    ):
         assert (
-            toolchain._require_bound_repo("agentic-task", [local, str(repo)], repo) is False
+            toolchain._require_bound_repo("agentic-task", [local, str(repo), *required], repo)
+            is False
         )
         assert (
             toolchain._require_bound_repo(
-                "agentic-task", [local, str(repo), "--remote", "origin"], repo
+                "agentic-task", [local, str(repo), *required, "--remote", "origin"], repo
             )
             is False
         )
@@ -2527,7 +2535,8 @@ def test_verified_dispatch_allows_repo_bound_local_coordination_commands(
             toolchain._require_bound_repo("agentic-task", [local, str(other)], repo)
         with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
             toolchain._require_bound_repo("agentic-task", [local], repo)
-    assert toolchain._require_bound_repo("agentic-task", ["complete", str(repo), "0001"], repo) is False
+    with pytest.raises(toolchain.VerificationError, match="four-digit task id"):
+        toolchain._require_bound_repo("agentic-task", ["complete", str(repo)], repo)
     with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
         toolchain._require_bound_repo("agentic-task", ["dryrun", str(repo)], repo)
 
