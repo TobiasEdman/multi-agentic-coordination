@@ -97,6 +97,9 @@ PULL_BRANCH_UPDATE_PERMISSIONS: Mapping[str, str] = {
 OPERATOR_COMMENT_PERMISSIONS: Mapping[str, str] = {
     "contents": "read", "issues": "write", "metadata": "read", "pull_requests": "write",
 }
+OPERATOR_PR_PERMISSIONS: Mapping[str, str] = {
+    "contents": "read", "metadata": "read", "pull_requests": "write",
+}
 CLAIM_AUTHORITY_PERMISSIONS: Mapping[str, str] = {
     "contents": "write", "metadata": "read",
 }
@@ -348,7 +351,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
             "effect-comment",
             "merge-observer",
             "claim-authority",
-            "operator-comment",
+            "operator-comment", "operator-pr",
             "pull-integration", "pull-retarget", "pull-recheck", "pull-branch-update",
         }:
             raise ValueError("GitHub App access profile is unsupported")
@@ -867,7 +870,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
 
         repo_prefix = f"/repos/{self._owner}/{self._repository}"
         if self._access_profile in {
-            "claim-authority", "operator-comment", "pull-integration", "pull-retarget",
+            "claim-authority", "operator-comment", "operator-pr", "pull-integration", "pull-retarget",
             "pull-recheck", "pull-branch-update",
         }:
             # This App profile only mints/revokes. The child API is deliberately
@@ -958,6 +961,8 @@ class GitHubAppTransport(_GitHubJSONTransport):
         self._validate_request_body(method, path, body)
 
     def _installation_permissions(self) -> Mapping[str, str]:
+        if self._access_profile == "operator-pr":
+            return OPERATOR_PR_PERMISSIONS
         if self._access_profile == "operator-comment":
             return OPERATOR_COMMENT_PERMISSIONS
         if self._access_profile == "pull-recheck":
@@ -1400,6 +1405,309 @@ class OperatorCommentTransport(GitHubAppTransport):
             self.cleanup_state = ("failed" if error.code in {
                 "github_authentication_failed", "github_permission_denied",
                 "not_found", "github_invalid_request",
+            } else "uncertain")
+            raise
+        except Exception:
+            self.cleanup_state = "uncertain"
+            raise
+        finally:
+            self.close()
+
+
+@dataclass(frozen=True)
+class OperatorPRTarget:
+    """Exact operator expectations; this data does not authenticate approval."""
+
+    owner: str
+    repository: str
+    repository_id: int
+    repository_node_id: str
+    head_ref: str
+    head_sha: str
+    base_ref: str
+    base_sha: str
+    app_id: int
+    app_node_id: str
+    app_slug: str
+    installation_id: int
+    bot_id: int
+    bot_node_id: str
+    title: str
+    draft: bool
+
+    def __post_init__(self) -> None:
+        for name in ("repository_id", "app_id", "installation_id", "bot_id"):
+            value = getattr(self, name)
+            if type(value) is not int or not 0 < value < 10**10:
+                raise ValueError("invalid operator PR identifier")
+        for name in ("repository_node_id", "app_node_id", "bot_node_id"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_=\-]{4,128}", value):
+                raise ValueError("invalid operator PR node identifier")
+        for name in ("owner", "repository"):
+            value = getattr(self, name)
+            if (not isinstance(value, str) or value in {".", ".."}
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]{1,100}", value)):
+                raise ValueError("invalid operator PR repository")
+        for name in ("head_sha", "base_sha"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}", value):
+                raise ValueError("invalid operator PR SHA")
+        # This is deliberately stricter than the legacy coordination-author
+        # grammar. Local Git independently checks both complete refs as well.
+        if (not isinstance(self.head_ref, str)
+                or re.fullmatch(r"agent/[a-z][a-z0-9]{0,15}/(?:claude|codex|mistral)/"
+                                r"[a-z0-9]+(?:-[a-z0-9]+)+", self.head_ref) is None
+                or len(self.head_ref.rsplit("/", 1)[-1]) > 100):
+            raise ValueError("invalid operator PR agent branch")
+        for value in (self.head_ref, self.base_ref):
+            if (not isinstance(value, str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,254}", value)
+                    or any(part in value for part in ("..", "//"))
+                    or any(part.startswith(".") or part.endswith(".lock") for part in value.split("/"))
+                    or value.endswith(("/", "."))):
+                raise ValueError("unsupported operator PR ref")
+        if self.head_ref == self.base_ref:
+            raise ValueError("operator PR head and base must differ")
+        if (not isinstance(self.app_slug, str)
+                or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,99}", self.app_slug)):
+            raise ValueError("invalid operator PR App slug")
+        if (not isinstance(self.title, str) or not _TITLE_PATTERN.fullmatch(self.title)
+                or not self.title.strip() or type(self.draft) is not bool):
+            raise ValueError("invalid operator PR title or draft")
+        self.title.encode("utf-8", "strict")
+
+    @property
+    def prefix(self) -> str:
+        return f"/repos/{self.owner}/{self.repository}"
+
+    @property
+    def bot_login(self) -> str:
+        return self.app_slug + "[bot]"
+
+
+class OperatorPRTransport(GitHubAppTransport):
+    """One mint, one PR POST, no refresh or generic mutation.
+
+    Publication is not_attempted/uncertain/confirmed/observed. Tuple freshness
+    is unverified/current/stale. Cleanup is not_needed/uncertain/pending/
+    completed/failed. These observations are intentionally independent.
+    """
+
+    def __init__(self, target: OperatorPRTarget, body: str, *, private_key_pem: bytes,
+                 sender: HTTPSender | None = None, jwt_encoder: JWTEncoder | None = None,
+                 clock: Clock = time.time) -> None:
+        if (not isinstance(target, OperatorPRTarget) or not isinstance(body, str)
+                or not body.strip() or "\x00" in body or len(body.encode("utf-8")) > 48_000):
+            raise ValueError("invalid operator PR payload")
+        super().__init__(
+            owner=target.owner, repository=target.repository, repository_id=target.repository_id,
+            protected_branch=target.base_ref, app_id=target.app_id,
+            installation_id=target.installation_id, private_key_pem=private_key_pem,
+            sender=sender if sender is not None else BoundedGitHubSender(inherit_network_environment=False),
+            jwt_encoder=jwt_encoder, clock=clock, access_profile="operator-pr", timeout=5,
+        )
+        self.target, self.body = target, body
+        self.post_attempted = False
+        self.publication_state = "not_attempted"
+        self.tuple_state = "unverified"
+        self.cleanup_state = "not_needed"
+        self.observed_pr: dict[str, Any] | None = None
+        self._pr_token: str | None = None
+        self._pr_credential: _CachedToken | None = None
+        self._pr_started = False
+        self._pr_ready = False
+        self._pr_number: int | None = None
+
+    def open_publisher(self) -> None:
+        if self._pr_started:
+            raise GitHubError("operator_pr_already_started")
+        self._pr_started = True
+        target, now = self.target, self._clock()
+        jwt_value = self._jwt_encoder(
+            {"iat": int(now) - _JWT_CLOCK_SKEW_SECONDS,
+             "exp": int(now) + _JWT_FUTURE_LIFETIME_SECONDS, "iss": str(target.app_id)},
+            self._private_key_pem, "RS256",
+        )
+        if isinstance(jwt_value, bytes):
+            jwt_value = jwt_value.decode("ascii")
+        if not _valid_bearer(jwt_value):
+            raise GitHubError("invalid_app_jwt")
+        app = self._send_json("GET", "/app", authorization=f"Bearer {jwt_value}", body=None)
+        if (type(app.get("id")) is not int or app["id"] != target.app_id
+                or app.get("node_id") != target.app_node_id or app.get("slug") != target.app_slug):
+            raise GitHubError("operator_pr_app_mismatch")
+        installation = self._send_json(
+            "GET", f"/app/installations/{target.installation_id}",
+            authorization=f"Bearer {jwt_value}", body=None,
+        )
+        if (type(installation.get("id")) is not int or installation["id"] != target.installation_id
+                or type(installation.get("app_id")) is not int
+                or installation["app_id"] != target.app_id
+                or installation.get("app_slug") != target.app_slug
+                or "suspended_at" not in installation or installation["suspended_at"] is not None):
+            raise GitHubError("operator_pr_installation_mismatch")
+        self.cleanup_state = "uncertain"  # A lost mint response can leave a live token.
+        envelope = self._send_json(
+            "POST", f"/app/installations/{target.installation_id}/access_tokens",
+            authorization=f"Bearer {jwt_value}", body={
+                "repository_ids": [target.repository_id], "permissions": dict(OPERATOR_PR_PERMISSIONS),
+            },
+        )
+        if _valid_bearer(envelope.get("token")):
+            self._pr_token = str(envelope["token"])
+            self.cleanup_state = "pending"
+        self._pr_credential = self._verify_installation_token_response(envelope, now)
+        repositories = envelope.get("repositories")
+        if (self._pr_token is None or not isinstance(repositories, list) or len(repositories) != 1
+                or type(repositories[0].get("id")) is not int
+                or self._pr_credential.repository_node_id != target.repository_node_id
+                or envelope.get("repository_selection") != "selected"):
+            raise GitHubError("operator_pr_repository_mismatch")
+        self._require_bot(self._pr_get("/users/" + quote(target.bot_login, safe="")))
+        self._require_repository(self._pr_get(target.prefix), default=True)
+        self._pr_ready = True
+
+    def _installation_token(self) -> str:
+        if (self._pr_token is None or self._pr_credential is None
+                or self._pr_credential.expires_at <= self._clock()):
+            raise GitHubError("operator_pr_token_unavailable")
+        return self._pr_token
+
+    def _installation_credentials(self) -> _CachedToken:
+        raise GitHubError("operator_pr_token_unavailable")
+
+    def _exchange_installation_token(self, now: float) -> _CachedToken:
+        raise GitHubError("operator_pr_token_unavailable")
+
+    def _pr_get(self, path: str) -> Mapping[str, Any]:
+        target = self.target
+        allowed = {target.prefix, "/users/" + quote(target.bot_login, safe=""),
+                   f"{target.prefix}/git/ref/heads/{quote(target.head_ref, safe='')}",
+                   f"{target.prefix}/git/ref/heads/{quote(target.base_ref, safe='')}"}
+        if self._pr_number is not None:
+            allowed.add(f"{target.prefix}/pulls/{self._pr_number}")
+        if path not in allowed:
+            raise GitHubError("github_request_not_allowed")
+        return self._send_json("GET", path, authorization=f"Bearer {self._installation_token()}", body=None)
+
+    def _require_bot(self, value: Any) -> None:
+        target = self.target
+        if (not isinstance(value, Mapping) or type(value.get("id")) is not int
+                or value["id"] != target.bot_id or value.get("node_id") != target.bot_node_id
+                or value.get("login") != target.bot_login or value.get("type") != "Bot"):
+            raise GitHubError("operator_pr_bot_mismatch")
+
+    def _require_repository(self, value: Any, *, default: bool = False) -> None:
+        target = self.target
+        if (not isinstance(value, Mapping) or type(value.get("id")) is not int
+                or value["id"] != target.repository_id or value.get("node_id") != target.repository_node_id
+                or value.get("full_name") != f"{target.owner}/{target.repository}"
+                or (default and value.get("default_branch") != target.base_ref)):
+            raise GitHubError("operator_pr_repository_mismatch")
+
+    def _live_tuple(self) -> bool:
+        if not self._pr_ready:
+            raise GitHubError("operator_pr_publisher_unverified")
+        self.tuple_state = "unverified"
+        self._require_repository(self._pr_get(self.target.prefix), default=True)
+        current = True
+        for name, expected in ((self.target.head_ref, self.target.head_sha),
+                               (self.target.base_ref, self.target.base_sha)):
+            ref = self._pr_get(f"{self.target.prefix}/git/ref/heads/{quote(name, safe='')}")
+            obj = ref.get("object")
+            if (ref.get("ref") != "refs/heads/" + name or not isinstance(obj, Mapping)
+                    or obj.get("type") != "commit" or not isinstance(obj.get("sha"), str)
+                    or re.fullmatch(r"[0-9a-f]{40}", obj["sha"]) is None):
+                raise GitHubError("operator_pr_ref_malformed")
+            current = current and obj["sha"] == expected
+        self.tuple_state = "current" if current else "stale"
+        return current
+
+    def _artifact(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        target = self.target
+        head, base = value.get("head"), value.get("base")
+        if not isinstance(head, Mapping) or not isinstance(base, Mapping):
+            raise GitHubError("operator_pr_readback_mismatch")
+        self._require_repository(head.get("repo"))
+        self._require_repository(base.get("repo"))
+        self._require_bot(value.get("user"))
+        number, identifier, node = value.get("number"), value.get("id"), value.get("node_id")
+        if (type(number) is not int or not 0 < number < 10**10
+                or type(identifier) is not int or not 0 < identifier < 10**20
+                or not isinstance(node, str) or re.fullmatch(r"[A-Za-z0-9_=\-]{4,128}", node) is None
+                or value.get("url") != f"{GITHUB_API_ORIGIN}{target.prefix}/pulls/{number}"
+                or value.get("html_url") != f"https://github.com/{target.owner}/{target.repository}/pull/{number}"
+                or (self._pr_number is not None and number != self._pr_number)):
+            raise GitHubError("operator_pr_readback_mismatch")
+        artifact = {"number": number, "id": identifier, "node_id": node, "url": value["html_url"]}
+        if self.observed_pr is None:
+            self.observed_pr = artifact
+        elif self.observed_pr != artifact:
+            raise GitHubError("operator_pr_readback_mismatch")
+        if (value.get("title") != target.title or value.get("body") != self.body
+                or type(value.get("draft")) is not bool or value["draft"] != target.draft
+                or head.get("ref") != target.head_ref or base.get("ref") != target.base_ref
+                or value.get("state") not in {"open", "closed"} or type(value.get("merged")) is not bool):
+            raise GitHubError("operator_pr_readback_mismatch")
+        if head.get("sha") != target.head_sha:
+            self.tuple_state = "stale"
+            raise GitHubError("operator_pr_creation_head_mismatch")
+        return artifact
+
+    def create(self, *, before_publish: Callable[[], None]) -> dict[str, Any]:
+        if self.post_attempted or self._pr_number is not None:
+            raise GitHubError("operator_pr_post_already_attempted")
+        if not self._live_tuple():
+            raise GitHubError("operator_pr_target_moved")
+        before_publish()
+        # No request can use an expired credential and no automatic refresh is
+        # available. Mark before sending: a lost response is never replayed.
+        token = self._installation_token()
+        self.post_attempted = True
+        self.publication_state = "uncertain"
+        self.tuple_state = "unverified"
+        value = self._send_json("POST", f"{self.target.prefix}/pulls", authorization=f"Bearer {token}", body={
+            "head": self.target.head_ref, "base": self.target.base_ref,
+            "title": self.target.title, "body": self.body, "draft": self.target.draft,
+            "maintainer_can_modify": False,
+        })
+        posted = self._artifact(value)
+        self._pr_number = posted["number"]
+        readback = self._pr_get(f"{self.target.prefix}/pulls/{self._pr_number}")
+        observed = self._artifact(readback)
+        self.publication_state = "confirmed"
+        current = self._live_tuple()
+        if not current or any(pr["state"] != "open" or pr["merged"] for pr in (value, readback)):
+            self.tuple_state = "stale"
+            raise GitHubError("operator_pr_target_moved")
+        return observed
+
+    def observe(self, pr_number: int) -> dict[str, Any]:
+        if (not self._pr_ready or type(pr_number) is not int or not 0 < pr_number < 10**10
+                or self.post_attempted or self._pr_number is not None):
+            raise GitHubError("operator_pr_observation_not_allowed")
+        self._pr_number = pr_number
+        self.publication_state = "uncertain"
+        value = self._pr_get(f"{self.target.prefix}/pulls/{pr_number}")
+        observed = self._artifact(value)
+        self.publication_state = "observed"
+        current = self._live_tuple()
+        if not current or value["state"] != "open" or value["merged"]:
+            self.tuple_state = "stale"
+            raise GitHubError("operator_pr_target_moved")
+        return observed
+
+    def close_publisher(self) -> None:
+        token, self._pr_token = self._pr_token, None
+        self._pr_ready = False
+        try:
+            if token is not None:
+                revoke_claim_authority_token(token, sender=self._sender, timeout=self._timeout)
+                self.cleanup_state = "completed"
+        except GitHubError as error:
+            self.cleanup_state = ("failed" if error.code in {
+                "github_authentication_failed", "github_permission_denied", "not_found", "github_invalid_request",
             } else "uncertain")
             raise
         except Exception:

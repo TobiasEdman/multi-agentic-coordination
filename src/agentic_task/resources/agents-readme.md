@@ -183,10 +183,22 @@ and human contributors.
 
    Provision each advertised install profile into a distinct prefix. The
    coordination prefix enables only agentic-task and agentic-continuity; the
-   operator prefix enables only policy verification, operator signing, and the
-   host active-binding command; the worker prefix enables only the host worker;
-   the service profile is confined to the immutable service image. A launcher
-   command is refused if its `--install-profile` does not match this matrix.
+   operator prefix enables policy verification, operator signing, host active
+   bindings, scoped claim-token minting and bounded Coordinator comment and PR
+   operations. The worker prefix enables only the host worker; the service
+   profile is confined to the immutable service image. A launcher command is
+   refused if its `--install-profile` does not match this matrix.
+
+   The operator-only `agentic-coordinator-pr create|observe` command requires
+   `--repo`, `--intent-file`, `--intent-sha256`, `--body-file` and `--key-file`;
+   `observe` also requires `--pr-number`. The approved intent binds the exact
+   repository, agent branch, live base, content and authenticated Coordinator
+   producer. The key stays in a separate owner-only external directory.
+   Creation can publish one same-repository PR; observation publishes none.
+   Neither operation grants Git-write, review or merge authority. If creation
+   is uncertain, inspect the observed PR through `observe` before deciding on
+   any new invocation; never automatically retry creation. Candidate tests do
+   not establish installed acceptance: use a reviewed published operator wheel.
 
    Editable, symlinked, hard-linked, same-version-but-different, unrecorded,
    cached-bytecode, .pth, sitecustomize, extra wheel payload, and unexpected

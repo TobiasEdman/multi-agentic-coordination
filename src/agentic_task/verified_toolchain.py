@@ -107,6 +107,7 @@ _WHEEL_METADATA_NAMES = ("METADATA", "WHEEL", "entry_points.txt", "top_level.txt
 _RUNTIME_TOOL_NAMES = ("docker", "git", "hash", "provisioner")
 _EXPECTED_CONSOLE_SCRIPTS = {
     "agentic-coordinator-comment": "agentic_task.coordinator_comment:main",
+    "agentic-coordinator-pr": "agentic_task.coordinator_pr:main",
     "agentic-active-binding": "agentic_task.active_binding:main",
     "agentic-claim-authority-mint": "agentic_task.claim_authority_mint:main",
     "agentic-continuity": "agentic_task.continuity:main",
@@ -130,6 +131,7 @@ _INSTALL_PROFILE_ENTRYPOINTS = {
         "agentic-active-binding",
         "agentic-claim-authority-mint",
         "agentic-coordinator-comment",
+        "agentic-coordinator-pr",
         "agentic-operator-sign",
         "agentic-policy-verify",
     ),
@@ -182,6 +184,7 @@ _INSTALL_PROFILE_IMPORT_PROBES = {
 }
 _LAUNCHER_TOOL_PROFILES = {
     "agentic-coordinator-comment": "operator",
+    "agentic-coordinator-pr": "operator",
     "agentic-active-binding": "operator",
     "agentic-claim-authority-mint": "operator",
     "agentic-continuity": "coordination",
@@ -6810,6 +6813,32 @@ def _coordinator_comment_arguments(arguments: list[str]) -> dict[str, str]:
     return values
 
 
+def _coordinator_pr_arguments(arguments: list[str]) -> dict[str, str]:
+    """One exact grammar shared by the pre-import launcher and verified child."""
+    required = {"--repo", "--intent-file", "--intent-sha256", "--body-file", "--key-file"}
+    if not arguments or arguments[0] not in {"create", "observe"}:
+        raise VerificationError("coordinator PR requires create or observe")
+    values = {"operation": arguments[0]}
+    if arguments[0] == "observe":
+        required.add("--pr-number")
+    if len(arguments) != 1 + 2 * len(required):
+        raise VerificationError("coordinator PR requires exact explicit options")
+    for index in range(1, len(arguments), 2):
+        option, value = arguments[index:index + 2]
+        if option not in required or option in values or not value or value.startswith("-"):
+            raise VerificationError("coordinator PR option is duplicate or unsupported")
+        values[option] = value
+    if set(values) != required | {"operation"}:
+        raise VerificationError("coordinator PR options are incomplete")
+    for option in ("--repo", "--intent-file", "--body-file", "--key-file"):
+        _absolute_normalized(Path(values[option]), "coordinator PR path")
+    if re.fullmatch(r"[0-9a-f]{64}", values["--intent-sha256"]) is None:
+        raise VerificationError("coordinator PR requires a full intent SHA-256")
+    if "--pr-number" in values and re.fullmatch(r"[1-9][0-9]{0,9}", values["--pr-number"]) is None:
+        raise VerificationError("coordinator PR number is invalid")
+    return values
+
+
 def _strict_options(
     command: str,
     arguments: list[str],
@@ -6949,11 +6978,18 @@ def _require_bound_repo(
     if arguments[0] in {"-h", "--help"}:
         if tool == "agentic-coordinator-comment" and len(arguments) != 1:
             raise VerificationError("coordinator comment help accepts no other arguments")
+        if tool == "agentic-coordinator-pr" and len(arguments) != 1:
+            raise VerificationError("coordinator PR help accepts no other arguments")
         return False
     if tool == "agentic-coordinator-comment":
         values = _coordinator_comment_arguments(arguments)
         if values["--repo"] != os.fspath(repo):
             raise VerificationError("coordinator comment repository differs from verified --repo")
+        return False
+    if tool == "agentic-coordinator-pr":
+        values = _coordinator_pr_arguments(arguments)
+        if values["--repo"] != os.fspath(repo):
+            raise VerificationError("coordinator PR repository differs from verified --repo")
         return False
     if tool == "agentic-active-binding":
         _active_binding_arguments(arguments)
@@ -7247,6 +7283,14 @@ def main(argv: list[str] | None = None) -> int:
             # Only this verified operator dispatch creates the context. Ambient
             # AGENTIC_* values are excluded by _trusted_environment's allowlist.
             environment["AGENTIC_VERIFIED_COMMENT_ROOTS"] = json.dumps([
+                os.fspath(args.repo), os.fspath(args.operator_prefix),
+                os.fspath(args.runtime_root), os.fspath(args.trust_root),
+                environment["AGENTIC_VERIFIED_GIT_DIR"],
+                environment["AGENTIC_VERIFIED_GIT_COMMON_DIR"],
+            ])
+        if args.tool == "agentic-coordinator-pr":
+            # Generated only after verification; never inherited from the caller.
+            environment["AGENTIC_VERIFIED_PR_ROOTS"] = json.dumps([
                 os.fspath(args.repo), os.fspath(args.operator_prefix),
                 os.fspath(args.runtime_root), os.fspath(args.trust_root),
                 environment["AGENTIC_VERIFIED_GIT_DIR"],
