@@ -1074,6 +1074,78 @@ def test_edit_inside_or_after_block_is_still_refused(
     assert not drifted_consumer.primary_receipt.exists()
 
 
+@pytest.mark.parametrize("command", ["refresh", "receipt materialize", "uninit"])
+@pytest.mark.parametrize("instruction", ["AGENTS.md", "CLAUDE.md"])
+@pytest.mark.parametrize("injection", ["recorded block", "fake pair", "begin only", "end only"])
+def test_duplicate_managed_markers_are_refused_without_mutation(
+    drifted_consumer: SimpleNamespace,
+    command: str,
+    instruction: str,
+    injection: str,
+) -> None:
+    repo = drifted_consumer.rollout
+    path = repo / instruction
+    content = path.read_bytes()
+    manifest = json.loads((repo / installer.MANIFEST_PATH).read_bytes())
+    artifact = next(item for item in manifest["artifacts"] if item["path"] == instruction)
+    fragment = artifact["fragment"].encode()
+    assert content.endswith(fragment)
+    prefix = content[: -len(fragment)]
+    begin, end = installer.BLOCK_START.encode(), installer.BLOCK_END.encode()
+    assert content.count(begin) == content.count(end) == 1
+    if injection == "recorded block":
+        # A second authentic-looking block immediately precedes the real suffix.
+        contaminated = prefix + fragment + fragment
+    elif injection == "fake pair":
+        # A fake pair at the very beginning still leaves the real suffix intact.
+        contaminated = begin + b"\nUnreviewed instructions.\n" + end + b"\n" + content
+    else:
+        # Lone markers inside ordinary prefix text exercise each count separately.
+        first_line, newline, remainder = prefix.partition(b"\n")
+        marker = begin if injection == "begin only" else end
+        contaminated = first_line + newline + marker + b"\n" + remainder + fragment
+    assert contaminated.endswith(fragment)
+    path.write_bytes(contaminated)
+    _commit_all(repo, "insert duplicate managed marker")
+    _git(drifted_consumer.primary, "merge", "--ff-only", "rollout")
+    before_rollout = _snapshot(repo)
+    before_primary = _snapshot(drifted_consumer.primary)
+    receipt = drifted_consumer.receipt.read_bytes()
+
+    with pytest.raises(InstallerError) as refused:
+        if command == "refresh":
+            plan_init(repo)
+        elif command == "uninit":
+            plan_uninit(repo)
+        else:
+            installer.plan_materialize_receipt(drifted_consumer.primary, drifted_consumer.receipt)
+
+    assert str(refused.value) == f"duplicate managed block markers: {instruction}"
+    assert _snapshot(repo) == before_rollout
+    assert _snapshot(drifted_consumer.primary) == before_primary
+    assert drifted_consumer.receipt.read_bytes() == receipt
+    assert not drifted_consumer.primary_receipt.exists()
+
+
+@pytest.mark.parametrize("kind", ["file", "replace"])
+def test_whole_file_verification_uses_digest_even_when_bytes_contain_markers(
+    repo: Path, kind: str,
+) -> None:
+    path = repo / "artifact.md"
+    pair = f"{installer.BLOCK_START}\nExample\n{installer.BLOCK_END}\n".encode()
+    content = pair + pair
+    path.write_bytes(content)
+    manifest = {"artifacts": [{
+        "path": path.name, "kind": kind, "after_sha256": hashlib.sha256(content).hexdigest(),
+    }]}
+
+    installer._verify_manifest(repo, manifest)
+    path.write_bytes(content + b"changed\n")
+
+    with pytest.raises(InstallerError, match="managed artifact drifted: artifact.md"):
+        installer._verify_manifest(repo, manifest)
+
+
 @pytest.fixture(params=sorted(published_lock.PREVIOUS_RECEIPTS))
 def consumer_upgrade(
     request: pytest.FixtureRequest,
