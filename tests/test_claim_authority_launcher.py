@@ -1029,8 +1029,56 @@ ACCEPTED_CLAIM_COMPLETE = [
 ]
 
 
+# Task 0094: list mints too, so it gets the same exact grammar.
+ACCEPTED_LIST = [
+    ("list",),
+    ("list", "--remote", "origin"),
+    ("list", "--remote=origin"),
+    ("list", "--status", "pending", "--remote", "origin"),
+    ("list", "--remote=origin", "--status=claimed"),
+    ("list", "--status", "completed"),
+]
+
+
 def _task_command(context, command: str, *rest: str) -> list[str]:
     return [command, str(context["repo"]), *rest]
+
+
+def test_every_minting_command_has_a_strict_grammar():
+    assert toolchain._CLAIM_AUTHORITY_MINTING_COMMANDS <= toolchain._STRICT_GRAMMARS.keys()
+
+
+@pytest.mark.parametrize("form", ACCEPTED_LIST, ids=" ".join)
+def test_list_is_admitted_in_both_option_forms(launcher, form):
+    arguments = _task_command(launcher, *form)
+    assert toolchain._require_bound_repo("agentic-task", arguments, launcher["repo"]) is False
+
+
+@pytest.mark.parametrize(
+    ("form", "message"),
+    [
+        (("list", "--remote", "origin", "--remote", "fork"), "repeated: --remote"),
+        (("list", "--remote=origin", "--remote=fork"), "repeated: --remote"),
+        (("list", "--remote", "origin", "--remote=fork"), "repeated: --remote"),
+        (("list", "--remote=origin", "--remote", "fork"), "repeated: --remote"),
+        (("list", "--status", "pending", "--remote", "origin", "--remote", "fork"),
+         "repeated: --remote"),
+        (("list", "--status", "pending", "--status=claimed"), "repeated: --status"),
+        (("list", "--remote", "../evil"), "invalid remote"),
+        (("list", "--remote="), "invalid remote"),
+        (("list", "--remote"), "no value: --remote"),
+        (("list", "--remote", "--status", "pending"), "no value: --remote"),
+        (("list", "--status"), "no value: --status"),
+        (("list", "--resume"), "unsupported argument"),
+        (("list", "--", "--remote", "origin"), "unsupported argument"),
+        (("list", "extra"), "unsupported argument"),
+    ],
+    ids=lambda value: " ".join(value) if isinstance(value, tuple) else value,
+)
+def test_list_grammar_refuses_everything_else(launcher, form, message):
+    arguments = _task_command(launcher, *form)
+    with pytest.raises(toolchain.VerificationError, match=message):
+        toolchain._require_bound_repo("agentic-task", arguments, launcher["repo"])
 
 
 @pytest.mark.parametrize("form", ACCEPTED_CLAIM_COMPLETE, ids=" ".join)
@@ -1095,7 +1143,11 @@ def _click_values(arguments: list[str]) -> dict[str, object]:
 
 @pytest.mark.parametrize(
     "form",
-    [form for form in ACCEPTED_CLAIM_COMPLETE if any("--remote" in part for part in form)],
+    [
+        form
+        for form in (*ACCEPTED_CLAIM_COMPLETE, *ACCEPTED_LIST)
+        if any("--remote" in part for part in form)
+    ],
     ids=" ".join,
 )
 def test_claim_authority_binds_exactly_what_the_cli_acts_on(launcher, form):
@@ -1106,12 +1158,16 @@ def test_claim_authority_binds_exactly_what_the_cli_acts_on(launcher, form):
     if form[0] == "claim":
         assert grammar.get("--task-id") == click["task_id"]
         assert grammar.get("--resume") == click["resume"]
-    else:
+    elif form[0] == "complete":
         assert form[1] == click["task_id"]
         assert ("--resume" in grammar) is click["resume"]
+    else:
+        assert grammar.get("--status") == click["status"]
 
 
-@pytest.mark.parametrize("command", [("claim",), ("complete", "0001")], ids=["claim", "complete"])
+@pytest.mark.parametrize(
+    "command", [("claim",), ("complete", "0001"), ("list",)], ids=["claim", "complete", "list"]
+)
 def test_repeated_remote_is_refused_where_the_cli_would_keep_the_last(launcher, command):
     arguments = _task_command(launcher, *command, "--remote", "origin", "--remote", "fork")
     assert _click_values(arguments)["coordination_remote"] == "fork"
@@ -1128,6 +1184,9 @@ def test_repeated_remote_is_refused_where_the_cli_would_keep_the_last(launcher, 
         ("complete", "0001", "--remote", "origin", "--remote=fork"),
         ("complete", "0001", "--remote=origin", "--resume", "--remote", "fork"),
         ("complete", "0001", "--remote", "origin", "--force"),
+        ("list", "--remote", "origin", "--remote=fork"),
+        ("list", "--status", "pending", "--remote=origin", "--remote", "fork"),
+        ("list", "--remote", "origin", "--force"),
     ],
     ids=[
         "claim-repeated-remote",
@@ -1136,6 +1195,9 @@ def test_repeated_remote_is_refused_where_the_cli_would_keep_the_last(launcher, 
         "complete-repeated-remote",
         "complete-resume-repeated-remote",
         "complete-unknown-option",
+        "list-repeated-remote",
+        "list-status-repeated-remote",
+        "list-unknown-option",
     ],
 )
 def test_claim_and_complete_grammar_refusal_stops_before_verify_and_mint(
