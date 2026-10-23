@@ -281,6 +281,23 @@ waits for it, and a second activation refuses. The step runs in this order:
    - `succeeded`: the marker, a completed migration of this repository, and the
      status reader's agreement on its forge key are all verified.
 
+The staged launcher enforces its own half of this contract, from 0.7.8 on. It
+admits `agentic-continuity` `key-scheme` only as
+`key-scheme enable --repo REPO --root ROOT`, with each option exactly once, in
+either the `--opt value` or the `--opt=value` form, and nothing else.
+- REPO must equal the launcher's verified `--repo`.
+- ROOT must be `$HOME/.agents/continuity` for the HOME it forwards. A
+  contradictory `AGENT_CONTINUITY_HOME` refuses.
+
+After verifying its wheel and before starting any child, the launcher refuses
+unless both of these hold:
+- the home's installed continuity payload, comms payload and status reader
+  equal the verified package's bytes;
+- the newest activation intent is still pending, and binds this repository,
+  root, release lock and those payload digests.
+
+A `key-scheme enable` run outside this step never reaches the marker.
+
 After the marker may exist, recovery is forward only. Run the same command
 again: the marker write is idempotent and the per-store migration retries.
 Never restore the previous readers or delete `key-scheme.json`; either would

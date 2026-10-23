@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from agentic_task import continuity
+from agentic_task import verified_toolchain as toolchain
 
 ROOT = Path(__file__).parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -60,6 +61,11 @@ if MODE == "hang":
         "from pathlib import Path; from agentic_task import continuity; "
         "continuity.enable_forge_key_scheme(None, root=Path(" + repr(str(root)) + "))"])
     time.sleep(30)
+if MODE == "verified":
+    from agentic_task import verified_toolchain
+    lock = Path(argv[argv.index("--release-lock") + 1])
+    site_root = Path(continuity.__file__).resolve().parents[1]
+    verified_toolchain._require_activation_preconditions(site_root, tail[2:], repo, lock)
 if MODE == "partial":
     def broken(*args, **kwargs):
         raise OSError("injected ledger failure")
@@ -625,3 +631,189 @@ def test_cli_activation_reads_the_argv_file(
     )
     printed = json.loads(capsys.readouterr().out)
     assert code == 0 and printed["status"] == "succeeded"
+
+
+
+# --- Launcher key-scheme grammar and preconditions (verified_toolchain) -------
+
+
+def _key_scheme(repo: Path, root: Path, *extra: str) -> list[str]:
+    return ["key-scheme", "enable", "--repo", str(repo), "--root", str(root), *extra]
+
+
+@pytest.fixture
+def launcher_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = (tmp_path / "launcher-home").resolve()
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("AGENT_CONTINUITY_HOME", raising=False)
+    return home
+
+
+def test_launcher_admits_the_exact_key_scheme_grammar(tmp_path: Path, launcher_home: Path) -> None:
+    repo = (tmp_path / "repo").resolve()
+    root = launcher_home / ".agents" / "continuity"
+    assert toolchain._require_bound_repo("agentic-continuity", _key_scheme(repo, root), repo) is False
+    inline = ["key-scheme", "enable", f"--root={root}", f"--repo={repo}"]
+    assert toolchain._require_bound_repo("agentic-continuity", inline, repo) is False
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda repo, root: ["key-scheme"],
+        lambda repo, root: ["key-scheme", "disable", "--repo", str(repo), "--root", str(root)],
+        lambda repo, root: ["key-scheme", "--help"],
+        lambda repo, root: ["key-scheme", "enable", "-h"],
+        lambda repo, root: ["key-scheme", "enable", "--repo", str(repo)],
+        lambda repo, root: ["key-scheme", "enable", "--root", str(root)],
+        lambda repo, root: _key_scheme(repo, root, "--repo", str(repo)),
+        lambda repo, root: _key_scheme(repo, root, "extra"),
+        lambda repo, root: _key_scheme(repo, root, "--"),
+        lambda repo, root: ["key-scheme", "enable", "--rep", str(repo), "--root", str(root)],
+        lambda repo, root: ["key-scheme", "enable", "--repo", "--root", str(root)],
+        lambda repo, root: ["key-scheme", "enable", "--repo=", "--root", str(root)],
+        lambda repo, root: ["key-scheme", "--", "enable", "--repo", str(repo), "--root", str(root)],
+        lambda repo, root: _key_scheme(repo.parent / "other", root),
+        lambda repo, root: _key_scheme(repo, root.parent / "elsewhere"),
+    ],
+)
+def test_launcher_refuses_malformed_key_scheme_requests(
+    tmp_path: Path, launcher_home: Path, build
+) -> None:
+    repo = (tmp_path / "repo").resolve()
+    root = launcher_home / ".agents" / "continuity"
+    with pytest.raises(toolchain.VerificationError):
+        toolchain._require_bound_repo("agentic-continuity", build(repo, root), repo)
+
+
+def test_launcher_binds_the_root_to_the_forwarded_home(
+    tmp_path: Path, launcher_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = (tmp_path / "repo").resolve()
+    root = launcher_home / ".agents" / "continuity"
+    request = _key_scheme(repo, root)
+    monkeypatch.setenv("AGENT_CONTINUITY_HOME", str(root))
+    assert toolchain._require_bound_repo("agentic-continuity", request, repo) is False
+    monkeypatch.setenv("AGENT_CONTINUITY_HOME", str(tmp_path / "other-root"))
+    with pytest.raises(toolchain.VerificationError, match="AGENT_CONTINUITY_HOME"):
+        toolchain._require_bound_repo("agentic-continuity", request, repo)
+    monkeypatch.delenv("AGENT_CONTINUITY_HOME")
+    monkeypatch.setenv("HOME", "relative/home")
+    with pytest.raises(toolchain.VerificationError, match="absolute HOME"):
+        toolchain._require_bound_repo("agentic-continuity", request, repo)
+
+
+def test_other_continuity_grammars_are_unchanged(tmp_path: Path, launcher_home: Path) -> None:
+    repo = (tmp_path / "repo").resolve()
+    assert toolchain._require_bound_repo("agentic-continuity", ["recall", "--repo", str(repo)], repo) is False
+    with pytest.raises(toolchain.VerificationError, match="outside verified dispatch"):
+        toolchain._require_bound_repo("agentic-continuity", ["active-job", "--repo", str(repo)], repo)
+
+
+def _precondition_fixture(tmp_path: Path, home: Path, repo: Path) -> dict[str, Path]:
+    site = tmp_path / "site"
+    package = site / "agentic_task"
+    (package / "resources").mkdir(parents=True)
+    agents = home / ".agents"
+    (agents / "lib").mkdir(parents=True)
+    (agents / "bin").mkdir(parents=True)
+    contents = {
+        "continuity": b"# continuity\n",
+        "comms_protocol": b"# comms\n",
+        "status": b"# status\n",
+    }
+    for installed, packaged, name in toolchain._ACTIVATION_PAYLOADS:
+        package.joinpath(*packaged).write_bytes(contents[name])
+        agents.joinpath(*installed).write_bytes(contents[name])
+    lock = tmp_path / "release" / "toolchain-lock.json"
+    lock.parent.mkdir()
+    lock.write_bytes(b'{"release": "0.7.8"}\n')
+    root = agents / "continuity"
+    records = root / "migration" / "activations"
+    records.mkdir(parents=True)
+    intent = {
+        "kind": "forge-key-activation",
+        "status": "intent",
+        "repo": str(repo),
+        "root": str(root),
+        "release_lock_sha256": sync._sha256(lock.read_bytes()),
+        "installation": {
+            "payload_sha256": {name: sync._sha256(value) for name, value in contents.items()}
+        },
+    }
+    record = records / "20261024T000000.000000Z-intent.json"
+    record.write_text(json.dumps(intent), encoding="utf-8")
+    return {"site": site, "lock": lock, "root": root, "record": record, "agents": agents}
+
+
+def test_activation_precondition_accepts_a_matching_home(tmp_path: Path, launcher_home: Path) -> None:
+    repo = (tmp_path / "repo").resolve()
+    fixture = _precondition_fixture(tmp_path, launcher_home, repo)
+    toolchain._require_activation_preconditions(
+        fixture["site"], _key_scheme(repo, fixture["root"]), repo, fixture["lock"]
+    )
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        lambda f: (f["agents"] / "lib" / "agentic-continuity.py").write_bytes(b"# older\n"),
+        lambda f: (f["agents"] / "bin" / "agentic-status").write_bytes(b"# older status\n"),
+        lambda f: f["lock"].write_bytes(b'{"release": "other"}\n'),
+        lambda f: f["record"].unlink(),
+        lambda f: f["record"].with_name("20261024T000000.000000Z-outcome.json").write_text("{}"),
+        lambda f: f["record"].write_text("[]"),
+        lambda f: f["record"].write_text(
+            f["record"].read_text().replace('"status": "intent"', '"status": "done"')
+        ),
+        lambda f: f["record"].with_name("20261025T000000.000000Z-intent.json").write_text(
+            f["record"].read_text().replace("repo", "repository")
+        ),
+        lambda f: (
+            (f["agents"] / "lib" / "agentic-comms-protocol.py").unlink(),
+            (f["agents"] / "lib" / "agentic-comms-protocol.py").symlink_to(
+                f["site"] / "agentic_task" / "comms_protocol.py"
+            ),
+        ),
+    ],
+)
+def test_activation_precondition_refuses_a_mismatched_home(
+    tmp_path: Path, launcher_home: Path, spoil
+) -> None:
+    repo = (tmp_path / "repo").resolve()
+    fixture = _precondition_fixture(tmp_path, launcher_home, repo)
+    spoil(fixture)
+    with pytest.raises(toolchain.VerificationError, match="key-scheme activation"):
+        toolchain._require_activation_preconditions(
+            fixture["site"], _key_scheme(repo, fixture["root"]), repo, fixture["lock"]
+        )
+
+
+def test_sync_intent_satisfies_the_real_launcher_precondition(tmp_path: Path, home: Path) -> None:
+    repo = _repository(tmp_path)
+    result = sync.activate(home, repo, _argv(_launcher(tmp_path, "verified"), repo, home))
+    assert result["status"] == "succeeded", result["launcher"]
+
+
+def test_launcher_precondition_refuses_when_the_home_holds_older_payloads(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repository(tmp_path)
+    sync.apply(home)
+    # Simulate a concurrent writer replacing the payload after the intent:
+    # the launcher precondition, not only the sync's verify, must catch it.
+    real_record = sync._activation_record
+
+    def record_then_spoil(path, value):
+        real_record(path, value)
+        if path.name.endswith("-intent.json"):
+            payload = home.resolve() / ".agents" / "lib" / "agentic-continuity.py"
+            payload.write_bytes(payload.read_bytes() + b"\n# spoiled\n")
+
+    monkeypatch.setattr(sync, "_activation_record", record_then_spoil)
+    result = sync.activate(home, repo, _argv(_launcher(tmp_path, "verified"), repo, home))
+    assert result["status"] == "refused_before_marker"
+    assert result["launcher"]["returncode"] != 0
+    assert "differs from the verified release" in result["launcher"]["stderr"]
+    assert not _marker(home)

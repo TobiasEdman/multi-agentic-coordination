@@ -6968,6 +6968,156 @@ _STRICT_GRAMMARS: dict[str, Callable[[list[str]], dict[str, str]]] = {
 }
 
 
+def _continuity_root_from_environment() -> Path:
+    """The continuity root the child will use, from the HOME this launcher forwards.
+
+    The forge key-scheme marker is root-wide, so activation binds one root
+    explicitly: the canonical ``$HOME/.agents/continuity``. An
+    AGENT_CONTINUITY_HOME naming any other root would split the stores.
+    """
+    home = os.environ.get("HOME", "")
+    if not home or not os.path.isabs(home):
+        raise VerificationError("key-scheme activation requires an absolute HOME")
+    root = Path(home) / ".agents" / "continuity"
+    override = os.environ.get("AGENT_CONTINUITY_HOME")
+    if override is not None and Path(override) != root:
+        raise VerificationError(
+            "key-scheme activation refuses an AGENT_CONTINUITY_HOME other than "
+            "$HOME/.agents/continuity"
+        )
+    return root
+
+
+def _key_scheme_arguments(arguments: list[str], repo: Path) -> dict[str, str]:
+    """Admit exactly ``key-scheme enable --repo REPO --root ROOT`` (task 0091).
+
+    Each option once, as ``--opt value`` or ``--opt=value``; no help,
+    abbreviation, separator or trailing argument. REPO is the verified
+    --repo and ROOT the canonical continuity root of the forwarded HOME.
+    Parsed before any import, verification side effect or child.
+    """
+    if arguments[:2] != ["key-scheme", "enable"]:
+        raise VerificationError("key-scheme admits only: key-scheme enable --repo --root")
+    values: dict[str, str] = {}
+    index = 2
+    while index < len(arguments):
+        option, separator, inline = arguments[index].partition("=")
+        if option not in {"--repo", "--root"}:
+            raise VerificationError("key-scheme enable has an unsupported argument")
+        if option in values:
+            raise VerificationError(f"key-scheme enable option is repeated: {option}")
+        if separator:
+            value = inline
+            index += 1
+        else:
+            if index + 1 >= len(arguments):
+                raise VerificationError(f"key-scheme enable option has no value: {option}")
+            value = arguments[index + 1]
+            index += 2
+        if not value or value.startswith("-"):
+            raise VerificationError(f"key-scheme enable option has no value: {option}")
+        values[option] = value
+    if set(values) != {"--repo", "--root"}:
+        raise VerificationError("key-scheme enable requires --repo and --root")
+    if values["--repo"] != os.fspath(repo):
+        raise VerificationError("key-scheme --repo must equal the verified absolute --repo")
+    if values["--root"] != os.fspath(_continuity_root_from_environment()):
+        raise VerificationError("key-scheme --root must be $HOME/.agents/continuity")
+    return values
+
+
+# Installed payload under ~/.agents -> the verified package file it must equal.
+_ACTIVATION_PAYLOADS = (
+    (("lib", "agentic-continuity.py"), ("continuity.py",), "continuity"),
+    (("lib", "agentic-comms-protocol.py"), ("comms_protocol.py",), "comms_protocol"),
+    (("bin", "agentic-status"), ("resources", "agentic-status"), "status"),
+)
+_MAX_ACTIVATION_RECORD_BYTES = 1024 * 1024
+
+
+def _regular_file_bytes(path: Path, limit: int, label: str) -> bytes:
+    """Read a bounded regular file without following a final symlink."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise VerificationError(f"key-scheme activation: {label} is unreadable") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > limit:
+            raise VerificationError(
+                f"key-scheme activation: {label} is not a bounded regular file"
+            )
+        with os.fdopen(os.dup(descriptor), "rb") as handle:
+            return handle.read(limit + 1)
+    finally:
+        os.close(descriptor)
+
+
+def _require_activation_preconditions(
+    site_root: Path, arguments: list[str], repo: Path, release_lock: Path
+) -> None:
+    """Refuse key-scheme enable unless the home runs this release's readers.
+
+    After verification and before any child: the installed continuity and
+    comms payloads and the status reader must equal the verified package's
+    bytes, and the newest activation intent written by the sync must still
+    be pending, for this repository and root, with these payload digests and
+    this release lock. A key-scheme enable outside that orchestration, or
+    against a home still holding older readers, never reaches the marker.
+    """
+    values = _key_scheme_arguments(arguments, repo)
+    root = Path(values["--root"])
+    agents = root.parent
+    digests: dict[str, str] = {}
+    for installed, packaged, name in _ACTIVATION_PAYLOADS:
+        expected = _regular_file_bytes(
+            site_root.joinpath("agentic_task", *packaged), _MAX_WHEEL_BYTES, f"package {name}"
+        )
+        actual = _regular_file_bytes(
+            agents.joinpath(*installed), _MAX_WHEEL_BYTES, f"installed {name}"
+        )
+        if actual != expected:
+            raise VerificationError(
+                f"key-scheme activation: installed {name} differs from the verified release"
+            )
+        digests[name] = hashlib.sha256(actual).hexdigest()
+    records = root / "migration" / "activations"
+    try:
+        names = sorted(entry.name for entry in os.scandir(records))
+    except OSError as exc:
+        raise VerificationError("key-scheme activation: no activation intent record") from exc
+    intents = [name for name in names if name.endswith("-intent.json")]
+    if not intents:
+        raise VerificationError("key-scheme activation: no activation intent record")
+    newest = intents[-1]
+    if newest.removesuffix("-intent.json") + "-outcome.json" in names:
+        raise VerificationError("key-scheme activation: the newest intent already has an outcome")
+    try:
+        intent = json.loads(
+            _regular_file_bytes(records / newest, _MAX_ACTIVATION_RECORD_BYTES, "intent record")
+        )
+    except ValueError as exc:
+        raise VerificationError("key-scheme activation: intent record is not JSON") from exc
+    release_digest = hashlib.sha256(
+        _regular_file_bytes(release_lock, _MAX_LOCK_BYTES, "release lock")
+    ).hexdigest()
+    installation = intent.get("installation") if isinstance(intent, dict) else None
+    if not (
+        isinstance(intent, dict)
+        and intent.get("kind") == "forge-key-activation"
+        and intent.get("status") == "intent"
+        and intent.get("repo") == os.fspath(repo)
+        and intent.get("root") == os.fspath(root)
+        and intent.get("release_lock_sha256") == release_digest
+        and isinstance(installation, dict)
+        and installation.get("payload_sha256") == digests
+    ):
+        raise VerificationError(
+            "key-scheme activation: the pending intent does not bind this repository, root, "
+            "release and installed payloads"
+        )
+
+
 def _require_bound_repo(
     tool: str, arguments: list[str], repo: Path, trust_root: Path | None = None
 ) -> bool:
@@ -7108,6 +7258,9 @@ def _require_bound_repo(
 
     if tool != "agentic-continuity":
         raise VerificationError("unknown verified child tool")
+    if arguments[:1] == ["key-scheme"]:
+        _key_scheme_arguments(arguments, repo)
+        return False
     command_options: dict[str, tuple[set[str], set[str]]] = {
         "checkpoint": (
             {"--repo", "--runtime", "--session", "--slug", "--mode", "--turn"},
@@ -7243,6 +7396,13 @@ def main(argv: list[str] | None = None) -> int:
             install_profile=args.install_profile,
             **upgrade_options,
         )
+        if args.tool == "agentic-continuity" and forwarded[:1] == ["key-scheme"]:
+            _require_activation_preconditions(
+                Path(environment["AGENTIC_VERIFIED_SITE_ROOT"]),
+                forwarded,
+                args.repo,
+                args.release_lock,
+            )
         _configure_governance_service(
             environment,
             service_command=service_command,
