@@ -20,7 +20,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 import uuid
 
@@ -50,6 +50,10 @@ from agentic_task.reviewer_policy import (
 )
 from agentic_task.service import POLICY_BINDING_FIELDS, create_app
 from agentic_task.vendor_identity import require_canonical_vendor
+
+
+if TYPE_CHECKING:
+    from agentic_task.personal_ruleset_policy import PersonalStructuralProof
 
 
 EXPECTED_PROJECT_ID = PILOT_BOOTSTRAP.project_id
@@ -86,6 +90,34 @@ _GITHUB_OWNER_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z"
 
 class ConfigurationError(RuntimeError):
     """Safe startup failure whose message never includes a secret value."""
+
+
+def consume_personal_fixture_bundle(
+    envelope_json: bytes | str,
+    key: bytes,
+    *,
+    context: DeploymentProfile,
+    expected_integration_app_id: int,
+    expected_policy_commit: str,
+    expected_policy_blob_sha: str,
+    expected_policy_hash: str,
+    policy_json: bytes | str,
+    now: Callable[[], int],
+) -> PersonalStructuralProof:
+    """Validate a synthetic fixture without producing active policy evidence."""
+    from agentic_task.personal_ruleset_policy import consume_personal_fixture
+
+    return consume_personal_fixture(
+        envelope_json,
+        key,
+        context=context,
+        expected_integration_app_id=expected_integration_app_id,
+        expected_policy_commit=expected_policy_commit,
+        expected_policy_blob_sha=expected_policy_blob_sha,
+        expected_policy_hash=expected_policy_hash,
+        policy_json=policy_json,
+        now=now,
+    )
 
 
 @dataclass(frozen=True)
