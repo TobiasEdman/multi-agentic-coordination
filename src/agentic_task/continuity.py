@@ -2215,9 +2215,22 @@ def _format_inbox_context(fresh: Sequence[Mapping[str, Any]]) -> str:
     )
 
 
+def _claude_inbox_bounded(runtime: str) -> bool:
+    """Select only process-scoped Claude inbox behavior, never other hooks."""
+    if runtime != "claude":
+        return False
+    variable = "AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE"
+    mode = os.environ.get(variable, "interactive")
+    if mode not in ("interactive", "bounded"):
+        raise ContinuityError(f"{variable} must be interactive or bounded")
+    return mode == "bounded"
+
+
 def hook_inbox(
     payload: Mapping[str, Any], runtime: str, *, root: Path | None = None
 ) -> dict[str, Any] | None:
+    if _claude_inbox_bounded(runtime):
+        return None
     session_id, repo = _hook_session(payload, runtime)
     base = root or continuity_root()
     identity = _store_identity(repo, base, need=())
@@ -2249,6 +2262,8 @@ def hook_inbox(
 
 
 def hook_inbox_ack(payload: Mapping[str, Any], runtime: str, *, root: Path | None = None) -> None:
+    if _claude_inbox_bounded(runtime):
+        return None
     session_id, repo = _hook_session(payload, runtime)
     # Resolve the repository before accepting the runtime-owned transcript path.
     repository_identity(repo)
@@ -2274,6 +2289,8 @@ def wait_for_inbox_wake(
     runtime; the next policy-wrapped inbox hook surfaces the message body.
     """
 
+    if _claude_inbox_bounded(runtime):
+        return None
     if not 0 < timeout_seconds <= INBOX_WAKE_TIMEOUT_SECONDS:
         raise ContinuityError("inbox wake timeout is outside the safe range")
     if not 0 < poll_seconds <= 5:
