@@ -1497,3 +1497,218 @@ def test_unrelated_noncommand_hook_does_not_block_apply(tmp_path, runtime, custo
     assert result["verification"]["gate_configuration_errors"][runtime] == []
     after = json.loads(config.read_bytes())
     assert any(custom in group["hooks"] for group in after["hooks"]["PreToolUse"])
+
+
+@pytest.fixture
+def installed_inbox_runtime(tmp_path: Path):
+    import shutil
+    from agentic_task import continuity
+
+    home = tmp_path / "bounded home with ' quote"
+    applied = sync.apply(home)
+    assert applied["verification"]["ok"] is True
+    root = home / ".agents" / "continuity"
+    git = shutil.which("git")
+    assert git is not None
+    git = str(Path(git).resolve())
+    repo = tmp_path / "synthetic-repository"
+    subprocess.run([git, "init", "-q", "-b", "main", str(repo)], check=True)
+    transcript = tmp_path / "synthetic-transcript.jsonl"
+    transcript.write_text("")
+    payload = {
+        "session_id": "bounded-installed-receiver",
+        "cwd": str(repo),
+        "hook_event_name": "PreToolUse",
+        "transcript_path": str(transcript),
+    }
+    wrapper = home / ".agents" / "bin" / "agentic-continuity"
+    installed = home / ".agents" / "lib" / "agentic-continuity.py"
+    assert installed.read_bytes() == sync.CONTINUITY_SOURCE.read_bytes()
+    assert hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(
+        sync.CONTINUITY_SOURCE.read_bytes()
+    ).digest()
+    assert shlex.quote(str(sync._bound_python())) in wrapper.read_text()
+    assert " -I " in wrapper.read_text()
+    settings_paths = {
+        "claude": home / ".claude" / "settings.json",
+        "codex": home / ".codex" / "hooks.json",
+    }
+    configuration = {p: p.read_bytes() for p in (*settings_paths.values(), wrapper, installed)}
+
+    def command(operation, runtime):
+        settings = json.loads(settings_paths[runtime].read_text())
+        expected = (
+            shlex.split(sync._hook_command(home, runtime, "comms-merge-gate.py"))
+            if operation == "merge-gate"
+            else [str(wrapper), "hook", "--runtime", runtime, operation]
+        )
+        found = {
+            entry["command"]
+            for groups in settings["hooks"].values()
+            for group in groups
+            for entry in group["hooks"]
+            if shlex.split(entry.get("command", ""))
+            == expected
+        }
+        assert len(found) == 1, (operation, runtime, found)
+        return found.pop()
+
+    def invoke(operation, *, data=None, mode="bounded", runtime="claude", with_git=False):
+        environment = {"HOME": str(home), "PATH": "", "AGENT_CONTINUITY_HOME": str(root)}
+        if mode is not None:
+            environment["AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE"] = mode
+        if with_git:
+            environment["AGENTIC_GIT_EXECUTABLE"] = git
+        value = payload if data is None else data
+        result = subprocess.run(
+            ["/bin/sh", "-c", command(operation, runtime)],
+            input=json.dumps(value) if isinstance(value, dict) else value,
+            env=environment, capture_output=True, text=True, timeout=10,
+        )
+        for path, original in configuration.items():
+            assert path.read_bytes() == original
+        return result
+
+    def send(body="synthetic bounded message", runtime="codex"):
+        def forbidden_wake(*args, **kwargs):
+            raise AssertionError("test must not invoke an external native runtime")
+
+        return continuity.send_message(
+            repo, runtime, "synthetic-sender", body, root=root,
+            codex_executable=tmp_path / "no-native-codex", wake_runner=forbidden_wake,
+        )
+
+    return home, root, repo, transcript, payload, invoke, send
+
+
+def _installed_inbox_tree(root: Path):
+    return {
+        str(path.relative_to(root)): (
+            stat.S_IMODE(path.stat().st_mode), path.read_bytes() if path.is_file() else None
+        )
+        for path in sorted(root.rglob("*"))
+    }
+
+
+@pytest.mark.parametrize("state", ["empty", "malformed"])
+def test_installed_bounded_inbox_needs_no_git_or_state_access(installed_inbox_runtime, state):
+    _, root, _, _, _, invoke, _ = installed_inbox_runtime
+    if state == "malformed":
+        for name in ("malformed.jsonl", ".seen/broken.json", ".wake/broken.json"):
+            path = root / "session-inbox" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"not JSON\n")
+    before = _installed_inbox_tree(root)
+    # A non-repository cwd and absent Git are deliberate: bounded entry points
+    # must return before even resolving the repository or state identity.
+    payload = {"session_id": "receiver", "cwd": "/missing/synthetic-repository"}
+    for operation in ("inbox", "inbox-ack", "inbox-wake"):
+        for active in (False, True):
+            result = invoke(operation, data={**payload, "stop_hook_active": active})
+            assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+            assert _installed_inbox_tree(root) == before
+
+
+def test_installed_bounded_inbox_preserves_receipts_and_rearms(installed_inbox_runtime):
+    _, root, _, transcript, _, invoke, send = installed_inbox_runtime
+    first = send("first synthetic message")
+    offered = invoke("inbox", mode="interactive", with_git=True)
+    assert offered.returncode == 0, offered.stderr
+    context = json.loads(offered.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "first synthetic message" in context
+    transcript.write_text(context)
+    first_wake = invoke("inbox-wake", mode="interactive", with_git=True)
+    assert first_wake.returncode == 2
+    assert "first synthetic message" not in first_wake.stderr
+    second = send("second synthetic message")
+    before = _installed_inbox_tree(root)
+    cursors = list((root / "session-inbox" / ".seen").glob("*.json"))
+    assert len(cursors) == 1
+    cursor = json.loads(cursors[0].read_text())
+    assert first["message"]["id"] in cursor["pending"]
+    assert first["message"]["id"] not in cursor["seen"]
+    for operation in ("inbox", "inbox-ack", "inbox-wake"):
+        result = invoke(operation)
+        assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+        assert _installed_inbox_tree(root) == before
+    resumed = invoke("inbox", mode=None, with_git=True)
+    assert resumed.returncode == 0, resumed.stderr
+    resumed_context = json.loads(resumed.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "second synthetic message" in resumed_context
+    assert "first synthetic message" not in resumed_context
+    cursor = json.loads(cursors[0].read_text())
+    assert first["message"]["id"] in cursor["seen"]
+    assert second["message"]["id"] in cursor["pending"]
+    rearmed = invoke("inbox-wake", mode=None, with_git=True)
+    assert rearmed.returncode == 2
+    assert "second synthetic message" not in rearmed.stderr
+    assert "1 new record(s)" in rearmed.stderr
+    with transcript.open("a") as stream:
+        stream.write(resumed_context)
+    acknowledged = invoke("inbox-ack", mode="interactive", with_git=True)
+    assert acknowledged.returncode == 0, acknowledged.stderr
+    assert second["message"]["id"] in json.loads(cursors[0].read_text())["seen"]
+
+
+@pytest.mark.parametrize("mode", ["", "Bounded", "bounded ", "invalid-sensitive-value"])
+def test_installed_invalid_inbox_mode_is_advisory_and_preserves_state(
+    installed_inbox_runtime, mode
+):
+    _, root, _, _, _, invoke, send = installed_inbox_runtime
+    send()
+    before = _installed_inbox_tree(root)
+    for operation in ("inbox", "inbox-ack", "inbox-wake"):
+        result = invoke(operation, mode=mode)
+        assert result.returncode == 0
+        assert "AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE" in result.stdout + result.stderr
+        assert "interactive" in result.stdout + result.stderr
+        assert "bounded" in result.stdout + result.stderr
+        assert "invalid-sensitive-value" not in result.stdout + result.stderr
+        assert "UNTRUSTED-INBOX" not in result.stdout + result.stderr
+        assert _installed_inbox_tree(root) == before
+    malformed = invoke("inbox", mode="bounded", data="{broken")
+    assert malformed.returncode == 0
+    assert malformed.stdout + malformed.stderr
+    assert _installed_inbox_tree(root) == before
+
+
+@pytest.mark.parametrize("mode", ["bounded", "invalid"])
+def test_installed_claude_mode_preserves_codex_delivery_and_safety(
+    installed_inbox_runtime, mode
+):
+    from agentic_task import continuity
+
+    _, root, repo, transcript, payload, invoke, send = installed_inbox_runtime
+    sent = send("synthetic Codex control", runtime="claude")
+    offered = invoke("inbox", runtime="codex", mode=mode, with_git=True)
+    assert offered.returncode == 0, offered.stderr
+    context = json.loads(offered.stdout)["hookSpecificOutput"]["additionalContext"]
+    assert "synthetic Codex control" in context
+    assert "AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE" not in context
+    transcript.write_text(context)
+    ack = invoke("inbox-ack", runtime="codex", mode=mode, with_git=True)
+    assert ack.returncode == 0, ack.stderr
+    cursor = next((root / "session-inbox" / ".seen").glob("*.json"))
+    assert sent["message"]["id"] in json.loads(cursor.read_text())["seen"]
+    protected = repo / "running.py"
+    protected.write_bytes(b"synthetic running source\n")
+    continuity.register_active_job("synthetic-job", "test only", [str(protected)], root=root)
+    guarded = invoke("active-jobs", mode=mode, data={
+        **payload, "tool_name": "Write", "tool_input": {"file_path": str(protected)},
+    })
+    assert guarded.returncode == 0, guarded.stderr
+    assert json.loads(guarded.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    assert protected.read_bytes() == b"synthetic running source\n"
+    malformed = invoke("active-jobs", mode=mode, data="{broken")
+    assert malformed.returncode == 0
+    assert json.loads(malformed.stdout)["hookSpecificOutput"]["permissionDecision"] == "ask"
+    merge = invoke("merge-gate", mode=mode, data={
+        "hook_event_name": "PreToolUse", "tool_input": {"command": "gh pr merge 47"},
+    })
+    assert merge.returncode == 0, merge.stderr
+    assert json.loads(merge.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    snapshot = invoke("snapshot", mode=mode, with_git=True, data={
+        **payload, "hook_event_name": "Stop",
+    })
+    assert snapshot.returncode == 0, snapshot.stderr
+    assert list((root / "session-snapshots").rglob("*.md"))
