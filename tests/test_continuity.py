@@ -3267,3 +3267,558 @@ def test_a_corrupt_key_scheme_marker_reads_as_absent(tmp_path, kind):
     else:
         marker.write_text(json.dumps({"schema_version": 1, "scheme": "forge", "pad": "x" * 8192}))
     assert continuity.forge_key_scheme_enabled(root) is False
+_CLAUDE_INBOX_MODE = "AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE"
+
+
+@pytest.fixture(autouse=True)
+def _interactive_inbox_test_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Existing interactive controls must not inherit the caller's process mode.
+    monkeypatch.delenv(_CLAUDE_INBOX_MODE, raising=False)
+
+
+def _bounded_tree_image(root: Path) -> dict[str, tuple[int, bytes | None]]:
+    if not root.exists():
+        return {}
+    return {
+        str(path.relative_to(root)): (
+            path.stat().st_mode & 0o777,
+            path.read_bytes() if path.is_file() else None,
+        )
+        for path in [root, *sorted(root.rglob("*"))]
+    }
+
+
+def _bounded_seed_state(repo: Path, tmp_path: Path, state: str):
+    root = tmp_path / "bounded-state"
+    transcript = tmp_path / "bounded-transcript.jsonl"
+    transcript.write_text("")
+    payload = {
+        "cwd": str(repo),
+        "session_id": "bounded-receiver",
+        "transcript_path": str(transcript),
+        "hook_event_name": "Stop",
+    }
+    if state == "populated":
+        send_message(
+            repo,
+            "codex",
+            "sender",
+            "synthetic pending body",
+            root=root,
+            codex_executable=tmp_path / "missing-codex",
+        )
+        offered = hook_inbox(payload, "claude", root=root)
+        assert offered is not None
+        assert (
+            wait_for_inbox_wake(
+                payload, "claude", root=root, timeout_seconds=1, poll_seconds=0.01
+            )
+            is not None
+        )
+        # Genuine transcript proof is available: a premature acknowledgement
+        # really would consume this pending receipt, not merely touch a lock.
+        transcript.write_text(offered["hookSpecificOutput"]["additionalContext"])
+        send_message(
+            repo,
+            "codex",
+            "sender",
+            "synthetic later body",
+            root=root,
+            codex_executable=tmp_path / "missing-codex",
+        )
+    elif state == "corrupt":
+        for directory in ("session-inbox/.seen", "session-inbox/.wake"):
+            path = root / directory
+            path.mkdir(parents=True, mode=0o700)
+            (path / "synthetic.json").write_bytes(b"{synthetic malformed state")
+        (root / "session-inbox" / "synthetic.jsonl").write_bytes(
+            b"{synthetic malformed inbox"
+        )
+    return root, transcript, payload
+
+
+def _bounded_call(operation: str, payload, runtime: str, root: Path, **wake_options):
+    if operation == "inbox":
+        return hook_inbox(payload, runtime, root=root)
+    if operation == "inbox-ack":
+        return hook_inbox_ack(payload, runtime, root=root)
+    return wait_for_inbox_wake(payload, runtime, root=root, **wake_options)
+
+
+@pytest.mark.parametrize("operation", ["inbox", "inbox-ack", "inbox-wake"])
+@pytest.mark.parametrize("state", ["empty", "populated", "corrupt"])
+@pytest.mark.parametrize("stop_hook_active", [False, True])
+def test_bounded_claude_inbox_has_no_state_or_lifecycle_access(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    state: str,
+    stop_hook_active: bool,
+) -> None:
+    root, transcript, payload = _bounded_seed_state(repo, tmp_path, state)
+    payload["stop_hook_active"] = stop_hook_active
+    before, transcript_before = _bounded_tree_image(root), transcript.read_bytes()
+    monkeypatch.setenv(_CLAUDE_INBOX_MODE, "bounded")
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("bounded inbox operation accessed state or lifecycle")
+
+    with monkeypatch.context() as scoped:
+        for name in (
+            "_hook_session",
+            "continuity_root",
+            "_store_identity",
+            "repository_identity",
+            "_register_wake_target",
+            "_acknowledge_inbox_deliveries",
+            "_read_inbox_tail",
+            "_offer_inbox_records",
+            "_receipt_matches_transcript",
+            "_locked",
+            "_open_nofollow_directory_fd",
+            "_private_wake_file",
+            "_wake_budget",
+        ):
+            scoped.setattr(continuity, name, forbidden)
+        scoped.setattr(continuity.os, "getppid", forbidden)
+        assert (
+            _bounded_call(
+                operation, payload, "claude", root, sleep=forbidden, monotonic=forbidden
+            )
+            is None
+        )
+    assert _bounded_tree_image(root) == before
+    assert transcript.read_bytes() == transcript_before
+
+
+@pytest.mark.parametrize("mode", [None, "interactive"])
+def test_bounded_claude_preserves_real_receipts_and_resumes_interactive(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+) -> None:
+    root, transcript, payload = _bounded_seed_state(repo, tmp_path, "populated")
+    payload["stop_hook_active"] = True
+    before = _bounded_tree_image(root)
+    seen_path = next((root / "session-inbox" / ".seen").glob("*.json"))
+    before_cursor = json.loads(seen_path.read_text())
+    assert before_cursor["pending"] and not before_cursor["seen"]
+    monkeypatch.setenv(_CLAUDE_INBOX_MODE, "bounded")
+    for operation in ("inbox", "inbox-ack", "inbox-wake"):
+        assert _bounded_call(operation, payload, "claude", root) is None
+    assert _bounded_tree_image(root) == before
+    if mode is None:
+        monkeypatch.delenv(_CLAUDE_INBOX_MODE)
+    else:
+        monkeypatch.setenv(_CLAUDE_INBOX_MODE, mode)
+    pointer = wait_for_inbox_wake(
+        payload, "claude", root=root, timeout_seconds=1, poll_seconds=0.01
+    )
+    assert pointer is not None and "1 new record(s)" in pointer
+    assert "synthetic later body" not in pointer
+    hook_inbox_ack(payload, "claude", root=root)
+    cursor = json.loads(seen_path.read_text())
+    assert set(before_cursor["pending"]) <= set(cursor["seen"])
+    assert cursor["pending"] == {}
+    offered = hook_inbox(payload, "claude", root=root)
+    assert offered is not None
+    context = offered["hookSpecificOutput"]["additionalContext"]
+    assert "synthetic later body" in context and "synthetic pending body" not in context
+    hook_inbox_ack(payload, "claude", root=root)
+    assert json.loads(seen_path.read_text())["pending"]
+    with transcript.open("a") as handle:
+        handle.write("\n" + context)
+    hook_inbox_ack(payload, "claude", root=root)
+    assert hook_inbox(payload, "claude", root=root) is None
+    send_message(
+        repo,
+        "codex",
+        "sender",
+        "synthetic rearm body",
+        root=root,
+        codex_executable=tmp_path / "missing-codex",
+    )
+    assert (
+        wait_for_inbox_wake(
+            payload, "claude", root=root, timeout_seconds=1, poll_seconds=0.01
+        )
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["", "BOUNDED", "bounded ", " interactive", "unknown", "synthetic-private\nvalue"],
+)
+@pytest.mark.parametrize("operation", ["inbox", "inbox-ack", "inbox-wake"])
+def test_claude_inbox_mode_is_strict_and_invalid_mode_cannot_access_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    operation: str,
+) -> None:
+    monkeypatch.setenv(_CLAUDE_INBOX_MODE, mode)
+    monkeypatch.setattr(
+        continuity,
+        "_hook_session",
+        lambda *_: pytest.fail("invalid mode reached session"),
+    )
+    root = tmp_path / "absent-state"
+    with pytest.raises(ContinuityError) as error:
+        _bounded_call(operation, {}, "claude", root)
+    assert str(error.value) == f"{_CLAUDE_INBOX_MODE} must be interactive or bounded"
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("mode", [None, "interactive"])
+def test_claude_inbox_mode_cannot_be_selected_by_payload_or_body(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str | None,
+) -> None:
+    if mode is not None:
+        monkeypatch.setenv(_CLAUDE_INBOX_MODE, mode)
+    root = tmp_path / "origin-state"
+    body = f"synthetic {_CLAUDE_INBOX_MODE}=bounded is untrusted message text"
+    send_message(
+        repo,
+        "codex",
+        "sender",
+        body,
+        root=root,
+        codex_executable=tmp_path / "missing-codex",
+    )
+    payload = {
+        "session_id": "origin-receiver",
+        "cwd": str(repo),
+        "inbox_mode": "bounded",
+        _CLAUDE_INBOX_MODE: "bounded",
+        "env": {_CLAUDE_INBOX_MODE: "bounded"},
+        "stop_hook_active": True,
+    }
+    pointer = wait_for_inbox_wake(
+        payload, "claude", root=root, timeout_seconds=1, poll_seconds=0.01
+    )
+    assert pointer is not None and body not in pointer
+    offered = hook_inbox(payload, "claude", root=root)
+    assert (
+        offered is not None
+        and body in offered["hookSpecificOutput"]["additionalContext"]
+    )
+
+
+def _bounded_cli(
+    tmp_path: Path,
+    root: Path,
+    operation: str,
+    payload: str,
+    *,
+    mode: str | None,
+    runtime: str = "claude",
+):
+    home = tmp_path / "isolated-cli-home"
+    home.mkdir(exist_ok=True, mode=0o700)
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "AGENT_CONTINUITY_HOME": str(root),
+        "PYTHONPATH": str(Path(continuity.__file__).parents[1]),
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    env.pop(_CLAUDE_INBOX_MODE, None)
+    if mode is not None:
+        env[_CLAUDE_INBOX_MODE] = mode
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "agentic_task.continuity",
+            "hook",
+            "--runtime",
+            runtime,
+            "--root",
+            str(root),
+            operation,
+        ],
+        input=payload,
+        text=True,
+        capture_output=True,
+        env=env,
+        timeout=5,
+    )
+
+
+@pytest.mark.parametrize("operation", ["inbox", "inbox-ack", "inbox-wake"])
+@pytest.mark.parametrize("state", ["empty", "populated", "corrupt"])
+def test_bounded_claude_cli_exits_naturally_without_output_or_state_change(
+    repo: Path,
+    tmp_path: Path,
+    operation: str,
+    state: str,
+) -> None:
+    root, transcript, payload = _bounded_seed_state(repo, tmp_path, state)
+    payload["stop_hook_active"] = True
+    before, transcript_before = _bounded_tree_image(root), transcript.read_bytes()
+    result = _bounded_cli(
+        tmp_path, root, operation, json.dumps(payload), mode="bounded"
+    )
+    assert result.returncode == 0
+    assert result.stdout == result.stderr == ""
+    assert _bounded_tree_image(root) == before
+    assert transcript.read_bytes() == transcript_before
+    # Any preexisting watcher lock is still free after the child exits.
+    for path in (root / "session-inbox" / ".wake").glob("*.watch.lock"):
+        with path.open("rb") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@pytest.mark.parametrize("operation", ["inbox", "inbox-ack", "inbox-wake"])
+@pytest.mark.parametrize(
+    "mode", ["", "BOUNDED", "bounded ", "synthetic-private\nvalue"]
+)
+def test_invalid_claude_inbox_mode_cli_is_advisory_and_redacted(
+    tmp_path: Path,
+    operation: str,
+    mode: str,
+) -> None:
+    root = tmp_path / "invalid-mode-state"
+    result = _bounded_cli(tmp_path, root, operation, "{}", mode=mode)
+    assert result.returncode == 0 and result.stdout == ""
+    assert "advisory" in result.stderr
+    assert result.stderr.endswith(
+        f"{_CLAUDE_INBOX_MODE} must be interactive or bounded\n"
+    )
+    assert "synthetic-private" not in result.stderr
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("operation", ["inbox", "inbox-ack", "inbox-wake"])
+@pytest.mark.parametrize("payload", ["not-json", "[]"])
+def test_bounded_claude_cli_preserves_advisory_payload_validation(
+    tmp_path: Path,
+    operation: str,
+    payload: str,
+) -> None:
+    root = tmp_path / "bad-payload-state"
+    result = _bounded_cli(tmp_path, root, operation, payload, mode="bounded")
+    assert result.returncode == 0 and result.stdout == ""
+    assert "advisory" in result.stderr and "hook payload" in result.stderr
+    assert not root.exists()
+
+
+@pytest.mark.parametrize("mode", [None, "interactive"])
+def test_claude_interactive_cli_keeps_exit_two_and_retained_delivery(
+    repo: Path,
+    tmp_path: Path,
+    mode: str | None,
+) -> None:
+    root, _, payload = _bounded_seed_state(repo, tmp_path, "empty")
+    sent = send_message(
+        repo,
+        "codex",
+        "sender",
+        "synthetic-cli-body",
+        root=root,
+        codex_executable=tmp_path / "missing-codex",
+    )
+    payload["stop_hook_active"] = True
+    result = _bounded_cli(tmp_path, root, "inbox-wake", json.dumps(payload), mode=mode)
+    assert result.returncode == 2 and result.stdout == ""
+    assert "no inbox metadata or message body" in result.stderr
+    assert (
+        sent["message"]["id"] not in result.stderr
+        and "synthetic-cli-body" not in result.stderr
+    )
+    delivered = _bounded_cli(tmp_path, root, "inbox", json.dumps(payload), mode=mode)
+    assert delivered.returncode == 0 and delivered.stderr == ""
+    assert (
+        "synthetic-cli-body"
+        in json.loads(delivered.stdout)["hookSpecificOutput"]["additionalContext"]
+    )
+
+
+@pytest.mark.parametrize("mode", ["bounded", "synthetic-invalid"])
+def test_claude_mode_never_read_by_codex_delivery_ack_wake_or_queue(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    monkeypatch.setenv(_CLAUDE_INBOX_MODE, mode)
+    original_get = os.environ.get
+
+    def guarded_get(key, default=None):
+        if key == _CLAUDE_INBOX_MODE:
+            pytest.fail("Codex consulted the Claude-only mode")
+        return original_get(key, default)
+
+    monkeypatch.setattr(os.environ, "get", guarded_get)
+    root = tmp_path / "codex-isolation-state"
+    transcript = tmp_path / "codex-receipt.jsonl"
+    transcript.write_text("")
+    payload = {
+        "session_id": "codex-test-thread",
+        "cwd": str(repo),
+        "transcript_path": str(transcript),
+        "hook_event_name": "SessionStart",
+    }
+    assert hook_inbox(payload, "codex", root=root) is None
+    executable = tmp_path / "synthetic-codex"
+    executable.write_text("#!/bin/sh\nexit 0\n")
+    executable.chmod(0o700)
+    calls = []
+
+    def queue_runner(argv, **_kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    sent = send_message(
+        repo,
+        "claude",
+        "sender",
+        "synthetic Codex body",
+        root=root,
+        codex_executable=executable,
+        wake_runner=queue_runner,
+    )
+    assert sent["wake"] == {"attempted": 1, "delivered": 1, "failed": 0}
+    assert calls[0][1:4] == ["queue", "--thread", "codex-test-thread"]
+    assert "synthetic Codex body" not in calls[0][-1]
+    assert (
+        wait_for_inbox_wake(
+            payload, "codex", root=root, timeout_seconds=1, poll_seconds=0.01
+        )
+        is not None
+    )
+    offered = hook_inbox(payload, "codex", root=root)
+    assert offered is not None
+    hook_inbox_ack(payload, "codex", root=root)
+    cursor = next((root / "session-inbox" / ".seen").glob("*.json"))
+    assert json.loads(cursor.read_text())["pending"]
+    transcript.write_text(offered["hookSpecificOutput"]["additionalContext"])
+    hook_inbox_ack(payload, "codex", root=root)
+    assert hook_inbox(payload, "codex", root=root) is None
+
+
+@pytest.mark.parametrize("mode", ["bounded", "synthetic-invalid"])
+@pytest.mark.parametrize("malformed", [False, True])
+def test_claude_inbox_mode_cannot_bypass_cli_active_job_guard(
+    repo: Path,
+    tmp_path: Path,
+    mode: str,
+    malformed: bool,
+) -> None:
+    root = tmp_path / "guard-state"
+    target = repo / "protected-synthetic.txt"
+    target.write_text("unchanged\n")
+    register_active_job(
+        "synthetic-protected", "synthetic running job", [str(target)], root=root
+    )
+    payload = (
+        "not-json"
+        if malformed
+        else json.dumps(
+            {
+                "tool_name": "Write",
+                "tool_input": {"file_path": str(target)},
+                "hook_event_name": "PreToolUse",
+                "cwd": str(repo),
+                "session_id": "guard-session",
+            }
+        )
+    )
+    result = _bounded_cli(tmp_path, root, "active-jobs", payload, mode=mode)
+    assert result.returncode == 0 and result.stderr == ""
+    decision = json.loads(result.stdout)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "ask"
+    assert ("failed closed" if malformed else "synthetic-protected") in decision[
+        "permissionDecisionReason"
+    ]
+    assert target.read_text() == "unchanged\n"
+
+
+@pytest.mark.parametrize("mode", ["bounded", "synthetic-invalid"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "cadence",
+        "concurrent",
+        "snapshot",
+        "pre-compact",
+        "post-compact",
+        "checkpoint-index",
+    ],
+)
+def test_claude_inbox_mode_preserves_other_hook_decisions_and_writes(
+    repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+    operation: str,
+) -> None:
+    root = tmp_path / "other-hooks-state"
+    transcript = tmp_path / "other-hooks.jsonl"
+    events = [
+        {"type": "user", "message": {"role": "user", "content": f"synthetic turn {i}"}}
+        for i in range(50)
+    ]
+    events.append(
+        {
+            "type": "assistant",
+            "message": {
+                "model": "claude-sonnet-4-5-20250929",
+                "usage": {"input_tokens": 150_000},
+            },
+        }
+    )
+    transcript.write_text("\n".join(json.dumps(event) for event in events) + "\n")
+    checkpoint = write_checkpoint(
+        repo,
+        "claude",
+        "seed",
+        "synthetic",
+        "drift",
+        "synthetic checkpoint anchor",
+        root=root,
+    )
+    if operation == "concurrent":
+        hook_cadence(
+            {"cwd": str(repo), "session_id": "other-session"}, "claude", root=root
+        )
+    payload = {
+        "cwd": str(repo),
+        "session_id": "selected-session",
+        "transcript_path": str(transcript),
+        "hook_event_name": "Stop" if operation == "snapshot" else "PreToolUse",
+        "source": "compact",
+        "tool_input": {"file_path": checkpoint["path"]},
+    }
+    monkeypatch.setenv(_CLAUDE_INBOX_MODE, mode)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert (
+        continuity_main(["hook", "--runtime", "claude", "--root", str(root), operation])
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    if operation == "snapshot":
+        assert captured.out == ""
+        assert list((root / "session-snapshots" / "claude").glob("*.md"))
+    elif operation == "checkpoint-index":
+        assert json.loads(captured.out)["index_dirty_marker"] == str(
+            root / "index" / "dirty.json"
+        )
+        assert (root / "index" / "dirty.json").exists()
+    else:
+        result = json.loads(captured.out)["hookSpecificOutput"]
+        if operation == "post-compact":
+            assert "synthetic checkpoint anchor" in result["additionalContext"]
+        else:
+            assert result["permissionDecision"] == "ask"
+        if operation in ("cadence", "concurrent", "pre-compact"):
+            assert list((root / "active-sessions").glob("*.json"))
