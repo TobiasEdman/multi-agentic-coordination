@@ -194,7 +194,10 @@ covers it. The continuity and comms payloads also come from the imported
 `agentic_task` package. Run the sync with a staged release's interpreter,
 without `PYTHONPATH=src`, and those three payloads are that release's bytes. The
 managed skills and the generated hook and config files still come from the
-checkout that holds this script. A source-checkout run is not release evidence.
+checkout that holds this script. The sealed install receipt's `source` and
+`source_head` name that checkout. The activation intent record (below) holds the
+payload digests that bind an activation to the release. A source-checkout run is
+not release evidence.
 
 `--verify` reports two probes on top of `ok`:
 
