@@ -4,25 +4,23 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import hmac
-import importlib.machinery
-import importlib.util
 import json
 import os
 import re
-import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
-import tempfile
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
 import agentic_task
 from agentic_task.continuity_migration import (
@@ -714,6 +712,11 @@ def plan(home: Path) -> dict[str, Any]:
 
 def apply(home: Path) -> dict[str, Any]:
     home = home.expanduser().resolve()
+    with _home_lock(home, wait=True):
+        return _apply_locked(home)
+
+
+def _apply_locked(home: Path) -> dict[str, Any]:
     desired = _desired_files(home)
     _preflight_install(home, desired)
     preview = plan(home)
@@ -1079,23 +1082,87 @@ _AGREEMENT_FIELDS = ("key", "legacy_key", "forge_key", "key_scheme")
 _PROBE_REMOTE = "https://github.com/agentic-status-probe/agreement.git"
 
 
-def _load_status_module(path: Path) -> Any:
-    """Load the installed status reader as a module; its main() never runs."""
-    # A unique name per load: the reader's dataclasses resolve their module
-    # through sys.modules while it executes, and a cached earlier copy must
-    # never stand in for the bytes on disk now.
-    name = f"agentic_status_installed_{secrets.token_hex(8)}"
-    loader = importlib.machinery.SourceFileLoader(name, str(path))
-    spec = importlib.util.spec_from_loader(name, loader)
-    if spec is None:
-        raise SyncError(f"status reader cannot be loaded: {path}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
+# The status probe runs in a child of the wrapper's bound interpreter, never in
+# this process:
+# - the child gets a clean environment, so an inherited GIT_DIR or GIT_WORK_TREE
+#   (exported to hooks and `git rebase --exec`) cannot aim its git calls at a
+#   real repository;
+# - the reader's bytes are read once, hashed, compiled and executed, so no
+#   bytecode cache can stand in for the file;
+# - whatever the reader does at import time stays in the child.
+_STATUS_PROBE = r"""
+import hashlib, json, subprocess, sys, tempfile, types
+from pathlib import Path
+from agentic_task import continuity
+
+request = json.loads(sys.argv[1])
+source = Path(request["status"]).read_bytes()
+reader = types.ModuleType("agentic_status_probe")
+reader.__file__ = request["status"]
+sys.modules[reader.__name__] = reader
+exec(compile(source, request["status"], "exec"), reader.__dict__)
+FIELDS = ("key", "legacy_key", "forge_key", "key_scheme")
+
+
+def compare(repo, base):
+    library = continuity.store_identity(continuity.repository_identity(repo), base)
+    derived = reader._repo_identity(repo, base)
+    return {
+        "library": {field: library.get(field) for field in FIELDS + ("basis",)},
+        "reader": {field: derived.get(field) for field in FIELDS},
+    }
+
+
+result = {"sha256": hashlib.sha256(source).hexdigest()}
+if request["mode"] == "agreement":
+    with tempfile.TemporaryDirectory(prefix="agentic-status-agreement-") as scratch:
+        root = Path(scratch).resolve()
+        repo = root / "probe"
+        subprocess.run(["git", "init", "--quiet", "--template=", str(repo)], check=True,
+                       capture_output=True, timeout=30)
+        subprocess.run(["git", "--git-dir", str(repo / ".git"), "config", "remote.origin.url",
+                        request["remote"]], check=True, capture_output=True, timeout=30)
+        states = {}
+        for state in ("path", "forge"):
+            base = root / (state + "-root")
+            base.mkdir()
+            if state == "forge":
+                (base / continuity.KEY_SCHEME_FILE).write_text(json.dumps({
+                    "schema_version": continuity.KEY_SCHEME_SCHEMA_VERSION,
+                    "scheme": "forge", "enabled_at": "2026-01-01T00:00:00Z"}))
+            states[state] = compare(repo, base)
+        result["states"] = states
+else:
+    result["identity"] = compare(Path(request["repo"]), Path(request["root"]))
+sys.stdout.write(json.dumps(result))
+"""
+
+
+def _status_probe(home: Path, request: dict[str, Any]) -> dict[str, Any]:
+    """Run the status probe; return its JSON or an ``error``."""
     try:
-        loader.exec_module(module)
-    finally:
-        sys.modules.pop(name, None)
-    return module
+        completed = subprocess.run(
+            [
+                str(_bound_python()),
+                "-I",
+                "-B",
+                "-c",
+                _STATUS_PROBE,
+                json.dumps({"status": str(_status_payload(home)), **request}),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        )
+        value = json.loads(completed.stdout) if completed.returncode == 0 else None
+    except (OSError, SyncError, subprocess.SubprocessError, ValueError) as exc:
+        return {"error": type(exc).__name__}
+    if not isinstance(value, dict):
+        return {"error": f"status probe exited {completed.returncode}"}
+    return value
 
 
 def _status_key_agreement(home: Path) -> dict[str, Any]:
@@ -1106,50 +1173,19 @@ def _status_key_agreement(home: Path) -> dict[str, Any]:
     with full confidence, so agreement is checked in both marker states on a
     throwaway clone, never on the user's stores.
     """
-    from agentic_task import continuity
-
-    try:
-        status = _load_status_module(_status_payload(home))
-    except Exception as exc:  # noqa: BLE001 - any load failure means no agreement
-        return {"ok": False, "error": f"status reader failed to load: {type(exc).__name__}"}
+    probed = _status_probe(home, {"mode": "agreement", "remote": _PROBE_REMOTE})
+    if "error" in probed:
+        return {"ok": False, "error": probed["error"]}
     states: dict[str, Any] = {}
-    with tempfile.TemporaryDirectory(prefix="agentic-status-agreement-") as scratch:
-        root = Path(scratch).resolve()
-        repo = root / "probe"
-        for arguments in (
-            ["init", "--quiet", "--template=", str(repo)],
-            ["-C", str(repo), "config", "remote.origin.url", _PROBE_REMOTE],
-        ):
-            result = subprocess.run(
-                ["git", *arguments], capture_output=True, text=True, check=False, timeout=30
-            )
-            if result.returncode != 0:
-                return {"ok": False, "error": "probe repository could not be created"}
-        for state in ("path", "forge"):
-            base = root / f"{state}-root"
-            base.mkdir()
-            if state == "forge":
-                (base / continuity.KEY_SCHEME_FILE).write_text(
-                    json.dumps(
-                        {
-                            "schema_version": continuity.KEY_SCHEME_SCHEMA_VERSION,
-                            "scheme": "forge",
-                            "enabled_at": "2026-01-01T00:00:00Z",
-                        }
-                    ),
-                    encoding="utf-8",
-                )
-            try:
-                library = continuity.store_identity(continuity.repository_identity(repo), base)
-                reader = status._repo_identity(repo, base)
-            except Exception as exc:  # noqa: BLE001
-                states[state] = {"ok": False, "error": type(exc).__name__}
-                continue
-            mismatched = [
-                field for field in _AGREEMENT_FIELDS if library.get(field) != reader.get(field)
-            ]
-            states[state] = {"ok": not mismatched, "mismatched": mismatched}
-    return {"ok": all(value["ok"] for value in states.values()), "states": states}
+    for state, value in probed.get("states", {}).items():
+        mismatched = [
+            field
+            for field in _AGREEMENT_FIELDS
+            if value["library"].get(field) != value["reader"].get(field)
+        ]
+        states[state] = {"ok": not mismatched, "mismatched": mismatched}
+    ok = set(states) == {"path", "forge"} and all(value["ok"] for value in states.values())
+    return {"ok": ok, "states": states, "reader_sha256": probed.get("sha256")}
 
 
 def _library_agreement(home: Path) -> dict[str, Any]:
@@ -1220,40 +1256,95 @@ def _activation_tail(repo: Path, root: Path) -> list[str]:
     ]
 
 
-def _validate_launcher_argv(argv: object, repo: Path, root: Path) -> list[str]:
-    """Accept only a verified-launcher argv ending in the exact activation."""
+# The exact startup the verified launcher requires of its own interpreter
+# (verified_toolchain._OPERATOR_LAUNCHER_FLAGS), and its ten required options.
+# Activation admits nothing else, so the intent record binds the same values
+# the launcher will act on: no abbreviation, `=` form, repeat or extra option.
+_LAUNCHER_FLAGS = (
+    "-I",
+    "-S",
+    "-B",
+    "-X",
+    "pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled",
+)
+_LAUNCHER_OPTIONS = (
+    "--repo",
+    "--operator-prefix",
+    "--install-profile",
+    "--runtime-root",
+    "--git",
+    "--author-name",
+    "--author-email",
+    "--trust-root",
+    "--release-lock",
+    "--wheel",
+)
+_LAUNCHER_PATH_OPTIONS = frozenset(_LAUNCHER_OPTIONS) - {
+    "--install-profile",
+    "--author-name",
+    "--author-email",
+}
+
+
+def _validate_launcher_argv(argv: object, repo: Path, root: Path) -> dict[str, Any]:
+    """Parse a staged verified-launcher argv ending in the exact activation.
+
+    Returns the argv, the launcher script and its options. The release lock
+    must be a regular file; its digest binds the intent record to a release.
+    """
     if (
         not isinstance(argv, list)
         or not argv
         or not all(isinstance(item, str) and item for item in argv)
     ):
         raise SyncError("launcher argv must be a non-empty list of strings")
-    if not Path(argv[0]).is_absolute():
+    interpreter = Path(argv[0])
+    if not interpreter.is_absolute():
         raise SyncError("launcher argv must start with an absolute interpreter path")
+    flags = tuple(argv[1 : 1 + len(_LAUNCHER_FLAGS)])
+    if flags != _LAUNCHER_FLAGS:
+        raise SyncError("launcher interpreter flags must be exactly: " + " ".join(_LAUNCHER_FLAGS))
+    script_index = 1 + len(_LAUNCHER_FLAGS)
+    if len(argv) <= script_index:
+        raise SyncError("launcher argv names no verified launcher script")
+    script = Path(argv[script_index])
+    if not script.is_absolute() or script.parts[-2:] != ("agentic_task", "verified_toolchain.py"):
+        raise SyncError("launcher script must be an absolute agentic_task/verified_toolchain.py")
     tail = _activation_tail(repo, root)
-    if len(argv) <= len(tail) or argv[-len(tail) :] != tail:
+    if len(argv) < script_index + 1 + len(tail) or argv[-len(tail) :] != tail:
         raise SyncError(
             "launcher argv must end with: " + " ".join(shlex.quote(part) for part in tail)
         )
-    prefix = argv[: -len(tail)]
-    if _ACTIVATION_TOOL in prefix or "--" in prefix:
-        raise SyncError("launcher argv names the tool or separator more than once")
-    repositories = [
-        prefix[index + 1] for index, item in enumerate(prefix[:-1]) if item == "--repo"
-    ] + [item.split("=", 1)[1] for item in prefix if item.startswith("--repo=")]
-    if repositories != [str(repo)]:
-        raise SyncError("launcher --repo must name the activated repository exactly once")
-    return list(argv)
-
-
-def _launcher_option(argv: Sequence[str], option: str) -> str | None:
-    for index, item in enumerate(argv[:-1]):
-        if item == option:
-            return argv[index + 1]
-    for item in argv:
-        if item.startswith(f"{option}="):
-            return item.split("=", 1)[1]
-    return None
+    options_argv = argv[script_index + 1 : -len(tail)]
+    if len(options_argv) % 2:
+        raise SyncError("launcher options must be `--option value` pairs")
+    options: dict[str, str] = {}
+    for index in range(0, len(options_argv), 2):
+        option, value = options_argv[index], options_argv[index + 1]
+        if option not in _LAUNCHER_OPTIONS:
+            raise SyncError(f"launcher option is not admitted for activation: {option}")
+        if option in options:
+            raise SyncError(f"launcher option is repeated: {option}")
+        if value.startswith("-"):
+            raise SyncError(f"launcher option has no value: {option}")
+        if option in _LAUNCHER_PATH_OPTIONS and not Path(value).is_absolute():
+            raise SyncError(f"launcher option must be an absolute path: {option}")
+        options[option] = value
+    missing = [option for option in _LAUNCHER_OPTIONS if option not in options]
+    if missing:
+        raise SyncError("launcher options are missing: " + ", ".join(missing))
+    if options["--repo"] != str(repo):
+        raise SyncError("launcher --repo must name the activated repository")
+    if not script.is_relative_to(Path(options["--operator-prefix"])):
+        raise SyncError("launcher script must live in the named --operator-prefix")
+    release_lock = Path(options["--release-lock"])
+    try:
+        metadata = os.lstat(release_lock)
+    except OSError:
+        raise SyncError("launcher --release-lock is not readable") from None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise SyncError("launcher --release-lock must be a regular file, not a link")
+    return {"argv": list(argv), "script": script, "options": options}
 
 
 def _hook_command_strings(value: object) -> list[str]:
@@ -1287,6 +1378,7 @@ def _older_consumers(home: Path, retired: Sequence[Path]) -> list[str]:
     (no hook or launcher uses it any more); everything else blocks.
     """
     findings: list[str] = []
+    retired_roots = {path.resolve() for path in retired}
     for runtime, config in (
         ("claude", home / ".claude" / "settings.json"),
         ("codex", home / ".codex" / "hooks.json"),
@@ -1298,8 +1390,11 @@ def _older_consumers(home: Path, retired: Sequence[Path]) -> list[str]:
                 _is_managed_hook_command(command, home, runtime)
             ):
                 findings.append(f"unmanaged continuity hook in {config}")
+            # A retired environment is retired only if nothing still runs it.
+            for release in retired_roots:
+                if str(release) in command:
+                    findings.append(f"retired environment {release} is still used by {config}")
     environments = home / ".agents" / "environments"
-    retired_roots = {path.resolve() for path in retired}
     if environments.is_dir():
         pattern = "*/*/lib/python*/site-packages/agentic_task/continuity.py"
         for library in sorted(environments.glob(pattern)):
@@ -1315,10 +1410,10 @@ def _older_consumers(home: Path, retired: Sequence[Path]) -> list[str]:
     return sorted(set(findings))
 
 
-def _migration_state(repo: Path, root: Path) -> dict[str, Any]:
+def _migration_state(identity: dict[str, Any], root: Path) -> dict[str, Any]:
+    """Whether the probed library identity's path-keyed stores are folded in."""
     from agentic_task import continuity
 
-    identity = continuity.store_identity(continuity.repository_identity(repo), root)
     legacy = identity.get("legacy_key") or identity["key"]
     pending = [
         str(path)
@@ -1337,6 +1432,66 @@ def _migration_state(repo: Path, root: Path) -> dict[str, Any]:
 
 def _activation_record(path: Path, value: dict[str, Any]) -> None:
     _exclusive_write_migration_file(path, _migration_evidence_bytes(value), mode=0o600)
+
+
+def _private_directory(path: Path) -> None:
+    """Create ``path`` and any missing parents owner-only (0700)."""
+    missing = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
+
+
+@contextlib.contextmanager
+def _home_lock(home: Path, *, wait: bool) -> Iterator[None]:
+    """Serialize installation and activation of one home.
+
+    apply() waits for the lock; activation refuses to queue behind another
+    activation. Both hold it from their first read of the installed files to
+    their last, so a concurrent sync cannot swap readers mid-activation.
+    """
+    lock_path = home / ".agents" / "continuity" / "migration" / "home.lock"
+    _private_directory(lock_path.parent)
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise SyncError("another installation or activation of this home is running") from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _run_launcher(argv: list[str], environment: dict[str, str], timeout: float) -> dict[str, Any]:
+    """Run the launcher in its own session; on timeout kill the whole group.
+
+    A launcher child that outlived a timeout could still write the marker
+    after this run classified the root, so nothing of it may survive.
+    """
+    process = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+        start_new_session=True,
+    )
+    try:
+        _, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        return {"returncode": None, "error": "timeout; process group killed"}
+    except BaseException:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise
+    return {"returncode": process.returncode, "stderr": stderr[-2000:]}
 
 
 def activate(
@@ -1361,23 +1516,18 @@ def activate(
 
     home = home.expanduser().resolve()
     repo = Path(repo)
-    if not repo.is_absolute():
-        raise SyncError("activation --repo must be an absolute path")
-    repo = repo.resolve()
+    if not repo.is_absolute() or repo != repo.resolve():
+        raise SyncError("activation --repo must be an absolute, resolved path")
     root = home / ".agents" / "continuity"
-    argv = _validate_launcher_argv(launcher_argv, repo, root)
-    root.mkdir(parents=True, exist_ok=True)
+    override = os.environ.get("AGENT_CONTINUITY_HOME")
+    if override and Path(override).expanduser().resolve() != root:
+        raise SyncError("AGENT_CONTINUITY_HOME names a different continuity root than --home")
+    request = _validate_launcher_argv(launcher_argv, repo, root)
+    argv = request["argv"]
     records = root / "migration" / "activations"
-    lock_path = root / "migration" / "activation.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise SyncError("another forge key-scheme activation is running") from None
+    with _home_lock(home, wait=False):
         marker_before = continuity.forge_key_scheme_enabled(root)
-        installed = apply(home)
+        installed = _apply_locked(home)
         verified = verify(home)
         refusal: list[str] = []
         if not verified["ok"]:
@@ -1396,10 +1546,7 @@ def activate(
             }
 
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        release_lock = _launcher_option(argv, "--release-lock")
-        release_lock_sha256 = None
-        if release_lock is not None and Path(release_lock).is_file():
-            release_lock_sha256 = _sha256(Path(release_lock).read_bytes())
+        release_lock = Path(request["options"]["--release-lock"])
         intent = {
             "schema_version": "1",
             "kind": "forge-key-activation",
@@ -1410,8 +1557,9 @@ def activate(
             "root": str(root),
             "repo": str(repo),
             "launcher_argv": argv,
-            "release_lock": release_lock,
-            "release_lock_sha256": release_lock_sha256,
+            "launcher_script_sha256": _sha256(request["script"].read_bytes()),
+            "release_lock": str(release_lock),
+            "release_lock_sha256": _sha256(release_lock.read_bytes()),
             "installation": {
                 "status": installed["status"],
                 "install_manifest": installed.get("install_manifest"),
@@ -1424,6 +1572,7 @@ def activate(
             "retired_environments": sorted(str(path) for path in retired_environments),
             "marker_before": marker_before,
         }
+        _private_directory(records)
         intent_path = records / f"{stamp}-intent.json"
         _activation_record(intent_path, intent)
 
@@ -1436,31 +1585,17 @@ def activate(
         environment = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
         if os.environ.get("TMPDIR"):
             environment["TMPDIR"] = os.environ["TMPDIR"]
+        outcome_path = records / f"{stamp}-outcome.json"
         try:
-            child = subprocess.run(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=timeout,
-                env=environment,
-            )
-            outcome["launcher"] = {
-                "returncode": child.returncode,
-                "stderr": child.stderr[-2000:],
-            }
-        except subprocess.TimeoutExpired:
-            outcome["launcher"] = {"returncode": None, "error": "timeout"}
+            outcome["launcher"] = _run_launcher(argv, environment, timeout)
         except BaseException as exc:
             # Interrupted after the intent: record what the root shows, then
             # let the interruption propagate. The marker may already exist.
             outcome["launcher"] = {"returncode": None, "error": type(exc).__name__}
             outcome.update(_activation_outcome(home, repo, root))
-            _activation_record(records / f"{stamp}-outcome.json", outcome)
+            _activation_record(outcome_path, outcome)
             raise
         outcome.update(_activation_outcome(home, repo, root))
-        outcome_path = records / f"{stamp}-outcome.json"
         _activation_record(outcome_path, outcome)
         return {
             "ok": outcome["status"] == "succeeded",
@@ -1473,8 +1608,6 @@ def activate(
             "restart_required": outcome["marker"] and not marker_before,
             "launcher": outcome["launcher"],
         }
-    finally:
-        os.close(lock_fd)
 
 
 def _activation_outcome(home: Path, repo: Path, root: Path) -> dict[str, Any]:
@@ -1482,17 +1615,17 @@ def _activation_outcome(home: Path, repo: Path, root: Path) -> dict[str, Any]:
     from agentic_task import continuity
 
     marker = continuity.forge_key_scheme_enabled(root)
-    try:
-        migration = _migration_state(repo, root)
-    except Exception as exc:  # noqa: BLE001 - classification must not raise
-        migration = {"complete": False, "error": type(exc).__name__}
+    probed = _status_probe(home, {"mode": "identity", "repo": str(repo), "root": str(root)})
     agreement = False
-    if marker and migration.get("complete"):
-        try:
-            reader = _load_status_module(_status_payload(home))._repo_identity(repo, root)
-            agreement = reader.get("key") == migration["key"] and reader.get("key_scheme") == "forge"
-        except Exception:  # noqa: BLE001
-            agreement = False
+    if "error" in probed:
+        migration: dict[str, Any] = {"complete": False, "error": probed["error"]}
+    else:
+        library = probed["identity"]["library"]
+        reader = probed["identity"]["reader"]
+        migration = _migration_state(library, root)
+        agreement = (
+            reader.get("key") == library.get("key") and reader.get("key_scheme") == "forge"
+        )
     if not marker:
         status = "refused_before_marker"
     elif migration.get("complete") and agreement:

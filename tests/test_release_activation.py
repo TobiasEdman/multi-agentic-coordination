@@ -13,10 +13,12 @@ import fcntl
 import importlib.util
 import json
 import os
+import site
 import stat
 import subprocess
 import sys
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -36,7 +38,8 @@ REMOTE = "https://github.com/example-owner/activation-probe.git"
 # The stand-in launcher checks the exact activation tail, then behaves as
 # its mode says. "enable" is what the real launcher dispatches to.
 _LAUNCHER = """\
-import json, sys
+import json, os, subprocess, sys, time
+sys.path[:0] = {paths!r}
 from pathlib import Path
 from agentic_task import continuity
 
@@ -50,6 +53,13 @@ if MODE == "fail":
 if MODE == "marker-then-fail":
     continuity.enable_forge_key_scheme(None, root=root)
     sys.exit(3)
+if MODE == "hang":
+    # A grandchild that would write the marker after the parent's timeout.
+    subprocess.Popen([sys.executable, "-I", "-S", "-c",
+        "import sys, time; sys.path[:0] = " + repr(sys.path[:2]) + "; time.sleep(3); "
+        "from pathlib import Path; from agentic_task import continuity; "
+        "continuity.enable_forge_key_scheme(None, root=Path(" + repr(str(root)) + "))"])
+    time.sleep(30)
 if MODE == "partial":
     def broken(*args, **kwargs):
         raise OSError("injected ledger failure")
@@ -61,19 +71,43 @@ print(json.dumps({{"ok": True, "changed": result["changed"]}}))
 """
 
 
+_SEARCH_PATH = [str(ROOT / "src"), *site.getsitepackages()]
+
+
 def _launcher(tmp_path: Path, mode: str = "enable") -> Path:
-    script = tmp_path / f"launcher-{mode}.py"
-    script.write_text(textwrap.dedent(_LAUNCHER.format(mode=mode)), encoding="utf-8")
+    """Write the stand-in where a staged operator prefix keeps the launcher."""
+    script = (
+        tmp_path / f"operator-{mode}" / "lib" / "python3" / "site-packages" / "agentic_task"
+        / "verified_toolchain.py"
+    )
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(
+        textwrap.dedent(_LAUNCHER.format(mode=mode, paths=_SEARCH_PATH)), encoding="utf-8"
+    )
     return script
 
 
 def _argv(script: Path, repo: Path, home: Path) -> list[str]:
     root = home.resolve() / ".agents" / "continuity"
+    release = script.parents[4] / "release"
+    release.mkdir(exist_ok=True)
+    lock = release / "toolchain-lock.json"
+    if not lock.exists():
+        lock.write_text('{"release": "stand-in"}\n', encoding="utf-8")
     return [
         sys.executable,
+        *sync._LAUNCHER_FLAGS,
         str(script),
-        "--repo",
-        str(repo),
+        "--repo", str(repo),
+        "--operator-prefix", str(script.parents[4]),
+        "--install-profile", "coordination",
+        "--runtime-root", "/opt/runtime",
+        "--git", "/usr/bin/git",
+        "--author-name", "Release Test",
+        "--author-email", "release@example.invalid",
+        "--trust-root", str(release),
+        "--release-lock", str(lock),
+        "--wheel", str(release / "multi_agentic-0.7.8-py3-none-any.whl"),
         *sync._activation_tail(repo, root),
     ]
 
@@ -157,13 +191,40 @@ def test_apply_installs_the_status_reader_and_verify_flags_a_stale_copy(home: Pa
 def test_status_agreement_detects_a_reader_with_a_different_key_recipe(home: Path) -> None:
     sync.apply(home)
     installed = home.resolve() / ".agents" / "bin" / "agentic-status"
+    assert sync._status_key_agreement(home.resolve())["ok"]
+    before = installed.stat()
     text = installed.read_text(encoding="utf-8")
     drifted = text.replace("hexdigest()[:12]", "hexdigest()[:10]")
-    assert drifted != text
+    assert drifted != text and len(drifted) == len(text)
     installed.write_text(drifted, encoding="utf-8")
+    # Same size and mtime: a bytecode cache keyed on them would reuse the
+    # agreeing reader. The probe compiles the bytes it read, so it cannot.
+    os.utime(installed, ns=(before.st_atime_ns, before.st_mtime_ns))
     agreement = sync._status_key_agreement(home.resolve())
     assert not agreement["ok"]
     assert "forge_key" in agreement["states"]["path"]["mismatched"]
+    assert not (installed.parent / "__pycache__").exists()
+
+
+def test_probe_never_touches_the_repository_named_by_inherited_git_variables(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel = _repository(tmp_path)
+    config = sentinel / ".git" / "config"
+    before = config.read_bytes()
+    sync.apply(home)
+    # Hooks and `git rebase --exec` export these; the probe must ignore them.
+    monkeypatch.setenv("GIT_DIR", str(sentinel / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(sentinel))
+    verified = sync.verify(home)
+    assert verified["status_agreement"]["ok"]
+    assert config.read_bytes() == before
+    subprocess.run(
+        ["git", "-C", str(sentinel), "status", "--short"],
+        check=True,
+        capture_output=True,
+        env={key: value for key, value in os.environ.items() if not key.startswith("GIT_")},
+    )
 
 
 def test_library_agreement_detects_a_payload_newer_than_its_interpreter(home: Path) -> None:
@@ -177,16 +238,34 @@ def test_library_agreement_detects_a_payload_newer_than_its_interpreter(home: Pa
 # --- Launcher request validation (before any write) --------------------------
 
 
+def _replace_option(argv: list[str], option: str, *replacement: str) -> list[str]:
+    index = argv.index(option)
+    return [*argv[:index], *replacement, *argv[index + 2 :]]
+
+
 @pytest.mark.parametrize(
     "mutate",
     [
         lambda argv: argv[:-1],  # missing --root value
         lambda argv: [*argv[:-1], "/elsewhere"],  # wrong root
         lambda argv: ["python3", *argv[1:]],  # relative interpreter
-        lambda argv: [argv[0], "--", *argv[1:]],  # second separator
-        lambda argv: [argv[0], "agentic-continuity", *argv[1:]],  # tool named twice
-        lambda argv: [argv[0], argv[1], *argv[4:]],  # no outer --repo
-        lambda argv: [argv[0], argv[1], "--repo", "/other", *argv[2:]],  # repeated --repo
+        lambda argv: [argv[0], *argv[2:]],  # interpreter flags not exact
+        lambda argv: [argv[0], "-c", "pass", *argv[1:]],  # python -c
+        lambda argv: ["/bin/sh", "-c", "true", *argv[1:]],  # shell
+        lambda argv: [*argv[:6], "/tmp/verified_toolchain.py", *argv[7:]],  # not agentic_task/
+        lambda argv: [*argv[:7], "--", *argv[7:]],  # second separator
+        lambda argv: [*argv[:7], "agentic-continuity", *argv[7:]],  # tool named twice
+        lambda argv: _replace_option(argv, "--repo", "--rep", argv[argv.index("--repo") + 1]),
+        lambda argv: _replace_option(argv, "--repo", f"--repo={argv[argv.index('--repo') + 1]}"),
+        lambda argv: [*argv[:7], "--repo", "/other", *argv[7:]],  # repeated --repo
+        lambda argv: [*argv[:7], "--release-lock", "/other/lock.json", *argv[7:]],  # repeated
+        lambda argv: _replace_option(argv, "--release-lock"),  # missing release lock
+        lambda argv: _replace_option(
+            argv, "--release-lock", "--release-loc", argv[argv.index("--release-lock") + 1]
+        ),
+        lambda argv: [*argv[:7], "--governance-url", "https://x.invalid", *argv[7:]],  # extra
+        lambda argv: _replace_option(argv, "--operator-prefix", "--operator-prefix", "/elsewhere"),
+        lambda argv: _replace_option(argv, "--trust-root", "--trust-root", "relative/release"),
         lambda argv: [*argv, "--extra"],  # trailing argument
         lambda argv: "not a list",
     ],
@@ -199,6 +278,33 @@ def test_malformed_launcher_requests_refuse_before_install(
     with pytest.raises(sync.SyncError):
         sync.activate(home, repo, argv)
     assert not (home / ".agents").exists()
+
+
+def test_release_lock_must_be_a_regular_file(tmp_path: Path, home: Path) -> None:
+    repo = _repository(tmp_path)
+    argv = _argv(_launcher(tmp_path), repo, home)
+    lock = Path(argv[argv.index("--release-lock") + 1])
+    link = lock.with_name("linked-lock.json")
+    link.symlink_to(lock)
+    with pytest.raises(sync.SyncError, match="regular file"):
+        sync.activate(home, repo, _replace_option(argv, "--release-lock", "--release-lock", str(link)))
+
+
+def test_symlinked_repository_path_refuses(tmp_path: Path, home: Path) -> None:
+    repo = _repository(tmp_path)
+    alias = tmp_path / "alias"
+    alias.symlink_to(repo)
+    with pytest.raises(sync.SyncError, match="resolved"):
+        sync.activate(home, alias, _argv(_launcher(tmp_path), alias, home))
+
+
+def test_contradictory_continuity_home_refuses(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _repository(tmp_path)
+    monkeypatch.setenv("AGENT_CONTINUITY_HOME", str(tmp_path / "other-root"))
+    with pytest.raises(sync.SyncError, match="AGENT_CONTINUITY_HOME"):
+        sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))
 
 
 def test_relative_repository_refuses(tmp_path: Path, home: Path) -> None:
@@ -229,6 +335,10 @@ def test_activation_installs_verifies_enables_and_migrates(tmp_path: Path, home:
     intent = json.loads(Path(result["intent"]).read_text(encoding="utf-8"))
     outcome = json.loads(Path(result["outcome"]).read_text(encoding="utf-8"))
     assert intent["status"] == "intent" and not intent["marker_before"]
+    argv = intent["launcher_argv"]
+    lock = Path(argv[argv.index("--release-lock") + 1])
+    assert intent["release_lock_sha256"] == sync._sha256(lock.read_bytes())
+    assert intent["launcher_script_sha256"] == sync._sha256(Path(argv[6]).read_bytes())
     assert intent["installation"]["payload_sha256"]["status"] == sync._sha256(
         sync.STATUS_SOURCE.read_bytes()
     )
@@ -256,14 +366,7 @@ def test_failed_precondition_leaves_marker_disabled_and_records_intact(
     inbox, _ = _seed_path_keyed_inbox(home, repo)
     before = inbox.read_bytes()
     called: list[str] = []
-    real_run = subprocess.run
-
-    def watched(argv, *args, **kwargs):
-        if str(argv[1]).endswith("launcher-enable.py"):
-            called.append("launcher")
-        return real_run(argv, *args, **kwargs)
-
-    monkeypatch.setattr(sync.subprocess, "run", watched)
+    monkeypatch.setattr(sync, "_run_launcher", lambda *args: called.append("launcher"))
     monkeypatch.setattr(
         sync, "_status_key_agreement", lambda home: {"ok": False, "states": {}}
     )
@@ -385,44 +488,105 @@ def test_interruption_after_intent_records_the_observed_root(
 ) -> None:
     repo = _repository(tmp_path)
     sync.apply(home)
-    real_run = subprocess.run
+    root = home.resolve() / ".agents" / "continuity"
 
-    def interrupted(argv, *args, **kwargs):
-        if str(argv[1]).endswith("launcher-enable.py"):
-            continuity.enable_forge_key_scheme(None, root=home.resolve() / ".agents" / "continuity")
-            raise KeyboardInterrupt
-        return real_run(argv, *args, **kwargs)
+    def interrupted(*args):
+        continuity.enable_forge_key_scheme(None, root=root)
+        raise KeyboardInterrupt
 
-    monkeypatch.setattr(sync.subprocess, "run", interrupted)
+    monkeypatch.setattr(sync, "_run_launcher", interrupted)
     with pytest.raises(KeyboardInterrupt):
         sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))
     names = _records(home)
     assert len(names) == 2 and names[0].endswith("-intent.json")
-    outcome = json.loads(
-        (home.resolve() / ".agents" / "continuity" / "migration" / "activations" / names[1])
-        .read_text(encoding="utf-8")
-    )
+    outcome = json.loads((root / "migration" / "activations" / names[1]).read_text())
     assert outcome["launcher"]["error"] == "KeyboardInterrupt"
     assert outcome["marker"] and outcome["status"] in {"incomplete", "succeeded"}
 
-    monkeypatch.setattr(sync.subprocess, "run", real_run)
+    monkeypatch.undo()
     assert sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))["status"] == (
         "succeeded"
     )
 
 
+def test_launcher_timeout_kills_its_whole_process_group(tmp_path: Path, home: Path) -> None:
+    repo = _repository(tmp_path)
+    sync.apply(home)
+    result = sync.activate(
+        home, repo, _argv(_launcher(tmp_path, "hang"), repo, home), timeout=1
+    )
+    assert result["launcher"]["error"].startswith("timeout")
+    assert result["status"] == "refused_before_marker"
+    # The grandchild would have written the marker at t=3s had it survived.
+    time.sleep(4)
+    assert not _marker(home)
+
+
 def test_concurrent_activation_is_refused(tmp_path: Path, home: Path) -> None:
     repo = _repository(tmp_path)
     sync.apply(home)
-    lock = home.resolve() / ".agents" / "continuity" / "migration" / "activation.lock"
+    lock = home.resolve() / ".agents" / "continuity" / "migration" / "home.lock"
     descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        with pytest.raises(sync.SyncError, match="another forge key-scheme activation"):
+        with pytest.raises(sync.SyncError, match="another installation or activation"):
             sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))
     finally:
         os.close(descriptor)
     assert not _marker(home)
+
+
+def test_apply_waits_for_the_same_home_lock(tmp_path: Path, home: Path) -> None:
+    sync.apply(home)
+    lock = home.resolve() / ".agents" / "continuity" / "migration" / "home.lock"
+    descriptor = os.open(lock, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import importlib.util, sys; from pathlib import Path; "
+            f"spec = importlib.util.spec_from_file_location('s', {str(SPEC.origin)!r}); "
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m); "
+            f"m.apply(Path({str(home)!r}))",
+        ],
+        env={**os.environ, "PYTHONPATH": f"{ROOT}:{ROOT / 'src'}"},
+    )
+    try:
+        time.sleep(2)
+        assert child.poll() is None  # still waiting for the lock
+    finally:
+        os.close(descriptor)
+    assert child.wait(timeout=120) == 0
+
+
+def test_activation_creates_owner_only_directories(tmp_path: Path, home: Path) -> None:
+    repo = _repository(tmp_path)
+    result = sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))
+    assert result["status"] == "succeeded"
+    root = home.resolve() / ".agents" / "continuity"
+    for directory in (root, root / "migration", root / "migration" / "activations"):
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o700, directory
+
+
+def test_retired_environment_still_used_by_a_hook_blocks(tmp_path: Path, home: Path) -> None:
+    repo = _repository(tmp_path)
+    release = home / ".agents" / "environments" / "multi-agentic-0.7.7"
+    library = release / "ordinary" / "lib" / "python3.14" / "site-packages" / "agentic_task"
+    library.mkdir(parents=True)
+    (library / "continuity.py").write_text("def repository_identity(repo):\n    ...\n")
+    sync.apply(home)
+    settings_path = home / ".claude" / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["hooks"].setdefault("Stop", []).append(
+        {"hooks": [{"type": "command", "command": f"{release}/ordinary/bin/custom-report"}]}
+    )
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    result = sync.activate(
+        home, repo, _argv(_launcher(tmp_path), repo, home), retired_environments=[release]
+    )
+    assert result["status"] == "refused_before_marker"
+    assert any("still used" in reason for reason in result["reasons"])
 
 
 def test_default_apply_never_activates(tmp_path: Path, home: Path) -> None:
