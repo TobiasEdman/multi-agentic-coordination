@@ -185,6 +185,80 @@ prevents one pending record from starving the rest. The surfaced records are
 one JSON object per physical line, so untrusted newlines or delimiter-looking
 text remain escaped data inside the envelope.
 
+### Status reader and agreement probes
+
+`--apply` also installs the status reader as `~/.agents/bin/agentic-status`
+(mode 0700). It is the package resource `agentic_task/resources/agentic-status`,
+byte-identical to the reviewed `tools/agentic-status`, so the wheel's tree digest
+covers it. The continuity and comms payloads also come from the imported
+`agentic_task` package. Run the sync with a staged release's interpreter, without
+`PYTHONPATH=src`, and every installed byte is that release's; a source-checkout
+run is not release evidence.
+
+`--verify` reports two probes on top of `ok`:
+
+- `status_agreement`: the installed reader derives the library's store keys for
+  a throwaway clone in both the path and forge marker states.
+- `library_agreement`: the interpreter bound into the `agentic-continuity`
+  wrapper imports the same `continuity.py` and `comms_protocol.py` bytes as the
+  installed payloads. The wrapper runs its payload with `-I`, so a payload newer
+  than that environment would read with mismatched helpers.
+
+`activation_ready` is true only when `ok` and both probes hold.
+
+### Enable forge-keyed continuity (release step)
+
+The forge key-scheme marker is root-wide: every repository that shares
+`~/.agents/continuity` switches to forge-keyed stores together. Enabling it is
+a separate, opt-in step that a default `--apply` never performs. On a personal
+machine it needs the owner's explicit approval, separate from any release
+approval.
+
+```bash
+<staged-release-python> scripts/sync_multimodel_continuity.py --activate-forge-keys \
+  --repo /absolute/path/to/repo \
+  --launcher-argv-file /absolute/launcher-argv.json \
+  [--retired-environment /absolute/.agents/environments/multi-agentic-0.7.7]
+```
+
+The argv file is a JSON list: the staged release's full verified-launcher
+invocation, ending exactly in
+`agentic-continuity -- key-scheme enable --repo <repo> --root <home>/.agents/continuity`.
+The launcher's own `--repo` must name the same repository once.
+
+The step runs in this order and holds an exclusive activation lock throughout:
+
+1. Install (or confirm an unchanged installation), then verify. Refuse unless
+   `ok`, `status_agreement` and `library_agreement` all hold.
+2. Refuse when an older reader of the root remains:
+   - an unmanaged hook command reaching a continuity entrypoint;
+   - or an installed release environment whose library predates the forge
+     scheme.
+
+   Declare an environment that nothing uses any more with
+   `--retired-environment`.
+3. Write a durable intent record under
+   `~/.agents/continuity/migration/activations/`. It binds the payload digests,
+   the release-lock digest, the root, the home and the repository.
+4. Run the launcher with `HOME` set to the target home and a minimal `PATH`.
+5. Inspect the root, whatever the launcher's exit status, and record the
+   outcome:
+   - `refused_before_marker`: no marker was written. Records are untouched.
+   - `incomplete`: the marker exists, but the repository's migration or the
+     status reader's forge keys do not yet check out.
+   - `succeeded`: the marker, a completed migration of this repository, and the
+     status reader's agreement on its forge key are all verified.
+
+After the marker may exist, recovery is forward only. Run the same command
+again: the marker write is idempotent and the per-store migration retries.
+Never restore the previous readers or delete `key-scheme.json`; either would
+split the stores. Other repositories migrate on their next use through the same
+compatible readers.
+
+After a first activation (`restart_required: true`), restart running Claude and
+Codex sessions. Hooks and libraries already loaded by a running client do not
+reload.
+
 ## Inspect the actual local runtime installation
 
 Repository posture and personal runtime installation are separate checks. To
