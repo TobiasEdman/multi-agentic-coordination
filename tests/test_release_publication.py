@@ -9,22 +9,29 @@ headers, binary upload body) are observed as they would leave the process.
 
 The groups follow Codex's publication-route review (offline_validation_required):
 preflight and startup, HTTP construction, sequence and attribution, failure
-and durability, independent verification and mutant discrimination.
+and durability, interruption, independent verification and mutant
+discrimination. The mutation runner at the end re-applies each named mutant
+to a temporary copy of the module, so every kill claim is reproducible here.
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import http.client
 import importlib.util
+import inspect
 import io
 import json
 import os
+import re
+import signal
 import ssl
 import stat
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 from dataclasses import dataclass
@@ -160,10 +167,12 @@ def fake_encoder(payload, key, algorithm):
 
 def run(bundle: Bundle, mode: str, capsys, *, transport=None, key_reader=None,
         fsync=None, env=None) -> tuple[int, dict]:
+    """Sequence runs inject the key; the real pre-marker checks have their own tests."""
     capsys.readouterr()
     code = pr.main(["--plan", str(bundle.plan_path), "--" + mode], transport=transport,
                    key_reader=key_reader or (lambda _env: KEY), jwt_encoder=fake_encoder,
-                   flags=FLAGS, env={} if env is None else env, fsync=fsync)
+                   flags=FLAGS, env={} if env is None else env, fsync=fsync,
+                   key_check=lambda _env: None, tls_check=lambda: None)
     return code, json.loads(capsys.readouterr().out)
 
 
@@ -1038,7 +1047,9 @@ def test_published_readback_mismatch_is_never_success(tmp_path, capsys, target, 
     bundle, fake = make_bundle(tmp_path), FakeGitHub()
     fake.edit[target] = edit
     exit_code, out = run(bundle, "publish", capsys, transport=fake)
-    assert exit_code == pr.EXIT_STOPPED and out["outcome"] == "published_unverified"
+    # Published, so never the exit code of a stop that left nothing published.
+    assert exit_code == pr.EXIT_PUBLISHED_UNVERIFIED == 6
+    assert out["outcome"] == "published_unverified"
     assert out["error"]["code"] == code and out["cleanup"]["token"] == "token_revoked"
 
 
@@ -1141,7 +1152,8 @@ def test_lost_read_stops_definitively_and_still_revokes(tmp_path, capsys, target
     assert out["error"]["code"] == "transport_failed"
     held = phase not in ("credential",)
     assert (fake.labels()[-1] == "revoke") is held
-    assert code == pr.EXIT_STOPPED
+    published = phase == "published_readback"
+    assert code == (pr.EXIT_PUBLISHED_UNVERIFIED if published else pr.EXIT_STOPPED)
 
 
 def test_definitive_rejection_stops_without_retry(tmp_path, capsys):
@@ -1197,12 +1209,17 @@ def test_interruption_is_recorded_and_still_revokes(tmp_path, capsys, target, un
 
 
 class RecordingFsync:
-    """Real fsync, recording (inode, size); can fail once when a predicate holds."""
+    """Real fsync, recording (inode, size); can fail once when a predicate holds.
+
+    ``hooks`` are one-shot (predicate, action) pairs run before the sync; an
+    action may send a signal or raise an interruption.
+    """
 
     def __init__(self, bundle: Bundle) -> None:
         self.bundle = bundle
         self.synced: dict[int, int] = {}
         self.fail_when = None
+        self.hooks: list = []
 
     def journal_last(self) -> dict | None:
         lines = (self.bundle.state / pr.JOURNAL).read_text().splitlines()
@@ -1210,6 +1227,10 @@ class RecordingFsync:
 
     def __call__(self, fd: int) -> None:
         info = os.fstat(fd)
+        for hook in list(self.hooks):
+            if hook[0](fd, info):
+                self.hooks.remove(hook)
+                hook[1]()
         if self.fail_when is not None and self.fail_when(fd, info):
             self.fail_when = None
             raise OSError("synthetic fsync failure")
@@ -1359,8 +1380,383 @@ def test_reconcile_requires_a_start_marker_and_its_client_cannot_write(tmp_path,
 
 
 # --------------------------------------------------------------------------
+# Group 5: interruption at each phase, including inside cleanup. Real signals
+# are sent to this process; sentinel handlers turn a stray one into a test
+# failure instead of a dead pytest, and must be handed back after each run.
+# --------------------------------------------------------------------------
+
+SIGNALS = tuple(getattr(signal, name) for name in pr.INTERRUPT_SIGNALS)
+
+
+class StraySignal(Exception):
+    """The sentinel fired: the publisher had no handler for this signal."""
+
+
+@contextlib.contextmanager
+def sentinel_handlers():
+    def sentinel(signum, _frame):
+        raise StraySignal(signal.Signals(signum).name)
+
+    previous = {number: signal.signal(number, sentinel) for number in SIGNALS}
+    try:
+        yield sentinel
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def send_signal(name: str) -> None:
+    os.kill(os.getpid(), getattr(signal, name))
+
+
+def signal_at(fake: FakeGitHub, plan: dict[str, str]) -> None:
+    """Send signal ``plan[label]`` to this process as request ``label`` goes out."""
+    def on_request(seen: str) -> None:
+        for label in (seen, "%s#%d" % (seen, fake.counts[seen])):
+            if label in plan:
+                send_signal(plan.pop(label))
+    fake.on_request = on_request
+
+
+def run_contained(bundle: Bundle, mode: str, capsys, **kwargs) -> tuple[int, dict]:
+    """Nothing may escape the run, and the previous handlers must be restored."""
+    with sentinel_handlers() as sentinel:
+        try:
+            result = run(bundle, mode, capsys, **kwargs)
+        except (KeyboardInterrupt, StraySignal) as exc:
+            pytest.fail("escaped the run: %r" % exc)
+        assert all(signal.getsignal(number) is sentinel for number in SIGNALS)
+    return result
+
+
+def _interrupt() -> None:
+    raise KeyboardInterrupt
+
+
+def _at_receipt(bundle: Bundle):
+    receipt = bundle.state / pr.RECEIPT
+    return lambda fd, info: receipt.exists() and os.stat(receipt).st_ino == info.st_ino
+
+
+SIGNAL_CASES = {
+    # case: (signal, request it arrives with, stopped phase, uncertain phases)
+    "term_preconditions": ("SIGTERM", "repo", "preconditions", ()),
+    "hup_upload": ("SIGHUP", "upload:toolchain-lock.json", "upload:toolchain-lock.json",
+                   ("upload:toolchain-lock.json",)),
+    "int_inventory": ("SIGINT", "release#2", "inventory", ()),
+    "term_publish": ("SIGTERM", "publish", "publish", ("publish",)),
+    "hup_published_readback": ("SIGHUP", "release#4", "published_readback", ()),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SIGNAL_CASES))
+def test_signal_interrupts_once_and_cleanup_still_revokes(tmp_path, capsys, case):
+    name, label, phase, uncertain = SIGNAL_CASES[case]
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    signal_at(fake, {label: name})
+    code, out = run_contained(bundle, "publish", capsys, transport=fake)
+    assert out["error"] == {"code": "interrupted", "phase": phase, "signal": name}
+    assert out["uncertain_phases"] == list(uncertain) and out["facts"]["signals"] == [name]
+    published = phase == "published_readback"
+    assert (code, out["outcome"]) == (
+        (pr.EXIT_UNCERTAIN, "uncertain") if uncertain
+        else (pr.EXIT_PUBLISHED_UNVERIFIED, "published_unverified") if published
+        else (pr.EXIT_STOPPED, "stopped"))
+    # Nothing follows the interrupted request but the one revocation.
+    labels, base = fake.labels(), label.split("#")[0]
+    nth = int(label.split("#")[1]) if "#" in label else 1
+    interrupted = [index for index, seen in enumerate(labels) if seen == base][nth - 1]
+    assert labels[interrupted + 1:] == ["revoke"]
+    assert out["cleanup"]["token"] == "token_revoked"
+    assert receipt_of(bundle) == {k: v for k, v in out.items() if k != "receipt_persisted"}
+    events = [(e["event"], e["phase"]) for e in journal_of(bundle)]
+    assert ("stopped", phase) in events and events[-1] == ("cleanup", "cleanup")
+
+
+def test_signals_during_cleanup_are_deferred_and_recorded(tmp_path, capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.lose_before.add("release#2")  # an ordinary stop, in the inventory
+    fsync = RecordingFsync(bundle)
+    fsync.hooks.append((_journal_fd_with_last(fsync, "stopped", "inventory"),
+                        lambda: send_signal("SIGTERM")))
+    signal_at(fake, {"revoke": "SIGINT"})
+    code, out = run_contained(bundle, "publish", capsys, transport=fake, fsync=fsync)
+    assert code == pr.EXIT_STOPPED and out["error"]["code"] == "transport_failed"
+    assert out["facts"]["signals"] == ["SIGTERM", "SIGINT"]
+    assert "cleanup_faults" not in out["facts"]
+    assert out["cleanup"]["token"] == "token_revoked" and fake.counts["revoke"] == 1
+    events = [(e["event"], e["phase"]) for e in journal_of(bundle)]
+    assert events[-2:] == [("stopped", "inventory"), ("cleanup", "cleanup")]
+    assert receipt_of(bundle)["outcome"] == "stopped"
+
+
+def test_signal_during_setup_interrupts_before_any_secret_or_request(tmp_path, capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fsync = RecordingFsync(bundle)
+    marker = bundle.state / pr.MARKER
+    fsync.hooks.append((lambda fd, info: marker.exists()
+                        and os.stat(marker).st_ino == info.st_ino,
+                        lambda: send_signal("SIGTERM")))
+    calls: list[str] = []
+    code, out = run_contained(bundle, "publish", capsys, transport=fake, fsync=fsync,
+                              key_reader=lambda env: calls.append("secret"))
+    assert code == pr.EXIT_STOPPED
+    assert out["error"] == {"code": "interrupted", "phase": "start", "signal": "SIGTERM"}
+    assert calls == [] and fake.log == []
+    assert out["cleanup"]["token"] == "no_token_minted"
+    assert receipt_of(bundle)["outcome"] == "stopped"
+
+
+CLEANUP_INTERRUPTS = {
+    # case: (fault, journal record whose fsync is interrupted, stage, exit, uncertain)
+    "stop_record_after_read": (("lose_before", "release#2"), ("stopped", "inventory"),
+                               "stop_record", pr.EXIT_STOPPED, []),
+    "uncertain_record_after_lost_write": (("lose", "create"), ("uncertain", "draft"),
+                                          "stop_record", pr.EXIT_UNCERTAIN, ["draft"]),
+    "cleanup_record": (("lose_before", "release#2"), ("cleanup", "cleanup"), "revocation",
+                       pr.EXIT_STOPPED, []),
+}
+
+
+@pytest.mark.parametrize("case", sorted(CLEANUP_INTERRUPTS))
+def test_interruption_inside_cleanup_still_revokes_and_writes_the_receipt(tmp_path, capsys,
+                                                                          case):
+    (kind, label), (event, phase), stage, exit_code, uncertain = CLEANUP_INTERRUPTS[case]
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    getattr(fake, kind).add(label)
+    fsync = RecordingFsync(bundle)
+    fsync.hooks.append((_journal_fd_with_last(fsync, event, phase), _interrupt))
+    code, out = run_contained(bundle, "publish", capsys, transport=fake, fsync=fsync)
+    assert code == exit_code and out["uncertain_phases"] == uncertain
+    assert out["facts"]["cleanup_faults"] == [{"stage": stage, "error": "interrupted"}]
+    assert fake.counts["revoke"] == 1 and out["cleanup"]["token"] == "token_revoked"
+    assert out["receipt_persisted"] is True
+    assert receipt_of(bundle) == {k: v for k, v in out.items() if k != "receipt_persisted"}
+
+
+def test_interrupted_revocation_is_recorded_as_failed(tmp_path, capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.lose_before.add("release#2")
+    fake.interrupt.add("revoke")
+    code, out = run_contained(bundle, "publish", capsys, transport=fake)
+    assert code == pr.EXIT_CLEANUP and out["cleanup"]["token"] == "revocation_failed"
+    assert out["facts"]["revocation_error"] == "KeyboardInterrupt"
+    assert fake.counts["revoke"] == 1 and receipt_of(bundle)["outcome"] == "stopped"
+
+
+def test_interrupted_receipt_write_is_never_success(tmp_path, capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fsync = RecordingFsync(bundle)
+    fsync.hooks.append((_at_receipt(bundle), _interrupt))
+    code, out = run_contained(bundle, "publish", capsys, transport=fake, fsync=fsync)
+    assert code == pr.EXIT_UNCERTAIN and out["receipt_persisted"] is False
+    assert out["outcome"] == "uncertain" and out["uncertain_phases"] == ["receipt_persistence"]
+    assert fake.labels() == HAPPY and (bundle.state / pr.RECEIPT).exists()
+
+
+def test_publish_refuses_before_the_marker_where_handlers_cannot_be_installed(tmp_path,
+                                                                              capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    result: dict = {}
+    worker = threading.Thread(  # signal handlers can only be set on the main thread
+        target=lambda: result.update(out=run(bundle, "publish", capsys, transport=fake)))
+    worker.start()
+    worker.join(60)
+    assert result["out"] == (pr.EXIT_REFUSED,
+                             {"ready": False, "error": "signal_handlers_unavailable"})
+    assert os.listdir(bundle.state) == [] and fake.log == []
+
+
+@pytest.mark.parametrize("label, cleanup", [
+    ("list", "token_revoked"), ("token", "token_issuance_uncertain_expiry_limited"),
+])
+def test_reconcile_interrupted_by_a_signal_cleans_up_and_reports(tmp_path, capsys, label,
+                                                                 cleanup):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.lose.add("create")
+    assert run(bundle, "publish", capsys, transport=fake)[0] == pr.EXIT_UNCERTAIN
+    fake.lose.clear()
+    fake.counts.clear()
+    start = len(fake.log)
+    signal_at(fake, {label: "SIGTERM"})
+    code, report = run_contained(bundle, "reconcile", capsys, transport=fake)
+    assert (code, report["state"], report["error"]) == (pr.EXIT_UNCERTAIN, "unreadable",
+                                                        "interrupted")
+    assert report["signals"] == ["SIGTERM"] and report["cleanup"] == cleanup
+    assert report["report_persisted"] is True
+    assert (fake.labels()[-1] == "revoke") is (cleanup == "token_revoked")
+    _reconcile_only_reads(fake, start)
+
+
+# --------------------------------------------------------------------------
+# Exit codes, receipt provenance and the module's claims.
+# --------------------------------------------------------------------------
+
+def test_exit_codes_are_distinct_and_documented():
+    codes = {"EXIT_OK": 0, "EXIT_REFUSED": 2, "EXIT_STOPPED": 3, "EXIT_UNCERTAIN": 4,
+             "EXIT_CLEANUP": 5, "EXIT_PUBLISHED_UNVERIFIED": 6}
+    assert {name: getattr(pr, name) for name in codes} == codes
+    assert re.findall(r"^    (\d)  ", pr.__doc__, re.M) == ["0", "2", "3", "4", "5", "6"]
+    # --reconcile mints and revokes a token and writes a local report.
+    source = MODULE_PATH.read_text()
+    assert "GET-only" not in source and "never writes" not in source
+
+
+def test_published_unverified_outranks_a_failed_revocation(tmp_path, capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.edit["latest#3"] = lambda p: {**p, "id": LATEST_ID, "tag_name": LATEST_TAG}
+    fake.status["revoke"] = 500
+    code, out = run(bundle, "publish", capsys, transport=fake)
+    assert (code, out["outcome"]) == (pr.EXIT_PUBLISHED_UNVERIFIED, "published_unverified")
+    assert out["cleanup"]["token"] == "revocation_failed"
+
+
+def test_receipt_names_the_publisher_by_its_bytes_and_the_release_by_its_commit(tmp_path,
+                                                                               capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    assert run(bundle, "publish", capsys, transport=fake)[0] == pr.EXIT_OK
+    receipt = receipt_of(bundle)
+    marker = json.loads((bundle.state / pr.MARKER).read_text())
+    publisher = sha(Path(pr.__file__).read_bytes())
+    for record in (receipt, marker):
+        assert record["publisher_sha256"] == publisher == bundle.plan()["publisher"]["sha256"]
+        assert record["target_commitish"] == SOURCE
+    # Provenance is content-addressed: no checkout path is recorded.
+    assert str(Path(pr.__file__).resolve().parent) not in json.dumps([receipt, marker])
+
+
+# --------------------------------------------------------------------------
+# Local checks before the start marker: key metadata (never content) and the
+# TLS trust store. A failure refuses and leaves the state directory empty.
+# --------------------------------------------------------------------------
+
+def _key_files(tmp: Path) -> tuple[Path, Path]:
+    keys = tmp / "keys"
+    keys.mkdir(mode=0o700)
+    key = keys / "app.pem"
+    key.write_bytes(KEY)
+    key.chmod(0o600)
+    return keys, key
+
+
+def _key_symlink(keys: Path, key: Path) -> dict:
+    link = keys / "link.pem"
+    link.symlink_to(key)
+    return {pr.KEY_ENV: str(link)}
+
+
+def _key_directory(keys: Path, key: Path) -> dict:
+    key.unlink()
+    key.mkdir(mode=0o700)
+    return {pr.KEY_ENV: str(key)}
+
+
+def _key_mutated(change):
+    def apply(keys: Path, key: Path) -> dict:
+        change(keys, key)
+        return {pr.KEY_ENV: str(key)}
+    return apply
+
+
+KEY_CASES = {
+    # Another owner needs root to set up; st_uid is checked with the mode bits.
+    "unset": (lambda keys, key: {}, "private_key_path_unset"),
+    "relative": (lambda keys, key: {pr.KEY_ENV: "keys/app.pem"},
+                 "private_key_dir_path_not_canonical"),
+    "missing": (_key_mutated(lambda keys, key: key.unlink()), "file_unreadable"),
+    "symlink": (_key_symlink, "file_path_not_canonical"),
+    "directory": (_key_directory, "special_file_refused"),
+    "group_readable": (_key_mutated(lambda keys, key: key.chmod(0o640)),
+                       "file_owner_mode_or_links_unsafe"),
+    "hardlink": (_key_mutated(lambda keys, key: os.link(key, keys / "alias.pem")),
+                 "file_owner_mode_or_links_unsafe"),
+    "too_large": (_key_mutated(lambda keys, key: key.write_bytes(
+        KEY + b"x" * pr.MAX_KEY_BYTES)), "file_too_large"),
+    "directory_not_private": (_key_mutated(lambda keys, key: keys.chmod(0o750)),
+                              "private_key_dir_unsafe"),
+}
+if os.getuid() != 0:  # root reads a write-only file
+    KEY_CASES["unreadable"] = (_key_mutated(lambda keys, key: key.chmod(0o200)),
+                               "file_unreadable")
+
+
+@pytest.mark.parametrize("case", sorted(KEY_CASES))
+def test_publish_checks_key_metadata_before_the_marker(tmp_path, capsys, case):
+    bundle = make_bundle(tmp_path)
+    setup, expected = KEY_CASES[case]
+    env = setup(*_key_files(bundle.tmp))
+    calls: list[str] = []
+    capsys.readouterr()
+    code = pr.main(["--plan", str(bundle.plan_path), "--publish"], transport=NoNetwork(calls),
+                   key_reader=lambda env: calls.append("secret"), jwt_encoder=fake_encoder,
+                   flags=FLAGS, env=env, tls_check=lambda: None)
+    assert (code, json.loads(capsys.readouterr().out)) == (
+        pr.EXIT_REFUSED, {"ready": False, "error": expected})
+    assert calls == [] and os.listdir(bundle.state) == []
+
+
+def test_key_check_reads_metadata_only(tmp_path, capsys):
+    # Content is the key read's business, after the marker: a non-PEM file
+    # with sound metadata passes the pre-marker check.
+    bundle = make_bundle(tmp_path)
+    _, key = _key_files(bundle.tmp)
+    key.write_bytes(b"not a key")
+    capsys.readouterr()
+    code = pr.main(["--plan", str(bundle.plan_path), "--publish"], transport=NoNetwork([]),
+                   jwt_encoder=fake_encoder, flags=FLAGS, env={pr.KEY_ENV: str(key)},
+                   tls_check=lambda: None)
+    out = json.loads(capsys.readouterr().out)
+    assert code == pr.EXIT_STOPPED
+    assert out["error"] == {"code": "private_key_not_pem", "phase": "credential"}
+
+
+def _trust_store(monkeypatch, cafile: Path, capath: Path) -> None:
+    monkeypatch.setattr(pr.ssl, "get_default_verify_paths", lambda: ssl.DefaultVerifyPaths(
+        str(cafile), str(capath), "SSL_CERT_FILE", str(cafile), "SSL_CERT_DIR", str(capath)))
+
+
+@pytest.mark.parametrize("case, expected", [
+    ("absent", "tls_trust_store_unavailable"), ("garbage", "tls_trust_store_unloadable"),
+])
+def test_publish_checks_the_trust_store_before_the_marker(tmp_path, capsys, monkeypatch, case,
+                                                          expected):
+    bundle = make_bundle(tmp_path)
+    _, key = _key_files(bundle.tmp)
+    cafile = bundle.tmp / "ca.pem"
+    if case == "garbage":
+        cafile.write_text("not a certificate\n")
+    _trust_store(monkeypatch, cafile, bundle.tmp / "no-ca-directory")
+    calls: list[str] = []
+    capsys.readouterr()
+    code = pr.main(["--plan", str(bundle.plan_path), "--publish"], transport=NoNetwork(calls),
+                   key_reader=lambda env: calls.append("secret"), jwt_encoder=fake_encoder,
+                   flags=FLAGS, env={pr.KEY_ENV: str(key)})
+    assert (code, json.loads(capsys.readouterr().out)) == (
+        pr.EXIT_REFUSED, {"ready": False, "error": expected})
+    assert calls == [] and os.listdir(bundle.state) == []
+
+
+def test_publish_with_the_real_key_reader_and_trust_check(tmp_path, capsys, monkeypatch):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    _, key = _key_files(bundle.tmp)
+    cafile = bundle.tmp / "ca.pem"
+    cafile.write_text("synthetic")
+    _trust_store(monkeypatch, cafile, bundle.tmp / "no-ca-directory")
+    loaded = []
+    monkeypatch.setattr(pr.ssl.SSLContext, "load_verify_locations",
+                        lambda self, cafile=None, capath=None, cadata=None:
+                        loaded.append((cafile, capath)))
+    capsys.readouterr()
+    code = pr.main(["--plan", str(bundle.plan_path), "--publish"], transport=fake,
+                   jwt_encoder=fake_encoder, flags=FLAGS, env={pr.KEY_ENV: str(key)})
+    assert code == pr.EXIT_OK and fake.labels() == HAPPY
+    assert loaded == [(str(cafile), None)]
+
+
+# --------------------------------------------------------------------------
 # Group 6: mutant discrimination. Each test pins one safety property so that
-# removing it changes the observable outcome (see the task report for runs).
+# removing it changes the observable outcome; the mutation runner at the end
+# of this file re-runs every named mutant against its focused tests.
 # --------------------------------------------------------------------------
 
 def test_upload_route_is_built_from_the_bound_id_not_the_reply(tmp_path, capsys):
@@ -1378,3 +1774,239 @@ def test_post_is_sent_once_even_when_the_response_is_lost(tmp_path, capsys):
     run(bundle, "publish", capsys, transport=fake)
     posts = [label for method, *_rest, label in fake.log if method == "POST"]
     assert posts == ["token", "create"]
+
+
+def _replace_first_asset(edit):
+    def apply(payload):
+        items = payload if isinstance(payload, list) else payload["assets"]
+        items[0] = edit(items[0])
+        return payload
+    return apply
+
+
+@pytest.mark.parametrize("target", ["assets#1", "release#2"])
+def test_inventory_binds_each_asset_to_the_id_its_upload_returned(tmp_path, capsys, target):
+    # Same name, size, type, digest and uploader, but not the asset we uploaded.
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.edit[target] = _replace_first_asset(lambda item: {**item, "id": item["id"] + 1000})
+    code, out = run(bundle, "publish", capsys, transport=fake)
+    assert code == pr.EXIT_STOPPED
+    assert out["error"] == {"code": "asset_inventory_mismatch", "phase": "inventory",
+                            "name": WHEEL}
+    assert "publish" not in fake.labels()
+
+
+def test_an_upload_reported_in_starter_state_is_not_confirmed(tmp_path, capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.edit["upload:" + WHEEL] = lambda p: {**p, "state": "starter"}
+    code, out = run(bundle, "publish", capsys, transport=fake)
+    assert code == pr.EXIT_UNCERTAIN and out["uncertain_phases"] == ["upload:" + WHEEL]
+    assert fake.labels()[-2:] == ["upload:" + WHEEL, "revoke"]
+
+
+def test_a_starter_state_asset_in_the_inventory_refuses_publication(tmp_path, capsys):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.edit["assets#1"] = _replace_first_asset(lambda item: {**item, "state": "starter"})
+    code, out = run(bundle, "publish", capsys, transport=fake)
+    assert code == pr.EXIT_STOPPED
+    assert out["error"] == {"code": "asset_mismatch", "phase": "inventory", "name": WHEEL}
+    assert "publish" not in fake.labels()
+
+
+def test_reconcile_through_main_builds_a_client_that_refuses_writes(tmp_path, capsys,
+                                                                    monkeypatch):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.lose.add("create")
+    assert run(bundle, "publish", capsys, transport=fake)[0] == pr.EXIT_UNCERTAIN
+    attempts: list[str] = []
+
+    def probe(self) -> int:
+        spec, data = self.p.assets[0]
+        self.client.bound_release_id = 900001
+        for attempt in (lambda: self.client.create_draft(TOKEN, "x"),
+                        lambda: self.client.upload(TOKEN, spec, data),
+                        lambda: self.client.publish(TOKEN, 900001)):
+            try:
+                attempt()
+                attempts.append("sent")
+            except pr.PublishError as exc:
+                attempts.append(exc.code)
+        return pr.EXIT_OK
+
+    monkeypatch.setattr(pr.Reconciliation, "_run", probe)
+    fake.lose.clear()
+    start = len(fake.log)
+    assert pr.main(["--plan", str(bundle.plan_path), "--reconcile"], transport=fake,
+                   key_reader=lambda env: KEY, jwt_encoder=fake_encoder, flags=FLAGS,
+                   env={}) == pr.EXIT_OK
+    assert attempts == ["readonly_write_refused"] * 3 and len(fake.log) == start
+
+
+class RecordingTransport:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    def send(self, method, url, headers, body, **kwargs):
+        self.sent.append((method, url))
+        return json_reply(201, {})
+
+
+def test_upload_rehashes_the_bytes_immediately_before_sending(tmp_path):
+    bundle, transport = make_bundle(tmp_path), RecordingTransport()
+    plan = pr.parse_plan(bundle.plan())
+    client = pr.GitHubClient(plan, transport)
+    client.bind_release(900001)
+    spec = plan.assets[0]
+    data = bundle.files[spec.name]
+    for changed in (bytes([data[0] ^ 1]) + data[1:], data + b"\x00", data[:-1]):
+        with pytest.raises(pr.Refusal) as caught:
+            client.upload(TOKEN, spec, changed)
+        assert caught.value.code == "upload_bytes_changed"
+    assert transport.sent == []
+
+
+def test_a_write_is_never_sent_twice_by_the_client(tmp_path):
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.lose.add("create")
+    client = pr.GitHubClient(pr.parse_plan(bundle.plan()), fake)
+    outcomes = []
+    for _ in range(2):
+        try:
+            client.create_draft(TOKEN, bundle.notes)
+            outcomes.append("sent")
+        except pr.PublishError as exc:
+            outcomes.append(type(exc).__name__ + ":" + exc.code)
+    assert outcomes == ["Uncertain:response_lost", "Refusal:write_replay_refused"]
+    assert fake.counts["create"] == 1
+
+
+# --------------------------------------------------------------------------
+# Mutation runner. Each named mutant is applied to a temporary copy of the
+# module and every focused test listed for it must then fail on an assertion
+# or pytest.fail. Any other exception is a harness error: it fails the runner
+# instead of counting as a kill. The control applies no mutation, and every
+# focused test must pass on that unmodified copy. Re-run: pytest -k mutant.
+# --------------------------------------------------------------------------
+
+MUTANTS = {
+    # name: (exact source text, replacement, focused tests as (name, params))
+    "M04_inventory_ignores_upload_ids": (
+        'name in confirmed and info["id"] == confirmed[name]["id"],', "name in confirmed,",
+        (("test_inventory_binds_each_asset_to_the_id_its_upload_returned",
+          {"target": "assets#1"}),
+         ("test_inventory_binds_each_asset_to_the_id_its_upload_returned",
+          {"target": "release#2"}))),
+    "M07_asset_state_unchecked": (
+        'and item.get("state") == "uploaded" and _int_eq(', "and _int_eq(",
+        (("test_an_upload_reported_in_starter_state_is_not_confirmed", {}),
+         ("test_a_starter_state_asset_in_the_inventory_refuses_publication", {}))),
+    "M08_reconcile_client_writable": (
+        'readonly=mode == "--reconcile")', "readonly=False)",
+        (("test_reconcile_through_main_builds_a_client_that_refuses_writes", {}),)),
+    "M22_upload_rehash_removed": (
+        '_need(len(data) == spec.size and sha256_hex(data) == spec.sha256, '
+        '"upload_bytes_changed")', "None",
+        (("test_upload_rehashes_the_bytes_immediately_before_sending", {}),)),
+    "release_author_unchecked": (
+        'check_author(release.get("author"), plan, "release_author_mismatch")', "None",
+        (("test_wrong_draft_from_create_is_uncertain_and_nothing_follows",
+          {"case": "author_login"}),)),
+    "release_source_unchecked": (
+        '_need(release.get("target_commitish") == plan.target, "release_source_mismatch")',
+        "None",
+        (("test_wrong_draft_from_create_is_uncertain_and_nothing_follows",
+          {"case": "source"}),)),
+    "asset_digest_unchecked": (
+        '_need(digest is None or digest == "sha256:" + spec.sha256,', "_need(True,",
+        (("test_wrong_upload_digest_is_uncertain_and_stops_uploading", {}),)),
+    "upload_url_unchecked": (
+        '_need(release.get("upload_url") == upload_template(plan, rid), "upload_url_mismatch")',
+        "None",
+        (("test_wrong_draft_from_create_is_uncertain_and_nothing_follows",
+          {"case": "upload_url_repository"}),)),
+    "intent_fsync_skipped": (
+        "self.fsync(self.fd)", "None",
+        (("test_every_write_follows_a_durable_intent", {}),)),
+    "write_replay_allowed": (
+        "if (method, url) in self._writes:", "if False:",
+        (("test_a_write_is_never_sent_twice_by_the_client", {}),)),
+    "failed_revocation_counted_as_success": (
+        '"published_verified" if self.cleanup == "token_revoked"',
+        '"published_verified" if True',
+        (("test_revocation_failure_is_recorded_and_never_success", {"fault": "publish_ok"}),)),
+    "inflight_write_not_uncertain": (
+        "self.uncertain.append(self.inflight)", "None",
+        (("test_lost_write_response_is_uncertain_and_never_retried",
+          {"label": "create", "when": "after_effect"}),)),
+    "cleanup_stage_not_contained": (
+        "except BaseException as exc:  # noqa: BLE001 - recorded in the receipt",
+        "except PublishError as exc:  # mutant",
+        (("test_interruption_inside_cleanup_still_revokes_and_writes_the_receipt",
+          {"case": "stop_record_after_read"}),)),
+    "receipt_write_not_contained": (
+        "except BaseException:  # noqa: BLE001 - an unpersisted receipt is reported",
+        "except PersistenceFailure:  # mutant",
+        (("test_interrupted_receipt_write_is_never_success", {}),)),
+    "signals_not_handled": (
+        'INTERRUPT_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")', "INTERRUPT_SIGNALS = ()",
+        (("test_signal_interrupts_once_and_cleanup_still_revokes",
+          {"case": "term_preconditions"}),)),
+    "signals_not_deferred": (
+        "if self._armed and not self._fired:", "if not self._fired:",
+        (("test_signal_during_setup_interrupts_before_any_secret_or_request", {}),
+         ("test_signals_during_cleanup_are_deferred_and_recorded", {}))),
+    "published_unverified_exits_as_stop": (
+        "return EXIT_PUBLISHED_UNVERIFIED", "return EXIT_STOPPED",
+        (("test_published_unverified_outranks_a_failed_revocation", {}),)),
+    "key_metadata_unchecked": (
+        "(key_check or check_private_key_file)(env)", "None",
+        (("test_publish_checks_key_metadata_before_the_marker", {"case": "group_readable"}),)),
+    "trust_store_unchecked": (
+        "(tls_check or check_tls_trust)()", "None",
+        (("test_publish_checks_the_trust_store_before_the_marker",
+          {"case": "garbage", "expected": "tls_trust_store_unloadable"}),)),
+}
+
+
+def _load_copy(source: str, directory: Path, name: str):
+    directory.mkdir()
+    path = directory / "publish_release.py"
+    path.write_text(source)
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _run_focused(module, test_name: str, params: dict, workdir: Path, capsys) -> None:
+    test = globals()[test_name]
+    accepted = inspect.signature(test).parameters
+    workdir.mkdir()
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setitem(globals(), "pr", module)  # every helper resolves pr late
+        fixtures = {"tmp_path": workdir, "capsys": capsys, "monkeypatch": monkeypatch}
+        test(**params, **{key: value for key, value in fixtures.items() if key in accepted})
+
+
+@pytest.mark.parametrize("mutant", ["control", *sorted(MUTANTS)])
+def test_mutant_is_killed_by_its_focused_tests(tmp_path, capsys, mutant):
+    source = MODULE_PATH.read_text()
+    base, name = tmp_path.resolve(), "publish_release_mutant_" + mutant
+    try:
+        if mutant == "control":
+            module = _load_copy(source, base / "module", name)
+            focused = dict.fromkeys((test, tuple(sorted(params.items())))
+                                    for *_site, tests in MUTANTS.values()
+                                    for test, params in tests)
+            for index, (test, params) in enumerate(focused):
+                _run_focused(module, test, dict(params), base / str(index), capsys)
+            return
+        original, replacement, tests = MUTANTS[mutant]
+        assert source.count(original) == 1, "mutation site moved; update MUTANTS"
+        module = _load_copy(source.replace(original, replacement), base / "module", name)
+        for index, (test, params) in enumerate(tests):
+            with pytest.raises((AssertionError, pytest.fail.Exception)):
+                _run_focused(module, test, params, base / str(index), capsys)
+    finally:
+        sys.modules.pop(name, None)

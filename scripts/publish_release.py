@@ -11,10 +11,30 @@ non-isolated startup is refused):
     --plan FILE --preflight   validate plan, bundle, review and runtime; no
                               secret read, network call or state write
     --plan FILE --publish     publish once, with durable intent and readback
-    --plan FILE --reconcile   GET-only comparison of GitHub with the plan
+    --plan FILE --reconcile   compare GitHub with the plan and the journal:
+                              GET requests plus its own token mint and
+                              revocation, and one local reconcile-NNN.json
+                              report; no release, asset or tag write, and
+                              no repair
     --write-plan --template FILE --out FILE
                               fill sizes, hashes and the publisher binding
                               into a new plan; the review is bound afterwards
+
+Exit codes:
+
+    0  --publish: published_verified with the token revoked; --reconcile:
+       published_complete, report written, token revoked
+    2  refused before any secret read or network call
+    3  stopped before publication with every write's outcome known; a
+       confirmed draft or assets may exist (see the receipt). --reconcile:
+       a definite state other than published_complete
+    4  uncertain: a write's outcome is unknown, or the receipt of a run that
+       wrote could not be persisted; only --reconcile may establish what
+       happened. --reconcile: unreadable or ambiguous
+    5  token revocation failed after a verified publication or a stop; the
+       token expires on its own within an hour
+    6  published, but the published readback did not verify (whatever the
+       revocation result, which the receipt records)
 
 Invariants, in the order a reviewer should check them:
 
@@ -23,6 +43,9 @@ Invariants, in the order a reviewer should check them:
   bundle files opened beneath the bundle directory without following
   symlinks, and the detached review that binds ``plan_core_sha256``. The
   uploaded bytes are the bytes hashed here; no path is reopened later.
+* ``--publish`` also checks, before it writes the start marker, the key
+  file's metadata (never its content) and that the TLS trust store loads,
+  so a local fault refuses instead of spending the reviewed plan.
 * The plan core is the canonical JSON of the plan without its ``review``
   member, so the plan can name its review and the review can name the plan.
 * Only https://api.github.com and https://uploads.github.com are reachable,
@@ -36,8 +59,11 @@ Invariants, in the order a reviewer should check them:
   retried, and only ``--reconcile`` may establish what happened.
 * Nothing is deleted or overwritten. The only DELETE is the revocation of
   the installation token, attempted on every exit path that holds one.
-  A hard kill (SIGKILL, power loss) is not covered: the token then expires
-  on its own within an hour.
+  SIGINT, SIGTERM and SIGHUP become one interruption while the remote steps
+  run; during setup and cleanup they are recorded and deferred, so neither
+  the stop record, the revocation nor the receipt is cut short. A hard kill
+  (SIGKILL, power loss) is not covered: the token then expires on its own
+  within an hour.
 """
 
 from __future__ import annotations
@@ -48,6 +74,7 @@ import json
 import os
 import platform
 import re
+import signal
 import ssl
 import stat
 import sys
@@ -103,6 +130,8 @@ TOKEN_MIN_LIFETIME = 50 * 60
 TOKEN_MAX_LIFETIME = 61 * 60
 
 EXIT_OK, EXIT_REFUSED, EXIT_STOPPED, EXIT_UNCERTAIN, EXIT_CLEANUP = 0, 2, 3, 4, 5
+EXIT_PUBLISHED_UNVERIFIED = 6
+INTERRUPT_SIGNALS = ("SIGINT", "SIGTERM", "SIGHUP")
 
 HEX40 = re.compile(r"[0-9a-f]{40}")
 HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -150,6 +179,22 @@ class PersistenceFailure(PublishError):
 
 class TransportError(Exception):
     """Network-level failure. The message is a fixed code, never response bytes."""
+
+
+class Interrupted(KeyboardInterrupt):
+    """SIGINT, SIGTERM or SIGHUP, converted into the one interruption path."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.signal = name
+
+
+def _stop_code(exc: BaseException) -> str:
+    if isinstance(exc, PublishError):
+        return exc.code
+    if isinstance(exc, KeyboardInterrupt):
+        return "interrupted"
+    return "unexpected_" + type(exc).__name__
 
 
 def _need(condition: Any, code: str, **details: Any) -> None:
@@ -816,12 +861,44 @@ class GitHubClient:
 # Credentials: App key -> JWT -> one repository-scoped installation token.
 # --------------------------------------------------------------------------
 
-def read_private_key(env: Mapping[str, str]) -> bytes:
-    """Read the App key named by AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE: owner-only, no links."""
+def check_private_key_file(env: Mapping[str, str]) -> str:
+    """Metadata only, never the content: every condition the key read enforces.
+
+    Set, in an owner-only directory, not a symlink, a regular single-link file
+    owned by this user with no group or other bits, readable and small enough.
+    """
     path = env.get(KEY_ENV)
     if not isinstance(path, str) or not path:
         raise Refusal("private_key_path_unset")
     check_directory(os.path.dirname(path), private=True, code="private_key_dir")
+    if os.path.realpath(path) != path:
+        raise Refusal("file_path_not_canonical")
+    try:
+        info = os.lstat(path)
+    except OSError:
+        raise Refusal("file_unreadable") from None
+    if not stat.S_ISREG(info.st_mode):
+        raise Refusal("special_file_refused")
+    if info.st_uid != os.getuid() or info.st_mode & 0o077 or info.st_nlink != 1:
+        raise Refusal("file_owner_mode_or_links_unsafe")
+    if info.st_size > MAX_KEY_BYTES:
+        raise Refusal("file_too_large")
+    if not os.access(path, os.R_OK):  # lstat above: not a symlink
+        raise Refusal("file_unreadable")
+    return path
+
+
+def check_tls_trust() -> None:
+    """The trust store the transport will use must load now, before any marker."""
+    try:
+        tls_context()
+    except (OSError, ValueError):  # ssl.SSLError is an OSError
+        raise Refusal("tls_trust_store_unloadable") from None
+
+
+def read_private_key(env: Mapping[str, str]) -> bytes:
+    """Read the App key named by AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE: owner-only, no links."""
+    path = check_private_key_file(env)
     data = read_path(path, limit=MAX_KEY_BYTES, private=True)
     _need(data.startswith(b"-----BEGIN ") and b"PRIVATE KEY-----" in data, "private_key_not_pem")
     return data
@@ -1063,6 +1140,53 @@ class StateDir:
 # Publication.
 # --------------------------------------------------------------------------
 
+class SignalGuard:
+    """SIGINT, SIGTERM and SIGHUP handlers for exactly the duration of one run.
+
+    While armed (the remote steps) the first signal raises ``Interrupted``;
+    at most one is ever raised. Outside that window (state setup, the stop
+    record, revocation, the receipt) a signal is only recorded, so it can
+    never cut cleanup short. A signal recorded before arming interrupts at
+    the moment of arming, before any secret read or request.
+    """
+
+    def __init__(self) -> None:
+        self.received: list[str] = []
+        self._armed = False
+        self._fired = False
+        self._previous: dict[int, Any] = {}
+
+    def install(self) -> None:
+        try:
+            for name in INTERRUPT_SIGNALS:
+                number = getattr(signal, name)
+                self._previous[number] = signal.signal(number, self._handle)
+        except (AttributeError, OSError, ValueError):  # e.g. not the main thread
+            self.restore()
+            raise Refusal("signal_handlers_unavailable") from None
+
+    def restore(self) -> None:
+        while self._previous:
+            number, handler = self._previous.popitem()
+            signal.signal(number, signal.SIG_DFL if handler is None else handler)
+
+    def _handle(self, signum: int, _frame: Any) -> None:
+        name = signal.Signals(signum).name
+        self.received.append(name)
+        if self._armed and not self._fired:
+            self._armed, self._fired = False, True
+            raise Interrupted(name)
+
+    def arm(self) -> None:
+        self._armed = True  # first, so a signal from here on raises itself
+        if self.received and not self._fired:
+            self._armed, self._fired = False, True
+            raise Interrupted(self.received[0])
+
+    def disarm(self) -> None:
+        self._armed = False
+
+
 class _Runner:
     def __init__(self, prepared: Prepared, client: GitHubClient, state: StateDir, *,
                  key_reader: Callable[..., bytes], jwt_encoder: Callable[..., Any],
@@ -1070,6 +1194,22 @@ class _Runner:
         self.p, self.plan, self.client, self.state = prepared, prepared.plan, client, state
         self.key_reader, self.jwt_encoder = key_reader, jwt_encoder
         self.clock, self.env = clock, env
+        self.signals = SignalGuard()
+
+    def run(self) -> int:
+        """The signal handlers exist for the run only; the previous ones return."""
+        try:
+            self.signals.install()
+        except Refusal as exc:
+            emit({"ready": False, "error": exc.code})
+            return EXIT_REFUSED
+        try:
+            return self._run()
+        finally:
+            self.signals.restore()
+
+    def _run(self) -> int:
+        raise NotImplementedError
 
 
 class Publication(_Runner):
@@ -1093,7 +1233,7 @@ class Publication(_Runner):
         self.verified = False
         self.facts: dict[str, Any] = {}
 
-    def run(self) -> int:
+    def _run(self) -> int:
         p = self.p
         self.started_at = utc_iso(self.clock())
         marker = {"schema": RECEIPT_SCHEMA, "started_at": self.started_at,
@@ -1109,12 +1249,36 @@ class Publication(_Runner):
         except PublishError as exc:
             emit({"ready": False, "error": exc.code, **exc.details})
             return EXIT_REFUSED
+        stop: BaseException | None = None
         try:
-            self._steps()
+            try:
+                self.signals.arm()
+                self._steps()
+            finally:
+                self.signals.disarm()
         except BaseException as exc:  # noqa: BLE001 - every stop must still clean up
-            self._stopped(exc)
-        self._revoke()
+            stop = exc
+        # Signals are deferred from here, and each stage is contained: a stop
+        # record cut short skips neither the revocation nor the receipt.
+        if stop is not None:
+            self._contain("stop_record", lambda: self._stopped(stop))
+        self._promote_inflight()
+        self._contain("revocation", self._revoke)
         return self._finish()
+
+    def _contain(self, stage: str, step: Callable[[], None]) -> None:
+        try:
+            step()
+        except BaseException as exc:  # noqa: BLE001 - recorded in the receipt
+            self.facts.setdefault("cleanup_faults", []).append(
+                {"stage": stage, "error": _stop_code(exc)})
+
+    def _promote_inflight(self) -> bool:
+        """A write sent but not durably confirmed is uncertain; idempotent."""
+        if self.inflight is None or self.inflight in self.uncertain:
+            return False
+        self.uncertain.append(self.inflight)
+        return True
 
     def _write(self, phase: str, call: Callable[[], Any],
                accept: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
@@ -1255,18 +1419,15 @@ class Publication(_Runner):
             self.facts["journal_incomplete"] = True
 
     def _stopped(self, exc: BaseException) -> None:
-        if isinstance(exc, PublishError):
-            code, details = exc.code, exc.details
-        elif isinstance(exc, KeyboardInterrupt):
-            code, details = "interrupted", {}
-        else:
-            code, details = "unexpected_" + type(exc).__name__, {}
+        code = _stop_code(exc)
+        details = dict(exc.details) if isinstance(exc, PublishError) else {}
+        if isinstance(exc, Interrupted):
+            details["signal"] = exc.signal
         self.error = {"code": code, "phase": self.phase, **details}
         # A write still in flight (sent, but not yet validated and durably
         # confirmed) is uncertain whatever stopped it, including a failed
         # confirmation fsync. A failed intent record never reaches the write.
-        if self.inflight is not None and self.inflight not in self.uncertain:
-            self.uncertain.append(self.inflight)
+        if self._promote_inflight():
             self._journal("uncertain", self.inflight, code=code,
                           observed_release_id=self.observed_release_id)
         self._journal("stopped", self.phase, code=code)
@@ -1297,6 +1458,8 @@ class Publication(_Runner):
 
     def _finish(self) -> int:
         plan, p = self.plan, self.p
+        if self.signals.received:
+            self.facts["signals"] = list(self.signals.received)
         receipt = {
             "schema": RECEIPT_SCHEMA, "route": ROUTE, "repository": plan.full_name,
             "repository_id": plan.repository_id, "tag": plan.tag,
@@ -1316,7 +1479,7 @@ class Publication(_Runner):
         try:
             self.state.create(RECEIPT, _evidence(receipt))
             persisted = True
-        except PersistenceFailure:
+        except BaseException:  # noqa: BLE001 - an unpersisted receipt is reported
             persisted = False
             if self.writes_started:
                 # Failed post-effect receipt persistence is never success.
@@ -1328,13 +1491,16 @@ class Publication(_Runner):
             return EXIT_OK
         if receipt["outcome"] == "uncertain":
             return EXIT_UNCERTAIN
+        if receipt["outcome"] == "published_unverified":
+            return EXIT_PUBLISHED_UNVERIFIED
         if self.cleanup == "revocation_failed":
             return EXIT_CLEANUP
         return EXIT_STOPPED
 
 
 # --------------------------------------------------------------------------
-# Reconciliation: GET-only, never repairs, never deletes.
+# Reconciliation: GitHub reads plus its own token; never repairs or deletes
+# a release, asset or tag.
 # --------------------------------------------------------------------------
 
 def read_journal(state_dir: str) -> dict[str, Any]:
@@ -1422,9 +1588,10 @@ def classify(plan: Plan, notes: str, journal: Mapping[str, Any],
 
 
 class Reconciliation(_Runner):
-    """Read-only: the client refuses every write except its own token mint/revoke."""
+    """No release, asset or tag writes: the client refuses every write but its
+    own token mint and revocation. The only local write is one report."""
 
-    def run(self) -> int:
+    def _run(self) -> int:
         plan, client = self.plan, self.client
         report: dict[str, Any] = {
             "schema": RECONCILE_SCHEMA, "at": utc_iso(self.clock()), "repository": plan.full_name,
@@ -1433,30 +1600,36 @@ class Reconciliation(_Runner):
             "action": "none taken; any repair or deletion is a release-authority decision"}
         token, cleanup = None, "no_token_minted"
         try:
-            jwt = open_app_session(client, plan, self.key_reader, self.jwt_encoder, self.clock,
-                                   self.env)
             try:
-                envelope = client.mint_token(jwt)
-            except Uncertain:
-                cleanup = "token_issuance_uncertain_expiry_limited"
-                raise
-            token = token_from_envelope(envelope)
-            _need(token is not None, "token_missing")
-            validate_token_envelope(envelope, plan, self.clock())
-            matches = scan_releases(client, token, plan)
-            observed: dict[str, Any] = {"matches": matches, "tag_ref": client.tag_ref(token),
-                                        "release": None, "assets": None}
-            if len(matches) == 1:
-                observed["release"] = client.release(token, matches[0]["id"])
-                observed["assets"] = client.release_assets(token, matches[0]["id"])
-            by_tag = client.release_by_tag(token)
-            latest = client.latest(token)
-            observed["by_tag_id"] = by_tag.get("id") if by_tag else None
-            observed["latest_id"] = latest.get("id") if latest else None
-            report["state"], report["facts"] = classify(plan, self.p.notes, report["journal"],
-                                                        observed)
+                self.signals.arm()
+                jwt = open_app_session(client, plan, self.key_reader, self.jwt_encoder,
+                                       self.clock, self.env)
+                try:
+                    envelope = client.mint_token(jwt)
+                    token = token_from_envelope(envelope)
+                except (Uncertain, KeyboardInterrupt):
+                    if token is None:
+                        cleanup = "token_issuance_uncertain_expiry_limited"
+                    raise
+                _need(token is not None, "token_missing")
+                validate_token_envelope(envelope, plan, self.clock())
+                matches = scan_releases(client, token, plan)
+                observed: dict[str, Any] = {"matches": matches,
+                                            "tag_ref": client.tag_ref(token),
+                                            "release": None, "assets": None}
+                if len(matches) == 1:
+                    observed["release"] = client.release(token, matches[0]["id"])
+                    observed["assets"] = client.release_assets(token, matches[0]["id"])
+                by_tag = client.release_by_tag(token)
+                latest = client.latest(token)
+                observed["by_tag_id"] = by_tag.get("id") if by_tag else None
+                observed["latest_id"] = latest.get("id") if latest else None
+                report["state"], report["facts"] = classify(plan, self.p.notes,
+                                                            report["journal"], observed)
+            finally:
+                self.signals.disarm()
         except BaseException as exc:  # noqa: BLE001 - reported, then cleaned up
-            report["error"] = exc.code if isinstance(exc, PublishError) else type(exc).__name__
+            report["error"] = _stop_code(exc)
         if token is not None:
             try:
                 client.revoke(token)
@@ -1464,6 +1637,8 @@ class Reconciliation(_Runner):
             except BaseException:  # noqa: BLE001 - recorded in the report
                 cleanup = "revocation_failed"
         report["cleanup"] = cleanup
+        if self.signals.received:
+            report["signals"] = list(self.signals.received)
         persisted = False
         for index in range(1, 1000):
             name = "reconcile-%03d.json" % index
@@ -1472,7 +1647,7 @@ class Reconciliation(_Runner):
             try:
                 self.state.create(name, _evidence(report))
                 persisted = True
-            except PersistenceFailure:
+            except BaseException:  # noqa: BLE001 - reported as not persisted
                 pass
             break
         emit({**report, "report_persisted": persisted})
@@ -1577,8 +1752,11 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None,
          key_reader: Callable[..., bytes] | None = None,
          jwt_encoder: Callable[..., Any] | None = None, clock: Callable[[], float] = time.time,
          env: Mapping[str, str] | None = None, flags: Any = None,
-         fsync: Callable[[int], None] | None = None) -> int:
+         fsync: Callable[[int], None] | None = None,
+         key_check: Callable[[Mapping[str, str]], Any] | None = None,
+         tls_check: Callable[[], Any] | None = None) -> int:
     script_path = os.path.abspath(__file__)
+    env = os.environ if env is None else env
     try:
         check_startup(sys.flags if flags is None else flags)
         mode, options = parse_args(list(sys.argv[1:] if argv is None else argv))
@@ -1586,6 +1764,11 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None,
             return write_plan(options["--template"], options["--out"], script_path)
         prepared = prepare(options["--plan"], mode=mode.removeprefix("--"),
                            script_path=script_path)
+        if mode == "--publish":
+            # After the start marker any local failure spends the reviewed
+            # plan, so what can be checked without the secret is checked now.
+            (key_check or check_private_key_file)(env)
+            (tls_check or check_tls_trust)()
     except PublishError as exc:
         emit({"ready": False, "error": exc.code, **exc.details})
         return EXIT_REFUSED
@@ -1604,7 +1787,7 @@ def main(argv: list[str] | None = None, *, transport: Transport | None = None,
     runner = Publication if mode == "--publish" else Reconciliation
     return runner(prepared, client, state, key_reader=key_reader or read_private_key,
                   jwt_encoder=jwt_encoder or default_jwt_encoder, clock=clock,
-                  env=os.environ if env is None else env).run()
+                  env=env).run()
 
 
 if __name__ == "__main__":
