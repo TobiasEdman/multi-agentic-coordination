@@ -106,6 +106,7 @@ _SAFE_LOCAL_CONFIG_PATTERNS = (
 _WHEEL_METADATA_NAMES = ("METADATA", "WHEEL", "entry_points.txt", "top_level.txt")
 _RUNTIME_TOOL_NAMES = ("docker", "git", "hash", "provisioner")
 _EXPECTED_CONSOLE_SCRIPTS = {
+    "agentic-review-workflow": "agentic_task.review_workflow:main",
     "agentic-coordinator-comment": "agentic_task.coordinator_comment:main",
     "agentic-active-binding": "agentic_task.active_binding:main",
     "agentic-claim-authority-mint": "agentic_task.claim_authority_mint:main",
@@ -132,6 +133,7 @@ _INSTALL_PROFILE_ENTRYPOINTS = {
         "agentic-coordinator-comment",
         "agentic-operator-sign",
         "agentic-policy-verify",
+        "agentic-review-workflow",
     ),
     "service": (
         "agentic-pilot-provision",
@@ -181,6 +183,7 @@ _INSTALL_PROFILE_IMPORT_PROBES = {
     "worker": ("cryptography", "jwt", "psycopg", "psycopg_binary", "uvicorn"),
 }
 _LAUNCHER_TOOL_PROFILES = {
+    "agentic-review-workflow": "operator",
     "agentic-coordinator-comment": "operator",
     "agentic-active-binding": "operator",
     "agentic-claim-authority-mint": "operator",
@@ -6771,6 +6774,46 @@ def _configure_watcher_environment(
     environment.update(values)
 
 
+_REVIEW_WORKFLOW_ROLES = {
+    "prepare": ("reviewer", "reader"),
+    "publish": ("reviewer", "reader", "coordinator"),
+    "integrate": ("reviewer", "reader", "coordinator"),
+    "observe": ("reader",),
+}
+
+
+def _review_workflow_arguments(arguments: list[str]) -> dict[str, str]:
+    """Closed operation/credential grammar, before importing the workflow."""
+    if (not arguments or not isinstance(arguments[0], str)
+            or arguments[0] not in _REVIEW_WORKFLOW_ROLES):
+        raise VerificationError("invalid-operation")
+    operation = arguments[0]
+    required = {"--repo", "--request-file", "--request-sha256", "--receipt"}
+    required.update(f"--{role}-key-file" for role in _REVIEW_WORKFLOW_ROLES[operation])
+    if len(arguments) != 1 + 2 * len(required):
+        raise VerificationError("invalid-options")
+    values = {"operation": operation}
+    for index in range(1, len(arguments), 2):
+        option, value = arguments[index:index + 2]
+        if (not isinstance(option, str) or option not in required or option in values
+                or not isinstance(value, str) or not value or value.startswith("-")):
+            raise VerificationError("invalid-options")
+        values[option] = value
+    if set(values) != required | {"operation"}:
+        raise VerificationError("invalid-options")
+    if re.fullmatch(r"[0-9a-f]{64}", values["--request-sha256"]) is None:
+        raise VerificationError("invalid-request-digest")
+    for option in required - {"--request-sha256"}:
+        raw = values[option]
+        try:
+            path = _absolute_normalized(Path(raw), "workflow path")
+        except (ValueError, OSError, VerificationError):
+            raise VerificationError("invalid-path") from None
+        if str(path) != raw:
+            raise VerificationError("invalid-path")
+    return values
+
+
 def _coordinator_comment_arguments(arguments: list[str]) -> dict[str, str]:
     """One exact grammar shared by the pre-import launcher and verified child."""
     required = {"--repo", "--intent-file", "--intent-sha256", "--body-file", "--key-file"}
@@ -6939,6 +6982,13 @@ def _require_bound_repo(
         raise VerificationError(
             "agentic-claim-authority-mint runs only as the launcher's internal mint step"
         )
+    if tool == "agentic-review-workflow":
+        if arguments == ["--help"]:
+            return False
+        values = _review_workflow_arguments(arguments)
+        if values["--repo"] != os.fspath(repo):
+            raise VerificationError("review workflow repository differs from verified --repo")
+        return False
     if not arguments:
         raise VerificationError("verified dispatch requires an explicit command")
     if arguments[0] in {"-h", "--help"}:
@@ -7239,6 +7289,13 @@ def main(argv: list[str] | None = None) -> int:
                 os.fspath(args.release_lock),
             ),
         )
+        if args.tool == "agentic-review-workflow":
+            environment["AGENTIC_VERIFIED_WORKFLOW_ROOTS"] = json.dumps([
+                os.fspath(args.repo), os.fspath(args.operator_prefix),
+                os.fspath(args.runtime_root), os.fspath(args.trust_root),
+                environment["AGENTIC_VERIFIED_GIT_DIR"],
+                environment["AGENTIC_VERIFIED_GIT_COMMON_DIR"],
+            ])
         if args.tool == "agentic-coordinator-comment":
             # Only this verified operator dispatch creates the context. Ambient
             # AGENTIC_* values are excluded by _trusted_environment's allowlist.
@@ -7400,7 +7457,9 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=args.repo,
                 environment=environment,
                 max_bytes=_MAX_COMMAND_OUTPUT_BYTES,
-                timeout=120,
+                # One workflow includes a 120s reader, separate cleanup,
+                # bounded writer requests and local-context rechecks.
+                timeout=600 if args.tool == "agentic-review-workflow" else 120,
             )
         except VerificationError as exc:
             print(f"verified toolchain refused execution: {exc}", file=sys.stderr)

@@ -154,6 +154,27 @@ through the reviewer App key at merge time.
 Availability: `agentic-coordinator-comment` is installed in all 0.7.7
 profiles. `agentic-task verdict` ships in the first release after 0.7.7.
 
+### Verified operator workflow (unreleased)
+
+The new [review workflow](verified-review-workflow.md) combines digest-bound
+preparation/publication, canonical gate integration and exact-operation
+observation under one operator-only entry point. It authenticates the reviewer
+App separately from the Coordinator that carries verdicts and performs merges.
+The actual reviewer still owns the reasoning and verdict; key possession in a
+shared operator account does not prove an isolated reviewing process.
+
+Use only the verified launcher and explicit role key files. `integrate` reads
+its own durable PASS and all current gate evidence; a prepared intent or
+selected verdict accessor is not permission to merge. `observe` confirms a
+historical comment or merge separately from whether its tuple is current and
+cannot prove which identical invocation caused an effect. Never republish an
+uncertain PASS automatically: a newer duplicate could supersede an intervening
+BLOCK. The workflow contract describes the deliberate reconciliation path.
+
+Source review, release publication, supported consumer upgrade and native
+Claude-reviewing-Codex/Codex-reviewing-Claude acceptance are separate milestones.
+The ordinary CLI and human-approval lane above retain their existing behavior.
+
 ## 2. Advisory CI review lane (optional)
 
 Copy `.github/workflows/agent-review.yml`, `.github/scripts/classify-pr.sh`

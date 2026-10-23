@@ -183,10 +183,21 @@ and human contributors.
 
    Provision each advertised install profile into a distinct prefix. The
    coordination prefix enables only agentic-task and agentic-continuity; the
-   operator prefix enables only policy verification, operator signing, and the
-   host active-binding command; the worker prefix enables only the host worker;
+   operator prefix enables policy verification, signing, host active-binding,
+   the internal claim mint, Coordinator comments, and the verified review workflow; the worker prefix enables only the host worker;
    the service profile is confined to the immutable service image. A launcher
    command is refused if its `--install-profile` does not match this matrix.
+
+   `agentic-review-workflow` has four closed operator operations: `prepare`,
+   `publish`, `integrate`, and read-only `observe`. Supply an explicit digest-bound
+   JSON request, a new exclusive receipt directory, and the operation's exact
+   reviewer/reader/Coordinator key-file options through the verified launcher.
+   Keys are owner-only files in a separate owner-only directory; no ambient
+   credential discovery is supported. The canonical gate and Coordinator-only
+   writes remain required. An uncertain receipt never authorizes an automatic
+   retry; `observe` reconciles the bound historical effect without writing it.
+   Release, consumer migration and actual two-runtime acceptance are separate
+   milestones; source tests alone do not establish an operational installation.
 
    Editable, symlinked, hard-linked, same-version-but-different, unrecorded,
    cached-bytecode, .pth, sitecustomize, extra wheel payload, and unexpected
