@@ -67,7 +67,10 @@ class DeploymentProfile:
                 _text(getattr(self, field.name), field.name)
         if (
             self.schema_version != "1"
-            or self.protection_selector != "github-classic-organization-v1"
+            or self.protection_selector not in {
+                "github-classic-organization-v1",
+                "personal-update-ruleset-plus-classic-v1",
+            }
         ):
             raise DeploymentProfileError("unsupported deployment profile or protection selector")
         if remote_identity(self.canonical_remote)[1:] != (
