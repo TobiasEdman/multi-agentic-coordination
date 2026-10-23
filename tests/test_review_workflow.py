@@ -1629,28 +1629,63 @@ def test_human_commit_message_matches_the_legacy_cli_byte_for_byte():
     assert 'f"Executed by {reviewer_runtime}; no cross-runtime review claimed.\\n\\n"' in source
 
 
+_PRINCIPAL_REFUSAL = "human approval must be authored directly by a trusted principal"
+_AUTHOR_REFUSAL = "human-approval: approval target or author runtime mismatch"
+_ONE_LINE_REFUSAL = "human approval needs exactly one canonical VERDICT line"
+HUMAN_REFUSAL_REASONS = {
+    "no-approval": "human approval comment is absent or ambiguous",
+    "block-after-approval": "review-decision",
+    "block-before-approval": "review-decision",
+    "block-only-in-final-read": "review-decision",
+    "approved-old-base": "tuple-unchanged",
+    "moved-live-base": "tuple-unchanged",
+    "edited": "durable verdict is an edited trusted carrier — refusing unknown history",
+    "app-posted": _PRINCIPAL_REFUSAL,
+    "non-principal": _PRINCIPAL_REFUSAL,
+    "coordinator-posted": _PRINCIPAL_REFUSAL,
+    "wrong-author-runtime": _AUTHOR_REFUSAL,
+    "approved-other-head": _AUTHOR_REFUSAL,
+    "moved-request-head": "verified-reader: pull target tuple changed",
+    "two-verdict-lines": _ONE_LINE_REFUSAL,
+    "hidden-block": _ONE_LINE_REFUSAL,
+    "edited-trusted-history": "later BLOCK history contains an edited trusted carrier — refusing unknown history",
+}
+
+
 @pytest.mark.parametrize("problem", (
     "no-approval", "block-after-approval", "block-before-approval", "approved-old-base", "moved-live-base",
     "edited", "app-posted", "non-principal", "coordinator-posted", "wrong-author-runtime",
     "approved-other-head", "moved-request-head", "two-verdict-lines", "hidden-block",
-    "edited-trusted-history",
+    "edited-trusted-history", "block-only-in-final-read",
 ))
 def test_human_approval_refusals_never_authenticate_coordinator(tmp_path, monkeypatch, pem, problem):
+    from agentic_task import review_workflow_reads as reads
+
     runtime = "codex"
     approval = principal_approval(runtime)
     history = [approval]
+    final_only = []
     case = human_case(tmp_path, monkeypatch, pem, runtime=runtime)
+    gate_results = []
+    real_gate = reads.human_approval_gate_reading
+
+    def recorded_gate(reader, now=None):
+        gate_results.append(real_gate(reader, now=now))
+        return gate_results[-1]
+
+    monkeypatch.setattr(reads, "human_approval_gate_reading", recorded_gate)
     if problem == "no-approval":
         history = [gate_fixtures.comment(11)]
     elif problem == "block-after-approval":
         history.append(objection(11, runtime))
     elif problem == "block-before-approval":
         history.insert(0, objection(9, runtime))
+    elif problem == "block-only-in-final-read":
+        # Posted after the JIT snapshot: only the full-history rescan sees it.
+        final_only.append(objection(11, runtime))
     elif problem in {"approved-old-base", "moved-live-base"}:
         # The canonical gate reads the complete carry-forward evidence, which
         # the ordinary mode could accept; the human mode must still refuse.
-        from agentic_task import review_workflow_reads as reads
-
         case.peer.reader.live = gate_fixtures.LIVE
         if problem == "approved-old-base":
             case.record["target"]["base_sha"] = gate_fixtures.LIVE
@@ -1685,12 +1720,15 @@ def test_human_approval_refusals_never_authenticate_coordinator(tmp_path, monkey
         stale = gate_fixtures.comment(5, body="An unrelated note.")
         stale["updated_at"] = datetime.fromtimestamp(read_fixtures.NOW - 5, timezone.utc).isoformat()
         history.insert(0, stale)
-    case.peer.reader.histories = [deepcopy(history) for _ in range(4)]
+    case.peer.reader.histories = [deepcopy(history) for _ in range(3)] + [deepcopy(history + final_only)]
     rewrite_request(case)
     result = run_case(case)
     assert not case.peer.errors
     assert result["success"] is False and result["effect"] == "refused", result
     assert result["error_code"] == "gate-refused", result
+    # Pin the refusing check, so a redundant later layer cannot mask a lost one.
+    [(allowed, failures, _snapshot)] = gate_results
+    assert allowed is False and failures == [HUMAN_REFUSAL_REASONS[problem]], failures
     assert result["approval_mode"] == "human" and result["human_approval_ref"] == HUMAN_REF
     assert "cross_runtime_review_replaced" not in result
     assert result["writer_cleanup"] == "not-attempted" and result["reader_cleanup"] == "completed"

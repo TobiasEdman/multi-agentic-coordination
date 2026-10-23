@@ -103,7 +103,9 @@ When the trigger event occurs, log it in the next checkpoint with the tag `[merg
 
 The supported way to execute this fallback is the human-approval mode of the
 operator-profile `agentic-review-workflow integrate` operation
-([verified review workflow](verified-review-workflow.md#human-approval-mode-task-0095)).
+([verified review workflow](verified-review-workflow.md#human-approval-mode-task-0095)),
+from the release that ships task 0095. Installed 0.7.7 has only the CLI route
+below.
 Its digest-bound request names the comment URL in
 `{"human_approval_ref": "<comment URL>"}`; there is no launcher option for it.
 Consumers whose policy requires verified dispatch can run only this route. The
