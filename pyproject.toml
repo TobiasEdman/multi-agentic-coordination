@@ -26,6 +26,8 @@ dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "ruff>=0.15,<0.16",
+    # Packaged workflow tests invoke the exact backend in this interpreter.
+    "setuptools==84.0.0",
 ]
 
 # Opt-in observability — wire OpenTelemetry only when OTEL_EXPORTER_OTLP_ENDPOINT
@@ -51,6 +53,7 @@ operator = [
 ]
 
 [project.scripts]
+agentic-review-workflow = "agentic_task.review_workflow:main"
 agentic-coordinator-comment = "agentic_task.coordinator_comment:main"
 agentic-task = "agentic_task.cli:main"
 agentic-continuity = "agentic_task.continuity:main"

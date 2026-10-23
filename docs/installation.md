@@ -270,6 +270,24 @@ for exact intent/body bindings, authenticated readback and uncertain outcomes.
 The source entry point is not an installed release: complete the documented
 release review and install fresh matching profiles before production use.
 
+## Verified review workflow (unreleased)
+
+`agentic-review-workflow` is an operator-profile source entry point for the
+closed `prepare`, `publish`, `integrate` and read-only `observe` operations.
+Run it only through the repository-bound verified launcher. Each invocation
+requires an explicit request file and SHA-256, a new receipt directory, and
+only the credential files required by that operation. No environment or home
+credential lookup is available. The coordination profile does not gain
+`author` or `integrate`.
+
+The [workflow contract](verified-review-workflow.md) defines exact JSON fields,
+credential modes, read profiles, canonical gate behavior and reconciliation.
+A successful source test does not activate this path: independently review the
+source, publish authenticated release artifacts, install fresh matching
+profiles, migrate the consumer lock, then execute both native runtime directions
+on designated disposable PRs. Confirm existing App grants before those runs;
+missing grants are a refusal, not permission to add them.
+
 ## Preview coordination protection
 
 The default is always a dry-run:
