@@ -134,9 +134,22 @@ class NoEffects:
 
 
 @pytest.mark.parametrize(
-    "context", [synthetic_business_app(), replace(PILOT_BOOTSTRAP, required_check_apps={"lint": 1})]
+    "context",
+    [
+        synthetic_business_app(),
+        replace(PILOT_BOOTSTRAP, required_check_apps={"lint": 1}),
+        replace(
+            synthetic_business_app(),
+            target_branch="main",
+            protection_selector="personal-update-ruleset-plus-classic-v1",
+        ),
+    ]
 )
-def test_active_entry_points_refuse_before_effects(context):
+def test_active_entry_points_refuse_before_effects(context, monkeypatch):
+    def forbidden_store(*args, **kwargs):
+        raise AssertionError("active store must not be constructed")
+
+    monkeypatch.setattr(service, "PostgresStore", forbidden_store)
     with pytest.raises(service.ConfigurationError):
         service.GovernanceBackendFactory(
             NoEffects(), b"s" * 32, canonical_remote=context.canonical_remote, context=context
@@ -167,12 +180,19 @@ def test_active_entry_points_refuse_before_effects(context):
         service.build_github_merge_gateway({}, registration_template(context), context=context)
     with pytest.raises(service.ConfigurationError):
         service.assignment_credential_issuer(b"s" * 32, NoEffects(), context=context)
-    with pytest.raises(service.ConfigurationError):
-        service.build_application({}, context=context)
+    monkeypatch.setattr(service, "database_dsn", lambda environment: "synthetic-dsn")
+    with pytest.raises(service.ConfigurationError, match="exact reviewed pilot deployment"):
+        service.build_application({"AGENTIC_DB_USER": "agentic_runtime"}, context=context)
 
 
-def test_synthetic_business_app_only_accepts_disabled_policy_evidence(tmp_path: Path):
+@pytest.mark.parametrize("personal", [False, True])
+def test_synthetic_business_app_only_accepts_disabled_policy_evidence(tmp_path: Path, personal):
     context = synthetic_business_app()
+    if personal:
+        context = replace(
+            context, target_branch="main",
+            protection_selector="personal-update-ruleset-plus-classic-v1",
+        )
     registration = {**registration_template(context), "emergency_stopped_at": None}
     bundle = {
         name: registration[name]
@@ -201,11 +221,18 @@ def test_synthetic_business_app_only_accepts_disabled_policy_evidence(tmp_path: 
     assert (
         policy is None
         and evidence["active"] is False
+        and evidence["protected_branch_verified"] is False
         and evidence["project_id"] == context.project_id
     )
     registration["enabled"] = True
     with pytest.raises(service.ConfigurationError):
         service.derive_policy_evidence(path, registration, b"s" * 32, context=context)
+    registration["emergency_stopped_at"] = "2026-01-01T00:00:00Z"
+    stopped, stopped_policy = service.derive_policy_evidence(
+        path, registration, b"s" * 32, context=context
+    )
+    assert stopped_policy is None
+    assert stopped["active"] is False and stopped["protected_branch_verified"] is False
     assert json.loads(path.read_text()) == bundle
 
 
@@ -225,3 +252,32 @@ def test_invalid_registration_template_has_no_effects():
             service.ensure_disabled_registration(
                 NoEffects(), {**template, **update}, context=context
             )
+
+
+def test_personal_selector_roundtrips_without_extending_active_authority():
+    context = replace(
+        synthetic_business_app(), target_branch="main",
+        protection_selector="personal-update-ruleset-plus-classic-v1",
+    )
+    raw = context.to_dict()
+    restored = DeploymentProfile.from_json(json.dumps(raw))
+    assert restored == context
+    assert set(raw) == set(PILOT_BOOTSTRAP.to_dict())
+    assert restored.schema_version == "1"
+    assert PILOT_BOOTSTRAP.protection_selector == "github-classic-organization-v1"
+    raw["required_check_apps"]["synthetic-ci"] = 42
+    assert restored.required_check_apps["synthetic-ci"] == 900001
+    with pytest.raises(TypeError):
+        restored.required_check_apps["synthetic-ci"] = 42
+    with pytest.raises(FrozenInstanceError):
+        restored.protection_selector = "github-classic-organization-v1"
+    with pytest.raises(DeploymentProfileError, match="exact reviewed"):
+        require_pilot(context)
+    with pytest.raises(DeploymentProfileError, match="exact reviewed"):
+        require_pilot(replace(
+            PILOT_BOOTSTRAP,
+            protection_selector="personal-update-ruleset-plus-classic-v1",
+        ))
+    rebound = pilot_context("https://github.com/ApprovedPilotOwner/example-consumer.git")
+    require_pilot(rebound)
+    assert rebound.protection_selector == "github-classic-organization-v1"

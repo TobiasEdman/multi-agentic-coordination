@@ -3476,3 +3476,168 @@ def test_unchanged_merge_effect_builder_rejects_synthetic_business_app(monkeypat
 
     with pytest.raises(pilot.ConfigurationError, match="registered pilot"):
         pilot_merge_recovery.build_dispatcher({"AGENTIC_GITHUB_APP_ID": "4242"}, Store(), object(), object())
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("emergency_stopped", [False, True])
+def test_personal_signed_fixture_never_activates_existing_consumers(
+    tmp_path, monkeypatch, enabled, emergency_stopped
+):
+    from test_personal_ruleset_policy import KEY, NOW, synthetic_snapshot, wire
+    from test_deployment_profile import registration_template
+
+    snapshot, arguments = synthetic_snapshot()
+    context = arguments["context"]
+    envelope = policy_verifier.build_personal_fixture_bundle(
+        KEY, snapshot_json=wire(snapshot), **arguments,
+        now=lambda: datetime.fromtimestamp(NOW, timezone.utc),
+    )
+    proof = pilot.consume_personal_fixture_bundle(
+        envelope, KEY, **arguments, now=lambda: NOW,
+    )
+    assert proof.policy_commit == arguments["expected_policy_commit"]
+    assert not hasattr(proof, "active")
+    path = tmp_path / "synthetic-personal-envelope.json"
+    path.write_bytes(envelope)
+    registration = {
+        **registration_template(context),
+        "enabled": enabled,
+        "emergency_stopped_at": "2026-01-01T00:00:00Z" if emergency_stopped else None,
+    }
+    loads = []
+    original_loader = pilot._load_json_object
+
+    def recording_loader(candidate, label):
+        loads.append((candidate, label))
+        return original_loader(candidate, label)
+
+    monkeypatch.setattr(pilot, "_load_json_object", recording_loader)
+    with pytest.raises(pilot.ConfigurationError, match="unexpected fields"):
+        pilot.derive_policy_evidence(
+            path, registration, KEY, context=context,
+            expected_integration_app_id=arguments["expected_integration_app_id"],
+            clock=lambda: NOW,
+        )
+    assert loads == [(path, "protected policy bundle")]
+
+    class ReadOnlyStore:
+        calls = 0
+
+        def registered_repository(self, project_id):
+            assert project_id == context.project_id
+            self.calls += 1
+            return dict(registration)
+
+        def __getattr__(self, name):
+            raise AssertionError(f"unexpected service effect: {name}")
+
+    store = ReadOnlyStore()
+    resolve = pilot.policy_evidence_resolver(
+        store, path, KEY, clock=lambda: NOW, allow_active=True,
+        expected_integration_app_id=arguments["expected_integration_app_id"],
+        context=context,
+    )
+    assert store.calls == 1
+    with pytest.raises(pilot.ConfigurationError, match="unexpected fields"):
+        resolve()
+    assert store.calls == 2
+    assert loads == [(path, "protected policy bundle")] * 2
+    assert path.read_bytes() == envelope
+
+
+def test_personal_resolver_preserves_only_inactive_v1_sentinel(tmp_path):
+    from test_personal_ruleset_policy import KEY, NOW, synthetic_context
+    from test_deployment_profile import registration_template
+
+    context = synthetic_context()
+    registration = {**registration_template(context), "emergency_stopped_at": None}
+    bundle = {name: registration[name] for name in (
+        "organization_id", "project_id", "canonical_remote",
+        "git_host_repository_id", "target_branch",
+    )}
+    bundle.update(
+        schema_version="1.0", policy=None, policy_commit=None,
+        verification=None, signature=None, verified_at=None, expires_at=None,
+    )
+    path = tmp_path / "synthetic-personal-inactive.json"
+    path.write_text(json.dumps(bundle))
+
+    class Store:
+        calls = 0
+
+        def registered_repository(self, project_id):
+            assert project_id == context.project_id
+            self.calls += 1
+            return dict(registration)
+
+    store = Store()
+    resolve = pilot.policy_evidence_resolver(
+        store, path, KEY, context=context, allow_active=True, clock=lambda: NOW,
+    )
+    inactive = resolve()
+    assert inactive["active"] is False
+    assert inactive["protected_branch_verified"] is False
+    registration["enabled"] = True
+    with pytest.raises(pilot.ConfigurationError, match="lacks protected-branch"):
+        resolve()
+    registration["emergency_stopped_at"] = "2026-01-01T00:00:00Z"
+    stopped = resolve()
+    assert stopped["active"] is False
+    assert stopped["protected_branch_verified"] is False
+    assert store.calls == 4
+    assert json.loads(path.read_text()) == bundle
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_personal_context_refuses_otherwise_valid_populated_v1(tmp_path, enabled):
+    from test_personal_ruleset_policy import KEY, NOW, synthetic_snapshot
+    from test_deployment_profile import registration_template
+
+    _, arguments = synthetic_snapshot()
+    context = arguments["context"]
+    policy = json.loads(arguments["policy_json"])
+    registration = {
+        **registration_template(context),
+        "enabled": enabled,
+        "active_policy_commit": arguments["expected_policy_commit"],
+        "active_policy_hash": pilot._canonical_hash(policy),
+        "policy_version": policy["policy_version"],
+        "emergency_stopped_at": None,
+    }
+    # Invented v1 assertions intentionally satisfy the remaining legacy checks.
+    # Only the explicit active-context guard must reject this synthetic bundle.
+    payload = {name: registration[name] for name in (
+        "organization_id", "project_id", "canonical_remote",
+        "git_host_repository_id", "target_branch",
+    )}
+    payload.update(
+        schema_version="1.0", policy=policy,
+        policy_commit=arguments["expected_policy_commit"],
+        verified_at=NOW, expires_at=NOW + 300,
+        verification={
+            "source": "authenticated-github-api",
+            "repository_full_name": f"{context.github_owner}/{context.github_repository}",
+            "repository_private": True,
+            "repository_owner_type": "Organization",
+            "organization_owned": True,
+            "default_branch": context.target_branch,
+            "branch_protected": True,
+            "branch_protection_hash": "c" * 64,
+            "protection": {name: True for name in pilot.REQUIRED_PROTECTION_ASSERTIONS},
+            "required_check_apps": dict(context.required_check_apps),
+            "integration_app_id": arguments["expected_integration_app_id"],
+            "integration_app_slug": context.integration_app_slug,
+            "policy_blob_sha": arguments["expected_policy_blob_sha"],
+        },
+    )
+    bundle = {**payload, "signature": policy_verifier.sign_bundle(payload, KEY)}
+    assert pilot._valid_policy_evidence_signature(bundle, KEY)
+    path = tmp_path / "synthetic-populated-v1.json"
+    original = json.dumps(bundle).encode()
+    path.write_bytes(original)
+    with pytest.raises(pilot.ConfigurationError, match="exact reviewed pilot deployment"):
+        pilot.derive_policy_evidence(
+            path, registration, KEY, context=context, clock=lambda: NOW,
+            expected_integration_app_id=arguments["expected_integration_app_id"],
+        )
+    assert path.read_bytes() == original
