@@ -1757,7 +1757,10 @@ def _verify_manifest(repo: Path, manifest: Mapping[str, Any]) -> None:
             if not fragment or not content.endswith(fragment):
                 raise InstallerError(f"managed block is not the expected suffix: {relative}")
             if content.count(BLOCK_START.encode()) != 1 or content.count(BLOCK_END.encode()) != 1:
-                raise InstallerError(f"duplicate managed block markers: {relative}")
+                raise InstallerError(
+                    f"managed artifact is not a packaged rendering: {relative}; "
+                    "duplicate managed block markers"
+                )
         elif _sha256(content) != artifact["after_sha256"]:
             raise InstallerError(f"managed artifact drifted: {relative}")
 

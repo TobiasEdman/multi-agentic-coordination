@@ -1120,7 +1120,10 @@ def test_duplicate_managed_markers_are_refused_without_mutation(
         else:
             installer.plan_materialize_receipt(drifted_consumer.primary, drifted_consumer.receipt)
 
-    assert str(refused.value) == f"duplicate managed block markers: {instruction}"
+    assert str(refused.value) == (
+        f"managed artifact is not a packaged rendering: {instruction}; "
+        "duplicate managed block markers"
+    )
     assert _snapshot(repo) == before_rollout
     assert _snapshot(drifted_consumer.primary) == before_primary
     assert drifted_consumer.receipt.read_bytes() == receipt
