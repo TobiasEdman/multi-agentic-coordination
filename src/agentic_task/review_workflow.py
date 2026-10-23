@@ -34,6 +34,11 @@ _PAYLOAD_FIELDS = {
     "integrate": set(),
     "observe": {"prior_receipt_file", "prior_receipt_sha256"},
 }
+# An integrate payload naming a principal's approval selects human-approval
+# mode. It is part of the digest-bound request, never a launcher option.
+_HUMAN_INTEGRATE_FIELDS = {"human_approval_ref"}
+_HUMAN_RECEIPT_FIELDS = {"approval_mode", "human_approval_ref", "human_approval_created_at",
+                         "executing_runtime", "reviewer_runtime", "cross_runtime_review_replaced"}
 
 
 class WorkflowError(ValueError):
@@ -121,6 +126,10 @@ class Request:
     coordinator: Any
     payload: Mapping[str, Any]
 
+    @property
+    def human_approval_ref(self) -> str | None:
+        return self.payload.get("human_approval_ref") if self.operation == "integrate" else None
+
     def expectations(self) -> dict[str, Any]:
         target = asdict(self.target)
         target["pr_number"] = target.pop("number")
@@ -131,7 +140,7 @@ class Request:
 
 
 def parse_request(data: bytes, operation: str) -> Request:
-    from agentic_task.review_workflow_reads import CoordinatorIdentity, WorkflowTarget
+    from agentic_task.review_workflow_reads import CoordinatorIdentity, WorkflowTarget, human_approval_ref
 
     _require(len(data) <= 32 * 1024, "request-too-large")
     record = _fields(_json(data), {"schema_version", "operation", "remote", "runtime", "target",
@@ -166,7 +175,14 @@ def parse_request(data: bytes, operation: str) -> Request:
         raise WorkflowError("invalid-identity") from None
     _require(reviewer["slug"] == canonical.RUNTIME_APP_SLUGS[runtime], "reviewer-runtime-mismatch")
     _require(coordinator.slug == "multi-agentic-coordinator", "untrusted-coordinator")
-    payload = _fields(record["payload"], _PAYLOAD_FIELDS[operation]).copy()
+    expected = _PAYLOAD_FIELDS[operation]
+    if operation == "integrate" and isinstance(record["payload"], dict) and record["payload"]:
+        expected = _HUMAN_INTEGRATE_FIELDS
+    payload = _fields(record["payload"], expected).copy()
+    if "human_approval_ref" in payload:
+        # The executing runtime is the approval's author; the gate binds the
+        # comment's author runtime to it, and its reviewer App to the slug.
+        _require(human_approval_ref(target, payload["human_approval_ref"]), "invalid-human-approval")
     for name, value in payload.items():
         if name.endswith("_file"):
             _path(value)
@@ -448,6 +464,26 @@ def _verdict(request: Request, decision: str, author: str) -> dict[str, str]:
     return result
 
 
+def _human_verdict(request: Request) -> dict[str, str]:
+    """The only tuple a human approval can carry: the request's, authored by its runtime."""
+    t = request.target
+    result = {"decision": "PASS", "work_object": f"{t.repo}#{t.number}",
+              "head_sha": t.head_sha, "base_ref_name": t.base_ref, "base_sha": t.base_sha,
+              "reviewer_runtime": "human", "author_runtime": request.runtime}
+    canonical.validate_verdict({**result, "durable_ref": "unpublished", "durable_ts": timestamp()})
+    return result
+
+
+def _human_commit_message(verdict: Mapping[str, Any], base_sha: str, runtime: str) -> str:
+    """The legacy CLI's human-approval message, byte for byte."""
+    return (
+        f"Human approval replaced cross-runtime review: {verdict['durable_ref']}\n\n"
+        f"Executed by {runtime}; no cross-runtime review claimed.\n\n"
+        f"Verified-by: authenticated human-approval gate on "
+        f"{verdict['head_sha']} against {base_sha}\n"
+    )
+
+
 def _writer_target(request: Request, *, gate_base: str | None = None):
     from agentic_task.github_app import OperatorCommentTarget
 
@@ -488,7 +524,7 @@ def _prior(inputs: BoundInputs) -> dict[str, Any]:
               "reader_cleanup", "writer_cleanup", "error_code"}
     optional = {"body_sha256", "intent_sha256", "comment_id", "comment_url", "tuple_current",
                 "selected_carrier", "selected_verdict_sha256", "selected_digest_kind",
-                "reviewed_base", "gate_base", "merge_sha", "parents"}
+                "reviewed_base", "gate_base", "merge_sha", "parents"} | _HUMAN_RECEIPT_FIELDS
     _require(isinstance(value, dict) and common <= value.keys()
              and value.keys() <= common | optional, "invalid-prior-receipt")
     _require(value["schema_version"] == "1" and value["operation"] in ("publish", "integrate")
@@ -509,6 +545,7 @@ def _prior(inputs: BoundInputs) -> dict[str, Any]:
         identifier = value.get("comment_id")
         _require(identifier is None or type(identifier) is int and 0 < identifier < 10**20,
                  "invalid-prior-comment")
+        _require(not _HUMAN_RECEIPT_FIELDS & value.keys(), "invalid-prior-publication")
     else:
         for field_name in ("reviewed_base", "gate_base"):
             item = value.get(field_name)
@@ -526,6 +563,18 @@ def _prior(inputs: BoundInputs) -> dict[str, Any]:
         _require(isinstance(value.get("selected_carrier"), str)
                  and re.fullmatch(rf"https://github\.com/{re.escape(t.repo)}/pull/{t.number}#issuecomment-[1-9][0-9]*",
                                   value["selected_carrier"]) is not None, "invalid-prior-carrier")
+        human = _HUMAN_RECEIPT_FIELDS & value.keys()
+        if human:
+            _require(human == _HUMAN_RECEIPT_FIELDS and value["approval_mode"] == "human"
+                     and value["human_approval_ref"] == value["selected_carrier"]
+                     and value["reviewer_runtime"] == "human"
+                     and value["executing_runtime"] == inputs.request.runtime
+                     and value["cross_runtime_review_replaced"] is True,
+                     "invalid-prior-human-approval")
+            try:
+                canonical.parse_ts(value["human_approval_created_at"])
+            except (ValueError, TypeError, AttributeError):
+                raise WorkflowError("invalid-prior-human-approval") from None
     return value
 
 
@@ -662,34 +711,57 @@ def _integrate(inputs: BoundInputs, receipt: OperationReceipt, *, sender, clock,
     from agentic_task.github_app import BoundedGitHubSender, PullIntegrationTransport
     from agentic_task.pull_integration import _commit_message
     from agentic_task.review_gate_reader import VerifiedGateReader
+    from agentic_task.review_workflow_reads import HumanApprovalGateReader, human_approval_gate_reading
 
     request = inputs.request
-    reader = VerifiedGateReader(
-        request.target.gate_target,
+    human = request.human_approval_ref
+    identities = dict(
         reviewer=app_identity(request.reviewer, inputs.keys["reviewer"]), runtime=request.runtime,
         read_app=app_identity(request.reader, inputs.keys["reader"]),
         installation_id=request.reader["installation_id"], sender=sender, clock=clock, monotonic=monotonic,
     )
-    receipt.persist(phase="gate-reading")
+    if human is None:
+        reader = VerifiedGateReader(request.target.gate_target, **identities)
+        receipt.persist(phase="gate-reading")
+    else:
+        reader = HumanApprovalGateReader(request.target.gate_target, approval_ref=human, **identities)
+        receipt.persist(phase="gate-reading", approval_mode="human", human_approval_ref=human)
     try:
-        allowed, failures, snapshot = canonical.merge_gate_reading(None, None, now=gate_now, reader=reader)
+        if human is None:
+            allowed, failures, snapshot = canonical.merge_gate_reading(None, None, now=gate_now, reader=reader)
+        else:
+            allowed, failures, snapshot = human_approval_gate_reading(reader, now=gate_now)
     finally:
         receipt.persist(reader_cleanup=reader.cleanup_status)
-    selected = reader.selected_verdict
+    # A refusing gate may leave no selected evidence; refuse on its result first.
     _require(allowed is True and not failures and isinstance(snapshot, dict)
-             and isinstance(selected, dict) and reader.cleanup_status == "completed", "gate-refused")
-    expected = _verdict(request, "PASS", selected["author_runtime"])
+             and reader.cleanup_status == "completed", "gate-refused")
+    selected = reader.selected_verdict
+    _require(isinstance(selected, dict), "gate-refused")
+    expected = (_verdict(request, "PASS", selected["author_runtime"]) if human is None
+                else _human_verdict(request))
     _require(all(selected.get(name) == value for name, value in expected.items()), "gate-tuple-mismatch")
+    _require(human is None or selected.get("durable_ref") == human, "gate-tuple-mismatch")
     _require(snapshot.get("head_sha") == request.target.head_sha
              and snapshot.get("base_ref_name") == request.target.base_ref, "gate-snapshot-mismatch")
     gate_base = snapshot.get("base_sha")
     _require(isinstance(gate_base, str) and re.fullmatch(r"[0-9a-f]{40}", gate_base) is not None,
              "gate-base-invalid")
+    # The evaluator already refuses a human carry-forward; restated where the
+    # writer's first parent is bound, so neither check can silently lapse.
+    _require(human is None or gate_base == selected["base_sha"], "human-approval-base-changed")
     inputs.recheck()
-    receipt.persist(phase="integration-authorized", selected_carrier=selected["durable_ref"],
-                    selected_verdict_sha256=_sha256(_encoded(selected)),
-                    selected_digest_kind="normalized-selected-verdict-v1",
-                    reviewed_base=selected["base_sha"], gate_base=gate_base)
+    authorized = dict(selected_carrier=selected["durable_ref"],
+                      selected_verdict_sha256=_sha256(_encoded(selected)),
+                      selected_digest_kind="normalized-selected-verdict-v1",
+                      reviewed_base=selected["base_sha"], gate_base=gate_base)
+    if human is not None:
+        authorized.update(executing_runtime=request.runtime, reviewer_runtime="human",
+                          human_approval_created_at=selected["durable_ts"],
+                          cross_runtime_review_replaced=True)
+    receipt.persist(phase="integration-authorized", **authorized)
+    message = (_commit_message(selected, gate_base) if human is None
+               else _human_commit_message(selected, gate_base, request.runtime))
     writer = PullIntegrationTransport(_writer_target(request, gate_base=gate_base),
                                        private_key_pem=inputs.keys["coordinator"],
                                        sender=(sender if sender is not None else
@@ -701,7 +773,7 @@ def _integrate(inputs: BoundInputs, receipt: OperationReceipt, *, sender, clock,
         writer.open_publisher()
         inputs.recheck()
         receipt.persist(phase="integration-intent", effect="attempted")
-        result = writer.integrate(commit_message=_commit_message(selected, gate_base))
+        result = writer.integrate(commit_message=message)
         confirmed = True
         receipt.persist(phase="integration-confirmed", effect="confirmed",
                         merge_sha=result["sha"], parents=result["parents"])

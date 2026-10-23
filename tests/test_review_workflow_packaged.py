@@ -137,6 +137,9 @@ def run_fixture(workflow_run, parse_arguments):
             if state.get("block_ci"):
                 peer.reader.rollup_pages[0][0]["conclusion"] = "FAILURE"
                 peer.reader.run_pages[0][0]["conclusion"] = "failure"
+            if state.get("human"):
+                # Selection, declared gates, JIT snapshot and full-history rescan.
+                peer.reader.histories = [[state["human"]] for _ in range(4)]
     result = workflow_run(values, sender=peer, clock=lambda: peer.clock, monotonic=lambda: peer.monotonic)
     state = json.loads(SERVER_STATE.read_bytes()) if SERVER_STATE.exists() else {}
     if operation == "publish" and peer.artifact is not None:
@@ -362,7 +365,7 @@ def packaged_workflow(candidate_launcher, tmp_path, pem, monkeypatch):
                            server_state=tmp_path / "synthetic-server-state.json", captures=tmp_path)
 
 
-def request_for(fixture, runtime, operation, *, prior=None):
+def request_for(fixture, runtime, operation, *, prior=None, human=None, receipt=None):
     roots = fixture.roots
     target = asdict(read_fixtures.target())
     for old, new in (("number", "pr_number"), ("pull_id", "pr_id"), ("pull_node_id", "pr_node_id")):
@@ -377,17 +380,19 @@ def request_for(fixture, runtime, operation, *, prior=None):
                    "intent_file": str(intent), "intent_sha256": sha(intent.read_bytes())}
     elif operation == "observe":
         payload = {"prior_receipt_file": str(prior), "prior_receipt_sha256": sha(prior.read_bytes())}
+    elif human is not None:
+        payload = {"human_approval_ref": human}
     record = {"schema_version": "1", "operation": operation, "remote": "origin", "runtime": runtime,
               "target": target, "reviewer": {"app_id": 11, "node_id": "reviewer-node",
               "slug": "multi-agentic-reviewer-" + runtime},
               "reader": {"app_id": 12, "node_id": "read-node", "slug": "reader-app", "installation_id": 13},
               "coordinator": asdict(read_fixtures.coordinator()), "payload": payload}
-    path = roots["inputs"] / (operation + ".json")
+    path = roots["inputs"] / ((receipt or operation) + ".json")
     path.write_text(json.dumps(record))
     path.chmod(0o600)
     roles = ("reader",) if operation == "observe" else ("reviewer", "reader") if operation == "prepare" else ("reviewer", "reader", "coordinator")
     arguments = [operation, "--repo", str(fixture.base.repo), "--request-file", str(path),
-                 "--request-sha256", sha(path.read_bytes()), "--receipt", str(roots["receipts"] / operation)]
+                 "--request-sha256", sha(path.read_bytes()), "--receipt", str(roots["receipts"] / (receipt or operation))]
     for role in roles:
         arguments += ["--" + role + "-key-file", str(roots["keys"] / (role + ".pem"))]
     return arguments
@@ -469,3 +474,41 @@ def test_packaged_verifier_refuses_tamper_and_wrong_profile_before_child(package
     status, captured = invoke(fixture, arguments, capsys)
     assert status == 1 and "wheel differs" in captured.err and not captured.out
     assert not (fixture.roots["receipts"] / "prepare").exists()
+
+
+HUMAN_REF = "https://github.com/fixture/repository/pull/7#issuecomment-10"
+
+
+def principal_approval(runtime):
+    return {"id": 10, "html_url": HUMAN_REF,
+            "issue_url": "https://api.github.com/repos/fixture/repository/issues/7",
+            "user": {"login": "TobiasEdman", "type": "User"}, "performed_via_github_app": None,
+            "created_at": read_fixtures.STAMP, "updated_at": read_fixtures.STAMP,
+            "body": f"VERDICT PASS fixture/repository#7 head={read_fixtures.HEAD} baseRefName=main "
+                    f"base={read_fixtures.BASE} reviewer=human author={runtime}"}
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_actual_built_wheel_executes_human_approval_only_when_requested(packaged_workflow, capsys, runtime):
+    """Task 0095, end to end without gh, a shell, PATH or ambient credentials."""
+    fixture = packaged_workflow
+    fixture.server_state.write_text(json.dumps({"human": principal_approval(runtime)}))
+    # The ordinary mode never reaches the principal's comment, even when it is the only PASS.
+    value = output(fixture, request_for(fixture, runtime, "integrate", receipt="ordinary"), capsys, success=False)
+    result, evidence = value["result"], value["fixture_evidence"]
+    assert result["effect"] == "refused" and result["error_code"] == "gate-refused"
+    assert "approval_mode" not in result and "human_approval_ref" not in result
+    assert all(call[0] == "reader" for call in evidence["calls"])
+    value = output(fixture, request_for(fixture, runtime, "integrate", human=HUMAN_REF), capsys)
+    result, evidence = value["result"], value["fixture_evidence"]
+    assert result["effect"] == "confirmed" and result["reader_cleanup"] == result["writer_cleanup"] == "completed"
+    assert result["approval_mode"] == "human" and result["human_approval_ref"] == result["selected_carrier"] == HUMAN_REF
+    assert result["reviewer_runtime"] == "human" and result["executing_runtime"] == runtime
+    assert result["cross_runtime_review_replaced"] is True
+    assert result["merge_sha"] == read_fixtures.MERGE and result["parents"] == [read_fixtures.BASE, read_fixtures.HEAD]
+    [put] = [call for call in evidence["calls"] if call[1] == "PUT"]
+    assert put[3]["commit_message"].startswith(f"Human approval replaced cross-runtime review: {HUMAN_REF}\n")
+    assert sum(call[2] == "/repos/fixture/repository/issues/comments/10" for call in evidence["calls"]) == 1
+    prior = fixture.roots["receipts"] / "integrate/receipt.json"
+    value = output(fixture, request_for(fixture, runtime, "observe", prior=prior), capsys)
+    assert value["result"]["effect"] == "confirmed" and value["result"]["writer_cleanup"] == "not-attempted"

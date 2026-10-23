@@ -1547,3 +1547,287 @@ def test_writer_refuses_second_attempt_even_when_first_response_is_lost_before_e
     finally:
         writer.close_publisher()
     assert not case.peer.errors
+
+
+# Human-approval mode (task 0095). The principal's comment replaces only
+# cross-runtime review; every other gate phase is the canonical one.
+
+HUMAN_REF = "https://github.com/fixture/repository/pull/7#issuecomment-10"
+
+
+def principal_approval(runtime, *, identifier=10, head=read_fixtures.HEAD, base=read_fixtures.BASE,
+                       author=None, login="TobiasEdman", body=None):
+    value = gate_fixtures.comment(identifier, author=login, body=body if body is not None else (
+        f"VERDICT PASS fixture/repository#7 head={head} baseRefName=main base={base} "
+        f"reviewer=human author={author or runtime}"))
+    value["user"] = {"login": login, "type": "User"}
+    value["performed_via_github_app"] = None
+    return value
+
+
+def objection(identifier, runtime):
+    reviewer = "claude" if runtime == "codex" else "codex"
+    value = gate_fixtures.comment(identifier, body=(
+        f"VERDICT BLOCK fixture/repository#7 head={read_fixtures.HEAD} baseRefName=main "
+        f"base={read_fixtures.BASE} reviewer={reviewer} author={runtime}"))
+    value["created_at"] = value["updated_at"] = datetime.fromtimestamp(read_fixtures.NOW - 10, timezone.utc).isoformat()
+    return value
+
+
+def human_case(tmp_path, monkeypatch, pem, *, runtime="codex", history=None):
+    case = writing_case(tmp_path, monkeypatch, pem, operation="integrate", runtime=runtime)
+    history = [principal_approval(runtime)] if history is None else history
+    # Selection, declared gates, the JIT snapshot and the full-history rescan.
+    case.peer.reader.histories = [deepcopy(history) for _ in range(4)]
+    case.record["payload"] = {"human_approval_ref": HUMAN_REF}
+    rewrite_request(case)
+    return case
+
+
+def put_bodies(peer):
+    return [body for role, method, _path, body in peer.calls if role == "writer" and method == "PUT"]
+
+
+@pytest.mark.parametrize("runtime", ("claude", "codex"))
+def test_human_approval_integrates_once_and_records_the_replaced_review(tmp_path, monkeypatch, pem, runtime):
+    case = human_case(tmp_path, monkeypatch, pem, runtime=runtime)
+    result = run_case(case)
+    assert not case.peer.errors
+    assert result["success"] is True, result
+    assert result["effect"] == "confirmed" and result["reader_cleanup"] == result["writer_cleanup"] == "completed"
+    assert case.peer.reader.comment_phase == 4
+    assert result["runtime"] == runtime and result["reviewer"]["slug"] == canonical.RUNTIME_APP_SLUGS[runtime]
+    assert result["approval_mode"] == "human" and result["human_approval_ref"] == HUMAN_REF
+    assert result["selected_carrier"] == HUMAN_REF and result["reviewer_runtime"] == "human"
+    assert result["executing_runtime"] == runtime and result["cross_runtime_review_replaced"] is True
+    assert result["human_approval_created_at"] == gate_fixtures.STAMP
+    assert result["reviewed_base"] == result["gate_base"] == read_fixtures.BASE
+    assert result["merge_sha"] == read_fixtures.MERGE and result["parents"] == [read_fixtures.BASE, read_fixtures.HEAD]
+    [body] = put_bodies(case.peer)
+    assert body["commit_message"] == (
+        f"Human approval replaced cross-runtime review: {HUMAN_REF}\n\n"
+        f"Executed by {runtime}; no cross-runtime review claimed.\n\n"
+        f"Verified-by: authenticated human-approval gate on {read_fixtures.HEAD} against {read_fixtures.BASE}\n")
+    reader_cleanup = next(i for i, call in enumerate(case.peer.calls) if call[:3] == ("reader", "DELETE", "/installation/token"))
+    writer_mint = next(i for i, call in enumerate(case.peer.calls) if call[:3] == ("writer", "POST", "/app/installations/21/access_tokens"))
+    assert reader_cleanup < writer_mint
+    persisted_result(case, result)
+
+
+def test_human_commit_message_matches_the_legacy_cli_byte_for_byte():
+    verdict = {"durable_ref": HUMAN_REF, "head_sha": read_fixtures.HEAD}
+    # The literal in pull_integration.integrate, which this task does not change.
+    legacy = (
+        f"Human approval replaced cross-runtime review: {HUMAN_REF}\n\n"
+        f"Executed by claude; no cross-runtime review claimed.\n\n"
+        f"Verified-by: authenticated human-approval gate on "
+        f"{read_fixtures.HEAD} against {read_fixtures.BASE}\n"
+    )
+    assert workflow._human_commit_message(verdict, read_fixtures.BASE, "claude") == legacy
+    source = Path(workflow.__file__).with_name("pull_integration.py").read_text()
+    assert 'f"Human approval replaced cross-runtime review: {human_approval_ref}\\n\\n"' in source
+    assert 'f"Executed by {reviewer_runtime}; no cross-runtime review claimed.\\n\\n"' in source
+
+
+@pytest.mark.parametrize("problem", (
+    "no-approval", "block-after-approval", "block-before-approval", "approved-old-base", "moved-live-base",
+    "edited", "app-posted", "non-principal", "coordinator-posted", "wrong-author-runtime",
+    "approved-other-head", "moved-request-head", "two-verdict-lines", "hidden-block",
+    "edited-trusted-history",
+))
+def test_human_approval_refusals_never_authenticate_coordinator(tmp_path, monkeypatch, pem, problem):
+    runtime = "codex"
+    approval = principal_approval(runtime)
+    history = [approval]
+    case = human_case(tmp_path, monkeypatch, pem, runtime=runtime)
+    if problem == "no-approval":
+        history = [gate_fixtures.comment(11)]
+    elif problem == "block-after-approval":
+        history.append(objection(11, runtime))
+    elif problem == "block-before-approval":
+        history.insert(0, objection(9, runtime))
+    elif problem in {"approved-old-base", "moved-live-base"}:
+        # The canonical gate reads the complete carry-forward evidence, which
+        # the ordinary mode could accept; the human mode must still refuse.
+        from agentic_task import review_workflow_reads as reads
+
+        case.peer.reader.live = gate_fixtures.LIVE
+        if problem == "approved-old-base":
+            case.record["target"]["base_sha"] = gate_fixtures.LIVE
+        real_init = reads.HumanApprovalGateReader.__init__
+
+        def bind_fixture_to_production_reader(self, *args, **kwargs):
+            real_init(self, *args, **kwargs)
+            case.peer.reader.reader = self  # The peer keys its API version on this state.
+
+        monkeypatch.setattr(reads.HumanApprovalGateReader, "__init__", bind_fixture_to_production_reader)
+    elif problem == "edited":
+        approval["updated_at"] = datetime.fromtimestamp(read_fixtures.NOW - 5, timezone.utc).isoformat()
+    elif problem == "app-posted":
+        approval["performed_via_github_app"] = {"id": 100}
+    elif problem == "non-principal":
+        history = [principal_approval(runtime, login="someone-else")]
+    elif problem == "coordinator-posted":
+        approval["user"] = {"login": "multi-agentic-coordinator[bot]", "type": "Bot"}
+        approval["performed_via_github_app"] = {"id": 20}
+    elif problem == "wrong-author-runtime":
+        history = [principal_approval(runtime, author="claude")]
+    elif problem == "approved-other-head":
+        history = [principal_approval(runtime, head="9" * 40)]
+    elif problem == "moved-request-head":
+        case.record["target"]["head_sha"] = "9" * 40
+    elif problem == "two-verdict-lines":
+        line = approval["body"]
+        approval["body"] = line + "\n" + line
+    elif problem == "hidden-block":
+        approval["body"] += "\n> " + objection(11, runtime)["body"]
+    elif problem == "edited-trusted-history":
+        stale = gate_fixtures.comment(5, body="An unrelated note.")
+        stale["updated_at"] = datetime.fromtimestamp(read_fixtures.NOW - 5, timezone.utc).isoformat()
+        history.insert(0, stale)
+    case.peer.reader.histories = [deepcopy(history) for _ in range(4)]
+    rewrite_request(case)
+    result = run_case(case)
+    assert not case.peer.errors
+    assert result["success"] is False and result["effect"] == "refused", result
+    assert result["error_code"] == "gate-refused", result
+    assert result["approval_mode"] == "human" and result["human_approval_ref"] == HUMAN_REF
+    assert "cross_runtime_review_replaced" not in result
+    assert result["writer_cleanup"] == "not-attempted" and result["reader_cleanup"] == "completed"
+    assert not any(role == "writer" for role, _, _, _ in case.peer.calls)
+    persisted_result(case, result)
+
+
+def test_human_base_restatement_refuses_an_allowing_gate_on_a_moved_base(tmp_path, monkeypatch, pem):
+    """Defense in depth: the writer's first parent is bound to the approved base."""
+    from agentic_task import review_workflow_reads as reads
+
+    case = human_case(tmp_path, monkeypatch, pem)
+    real = reads.human_approval_gate_reading
+
+    def allowing(reader, now=None):
+        allowed, failures, snapshot = real(reader, now=now)
+        assert allowed is True and not failures
+        return True, [], {**snapshot, "base_sha": gate_fixtures.LIVE}
+
+    monkeypatch.setattr(reads, "human_approval_gate_reading", allowing)
+    result = run_case(case)
+    assert result["success"] is False and result["error_code"] == "human-approval-base-changed"
+    assert not any(role == "writer" for role, _, _, _ in case.peer.calls)
+
+
+def test_ordinary_integrate_never_reaches_human_approval(tmp_path, monkeypatch, pem):
+    from agentic_task import review_workflow_reads as reads
+
+    case = writing_case(tmp_path, monkeypatch, pem, operation="integrate")
+    case.peer.reader.histories = [[principal_approval("codex")] for _ in range(4)]
+    reached = []
+    monkeypatch.setattr(reads, "human_approval_gate_reading",
+                        lambda *a, **k: reached.append(True) or (True, [], {}))
+    monkeypatch.setattr(reads.HumanApprovalGateReader, "__init__",
+                        lambda *a, **k: reached.append(True) or None)
+    result = run_case(case)
+    assert not reached
+    assert result["success"] is False and result["error_code"] == "gate-refused"
+    assert "approval_mode" not in result and "human_approval_ref" not in result
+    assert not any(role == "writer" for role, _, _, _ in case.peer.calls)
+
+
+def test_canonical_gate_refuses_the_human_reader_type(pem):
+    from agentic_task.review_gate_reader import AppIdentity
+    from agentic_task.review_workflow_reads import HumanApprovalGateReader
+
+    target = read_fixtures.target().gate_target
+    reader = HumanApprovalGateReader(
+        target, approval_ref=HUMAN_REF, runtime="codex", installation_id=13,
+        reviewer=AppIdentity(11, "reviewer-node", canonical.RUNTIME_APP_SLUGS["codex"], pem),
+        read_app=AppIdentity(12, "read-node", "reader-app", pem), sender=lambda *a: pytest.fail("no I/O"))
+    allowed, failures, snapshot = canonical.merge_gate_reading(None, None, reader=reader)
+    assert allowed is False and snapshot is None
+    assert failures == ["reader must be the fixed authenticated VerifiedGateReader"]
+    with pytest.raises(canonical.ProtocolError, match="exact PR"):
+        HumanApprovalGateReader(
+            target, approval_ref=HUMAN_REF.replace("pull/7", "pull/8"), runtime="codex", installation_id=13,
+            reviewer=AppIdentity(11, "reviewer-node", canonical.RUNTIME_APP_SLUGS["codex"], pem),
+            read_app=AppIdentity(12, "read-node", "reader-app", pem))
+
+
+def _human_request_bytes(case, payload_json):
+    record = deepcopy(case.record)
+    record["payload"] = "__PAYLOAD__"
+    return json.dumps(record, sort_keys=True).replace('"__PAYLOAD__"', payload_json).encode()
+
+
+@pytest.mark.parametrize("payload_json, code", (
+    ('{"human_approval_ref": "%s", "human_approval_ref": "%s"}' % (HUMAN_REF, HUMAN_REF), "invalid-json"),
+    ('{"human_approval_ref": "%s", "mode": "human"}' % HUMAN_REF, "invalid-schema"),
+    ('{"approval": "%s"}' % HUMAN_REF, "invalid-schema"),
+    ('{"human_approval_ref": null}', "invalid-human-approval"),
+    ('{"human_approval_ref": ["%s"]}' % HUMAN_REF, "invalid-human-approval"),
+    ('{"human_approval_ref": "%s"}' % HUMAN_REF.replace("pull/7", "pull/8"), "invalid-human-approval"),
+    ('{"human_approval_ref": "%s"}' % HUMAN_REF.replace("fixture/", "other/"), "invalid-human-approval"),
+    ('{"human_approval_ref": "%s"}' % HUMAN_REF.replace("https:", "http:"), "invalid-human-approval"),
+    ('{"human_approval_ref": "%s"}' % HUMAN_REF.replace("-10", "-0"), "invalid-human-approval"),
+    ('{"human_approval_ref": "%s"}' % HUMAN_REF.replace("#issuecomment-10", "#discussion_r10"), "invalid-human-approval"),
+    ('{"human_approval_ref": "%s\\n"}' % HUMAN_REF, "invalid-human-approval"),
+    ('{"human_approval_ref": "%s "}' % HUMAN_REF, "invalid-human-approval"),
+))
+def test_human_approval_fields_refuse_before_credentials_or_http(tmp_path, monkeypatch, pem, payload_json, code):
+    case = human_case(tmp_path, monkeypatch, pem)
+    data = _human_request_bytes(case, payload_json)
+    case.request_path.write_bytes(data)
+    case.values["--request-sha256"] = hashlib.sha256(data).hexdigest()
+    original = workflow.read_snapshot
+    secret_reads = []
+
+    def read(path, **kwargs):
+        if kwargs.get("secret"):
+            secret_reads.append(path)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(workflow, "read_snapshot", read)
+    result = run_case(case)
+    assert result == {"success": False, "effect": "refused", "error_code": code}
+    assert not secret_reads and not case.peer.calls
+    assert not (Path(case.values["--receipt"]) / "receipt.json").exists()
+
+
+@pytest.mark.parametrize("operation", ("prepare", "publish", "observe"))
+def test_only_integrate_accepts_a_human_approval_field(operation):
+    record = request_record(operation)
+    record["payload"]["human_approval_ref"] = HUMAN_REF
+    with pytest.raises(workflow.WorkflowError, match="invalid-schema"):
+        workflow.parse_request(json.dumps(record).encode(), operation)
+
+
+def test_human_and_ordinary_integrate_requests_parse_to_distinct_modes():
+    ordinary = workflow.parse_request(json.dumps(request_record("integrate")).encode(), "integrate")
+    assert ordinary.human_approval_ref is None
+    record = request_record("integrate")
+    reference = "https://github.com/Example/project/pull/42#issuecomment-6365971358"
+    record["payload"] = {"human_approval_ref": reference}
+    assert workflow.parse_request(json.dumps(record).encode(), "integrate").human_approval_ref == reference
+
+
+def test_observe_reconciles_a_human_integration_without_repeating_it(tmp_path, monkeypatch, pem):
+    case = human_case(tmp_path, monkeypatch, pem)
+    integrated = run_case(case)
+    assert integrated["success"] is True, integrated
+    prior = Path(case.values["--receipt"]) / "receipt.json"
+    value = workflow._json(prior.read_bytes())
+    inputs = SimpleNamespace(request=workflow.parse_request(json.dumps({
+        **case.record, "operation": "observe",
+        "payload": {"prior_receipt_file": str(prior), "prior_receipt_sha256": "e" * 64}}).encode(), "observe"),
+        payload_bytes=lambda _name: prior.read_bytes())
+    assert workflow._prior(inputs) == value
+    for name, changed in (("approval_mode", "review"), ("human_approval_ref", HUMAN_REF + "1"),
+                          ("executing_runtime", "claude"), ("reviewer_runtime", "codex"),
+                          ("cross_runtime_review_replaced", False), ("human_approval_created_at", "yesterday")):
+        tampered = {**value, name: changed}
+        inputs.payload_bytes = lambda _name, data=json.dumps(tampered).encode(): data
+        with pytest.raises(workflow.WorkflowError, match="invalid-prior-human-approval"):
+            workflow._prior(inputs)
+    partial = {key: item for key, item in value.items() if key != "cross_runtime_review_replaced"}
+    inputs.payload_bytes = lambda _name, data=json.dumps(partial).encode(): data
+    with pytest.raises(workflow.WorkflowError, match="invalid-prior-human-approval"):
+        workflow._prior(inputs)

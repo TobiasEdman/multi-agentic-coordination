@@ -194,7 +194,12 @@ and human contributors.
    reviewer/reader/Coordinator key-file options through the verified launcher.
    Keys are owner-only files in a separate owner-only directory; no ambient
    credential discovery is supported. The canonical gate and Coordinator-only
-   writes remain required. An uncertain receipt never authorizes an automatic
+   writes remain required. An integrate request whose payload names a trusted
+   principal's directly posted, unedited `reviewer=human` VERDICT comment runs the
+   explicit human-approval fallback: only the approval's author runtime executes
+   it, every other gate check still applies, it never carries forward or
+   overrides a BLOCK, and the receipt and merge message record the substitution.
+   It is never a launcher option. An uncertain receipt never authorizes an automatic
    retry; `observe` reconciles the bound historical effect without writing it.
    Release, consumer migration and actual two-runtime acceptance are separate
    milestones; source tests alone do not establish an operational installation.
