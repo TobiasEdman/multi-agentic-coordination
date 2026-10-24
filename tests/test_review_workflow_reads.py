@@ -936,3 +936,94 @@ def test_shared_validator_keeps_stricter_independent_readback_identities(pem, fi
     assert peer.reader.observation_snapshot["effect"] == "uncertain"
     assert peer.reader.observation_snapshot["merge_sha"] == MERGE
     assert_cleanup(peer)
+
+
+# Task 0095: the bounded human-approval carrier check restates
+# verify_durable_verdict(human_approval=True). Both must decide alike.
+
+HUMAN_URL = "https://github.com/fixture/repository/pull/7#issuecomment-61"
+
+
+def _human_comment(**changes):
+    value = {
+        "id": 61, "html_url": HUMAN_URL,
+        "url": "https://api.github.com" + PREFIX + "/issues/comments/61",
+        "issue_url": "https://api.github.com" + PREFIX + "/issues/7",
+        "user": {"login": "TobiasEdman", "type": "User"}, "performed_via_github_app": None,
+        "created_at": STAMP, "updated_at": STAMP,
+        "body": f"VERDICT PASS fixture/repository#7 head={HEAD} baseRefName=main base={BASE} reviewer=human author=claude",
+    }
+    value.update(changes)
+    return value
+
+
+def _human_verdict(**changes):
+    value = {"decision": "PASS", "work_object": "fixture/repository#7", "head_sha": HEAD,
+             "base_ref_name": "main", "base_sha": BASE, "reviewer_runtime": "human",
+             "author_runtime": "claude", "durable_ref": HUMAN_URL, "durable_ts": STAMP}
+    value.update(changes)
+    return value
+
+
+_LATER = datetime.fromtimestamp(NOW - 5, timezone.utc).isoformat()
+_LINE = _human_comment()["body"]
+_BLOCK = f"VERDICT BLOCK fixture/repository#7 head={HEAD} baseRefName=main base={BASE} reviewer=human author=claude"
+HUMAN_PARITY_CASES = {
+    "valid": ({}, {}),
+    "edited": ({"updated_at": _LATER}, {}),
+    "app-posted": ({"performed_via_github_app": {"id": 20, "slug": APP}}, {}),
+    "bot-type": ({"user": {"login": "TobiasEdman", "type": "Bot"}}, {}),
+    "non-principal": ({"user": {"login": "someone-else", "type": "User"}}, {}),
+    "coordinator": ({"user": actor()}, {}),
+    "missing-user": ({"user": None}, {}),
+    "other-pr-url": ({"html_url": HUMAN_URL.replace("pull/7", "pull/8")}, {}),
+    "other-issue": ({"issue_url": "https://api.github.com" + PREFIX + "/issues/8"}, {}),
+    "two-lines": ({"body": _LINE + "\n" + _LINE}, {}),
+    "no-line": ({"body": "approved"}, {}),
+    "hidden-block": ({"body": _LINE + "\n> " + _BLOCK}, {}),
+    "line-other-head": ({"body": _LINE.replace(HEAD, LATER)}, {}),
+    "line-other-base": ({"body": _LINE.replace(f"base={BASE}", f"base={LATER}")}, {}),
+    "line-runtime-reviewer": ({"body": _LINE.replace("reviewer=human", "reviewer=codex")}, {}),
+    "line-other-author": ({"body": _LINE.replace("author=claude", "author=codex")}, {}),
+    "stale-timestamp": ({}, {"durable_ts": _LATER}),
+    "claimed-runtime-reviewer": ({}, {"reviewer_runtime": "codex"}),
+    "claimed-human-author": ({"body": _LINE.replace("author=claude", "author=human")}, {"author_runtime": "human"}),
+}
+
+
+def _decision(check):
+    try:
+        check()
+    except (canonical.ProtocolError, ValueError, TypeError, KeyError, AttributeError):
+        return "refused"
+    return "accepted"
+
+
+@pytest.mark.parametrize("name", sorted(HUMAN_PARITY_CASES))
+def test_bounded_human_carrier_check_matches_the_canonical_verifier(monkeypatch, name):
+    from agentic_task.review_workflow_reads import verify_human_approval_carrier
+
+    comment_changes, verdict_changes = HUMAN_PARITY_CASES[name]
+    comment, verdict = _human_comment(**comment_changes), _human_verdict(**verdict_changes)
+    fetched = []
+
+    def gh_json(arguments):
+        fetched.append(arguments)
+        assert arguments == ["api", "repos/fixture/repository/issues/comments/61"]
+        return deepcopy(comment)
+
+    monkeypatch.setattr(canonical, "_gh_json", gh_json)
+    legacy = _decision(lambda: canonical.verify_durable_verdict(deepcopy(verdict), human_approval=True))
+    monkeypatch.setattr(canonical, "_gh_json", lambda _arguments: pytest.fail("bounded check must not use gh"))
+    bounded = _decision(lambda: verify_human_approval_carrier(deepcopy(verdict), deepcopy(comment)))
+    assert bounded == legacy
+    assert bounded == ("accepted" if name == "valid" else "refused")
+    assert fetched or legacy == "refused"
+
+
+def test_bounded_human_carrier_check_binds_the_read_comment_id():
+    from agentic_task.review_workflow_reads import verify_human_approval_carrier
+
+    verify_human_approval_carrier(_human_verdict(), _human_comment())
+    with pytest.raises(canonical.ProtocolError, match="unreadable human approval comment"):
+        verify_human_approval_carrier(_human_verdict(), _human_comment(id=62))

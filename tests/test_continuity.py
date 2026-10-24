@@ -2085,6 +2085,8 @@ def test_claude_pre_compact_self_calibrates_after_compaction(repo: Path, tmp_pat
         ("claude-opus-5-5", 965_000),
         ("claude-fable-5-1", 965_000),
         ("claude-mythos-5", 965_000),
+        ("claude-sonnet-5-5", 965_000),
+        ("claude-sonnet-5", 965_000),
         ("claude-haiku-4-5-20251001", 165_000),
     ],
 )
