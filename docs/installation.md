@@ -185,6 +185,112 @@ prevents one pending record from starving the rest. The surfaced records are
 one JSON object per physical line, so untrusted newlines or delimiter-looking
 text remain escaped data inside the envelope.
 
+### Status reader and agreement probes
+
+`--apply` also installs the status reader as `~/.agents/bin/agentic-status`
+(mode 0700). It is the package resource `agentic_task/resources/agentic-status`,
+byte-identical to the reviewed `tools/agentic-status`, so the wheel's tree digest
+covers it. The continuity and comms payloads also come from the imported
+`agentic_task` package. Run the sync with a staged release's interpreter,
+without `PYTHONPATH=src`, and those three payloads are that release's bytes. The
+managed skills and the generated hook and config files still come from the
+checkout that holds this script. The sealed install receipt's `source` and
+`source_head` name that checkout. The activation intent record (below) holds the
+payload digests that bind an activation to the release. A source-checkout run is
+not release evidence.
+
+`--verify` reports two probes on top of `ok`:
+
+- `status_agreement`: the installed reader derives the library's store keys for
+  a throwaway clone in both the path and forge marker states. The probe runs in
+  a child of the wrapper's interpreter. It gets a clean environment, so an
+  inherited `GIT_DIR` cannot redirect it to a real repository. It reads the
+  reader's bytes once and compiles those bytes, so no bytecode cache stands in
+  for them.
+- `library_agreement`: the interpreter bound into the `agentic-continuity`
+  wrapper imports the same `continuity.py` and `comms_protocol.py` bytes as the
+  installed payloads. The wrapper runs its payload with `-I`, so a payload newer
+  than that environment would read with mismatched helpers.
+
+`activation_ready` is true only when `ok` and both probes hold.
+
+### Enable forge-keyed continuity (release step)
+
+The forge key-scheme marker is root-wide: every repository that shares
+`~/.agents/continuity` switches to forge-keyed stores together. Enabling it is
+a separate, opt-in step that a default `--apply` never performs. On a personal
+machine it needs the owner's explicit approval, separate from any release
+approval.
+
+```bash
+<staged-release-python> scripts/sync_multimodel_continuity.py --activate-forge-keys \
+  --repo /absolute/path/to/repo \
+  --launcher-argv-file /absolute/launcher-argv.json \
+  [--retired-environment /absolute/.agents/environments/multi-agentic-0.7.7]
+```
+
+The argv file is a JSON list: the staged release's full verified-launcher
+invocation. It has this exact shape:
+
+- the absolute interpreter;
+- `-I -S -B -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled`;
+- the absolute `…/agentic_task/verified_toolchain.py` inside `--operator-prefix`;
+- the launcher's ten required options, each once, in `--option value` form: `--repo`,
+  `--operator-prefix`, `--install-profile`, `--runtime-root`, `--git`,
+  `--author-name`, `--author-email`, `--trust-root`, `--release-lock`, `--wheel`;
+- then `agentic-continuity -- key-scheme enable --repo <repo> --root <home>/.agents/continuity`.
+
+Abbreviated, repeated, `=`-form and extra options are refused, so the values
+recorded below are the ones the launcher acts on. `--release-lock` must be a
+regular file. `--repo` must be absolute and already resolved. An
+`AGENT_CONTINUITY_HOME` that names a different root refuses.
+
+The step holds the home lock
+(`~/.agents/continuity/migration/home.lock`) throughout. A concurrent `--apply`
+waits for it, and a second activation refuses. The step runs in this order:
+
+1. Install (or confirm an unchanged installation), then verify. Refuse unless
+   `ok`, `status_agreement` and `library_agreement` all hold.
+2. Refuse when an older reader of the root remains:
+   - an unmanaged hook command reaching a continuity entrypoint;
+   - or an installed release environment whose library predates the forge
+     scheme.
+
+   Declare an environment that nothing uses any more with
+   `--retired-environment`. One that a hook still names refuses anyway.
+
+   The scan sees only this home. It does not see project-level hook settings,
+   launchd or systemd units, or installs outside `~/.agents/environments`.
+   Check those by hand before activating.
+3. Write a durable intent record under
+   `~/.agents/continuity/migration/activations/`. It binds:
+   - the launcher argv;
+   - the launcher-script and release-lock digests;
+   - the payload digests;
+   - the root, home and repository.
+4. Run the launcher in its own session with `HOME` set to the target home and a
+   minimal `PATH`. On timeout, the whole process group is killed, so no
+   leftover child can write the marker later.
+5. Inspect the root, whatever the launcher's exit status, and record the
+   outcome:
+   - `refused_before_marker`: no marker was written. Records are untouched.
+   - `refused`: a precondition failed while the marker already existed. Nothing
+     ran, and the marker stays.
+   - `incomplete`: the marker exists, but the repository's migration or the
+     status reader's forge keys do not yet check out.
+   - `succeeded`: the marker, a completed migration of this repository, and the
+     status reader's agreement on its forge key are all verified.
+
+After the marker may exist, recovery is forward only. Run the same command
+again: the marker write is idempotent and the per-store migration retries.
+Never restore the previous readers or delete `key-scheme.json`; either would
+split the stores. Other repositories migrate on their next use through the same
+compatible readers.
+
+After a first activation (`restart_required: true`), restart running Claude and
+Codex sessions. Hooks and libraries already loaded by a running client do not
+reload.
+
 ## Inspect the actual local runtime installation
 
 Repository posture and personal runtime installation are separate checks. To

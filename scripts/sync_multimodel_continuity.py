@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import hashlib
 import hmac
 import json
@@ -11,14 +13,16 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tomllib
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Iterator, Sequence
 
+import agentic_task
 from agentic_task.continuity_migration import (
     _atomic_write_migration_file,
     _atomic_write_trusted_migration_file,
@@ -36,8 +40,16 @@ from agentic_task.runtime_doctor import _gate_configuration
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_ROOT = REPO_ROOT / "skills"
-CONTINUITY_SOURCE = REPO_ROOT / "src" / "agentic_task" / "continuity.py"
-COMMS_PROTOCOL_SOURCE = REPO_ROOT / "src" / "agentic_task" / "comms_protocol.py"
+# Installed payloads come from the imported package, not from the checkout
+# this script lives in: run under a staged release's interpreter, they are
+# that wheel's authenticated bytes (task 0091). Under PYTHONPATH=src they are
+# the same source files as before.
+PACKAGE_ROOT = Path(agentic_task.__file__).resolve().parent
+CONTINUITY_SOURCE = PACKAGE_ROOT / "continuity.py"
+COMMS_PROTOCOL_SOURCE = PACKAGE_ROOT / "comms_protocol.py"
+# Byte-identical copy of tools/agentic-status, shipped inside the wheel so the
+# tree digest covers it. The tool replicates the continuity key recipe.
+STATUS_SOURCE = PACKAGE_ROOT / "resources" / "agentic-status"
 BLOCK_START = "<!-- multi-agentic:multimodel-continuity:start -->"
 BLOCK_END = "<!-- multi-agentic:multimodel-continuity:end -->"
 CODEX_WRITABLE_ROOT_MARKER = "# multi-agentic:multimodel-continuity writable root"
@@ -168,6 +180,10 @@ def _continuity_payload(home: Path) -> Path:
 
 def _comms_protocol_payload(home: Path) -> Path:
     return home / ".agents" / "lib" / "agentic-comms-protocol.py"
+
+
+def _status_payload(home: Path) -> Path:
+    return home / ".agents" / "bin" / "agentic-status"
 
 
 def _continuity_wrapper(home: Path) -> bytes:
@@ -497,6 +513,7 @@ def _desired_files(home: Path) -> dict[Path, tuple[bytes, int]]:
         ),
         _continuity_payload(home): (CONTINUITY_SOURCE.read_bytes(), 0o600),
         _comms_protocol_payload(home): (COMMS_PROTOCOL_SOURCE.read_bytes(), 0o600),
+        _status_payload(home): (STATUS_SOURCE.read_bytes(), 0o700),
         home / ".claude" / "settings.json": (_claude_settings(home), 0o600),
         home / ".codex" / "hooks.json": (_codex_hooks(home), 0o600),
         home / ".codex" / "config.toml": (_codex_config(home), 0o600),
@@ -695,6 +712,11 @@ def plan(home: Path) -> dict[str, Any]:
 
 def apply(home: Path) -> dict[str, Any]:
     home = home.expanduser().resolve()
+    with _home_lock(home, wait=True):
+        return _apply_locked(home)
+
+
+def _apply_locked(home: Path) -> dict[str, Any]:
     desired = _desired_files(home)
     _preflight_install(home, desired)
     preview = plan(home)
@@ -1056,6 +1078,569 @@ def _codex_hook_trust_attestation(home: Path, trusted_hooks_sha256: str | None) 
     }
 
 
+_AGREEMENT_FIELDS = ("key", "legacy_key", "forge_key", "key_scheme")
+_PROBE_REMOTE = "https://github.com/agentic-status-probe/agreement.git"
+
+
+# The status probe runs in a child of the wrapper's bound interpreter, never in
+# this process:
+# - the child gets a clean environment, so an inherited GIT_DIR or GIT_WORK_TREE
+#   (exported to hooks and `git rebase --exec`) cannot aim its git calls at a
+#   real repository;
+# - the reader's bytes are read once, hashed, compiled and executed, so no
+#   bytecode cache can stand in for the file;
+# - whatever the reader does at import time stays in the child.
+_STATUS_PROBE = r"""
+import hashlib, json, subprocess, sys, tempfile, types
+from pathlib import Path
+from agentic_task import continuity
+
+request = json.loads(sys.argv[1])
+source = Path(request["status"]).read_bytes()
+reader = types.ModuleType("agentic_status_probe")
+reader.__file__ = request["status"]
+sys.modules[reader.__name__] = reader
+exec(compile(source, request["status"], "exec"), reader.__dict__)
+FIELDS = ("key", "legacy_key", "forge_key", "key_scheme")
+
+
+def compare(repo, base):
+    library = continuity.store_identity(continuity.repository_identity(repo), base)
+    derived = reader._repo_identity(repo, base)
+    return {
+        "library": {field: library.get(field) for field in FIELDS + ("basis",)},
+        "reader": {field: derived.get(field) for field in FIELDS},
+    }
+
+
+result = {"sha256": hashlib.sha256(source).hexdigest()}
+if request["mode"] == "agreement":
+    with tempfile.TemporaryDirectory(prefix="agentic-status-agreement-") as scratch:
+        root = Path(scratch).resolve()
+        repo = root / "probe"
+        subprocess.run(["git", "init", "--quiet", "--template=", str(repo)], check=True,
+                       capture_output=True, timeout=30)
+        subprocess.run(["git", "--git-dir", str(repo / ".git"), "config", "remote.origin.url",
+                        request["remote"]], check=True, capture_output=True, timeout=30)
+        states = {}
+        for state in ("path", "forge"):
+            base = root / (state + "-root")
+            base.mkdir()
+            if state == "forge":
+                (base / continuity.KEY_SCHEME_FILE).write_text(json.dumps({
+                    "schema_version": continuity.KEY_SCHEME_SCHEMA_VERSION,
+                    "scheme": "forge", "enabled_at": "2026-01-01T00:00:00Z"}))
+            states[state] = compare(repo, base)
+        result["states"] = states
+else:
+    result["identity"] = compare(Path(request["repo"]), Path(request["root"]))
+sys.stdout.write(json.dumps(result))
+"""
+
+
+def _status_probe(home: Path, request: dict[str, Any]) -> dict[str, Any]:
+    """Run the status probe; return its JSON or an ``error``."""
+    try:
+        completed = subprocess.run(
+            [
+                str(_bound_python()),
+                "-I",
+                "-B",
+                "-c",
+                _STATUS_PROBE,
+                json.dumps({"status": str(_status_payload(home)), **request}),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+        )
+        value = json.loads(completed.stdout) if completed.returncode == 0 else None
+    except (OSError, SyncError, subprocess.SubprocessError, ValueError) as exc:
+        return {"error": type(exc).__name__}
+    if not isinstance(value, dict):
+        return {"error": f"status probe exited {completed.returncode}"}
+    return value
+
+
+def _status_key_agreement(home: Path) -> dict[str, Any]:
+    """Prove the installed status reader derives the library's store keys.
+
+    The reader replicates the continuity key recipe instead of importing it.
+    A reader that disagrees after forge activation reports an empty inbox
+    with full confidence, so agreement is checked in both marker states on a
+    throwaway clone, never on the user's stores.
+    """
+    probed = _status_probe(home, {"mode": "agreement", "remote": _PROBE_REMOTE})
+    if "error" in probed:
+        return {"ok": False, "error": probed["error"]}
+    states: dict[str, Any] = {}
+    for state, value in probed.get("states", {}).items():
+        mismatched = [
+            field
+            for field in _AGREEMENT_FIELDS
+            if value["library"].get(field) != value["reader"].get(field)
+        ]
+        states[state] = {"ok": not mismatched, "mismatched": mismatched}
+    ok = set(states) == {"path", "forge"} and all(value["ok"] for value in states.values())
+    return {"ok": ok, "states": states, "reader_sha256": probed.get("sha256")}
+
+
+def _library_agreement(home: Path) -> dict[str, Any]:
+    """Prove the wrapper's interpreter imports the same library as the payloads.
+
+    The wrapper runs the payload with ``-I``, so the payload's own imports
+    resolve in the bound environment, not in the tree this script read the
+    payload from. A payload newer than that environment is a split reader.
+    """
+    probe = (
+        "import hashlib,json,sys\n"
+        "from agentic_task import comms_protocol, continuity\n"
+        "sys.stdout.write(json.dumps({name: hashlib.sha256(open(module.__file__,'rb')"
+        ".read()).hexdigest() for name, module in (('continuity', continuity),"
+        " ('comms_protocol', comms_protocol))}))\n"
+    )
+    try:
+        result = subprocess.run(
+            [str(_bound_python()), "-I", "-c", probe],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            env={"HOME": str(home), "PATH": ""},
+        )
+        environment = json.loads(result.stdout) if result.returncode == 0 else None
+    except (OSError, SyncError, subprocess.SubprocessError, ValueError) as exc:
+        return {"ok": False, "error": type(exc).__name__}
+    if not isinstance(environment, dict):
+        return {"ok": False, "error": "bound interpreter cannot import agentic_task"}
+    mismatched = []
+    for name, payload in (
+        ("continuity", _continuity_payload(home)),
+        ("comms_protocol", _comms_protocol_payload(home)),
+    ):
+        try:
+            installed = _sha256(payload.read_bytes())
+        except OSError:
+            installed = None
+        if installed is None or installed != environment.get(name):
+            mismatched.append(name)
+    return {"ok": not mismatched, "mismatched": mismatched}
+
+
+# --- Forge key-scheme activation (task 0091) ---------------------------------
+#
+# Installation and activation are separate transactions. apply() installs and
+# can roll itself back; activation runs only afterwards, through the staged
+# release's verified launcher, and never undoes the installation. Once the
+# root-wide marker may exist, the compatible new readers stay and a failed
+# migration is retried forward: restoring path-only readers or removing the
+# marker would split the stores.
+
+_ACTIVATION_TOOL = "agentic-continuity"
+
+
+def _activation_tail(repo: Path, root: Path) -> list[str]:
+    return [
+        _ACTIVATION_TOOL,
+        "--",
+        "key-scheme",
+        "enable",
+        "--repo",
+        str(repo),
+        "--root",
+        str(root),
+    ]
+
+
+# The exact startup the verified launcher requires of its own interpreter
+# (verified_toolchain._OPERATOR_LAUNCHER_FLAGS), and its ten required options.
+# Activation admits nothing else, so the intent record binds the same values
+# the launcher will act on: no abbreviation, `=` form, repeat or extra option.
+_LAUNCHER_FLAGS = (
+    "-I",
+    "-S",
+    "-B",
+    "-X",
+    "pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled",
+)
+_LAUNCHER_OPTIONS = (
+    "--repo",
+    "--operator-prefix",
+    "--install-profile",
+    "--runtime-root",
+    "--git",
+    "--author-name",
+    "--author-email",
+    "--trust-root",
+    "--release-lock",
+    "--wheel",
+)
+_LAUNCHER_PATH_OPTIONS = frozenset(_LAUNCHER_OPTIONS) - {
+    "--install-profile",
+    "--author-name",
+    "--author-email",
+}
+
+
+def _validate_launcher_argv(argv: object, repo: Path, root: Path) -> dict[str, Any]:
+    """Parse a staged verified-launcher argv ending in the exact activation.
+
+    Returns the argv, the launcher script and its options. The release lock
+    must be a regular file; its digest binds the intent record to a release.
+    """
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(item, str) and item for item in argv)
+    ):
+        raise SyncError("launcher argv must be a non-empty list of strings")
+    interpreter = Path(argv[0])
+    if not interpreter.is_absolute():
+        raise SyncError("launcher argv must start with an absolute interpreter path")
+    flags = tuple(argv[1 : 1 + len(_LAUNCHER_FLAGS)])
+    if flags != _LAUNCHER_FLAGS:
+        raise SyncError("launcher interpreter flags must be exactly: " + " ".join(_LAUNCHER_FLAGS))
+    script_index = 1 + len(_LAUNCHER_FLAGS)
+    if len(argv) <= script_index:
+        raise SyncError("launcher argv names no verified launcher script")
+    script = Path(argv[script_index])
+    if not script.is_absolute() or script.parts[-2:] != ("agentic_task", "verified_toolchain.py"):
+        raise SyncError("launcher script must be an absolute agentic_task/verified_toolchain.py")
+    tail = _activation_tail(repo, root)
+    if len(argv) < script_index + 1 + len(tail) or argv[-len(tail) :] != tail:
+        raise SyncError(
+            "launcher argv must end with: " + " ".join(shlex.quote(part) for part in tail)
+        )
+    options_argv = argv[script_index + 1 : -len(tail)]
+    if len(options_argv) % 2:
+        raise SyncError("launcher options must be `--option value` pairs")
+    options: dict[str, str] = {}
+    for index in range(0, len(options_argv), 2):
+        option, value = options_argv[index], options_argv[index + 1]
+        if option not in _LAUNCHER_OPTIONS:
+            raise SyncError(f"launcher option is not admitted for activation: {option}")
+        if option in options:
+            raise SyncError(f"launcher option is repeated: {option}")
+        if value.startswith("-"):
+            raise SyncError(f"launcher option has no value: {option}")
+        if option in _LAUNCHER_PATH_OPTIONS and not Path(value).is_absolute():
+            raise SyncError(f"launcher option must be an absolute path: {option}")
+        options[option] = value
+    missing = [option for option in _LAUNCHER_OPTIONS if option not in options]
+    if missing:
+        raise SyncError("launcher options are missing: " + ", ".join(missing))
+    if options["--repo"] != str(repo):
+        raise SyncError("launcher --repo must name the activated repository")
+    if not script.is_relative_to(Path(options["--operator-prefix"])):
+        raise SyncError("launcher script must live in the named --operator-prefix")
+    release_lock = Path(options["--release-lock"])
+    try:
+        metadata = os.lstat(release_lock)
+    except OSError:
+        raise SyncError("launcher --release-lock is not readable") from None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise SyncError("launcher --release-lock must be a regular file, not a link")
+    return {"argv": list(argv), "script": script, "options": options}
+
+
+def _hook_command_strings(value: object) -> list[str]:
+    commands: list[str] = []
+    if isinstance(value, dict):
+        command = value.get("command")
+        if isinstance(command, str):
+            commands.append(command)
+        for child in value.values():
+            commands.extend(_hook_command_strings(child))
+    elif isinstance(value, list):
+        for child in value:
+            commands.extend(_hook_command_strings(child))
+    return commands
+
+
+_CONTINUITY_ENTRYPOINT_MARKERS = (
+    "agentic-continuity",
+    "agentic-comms-protocol",
+    "continuity.py",
+    "comms_protocol.py",
+)
+
+
+def _older_consumers(home: Path, retired: Sequence[Path]) -> list[str]:
+    """Name readers of this root that would keep writing path-keyed stores.
+
+    Two kinds are visible from the home: an unmanaged hook command reaching a
+    continuity entrypoint, and an installed release environment whose library
+    predates the forge scheme. The operator may declare an environment retired
+    (no hook or launcher uses it any more); everything else blocks.
+    """
+    findings: list[str] = []
+    retired_roots = {path.resolve() for path in retired}
+    for runtime, config in (
+        ("claude", home / ".claude" / "settings.json"),
+        ("codex", home / ".codex" / "hooks.json"),
+    ):
+        if not config.exists():
+            continue
+        for command in _hook_command_strings(_load_json(config).get("hooks", {})):
+            if any(marker in command for marker in _CONTINUITY_ENTRYPOINT_MARKERS) and not (
+                _is_managed_hook_command(command, home, runtime)
+            ):
+                findings.append(f"unmanaged continuity hook in {config}")
+            # A retired environment is retired only if nothing still runs it.
+            for release in retired_roots:
+                if str(release) in command:
+                    findings.append(f"retired environment {release} is still used by {config}")
+    environments = home / ".agents" / "environments"
+    if environments.is_dir():
+        pattern = "*/*/lib/python*/site-packages/agentic_task/continuity.py"
+        for library in sorted(environments.glob(pattern)):
+            release = library.parents[5]
+            if release.resolve() in retired_roots:
+                continue
+            try:
+                forge_aware = b"def forge_key_scheme_enabled" in library.read_bytes()
+            except OSError:
+                forge_aware = False
+            if not forge_aware:
+                findings.append(f"path-only release environment {release}")
+    return sorted(set(findings))
+
+
+def _migration_state(identity: dict[str, Any], root: Path) -> dict[str, Any]:
+    """Whether the probed library identity's path-keyed stores are folded in."""
+    from agentic_task import continuity
+
+    legacy = identity.get("legacy_key") or identity["key"]
+    pending = [
+        str(path)
+        for path in continuity._legacy_store_paths(root, legacy)
+        if os.path.lexists(path)
+    ]
+    marker = root / continuity.KEY_MIGRATION_DIR / f"{legacy}.json"
+    needed = identity.get("basis") == "remote" and legacy != identity["key"]
+    return {
+        "key": identity["key"],
+        "legacy_key": legacy,
+        "complete": (not needed) or (marker.is_file() and not pending),
+        "pending": pending,
+    }
+
+
+def _activation_record(path: Path, value: dict[str, Any]) -> None:
+    _exclusive_write_migration_file(path, _migration_evidence_bytes(value), mode=0o600)
+
+
+def _private_directory(path: Path) -> None:
+    """Create ``path`` and any missing parents owner-only (0700)."""
+    missing = []
+    current = path
+    while not current.exists():
+        missing.append(current)
+        current = current.parent
+    for directory in reversed(missing):
+        directory.mkdir(mode=0o700)
+
+
+@contextlib.contextmanager
+def _home_lock(home: Path, *, wait: bool) -> Iterator[None]:
+    """Serialize installation and activation of one home.
+
+    apply() waits for the lock; activation refuses to queue behind another
+    activation. Both hold it from their first read of the installed files to
+    their last, so a concurrent sync cannot swap readers mid-activation.
+    """
+    lock_path = home / ".agents" / "continuity" / "migration" / "home.lock"
+    _private_directory(lock_path.parent)
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            raise SyncError("another installation or activation of this home is running") from None
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _run_launcher(argv: list[str], environment: dict[str, str], timeout: float) -> dict[str, Any]:
+    """Run the launcher in its own session; on timeout kill the whole group.
+
+    A launcher child that outlived a timeout could still write the marker
+    after this run classified the root, so nothing of it may survive.
+    """
+    process = subprocess.Popen(
+        argv,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=environment,
+        start_new_session=True,
+    )
+    try:
+        _, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        return {"returncode": None, "error": "timeout; process group killed"}
+    except BaseException:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise
+    return {"returncode": process.returncode, "stderr": stderr[-2000:]}
+
+
+def activate(
+    home: Path,
+    repo: Path,
+    launcher_argv: object,
+    *,
+    retired_environments: Sequence[Path] = (),
+    timeout: float = 600,
+) -> dict[str, Any]:
+    """Install, verify, then enable the forge key scheme through the launcher.
+
+    Order: validate the request, serialize, install (or confirm an unchanged
+    installation), verify the installation and both agreement probes, refuse
+    older consumers, write a durable intent record, run the staged verified
+    launcher, then inspect the actual root. Success is recorded only when
+    the marker, this repository's migration and the status reader's forge
+    keys all check out; anything short of that is incomplete and retried by
+    running the same command again.
+    """
+    from agentic_task import continuity
+
+    home = home.expanduser().resolve()
+    repo = Path(repo)
+    if not repo.is_absolute() or repo != repo.resolve():
+        raise SyncError("activation --repo must be an absolute, resolved path")
+    root = home / ".agents" / "continuity"
+    override = os.environ.get("AGENT_CONTINUITY_HOME")
+    if override and Path(override).expanduser().resolve() != root:
+        raise SyncError("AGENT_CONTINUITY_HOME names a different continuity root than --home")
+    request = _validate_launcher_argv(launcher_argv, repo, root)
+    argv = request["argv"]
+    records = root / "migration" / "activations"
+    with _home_lock(home, wait=False):
+        marker_before = continuity.forge_key_scheme_enabled(root)
+        installed = _apply_locked(home)
+        verified = verify(home)
+        refusal: list[str] = []
+        if not verified["ok"]:
+            refusal.append("installation does not verify")
+        for probe in ("status_agreement", "library_agreement"):
+            if not verified[probe]["ok"]:
+                refusal.append(f"{probe} failed")
+        refusal.extend(_older_consumers(home, retired_environments))
+        if refusal:
+            return {
+                "ok": False,
+                "status": "refused_before_marker" if not marker_before else "refused",
+                "reasons": refusal,
+                "marker": continuity.forge_key_scheme_enabled(root),
+                "verification": verified,
+            }
+
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        release_lock = Path(request["options"]["--release-lock"])
+        intent = {
+            "schema_version": "1",
+            "kind": "forge-key-activation",
+            "status": "intent",
+            "operation_id": stamp,
+            "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "home": str(home),
+            "root": str(root),
+            "repo": str(repo),
+            "launcher_argv": argv,
+            "launcher_script_sha256": _sha256(request["script"].read_bytes()),
+            "release_lock": str(release_lock),
+            "release_lock_sha256": _sha256(release_lock.read_bytes()),
+            "installation": {
+                "status": installed["status"],
+                "install_manifest": installed.get("install_manifest"),
+                "payload_sha256": {
+                    "continuity": _sha256(_continuity_payload(home).read_bytes()),
+                    "comms_protocol": _sha256(_comms_protocol_payload(home).read_bytes()),
+                    "status": _sha256(_status_payload(home).read_bytes()),
+                },
+            },
+            "retired_environments": sorted(str(path) for path in retired_environments),
+            "marker_before": marker_before,
+        }
+        _private_directory(records)
+        intent_path = records / f"{stamp}-intent.json"
+        _activation_record(intent_path, intent)
+
+        outcome: dict[str, Any] = {
+            "schema_version": "1",
+            "kind": "forge-key-activation",
+            "operation_id": stamp,
+            "intent": str(intent_path),
+        }
+        environment = {"HOME": str(home), "PATH": "/usr/bin:/bin"}
+        if os.environ.get("TMPDIR"):
+            environment["TMPDIR"] = os.environ["TMPDIR"]
+        outcome_path = records / f"{stamp}-outcome.json"
+        try:
+            outcome["launcher"] = _run_launcher(argv, environment, timeout)
+        except BaseException as exc:
+            # Interrupted after the intent: record what the root shows, then
+            # let the interruption propagate. The marker may already exist.
+            outcome["launcher"] = {"returncode": None, "error": type(exc).__name__}
+            outcome.update(_activation_outcome(home, repo, root))
+            _activation_record(outcome_path, outcome)
+            raise
+        outcome.update(_activation_outcome(home, repo, root))
+        _activation_record(outcome_path, outcome)
+        return {
+            "ok": outcome["status"] == "succeeded",
+            "status": outcome["status"],
+            "intent": str(intent_path),
+            "outcome": str(outcome_path),
+            "marker": outcome["marker"],
+            "migration": outcome["migration"],
+            "status_forge_agreement": outcome["status_forge_agreement"],
+            "restart_required": outcome["marker"] and not marker_before,
+            "launcher": outcome["launcher"],
+        }
+
+
+def _activation_outcome(home: Path, repo: Path, root: Path) -> dict[str, Any]:
+    """Classify the root as it is, independent of the launcher's exit status."""
+    from agentic_task import continuity
+
+    marker = continuity.forge_key_scheme_enabled(root)
+    probed = _status_probe(home, {"mode": "identity", "repo": str(repo), "root": str(root)})
+    agreement = False
+    if "error" in probed:
+        migration: dict[str, Any] = {"complete": False, "error": probed["error"]}
+    else:
+        library = probed["identity"]["library"]
+        reader = probed["identity"]["reader"]
+        migration = _migration_state(library, root)
+        agreement = (
+            reader.get("key") == library.get("key") and reader.get("key_scheme") == "forge"
+        )
+    if not marker:
+        status = "refused_before_marker"
+    elif migration.get("complete") and agreement:
+        status = "succeeded"
+    else:
+        status = "incomplete"
+    return {
+        "status": status,
+        "marker": marker,
+        "migration": migration,
+        "status_forge_agreement": agreement,
+        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
 def verify(
     home: Path,
     *,
@@ -1114,6 +1699,13 @@ def verify(
     result["operational_ready"] = bool(
         result["ok"] and codex_hook_execution["observed"] and codex_hook_trust["verified"]
     )
+    # Installation can verify while activation is still unsafe: the probes
+    # below gate key-scheme enable, not the install itself.
+    result["status_agreement"] = _status_key_agreement(home)
+    result["library_agreement"] = _library_agreement(home)
+    result["activation_ready"] = bool(
+        result["ok"] and result["status_agreement"]["ok"] and result["library_agreement"]["ok"]
+    )
     return result
 
 
@@ -1123,7 +1715,28 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--plan", action="store_true")
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--verify", action="store_true")
+    mode.add_argument(
+        "--activate-forge-keys",
+        action="store_true",
+        help=(
+            "install and verify, then enable the forge key scheme through the staged "
+            "verified launcher named by --launcher-argv-file (release step; opt-in)"
+        ),
+    )
     parser.add_argument("--home", type=Path, default=Path.home())
+    parser.add_argument("--repo", type=Path, help="absolute repository to migrate first")
+    parser.add_argument(
+        "--launcher-argv-file",
+        type=Path,
+        help="JSON list: the full verified-launcher argv ending in the key-scheme enable",
+    )
+    parser.add_argument(
+        "--retired-environment",
+        type=Path,
+        action="append",
+        default=[],
+        help="older release environment that no hook or launcher uses any more",
+    )
     parser.add_argument(
         "--trusted-codex-hooks-sha256",
         help=(
@@ -1135,9 +1748,24 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    activation_options = (args.repo, args.launcher_argv_file, args.retired_environment)
+    if args.activate_forge_keys:
+        if args.repo is None or args.launcher_argv_file is None:
+            parser.error("--activate-forge-keys requires --repo and --launcher-argv-file")
+    elif any(activation_options):
+        parser.error("--repo, --launcher-argv-file and --retired-environment need --activate-forge-keys")
     try:
-        if args.plan:
+        if args.activate_forge_keys:
+            launcher_argv = json.loads(args.launcher_argv_file.read_text(encoding="utf-8"))
+            result = activate(
+                args.home,
+                args.repo,
+                launcher_argv,
+                retired_environments=args.retired_environment,
+            )
+        elif args.plan:
             result = plan(args.home)
         elif args.apply:
             result = apply(args.home)
