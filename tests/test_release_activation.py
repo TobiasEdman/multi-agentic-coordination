@@ -763,6 +763,14 @@ def _precondition_fixture(tmp_path: Path, home: Path, repo: Path) -> dict[str, P
     return {"site": site, "lock": lock, "root": root, "record": record, "agents": agents}
 
 
+def _rewrite_intent(fixture: dict[str, Path], **fields: object) -> None:
+    """Change bound intent fields while the installed payloads stay correct."""
+    record = fixture["record"]
+    intent = json.loads(record.read_text(encoding="utf-8"))
+    intent.update(fields)
+    record.write_text(json.dumps(intent), encoding="utf-8")
+
+
 def test_activation_precondition_accepts_a_matching_home(tmp_path: Path, launcher_home: Path) -> None:
     repo = (tmp_path / "repo").resolve()
     fixture = _precondition_fixture(tmp_path, launcher_home, repo)
@@ -785,6 +793,14 @@ def test_activation_precondition_accepts_a_matching_home(tmp_path: Path, launche
         ),
         lambda f: f["record"].with_name("20261025T000000.000000Z-intent.json").write_text(
             f["record"].read_text().replace("repo", "repository")
+        ),
+        lambda f: _rewrite_intent(f, repo="/elsewhere/repo"),
+        lambda f: _rewrite_intent(f, root="/elsewhere/.agents/continuity"),
+        lambda f: _rewrite_intent(f, kind="something-else"),
+        lambda f: _rewrite_intent(f, release_lock_sha256="0" * 64),
+        lambda f: _rewrite_intent(
+            f, installation={"payload_sha256": {"continuity": "0" * 64, "comms_protocol": "0" * 64,
+                                                "status": "0" * 64}}
         ),
         lambda f: (
             (f["agents"] / "lib" / "agentic-comms-protocol.py").unlink(),
@@ -923,3 +939,85 @@ def test_intent_records_the_launcher_interpreter_digest(tmp_path: Path, home: Pa
     assert intent["launcher_interpreter_sha256"] == sync._sha256(
         Path(sys.executable).resolve().read_bytes()
     )
+
+
+
+def test_launcher_main_runs_the_activation_precondition_before_any_child(
+    tmp_path: Path, launcher_home: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    # Drive the real launcher entry point with verification stubbed: the
+    # key-scheme request must be refused by the precondition (no intent here),
+    # not reach configuration or a child.
+    repo = (tmp_path / "repo").resolve()
+    fixture = _precondition_fixture(tmp_path, launcher_home, repo)
+    fixture["record"].unlink()
+    monkeypatch.setattr(
+        toolchain,
+        "verify",
+        lambda *args, **kwargs: (
+            {"package": {"version": "0.7.8"}},
+            {"AGENTIC_VERIFIED_SITE_ROOT": str(fixture["site"])},
+        ),
+    )
+
+    def no_further_step(*args, **kwargs):
+        raise AssertionError("dispatch continued past the activation precondition")
+
+    monkeypatch.setattr(toolchain, "_configure_governance_service", no_further_step)
+    code = toolchain.main(
+        [
+            "--repo", str(repo),
+            "--operator-prefix", str(tmp_path / "prefix"),
+            "--install-profile", "coordination",
+            "--runtime-root", str(tmp_path / "runtime"),
+            "--git", "/usr/bin/git",
+            "--author-name", "Release Test",
+            "--author-email", "release@example.invalid",
+            "--trust-root", str(fixture["lock"].parent),
+            "--release-lock", str(fixture["lock"]),
+            "--wheel", str(fixture["lock"].parent / "multi_agentic-0.7.8-py3-none-any.whl"),
+            "agentic-continuity", "--",
+            *_key_scheme(repo, fixture["root"]),
+        ]
+    )
+    assert code == 1
+    assert "key-scheme activation: no activation intent record" in capsys.readouterr().err
+
+
+def test_launcher_run_restores_the_previous_signal_handlers(tmp_path: Path, home: Path) -> None:
+    import signal
+
+    repo = _repository(tmp_path)
+
+    def marker_handler(signum, frame):
+        return None
+
+    previous = {}
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        previous[signum] = signal.signal(signum, marker_handler)
+    try:
+        result = sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))
+        assert result["status"] == "succeeded"
+        for signum in previous:
+            assert signal.getsignal(signum) is marker_handler, signum
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+@pytest.mark.parametrize("linked", ["continuity", "migration"])
+def test_apply_refuses_symlinked_continuity_or_migration_directories(
+    tmp_path: Path, home: Path, linked: str
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    agents = home / ".agents"
+    if linked == "continuity":
+        agents.mkdir(parents=True)
+        (agents / "continuity").symlink_to(elsewhere)
+    else:
+        (agents / "continuity").mkdir(parents=True)
+        (agents / "continuity" / "migration").symlink_to(elsewhere)
+    with pytest.raises(sync.SyncError, match="symlinked continuity directory"):
+        sync.apply(home)
+    assert list(elsewhere.iterdir()) == []
