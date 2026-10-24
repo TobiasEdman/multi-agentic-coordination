@@ -101,9 +101,20 @@ When the trigger event occurs, log it in the next checkpoint with the tag `[merg
 
 ## Explicit human-approval fallback
 
-`agentic-task integrate --human-approval <comment URL> --reviewer <author runtime>`
-selects a separate approval mode. The trusted principal must directly post an
-unedited, separate canonical comment on that PR:
+The supported way to execute this fallback is the human-approval mode of the
+operator-profile `agentic-review-workflow integrate` operation
+([verified review workflow](verified-review-workflow.md#human-approval-mode-task-0095)),
+from the release that ships task 0095. Installed 0.7.7 has only the CLI route
+below.
+Its digest-bound request names the comment URL in
+`{"human_approval_ref": "<comment URL>"}`; there is no launcher option for it.
+Consumers whose policy requires verified dispatch can run only this route. The
+legacy `agentic-task integrate --human-approval <comment URL> --reviewer <author
+runtime>` CLI keeps the same semantics, unchanged, for consumers without that
+requirement.
+
+Either route selects a separate approval mode. The trusted principal must
+directly post an unedited, separate canonical comment on that PR:
 
 ```text
 VERDICT PASS owner/repo#N head=<full SHA> baseRefName=main base=<full SHA> reviewer=human author=codex

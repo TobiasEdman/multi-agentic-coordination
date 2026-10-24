@@ -126,3 +126,49 @@ def test_direct_module_invocation_refuses_before_credential_access():
     value = json.loads(result.stdout)
     assert value == {"success": False, "effect": "refused", "error_code": "verified-operator-required"}
     assert result.stderr == ""
+
+
+HUMAN_REF = "https://github.com/fixture/repository/pull/7#issuecomment-10"
+HUMAN_OPTION_FORMS = {
+    "added": ["--human-approval", HUMAN_REF],
+    "repeated": ["--human-approval", HUMAN_REF, "--human-approval", HUMAN_REF],
+    "joined": ["--human-approval=" + HUMAN_REF],
+    "bare": ["--human-approval"],
+    "dash-value": ["--human-approval", "-"],
+    "short": ["-H", HUMAN_REF],
+    "reviewer-human": ["--reviewer", "human"],
+}
+
+
+@pytest.mark.parametrize("form", sorted(HUMAN_OPTION_FORMS))
+def test_human_approval_is_never_a_launcher_option(form):
+    """Task 0095: the approval rides only in the digest-bound request file."""
+    arguments = argument_list("integrate") + HUMAN_OPTION_FORMS[form]
+    with pytest.raises(launcher.VerificationError, match="invalid-options"):
+        launcher._review_workflow_arguments(arguments)
+    with pytest.raises(workflow.WorkflowError, match="invalid-options"):
+        workflow.parse_arguments(arguments)
+    position = arguments.index("--receipt")
+    inserted = arguments[:position] + HUMAN_OPTION_FORMS[form] + arguments[position:]
+    with pytest.raises(launcher.VerificationError, match="invalid-options"):
+        launcher._review_workflow_arguments(inserted)
+
+
+@pytest.mark.parametrize("form", sorted(HUMAN_OPTION_FORMS))
+def test_human_approval_option_refuses_before_verification_or_dispatch(tmp_path, monkeypatch, capsys, form):
+    repo = _repository(tmp_path / "repo")
+    environment = _verified_environment(repo)
+    roots = [environment[name] for name in workflow._ROOT_NAMES]
+    touched = []
+    monkeypatch.setattr(launcher, "verify", lambda *_a, **_k: touched.append("verify"))
+    monkeypatch.setattr(launcher, "_run_bounded", lambda *_a, **_k: touched.append("child"))
+    arguments = argument_list("integrate")
+    arguments[arguments.index("--repo") + 1] = str(repo)
+    options = ["--repo", str(repo), "--operator-prefix", roots[1], "--runtime-root", roots[2],
+               "--trust-root", roots[3], "--release-lock", str(Path(roots[3]) / "toolchain-lock.json"),
+               "--git", "/usr/bin/git", "--wheel", "/fixture.whl", "--install-profile", "operator",
+               "--author-name", "Test", "--author-email", "test@example.invalid"]
+    assert launcher.main([*options, TOOL, "--", *arguments, *HUMAN_OPTION_FORMS[form]]) != 0
+    assert touched == []
+    captured = capsys.readouterr()
+    assert "invalid-options" in captured.err and not captured.out
