@@ -94,6 +94,16 @@ INBOX_RECEIPT_MIN_SCAN_CHARGE_BYTES = 4096
 INBOX_CURSOR_SCHEMA_VERSION = "2"
 INBOX_RECEIPT_MARKER = "agentic-inbox-delivery-v1"
 PRE_COMPACT_THRESHOLDS = (75, 85, 95)
+# Claude model-id prefixes whose sessions run a 1M-token window; anything else
+# without a "[1m]" suffix is assumed to be a 200k window on cold start.
+ONE_MILLION_WINDOW_MODEL_PREFIXES = (
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-fable-5",
+    "claude-mythos-5",
+)
 AUTO_MODE_CATEGORIES = frozenset({"cadence", "compact"})
 _SAFE_COMPONENT = re.compile(r"[^A-Za-z0-9._-]+")
 _TASK_ID = re.compile(r"[0-9]{4}")
@@ -2520,16 +2530,7 @@ def _context_usage(transcript: Path | None) -> tuple[int, int, int, str]:
         ordered = sorted(at_compaction)
         ceiling = ordered[len(ordered) // 2]
     elif not ceiling:
-        is_large = model.endswith("[1m]") or any(
-            model.startswith(prefix)
-            for prefix in (
-                "claude-opus-4-8",
-                "claude-opus-4-7",
-                "claude-opus-5",
-                "claude-fable-5",
-                "claude-mythos-5",
-            )
-        )
+        is_large = model.endswith("[1m]") or model.startswith(ONE_MILLION_WINDOW_MODEL_PREFIXES)
         ceiling = 965_000 if is_large else 165_000
         if latest > ceiling * 1.05:
             ceiling = 965_000
