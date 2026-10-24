@@ -1342,11 +1342,10 @@ def _validate_launcher_argv(argv: object, repo: Path, root: Path) -> dict[str, A
     if not script.resolve().is_relative_to(prefix.resolve()):
         raise SyncError("launcher script must live in the named --operator-prefix")
     resolved_interpreter = interpreter.resolve()
-    if not (
-        resolved_interpreter.is_relative_to(runtime.resolve())
-        or resolved_interpreter.is_relative_to(prefix.resolve())
-    ):
-        raise SyncError("launcher interpreter must live in --runtime-root or --operator-prefix")
+    # The verified launcher runs the runtime root's own interpreter; a prefix
+    # interpreter is one the launcher itself would refuse.
+    if not resolved_interpreter.is_relative_to(runtime.resolve()):
+        raise SyncError("launcher interpreter must live in --runtime-root")
     if not resolved_interpreter.is_file() or not os.access(resolved_interpreter, os.X_OK):
         raise SyncError("launcher interpreter is not an executable file")
     release_lock = Path(options["--release-lock"])
@@ -1525,8 +1524,16 @@ def _run_launcher(argv: list[str], environment: dict[str, str], timeout: float) 
     interruption is recorded and re-raised.
     """
 
+    # A signal that lands while Popen is still starting the child cannot kill
+    # a group that has no process yet: record it, and act once it is bound.
+    pending: dict[str, Any] = {"process": None, "signal": None}
+
     def interrupted(signum: int, _frame: object) -> None:
-        raise ActivationInterrupted(signal.Signals(signum).name)
+        name = signal.Signals(signum).name
+        if pending["process"] is None:
+            pending["signal"] = pending["signal"] or name
+            return
+        raise ActivationInterrupted(name)
 
     previous: dict[int, Any] = {}
     try:
@@ -1546,6 +1553,10 @@ def _run_launcher(argv: list[str], environment: dict[str, str], timeout: float) 
             env=environment,
             start_new_session=True,
         )
+        pending["process"] = process
+        if pending["signal"] is not None:
+            _kill_group(process)
+            raise ActivationInterrupted(pending["signal"])
         try:
             _, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:

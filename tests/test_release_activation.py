@@ -13,12 +13,14 @@ import fcntl
 import importlib.util
 import json
 import os
+import shutil
 import site
 import stat
 import subprocess
 import sys
 import textwrap
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -751,6 +753,7 @@ def _precondition_fixture(tmp_path: Path, home: Path, repo: Path) -> dict[str, P
     intent = {
         "kind": "forge-key-activation",
         "status": "intent",
+        "recorded_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "repo": str(repo),
         "root": str(root),
         "release_lock_sha256": sync._sha256(lock.read_bytes()),
@@ -797,6 +800,13 @@ def test_activation_precondition_accepts_a_matching_home(tmp_path: Path, launche
         lambda f: _rewrite_intent(f, repo="/elsewhere/repo"),
         lambda f: _rewrite_intent(f, root="/elsewhere/.agents/continuity"),
         lambda f: _rewrite_intent(f, kind="something-else"),
+        lambda f: _rewrite_intent(  # left behind by a sync that died long ago
+            f, recorded_at=(datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        ),
+        lambda f: _rewrite_intent(  # dated in the future
+            f, recorded_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        ),
+        lambda f: _rewrite_intent(f, recorded_at="2026-10-24T12:00:00"),  # no timezone
         lambda f: _rewrite_intent(f, release_lock_sha256="0" * 64),
         lambda f: _rewrite_intent(
             f, installation={"payload_sha256": {"continuity": "0" * 64, "comms_protocol": "0" * 64,
@@ -1021,3 +1031,75 @@ def test_apply_refuses_symlinked_continuity_or_migration_directories(
     with pytest.raises(sync.SyncError, match="symlinked continuity directory"):
         sync.apply(home)
     assert list(elsewhere.iterdir()) == []
+
+
+
+def test_signal_before_the_launcher_is_bound_still_kills_its_group(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # SIGTERM lands while Popen is still starting the child: the handler can
+    # only record it; the group must be killed as soon as it exists.
+    import signal
+
+    repo = _repository(tmp_path)
+    sync.apply(home)
+    real_popen = subprocess.Popen
+
+    def popen_with_signal(argv, *args, **kwargs):
+        process = real_popen(argv, *args, **kwargs)
+        # Only the launcher spawn; the agreement probes use Popen too.
+        if "key-scheme" in argv:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return process
+
+    monkeypatch.setattr(sync.subprocess, "Popen", popen_with_signal)
+    with pytest.raises(sync.ActivationInterrupted, match="SIGTERM"):
+        sync.activate(home, repo, _argv(_launcher(tmp_path, "hang"), repo, home))
+    time.sleep(4)
+    assert not _marker(home)
+
+
+def test_launcher_script_symlinked_out_of_the_operator_prefix_refuses(
+    tmp_path: Path, home: Path
+) -> None:
+    repo = _repository(tmp_path)
+    argv = _argv(_launcher(tmp_path), repo, home)
+    script = Path(argv[6])
+    outside = tmp_path / "outside" / "agentic_task" / "verified_toolchain.py"
+    outside.parent.mkdir(parents=True)
+    outside.write_bytes(script.read_bytes())
+    script.unlink()
+    script.symlink_to(outside)
+    with pytest.raises(sync.SyncError, match="--operator-prefix"):
+        sync.activate(home, repo, argv)
+    assert not (home / ".agents").exists()
+
+
+def test_launcher_interpreter_must_be_an_executable_in_the_runtime_root(
+    tmp_path: Path, home: Path
+) -> None:
+    repo = _repository(tmp_path)
+    argv = _argv(_launcher(tmp_path), repo, home)
+    runtime = Path(argv[argv.index("--runtime-root") + 1])
+    prefix_python = Path(argv[argv.index("--operator-prefix") + 1]) / "bin" / "python3"
+    prefix_python.parent.mkdir(parents=True)
+    # A real executable inside the prefix (a symlink into the runtime root
+    # would resolve there and be accepted).
+    shutil.copy2(Path(sys.executable).resolve(), prefix_python)
+    with pytest.raises(sync.SyncError, match="--runtime-root"):
+        sync.activate(home, repo, [str(prefix_python), *argv[1:]])
+    stub = tmp_path / "runtime-stub"
+    (stub / "bin").mkdir(parents=True)
+    (stub / "bin" / "python3").write_text("not executable\n")
+    with pytest.raises(sync.SyncError, match="not an executable file"):
+        sync.activate(
+            home,
+            repo,
+            [
+                str(stub / "bin" / "python3"),
+                *argv[1 : argv.index("--runtime-root") + 1],
+                str(stub),
+                *argv[argv.index("--runtime-root") + 2 :],
+            ],
+        )
+    assert runtime.exists()

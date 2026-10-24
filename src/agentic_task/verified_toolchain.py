@@ -33,7 +33,7 @@ import tomllib
 import urllib.parse
 import zipfile
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
 from collections.abc import Callable
@@ -7033,6 +7033,9 @@ _ACTIVATION_PAYLOADS = (
     (("bin", "agentic-status"), ("resources", "agentic-status"), "status"),
 )
 _MAX_ACTIVATION_RECORD_BYTES = 1024 * 1024
+# The sync writes the intent and starts the launcher at once; verification of
+# the wheel and runtime fits well inside this window.
+_MAX_ACTIVATION_INTENT_AGE = timedelta(minutes=30)
 
 
 def _regular_file_bytes(path: Path, limit: int, label: str) -> bytes:
@@ -7102,6 +7105,20 @@ def _require_activation_preconditions(
         _regular_file_bytes(release_lock, _MAX_LOCK_BYTES, "release lock")
     ).hexdigest()
     installation = intent.get("installation") if isinstance(intent, dict) else None
+    try:
+        recorded = datetime.fromisoformat(str(intent.get("recorded_at")))
+    except (AttributeError, ValueError):
+        recorded = None
+    now = datetime.now(timezone.utc)
+    if (
+        recorded is None
+        or recorded.tzinfo is None
+        or recorded > now + timedelta(seconds=60)
+        or now - recorded > _MAX_ACTIVATION_INTENT_AGE
+    ):
+        # A pending intent left by a sync that died must not authorize a later
+        # direct launcher run, nor may a clock step back make it look fresh.
+        raise VerificationError("key-scheme activation: the pending intent is not recent")
     if not (
         isinstance(intent, dict)
         and intent.get("kind") == "forge-key-activation"

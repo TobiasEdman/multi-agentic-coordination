@@ -232,8 +232,8 @@ approval.
 The argv file is a JSON list: the staged release's full verified-launcher
 invocation. It has this exact shape:
 
-- the absolute interpreter, which must resolve inside `--runtime-root` or
-  `--operator-prefix`;
+- the absolute interpreter, which must resolve inside `--runtime-root` (the
+  verified launcher runs the runtime root's own interpreter);
 - `-I -S -B -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled`;
 - the absolute `…/agentic_task/verified_toolchain.py`, which must resolve inside
   `--operator-prefix` (paths containing `..` are refused);
@@ -302,7 +302,16 @@ unless both of these hold:
 - the newest activation intent is still pending, and binds this repository,
   root, release lock and those payload digests.
 
-A `key-scheme enable` run outside this step never reaches the marker.
+It also requires that intent to be recent: recorded within the last 30
+minutes and not dated in the future. An intent left behind by a sync that died
+cannot authorize a later direct launcher run.
+
+The launcher itself compares only the payload bytes and the intent. The hook
+configuration and the sealed installation are verified by the sync and
+recorded in the intent. Through the staged launcher, a `key-scheme enable`
+outside this step never reaches the marker. The home wrapper
+`~/.agents/bin/agentic-continuity key-scheme enable` runs the library directly
+and is not gated, so enable forge keys only through this step.
 
 After the marker may exist, recovery is forward only. Run the same command
 again: the marker write is idempotent and the per-store migration retries.
