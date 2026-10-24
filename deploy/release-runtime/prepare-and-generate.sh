@@ -9,7 +9,7 @@ main() {
 
   source_root=$1
   stage_root=$2
-  source_wheel="$stage_root/multi_agentic-0.7.7-py3-none-any.whl"
+  source_wheel="$stage_root/multi_agentic-0.7.8-py3-none-any.whl"
   source_template="$stage_root/Darwin-arm64-cpython-314/templates/04-darwin-worker.json"
   source_requirements_root="$source_root/deploy/release-runtime/requirements"
   output_root="$stage_root/Linux-aarch64-cpython-312"
@@ -65,7 +65,7 @@ main() {
     --reviewed-input deploy/release-runtime/requirements/operator.txt \
     --reviewed-input deploy/release-runtime/requirements/service.txt
 
-  wheel="$input_root/multi_agentic-0.7.7-py3-none-any.whl"
+  wheel="$input_root/multi_agentic-0.7.8-py3-none-any.whl"
   template="$input_root/template.json"
   uv_lock="$input_root/uv.lock"
   verifier="$input_root/verified_toolchain.py"
@@ -144,7 +144,7 @@ main() {
     "$input_root/template.json" \
     "$input_root/uv.lock" \
     "$input_root/verified_toolchain.py" \
-    "$input_root/multi_agentic-0.7.7-py3-none-any.whl"
+    "$input_root/multi_agentic-0.7.8-py3-none-any.whl"
   rmdir "$input_root"
   rmdir "$input_parent"
   input_parent=
