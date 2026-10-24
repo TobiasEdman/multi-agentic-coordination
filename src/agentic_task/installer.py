@@ -16,7 +16,7 @@ import secrets
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from agentic_task.governance_git import run_bounded_process
 from agentic_task.verified_context import (
@@ -2699,6 +2699,101 @@ def _validate_file_descriptor(
     return metadata, attributes
 
 
+class _DarwinXattr:
+    """Descriptor xattr calls through libSystem, for macOS CPython.
+
+    CPython exposes os.listxattr and friends only on Linux. On macOS the
+    installer used to run /usr/bin/xattr on /dev/fd/N with the descriptor in
+    pass_fds. Under load the child intermittently got EBADF for /dev/fd/N while
+    the parent's descriptor was still open on the same inode (task 0089: 8 of
+    360 stressed runs). Calling flistxattr/fgetxattr/fsetxattr/fremovexattr on
+    the descriptor itself needs no child process and no /dev/fd lookup.
+    """
+
+    _MAX_BYTES = 16 * 1024 * 1024
+
+    def __init__(self) -> None:
+        import ctypes
+
+        self._ctypes = ctypes
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        self._flistxattr = libc.flistxattr
+        self._flistxattr.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        self._flistxattr.restype = ctypes.c_ssize_t
+        self._fgetxattr = libc.fgetxattr
+        self._fgetxattr.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_uint32, ctypes.c_int,
+        ]
+        self._fgetxattr.restype = ctypes.c_ssize_t
+        self._fsetxattr = libc.fsetxattr
+        self._fsetxattr.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_uint32, ctypes.c_int,
+        ]
+        self._fsetxattr.restype = ctypes.c_int
+        self._fremovexattr = libc.fremovexattr
+        self._fremovexattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        self._fremovexattr.restype = ctypes.c_int
+
+    def _error(self) -> OSError:
+        number = self._ctypes.get_errno()
+        return OSError(number, os.strerror(number))
+
+    def _sized(self, call: Callable[[Any, int], int]) -> bytes:
+        # Size, allocate, read; retry if the data grew in between (ERANGE).
+        for _ in range(3):
+            size = call(None, 0)
+            if size < 0:
+                raise self._error()
+            if size > self._MAX_BYTES:
+                raise OSError(errno.EFBIG, "extended attribute data is too large")
+            buffer = self._ctypes.create_string_buffer(max(size, 1))
+            read = call(buffer, size)
+            if read >= 0:
+                return buffer.raw[:read]
+            if self._ctypes.get_errno() != errno.ERANGE:
+                raise self._error()
+        raise OSError(errno.ERANGE, "extended attributes kept changing while read")
+
+    def listxattr(self, descriptor: int) -> list[str]:
+        raw = self._sized(lambda buffer, size: self._flistxattr(descriptor, buffer, size, 0))
+        return [os.fsdecode(name) for name in raw.split(b"\0") if name]
+
+    def getxattr(self, descriptor: int, name: str) -> bytes:
+        encoded = os.fsencode(name)
+        return self._sized(
+            lambda buffer, size: self._fgetxattr(descriptor, encoded, buffer, size, 0, 0)
+        )
+
+    def setxattr(self, descriptor: int, name: str, value: bytes) -> None:
+        if self._fsetxattr(descriptor, os.fsencode(name), value, len(value), 0, 0) != 0:
+            raise self._error()
+
+    def removexattr(self, descriptor: int, name: str) -> None:
+        if self._fremovexattr(descriptor, os.fsencode(name), 0) != 0:
+            raise self._error()
+
+
+_DARWIN_XATTR: _DarwinXattr | None = None
+
+
+def _native_xattr(name: str) -> Callable[..., Any] | None:
+    """os.<name> where CPython has it (Linux), libSystem on macOS, else None.
+
+    None leaves only the /usr/bin/xattr fallback, kept for other platforms.
+    """
+    function = getattr(os, name, None)
+    if function is not None:
+        return function
+    if sys.platform != "darwin":
+        return None
+    global _DARWIN_XATTR
+    if _DARWIN_XATTR is None:
+        _DARWIN_XATTR = _DarwinXattr()
+    return getattr(_DARWIN_XATTR, name)
+
+
 def _run_xattr_fd(arguments: list[str], descriptor: int, display: Path) -> subprocess.CompletedProcess[str]:
     xattr = shutil.which("xattr")
     if xattr is None:
@@ -2715,8 +2810,14 @@ def _run_xattr_fd(arguments: list[str], descriptor: int, display: Path) -> subpr
         raise InstallerError(f"could not inspect extended attributes: {display}") from exc
 
 
+def _xattr_failure(result: subprocess.CompletedProcess[str]) -> str:
+    """The xattr child's exit status and bounded stderr, for a raised error."""
+    detail = " ".join(result.stderr.split())[-500:]
+    return f"xattr exited {result.returncode}" + (f": {detail}" if detail else "")
+
+
 def _list_extended_attributes_fd(descriptor: int, display: Path) -> list[str]:
-    listxattr = getattr(os, "listxattr", None)
+    listxattr = _native_xattr("listxattr")
     if listxattr is not None:
         try:
             return sorted(
@@ -2730,7 +2831,9 @@ def _list_extended_attributes_fd(descriptor: int, display: Path) -> list[str]:
             raise InstallerError(f"could not inspect extended attributes: {display}") from exc
     result = _run_xattr_fd([], descriptor, display)
     if result.returncode != 0:
-        raise InstallerError(f"could not inspect extended attributes: {display}")
+        raise InstallerError(
+            f"could not inspect extended attributes: {display}: {_xattr_failure(result)}"
+        )
     return sorted(
         line
         for line in result.stdout.splitlines()
@@ -2741,7 +2844,7 @@ def _list_extended_attributes_fd(descriptor: int, display: Path) -> list[str]:
 def _read_extended_attributes_fd(
     descriptor: int, display: Path
 ) -> tuple[tuple[str, bytes], ...]:
-    getxattr = getattr(os, "getxattr", None)
+    getxattr = _native_xattr("getxattr")
     result: list[tuple[str, bytes]] = []
     for name in _list_extended_attributes_fd(descriptor, display):
         try:
@@ -2750,10 +2853,10 @@ def _read_extended_attributes_fd(
             else:
                 completed = _run_xattr_fd(["-px", name], descriptor, display)
                 if completed.returncode != 0:
-                    raise OSError(completed.stderr.strip())
+                    raise OSError(_xattr_failure(completed))
                 value = bytes.fromhex(completed.stdout)
         except (OSError, TypeError, ValueError) as exc:
-            raise InstallerError(f"could not read extended attributes: {display}") from exc
+            raise InstallerError(f"could not read extended attributes: {display}: {exc}") from exc
         result.append((name, value))
     return tuple(result)
 
@@ -2763,8 +2866,8 @@ def _write_extended_attributes_fd(
     display: Path,
     attributes: tuple[tuple[str, bytes], ...],
 ) -> None:
-    setxattr = getattr(os, "setxattr", None)
-    removexattr = getattr(os, "removexattr", None)
+    setxattr = _native_xattr("setxattr")
+    removexattr = _native_xattr("removexattr")
     for name in _list_extended_attributes_fd(descriptor, display):
         try:
             if removexattr is not None:
@@ -2772,9 +2875,9 @@ def _write_extended_attributes_fd(
             else:
                 completed = _run_xattr_fd(["-d", name], descriptor, display)
                 if completed.returncode != 0:
-                    raise OSError(completed.stderr.strip())
+                    raise OSError(_xattr_failure(completed))
         except (OSError, TypeError) as exc:
-            raise InstallerError(f"could not reset extended attributes: {display}") from exc
+            raise InstallerError(f"could not reset extended attributes: {display}: {exc}") from exc
     for name, value in attributes:
         try:
             if setxattr is not None:
@@ -2782,9 +2885,9 @@ def _write_extended_attributes_fd(
             else:
                 completed = _run_xattr_fd(["-wx", name, value.hex()], descriptor, display)
                 if completed.returncode != 0:
-                    raise OSError(completed.stderr.strip())
+                    raise OSError(_xattr_failure(completed))
         except (OSError, TypeError) as exc:
-            raise InstallerError(f"could not preserve extended attributes: {display}") from exc
+            raise InstallerError(f"could not preserve extended attributes: {display}: {exc}") from exc
 
 
 def _capture_repository_path(path: Path) -> RepositoryPathPrecondition:

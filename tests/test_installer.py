@@ -1772,3 +1772,84 @@ def _snapshot(repo: Path) -> dict[str, tuple[object, ...]]:
                 stat.S_IMODE(path.stat().st_mode),
             )
     return snapshot
+
+
+# --- Task 0089: macOS descriptor xattrs without /dev/fd ------------------------
+
+
+def _descriptor_fixture(tmp_path: Path) -> tuple[Path, int]:
+    target = tmp_path / "attributes.txt"
+    target.write_bytes(b"content\n")
+    return target, os.open(target, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libSystem xattr calls")
+def test_macos_descriptor_xattrs_never_spawn_the_xattr_tool(tmp_path, monkeypatch):
+    # The previous code ran /usr/bin/xattr on /dev/fd/N, which intermittently
+    # failed with EBADF in the child under load while the parent descriptor
+    # was valid. Descriptor xattrs must now go through libSystem directly.
+    def spawned(*_args, **_kwargs):
+        raise AssertionError("descriptor xattrs spawned the xattr tool")
+
+    monkeypatch.setattr(installer, "_run_xattr_fd", spawned)
+    target, descriptor = _descriptor_fixture(tmp_path)
+    try:
+        attributes = (("user.binary", b"\x00\xffvalue"), ("user.empty", b""), ("user.å", b"x"))
+        installer._write_extended_attributes_fd(descriptor, target, attributes)
+        assert installer._read_extended_attributes_fd(descriptor, target) == tuple(
+            sorted(attributes)
+        )
+        installer._write_extended_attributes_fd(descriptor, target, (("user.kept", b"1"),))
+        assert installer._read_extended_attributes_fd(descriptor, target) == (("user.kept", b"1"),)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libSystem xattr calls")
+def test_macos_missing_xattr_is_a_named_read_error(tmp_path):
+    target, descriptor = _descriptor_fixture(tmp_path)
+    try:
+        with pytest.raises(OSError) as raised:
+            installer._native_xattr("getxattr")(descriptor, "user.absent")
+        assert raised.value.errno == 93  # ENOATTR
+    finally:
+        os.close(descriptor)
+
+
+def test_native_xattr_keeps_the_linux_os_functions():
+    for name in ("listxattr", "getxattr", "setxattr", "removexattr"):
+        native = getattr(os, name, None)
+        if native is not None:
+            assert installer._native_xattr(name) is native
+
+
+@pytest.mark.parametrize(
+    "stage, stdout_by_call, message",
+    [
+        ("list", [], "could not inspect extended attributes"),
+        ("read", ["user.a\n"], "could not read extended attributes"),
+    ],
+)
+def test_xattr_tool_failure_reports_the_child_error(
+    tmp_path, monkeypatch, stage, stdout_by_call, message
+):
+    # Where only the xattr tool is left, its exit status and stderr must
+    # reach the raised error instead of a generic refusal.
+    monkeypatch.setattr(installer, "_native_xattr", lambda _name: None)
+    replies = [
+        subprocess.CompletedProcess([], 0, stdout, "") for stdout in stdout_by_call
+    ] + [
+        subprocess.CompletedProcess(
+            [], 1, "", "xattr: [Errno 9] Bad file descriptor: '/dev/fd/14'\n"
+        )
+    ]
+    monkeypatch.setattr(installer, "_run_xattr_fd", lambda *_args: replies.pop(0))
+    target, descriptor = _descriptor_fixture(tmp_path)
+    try:
+        with pytest.raises(installer.InstallerError) as raised:
+            installer._read_extended_attributes_fd(descriptor, target)
+    finally:
+        os.close(descriptor)
+    text = str(raised.value)
+    assert text.startswith(f"{message}: {target}")
+    assert "xattr exited 1: xattr: [Errno 9] Bad file descriptor: '/dev/fd/14'" in text
