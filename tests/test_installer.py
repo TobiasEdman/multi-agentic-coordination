@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import errno
 import hashlib
 import json
 import os
@@ -1772,3 +1773,176 @@ def _snapshot(repo: Path) -> dict[str, tuple[object, ...]]:
                 stat.S_IMODE(path.stat().st_mode),
             )
     return snapshot
+
+
+# --- Task 0089: macOS descriptor xattrs without /dev/fd ------------------------
+
+
+def _descriptor_fixture(tmp_path: Path) -> tuple[Path, int]:
+    target = tmp_path / "attributes.txt"
+    target.write_bytes(b"content\n")
+    return target, os.open(target, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libSystem xattr calls")
+def test_macos_descriptor_xattrs_never_spawn_the_xattr_tool(tmp_path, monkeypatch):
+    # The previous code ran /usr/bin/xattr on /dev/fd/N, which intermittently
+    # failed with EBADF in the child under load while the parent descriptor
+    # was valid. Descriptor xattrs must now go through libSystem directly.
+    def spawned(*_args, **_kwargs):
+        raise AssertionError("descriptor xattrs spawned the xattr tool")
+
+    monkeypatch.setattr(installer, "_run_xattr_fd", spawned)
+    target, descriptor = _descriptor_fixture(tmp_path)
+    try:
+        attributes = (("user.binary", b"\x00\xffvalue"), ("user.empty", b""), ("user.å", b"x"))
+        installer._write_extended_attributes_fd(descriptor, target, attributes)
+        assert installer._read_extended_attributes_fd(descriptor, target) == tuple(
+            sorted(attributes)
+        )
+        installer._write_extended_attributes_fd(descriptor, target, (("user.kept", b"1"),))
+        assert installer._read_extended_attributes_fd(descriptor, target) == (("user.kept", b"1"),)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS libSystem xattr calls")
+def test_macos_missing_xattr_raises_enoattr(tmp_path):
+    target, descriptor = _descriptor_fixture(tmp_path)
+    try:
+        with pytest.raises(OSError) as raised:
+            installer._native_xattr("getxattr")(descriptor, "user.absent")
+        assert raised.value.errno == errno.ENOATTR
+    finally:
+        os.close(descriptor)
+
+
+def test_native_xattr_keeps_the_linux_os_functions():
+    for name in ("listxattr", "getxattr", "setxattr", "removexattr"):
+        native = getattr(os, name, None)
+        if native is not None:
+            assert installer._native_xattr(name) is native
+
+
+@pytest.mark.parametrize(
+    "stage, stdout_by_call, message",
+    [
+        ("list", [], "could not inspect extended attributes"),
+        ("read", ["user.a\n"], "could not read extended attributes"),
+    ],
+)
+def test_xattr_tool_failure_reports_the_child_error(
+    tmp_path, monkeypatch, stage, stdout_by_call, message
+):
+    # Where only the xattr tool is left, its exit status and stderr must
+    # reach the raised error instead of a generic refusal.
+    monkeypatch.setattr(installer, "_native_xattr", lambda _name: None)
+    replies = [
+        subprocess.CompletedProcess([], 0, stdout, "") for stdout in stdout_by_call
+    ] + [
+        subprocess.CompletedProcess(
+            [], 1, "", "xattr: [Errno 9] Bad file descriptor: '/dev/fd/14'\n"
+        )
+    ]
+    monkeypatch.setattr(installer, "_run_xattr_fd", lambda *_args: replies.pop(0))
+    target, descriptor = _descriptor_fixture(tmp_path)
+    try:
+        with pytest.raises(installer.InstallerError) as raised:
+            installer._read_extended_attributes_fd(descriptor, target)
+    finally:
+        os.close(descriptor)
+    text = str(raised.value)
+    assert text.startswith(f"{message}: {target}")
+    assert "xattr exited 1: xattr: [Errno 9] Bad file descriptor: '/dev/fd/14'" in text
+
+
+
+def _darwin_xattr_without_libsystem():
+    # The sizing and error logic is platform-independent; bypass the dlopen.
+    import ctypes
+
+    xattr = object.__new__(installer._DarwinXattr)
+    xattr._ctypes = ctypes
+    return xattr, ctypes
+
+
+def test_darwin_sized_read_retries_on_erange_and_returns_exact_bytes():
+    xattr, ctypes = _darwin_xattr_without_libsystem()
+    calls = []
+
+    def call(buffer, size):
+        calls.append(size)
+        if buffer is None:
+            return 4 if len(calls) == 1 else 6
+        if len(calls) == 2:
+            ctypes.set_errno(errno.ERANGE)  # grew between size query and read
+            return -1
+        ctypes.memmove(buffer, b"abcdef", 6)
+        return 6
+
+    assert xattr._sized(call) == b"abcdef"
+    assert calls == [0, 4, 0, 6]
+
+
+def test_darwin_sized_read_of_an_empty_value_never_reads_into_a_buffer():
+    xattr, _ = _darwin_xattr_without_libsystem()
+    calls = []
+
+    def call(buffer, size):
+        calls.append(buffer)
+        return 0
+
+    assert xattr._sized(call) == b""
+    assert calls == [None]
+
+
+def test_darwin_sized_read_refuses_oversized_data_before_allocating():
+    xattr, _ = _darwin_xattr_without_libsystem()
+    with pytest.raises(OSError) as raised:
+        xattr._sized(lambda buffer, size: installer._DarwinXattr._MAX_BYTES + 1)
+    assert raised.value.errno == errno.EFBIG
+
+
+def test_darwin_sized_read_stops_after_repeated_growth():
+    xattr, ctypes = _darwin_xattr_without_libsystem()
+
+    def call(buffer, size):
+        if buffer is None:
+            return 4
+        ctypes.set_errno(errno.ERANGE)
+        return -1
+
+    with pytest.raises(OSError) as raised:
+        xattr._sized(call)
+    assert raised.value.errno == errno.ERANGE
+
+
+@pytest.mark.parametrize("operation", ["setxattr", "removexattr"])
+def test_darwin_set_and_remove_failures_raise_with_errno(operation):
+    xattr, ctypes = _darwin_xattr_without_libsystem()
+
+    def failing(*_args):
+        ctypes.set_errno(errno.EPERM)
+        return -1
+
+    xattr._fsetxattr = failing
+    xattr._fremovexattr = failing
+    arguments = (3, "user.name", b"v") if operation == "setxattr" else (3, "user.name")
+    with pytest.raises(OSError) as raised:
+        getattr(xattr, operation)(*arguments)
+    assert raised.value.errno == errno.EPERM
+
+
+def test_native_list_failure_names_its_cause(tmp_path, monkeypatch):
+    def failing(_descriptor):
+        raise OSError(errno.EBADF, "Bad file descriptor")
+
+    monkeypatch.setattr(
+        installer, "_native_xattr", lambda name: failing if name == "listxattr" else None
+    )
+    target, descriptor = _descriptor_fixture(tmp_path)
+    try:
+        with pytest.raises(installer.InstallerError, match="Bad file descriptor"):
+            installer._read_extended_attributes_fd(descriptor, target)
+    finally:
+        os.close(descriptor)
