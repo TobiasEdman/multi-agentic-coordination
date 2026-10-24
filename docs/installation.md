@@ -232,9 +232,11 @@ approval.
 The argv file is a JSON list: the staged release's full verified-launcher
 invocation. It has this exact shape:
 
-- the absolute interpreter;
+- the absolute interpreter, which must resolve inside `--runtime-root` or
+  `--operator-prefix`;
 - `-I -S -B -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled`;
-- the absolute `…/agentic_task/verified_toolchain.py` inside `--operator-prefix`;
+- the absolute `…/agentic_task/verified_toolchain.py`, which must resolve inside
+  `--operator-prefix` (paths containing `..` are refused);
 - the launcher's ten required options, each once, in `--option value` form: `--repo`,
   `--operator-prefix`, `--install-profile`, `--runtime-root`, `--git`,
   `--author-name`, `--author-email`, `--trust-root`, `--release-lock`, `--wheel`;
@@ -247,7 +249,9 @@ regular file. `--repo` must be absolute and already resolved. An
 
 The step holds the home lock
 (`~/.agents/continuity/migration/home.lock`) throughout. A concurrent `--apply`
-waits for it, and a second activation refuses. The step runs in this order:
+waits for it, and a second activation refuses. Neither creates the lock
+through a symlinked `~/.agents`, `continuity` or `migration` directory; a
+symlink there refuses before any write. The step runs in this order:
 
 1. Install (or confirm an unchanged installation), then verify. Refuse unless
    `ok`, `status_agreement` and `library_agreement` all hold.
@@ -265,12 +269,14 @@ waits for it, and a second activation refuses. The step runs in this order:
 3. Write a durable intent record under
    `~/.agents/continuity/migration/activations/`. It binds:
    - the launcher argv;
-   - the launcher-script and release-lock digests;
+   - the launcher-interpreter, launcher-script and release-lock digests;
    - the payload digests;
    - the root, home and repository.
 4. Run the launcher in its own session with `HOME` set to the target home and a
-   minimal `PATH`. On timeout, the whole process group is killed, so no
-   leftover child can write the marker later.
+   minimal `PATH`. On a timeout, or on SIGINT, SIGTERM or SIGHUP to the sync
+   while the launcher runs, the whole process group is killed, so no leftover
+   child can write the marker later. A signal is recorded in the outcome
+   record and then reported as an interrupted activation.
 5. Inspect the root, whatever the launcher's exit status, and record the
    outcome:
    - `refused_before_marker`: no marker was written. Records are untouched.

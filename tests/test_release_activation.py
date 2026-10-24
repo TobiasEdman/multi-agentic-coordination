@@ -66,6 +66,15 @@ if MODE == "verified":
     lock = Path(argv[argv.index("--release-lock") + 1])
     site_root = Path(continuity.__file__).resolve().parents[1]
     verified_toolchain._require_activation_preconditions(site_root, tail[2:], repo, lock)
+if MODE == "signal-parent":
+    # The sync is told to stop while a grandchild would still write the marker.
+    subprocess.Popen([sys.executable, "-I", "-S", "-c",
+        "import sys, time; sys.path[:0] = " + repr(sys.path[:2]) + "; time.sleep(3); "
+        "from pathlib import Path; from agentic_task import continuity; "
+        "continuity.enable_forge_key_scheme(None, root=Path(" + repr(str(root)) + "))"])
+    import signal
+    os.kill(os.getppid(), signal.SIGTERM)
+    time.sleep(30)
 if MODE == "partial":
     def broken(*args, **kwargs):
         raise OSError("injected ledger failure")
@@ -107,7 +116,7 @@ def _argv(script: Path, repo: Path, home: Path) -> list[str]:
         "--repo", str(repo),
         "--operator-prefix", str(script.parents[4]),
         "--install-profile", "coordination",
-        "--runtime-root", "/opt/runtime",
+        "--runtime-root", str(Path(sys.executable).resolve().parents[1]),
         "--git", "/usr/bin/git",
         "--author-name", "Release Test",
         "--author-email", "release@example.invalid",
@@ -274,6 +283,13 @@ def _replace_option(argv: list[str], option: str, *replacement: str) -> list[str
         lambda argv: _replace_option(argv, "--trust-root", "--trust-root", "relative/release"),
         lambda argv: [*argv, "--extra"],  # trailing argument
         lambda argv: "not a list",
+        lambda argv: ["/usr/bin/true", *argv[1:]],  # interpreter outside both roots
+        lambda argv: [  # script escaping the operator prefix
+            *argv[:6],
+            str(Path(argv[6]).parents[4] / "lib" / ".." / ".." / "escape" / "agentic_task"
+                / "verified_toolchain.py"),
+            *argv[7:],
+        ],
     ],
 )
 def test_malformed_launcher_requests_refuse_before_install(
@@ -817,3 +833,93 @@ def test_launcher_precondition_refuses_when_the_home_holds_older_payloads(
     assert result["launcher"]["returncode"] != 0
     assert "differs from the verified release" in result["launcher"]["stderr"]
     assert not _marker(home)
+
+
+
+# --- Second-round review findings (R2-P3) -------------------------------------
+
+
+def test_apply_refuses_a_symlinked_agents_directory_without_writing_through_it(
+    tmp_path: Path, home: Path
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    home.mkdir()
+    (home / ".agents").symlink_to(elsewhere)
+    with pytest.raises(sync.SyncError, match="symlinked continuity directory"):
+        sync.apply(home)
+    assert list(elsewhere.iterdir()) == []
+
+
+def test_signal_during_the_launcher_kills_its_group_and_is_recorded(
+    tmp_path: Path, home: Path
+) -> None:
+    repo = _repository(tmp_path)
+    sync.apply(home)
+    with pytest.raises(sync.ActivationInterrupted, match="SIGTERM"):
+        sync.activate(home, repo, _argv(_launcher(tmp_path, "signal-parent"), repo, home))
+    names = _records(home)
+    assert len(names) == 2 and names[1].endswith("-outcome.json")
+    outcome = json.loads(
+        (home.resolve() / ".agents" / "continuity" / "migration" / "activations" / names[1])
+        .read_text(encoding="utf-8")
+    )
+    assert outcome["launcher"]["signal"] == "SIGTERM"
+    assert outcome["status"] == "refused_before_marker"
+    # The grandchild would have written the marker at t=3s had it survived.
+    time.sleep(4)
+    assert not _marker(home)
+    assert sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))["status"] == (
+        "succeeded"
+    )
+
+
+@pytest.mark.parametrize("spelling", ["home", "tilde", "dollar", "braced"])
+def test_retired_environment_spellings_in_hooks_are_recognized(
+    tmp_path: Path, home: Path, spelling: str
+) -> None:
+    repo = _repository(tmp_path)
+    release = home / ".agents" / "environments" / "multi-agentic-0.7.7"
+    library = release / "ordinary" / "lib" / "python3.14" / "site-packages" / "agentic_task"
+    library.mkdir(parents=True)
+    (library / "continuity.py").write_text("def repository_identity(repo):\n    ...\n")
+    sync.apply(home)
+    relative = ".agents/environments/multi-agentic-0.7.7/ordinary/bin/report"
+    command = {
+        "home": str(home.resolve() / relative),
+        "tilde": f"~/{relative}",
+        "dollar": f"$HOME/{relative}",
+        "braced": f"${{HOME}}/{relative}",
+    }[spelling]
+    settings_path = home / ".claude" / "settings.json"
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    settings["hooks"].setdefault("Stop", []).append(
+        {"hooks": [{"type": "command", "command": command}]}
+    )
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
+    result = sync.activate(
+        home, repo, _argv(_launcher(tmp_path), repo, home), retired_environments=[release]
+    )
+    assert result["status"] == "refused_before_marker"
+    assert any("still used" in reason for reason in result["reasons"])
+
+
+def test_status_agreement_requires_both_marker_states(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    same = {field: "x" for field in sync._AGREEMENT_FIELDS}
+    monkeypatch.setattr(
+        sync,
+        "_status_probe",
+        lambda home, request: {"states": {"path": {"library": same, "reader": same}}},
+    )
+    assert sync._status_key_agreement(home)["ok"] is False
+
+
+def test_intent_records_the_launcher_interpreter_digest(tmp_path: Path, home: Path) -> None:
+    repo = _repository(tmp_path)
+    result = sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))
+    intent = json.loads(Path(result["intent"]).read_text(encoding="utf-8"))
+    assert intent["launcher_interpreter_sha256"] == sync._sha256(
+        Path(sys.executable).resolve().read_bytes()
+    )

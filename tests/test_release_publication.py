@@ -2010,3 +2010,22 @@ def test_mutant_is_killed_by_its_focused_tests(tmp_path, capsys, mutant):
                 _run_focused(module, test, params, base / str(index), capsys)
     finally:
         sys.modules.pop(name, None)
+
+
+def test_inflight_write_is_uncertain_even_if_the_stop_record_is_cut_short(
+    tmp_path, capsys, monkeypatch
+):
+    # A lost draft-creation response leaves that write in flight. If the stop
+    # record is interrupted before it promotes the write, the cleanup's own
+    # promotion must still report it uncertain rather than as never sent.
+    bundle, fake = make_bundle(tmp_path), FakeGitHub()
+    fake.lose.add("create")
+
+    def cut_short(self, exc):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pr.Publication, "_stopped", cut_short)
+    code, out = run(bundle, "publish", capsys, transport=fake)
+    assert code == pr.EXIT_UNCERTAIN and out["uncertain_phases"] == [phase_of("create")]
+    assert out["cleanup"]["token"] == "token_revoked"
+    assert fake.counts["create"] == 1

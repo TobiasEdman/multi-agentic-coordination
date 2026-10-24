@@ -1335,8 +1335,20 @@ def _validate_launcher_argv(argv: object, repo: Path, root: Path) -> dict[str, A
         raise SyncError("launcher options are missing: " + ", ".join(missing))
     if options["--repo"] != str(repo):
         raise SyncError("launcher --repo must name the activated repository")
-    if not script.is_relative_to(Path(options["--operator-prefix"])):
+    prefix = Path(options["--operator-prefix"])
+    runtime = Path(options["--runtime-root"])
+    if any(".." in path.parts for path in (interpreter, script, prefix, runtime)):
+        raise SyncError("launcher paths must not contain '..'")
+    if not script.resolve().is_relative_to(prefix.resolve()):
         raise SyncError("launcher script must live in the named --operator-prefix")
+    resolved_interpreter = interpreter.resolve()
+    if not (
+        resolved_interpreter.is_relative_to(runtime.resolve())
+        or resolved_interpreter.is_relative_to(prefix.resolve())
+    ):
+        raise SyncError("launcher interpreter must live in --runtime-root or --operator-prefix")
+    if not resolved_interpreter.is_file() or not os.access(resolved_interpreter, os.X_OK):
+        raise SyncError("launcher interpreter is not an executable file")
     release_lock = Path(options["--release-lock"])
     try:
         metadata = os.lstat(release_lock)
@@ -1344,7 +1356,12 @@ def _validate_launcher_argv(argv: object, repo: Path, root: Path) -> dict[str, A
         raise SyncError("launcher --release-lock is not readable") from None
     if not stat.S_ISREG(metadata.st_mode):
         raise SyncError("launcher --release-lock must be a regular file, not a link")
-    return {"argv": list(argv), "script": script, "options": options}
+    return {
+        "argv": list(argv),
+        "interpreter": resolved_interpreter,
+        "script": script,
+        "options": options,
+    }
 
 
 def _hook_command_strings(value: object) -> list[str]:
@@ -1379,6 +1396,16 @@ def _older_consumers(home: Path, retired: Sequence[Path]) -> list[str]:
     """
     findings: list[str] = []
     retired_roots = {path.resolve() for path in retired}
+    retired_spellings: dict[Path, set[str]] = {}
+    for given in retired:
+        resolved = given.resolve()
+        spellings = {str(given), str(resolved)}
+        for base in {home, home.resolve()}:
+            for candidate in (given, resolved):
+                if candidate.is_relative_to(base):
+                    relative = candidate.relative_to(base).as_posix()
+                    spellings |= {f"~/{relative}", f"$HOME/{relative}", f"${{HOME}}/{relative}"}
+        retired_spellings[resolved] = spellings
     for runtime, config in (
         ("claude", home / ".claude" / "settings.json"),
         ("codex", home / ".codex" / "hooks.json"),
@@ -1391,8 +1418,8 @@ def _older_consumers(home: Path, retired: Sequence[Path]) -> list[str]:
             ):
                 findings.append(f"unmanaged continuity hook in {config}")
             # A retired environment is retired only if nothing still runs it.
-            for release in retired_roots:
-                if str(release) in command:
+            for release, spellings in retired_spellings.items():
+                if any(spelling in command for spelling in spellings):
                     findings.append(f"retired environment {release} is still used by {config}")
     environments = home / ".agents" / "environments"
     if environments.is_dir():
@@ -1454,6 +1481,9 @@ def _home_lock(home: Path, *, wait: bool) -> Iterator[None]:
     their last, so a concurrent sync cannot swap readers mid-activation.
     """
     lock_path = home / ".agents" / "continuity" / "migration" / "home.lock"
+    for component in (home / ".agents", home / ".agents" / "continuity", lock_path.parent):
+        if component.is_symlink():
+            raise SyncError(f"refusing a symlinked continuity directory: {component}")
     _private_directory(lock_path.parent)
     descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -1466,32 +1496,68 @@ def _home_lock(home: Path, *, wait: bool) -> Iterator[None]:
         os.close(descriptor)
 
 
-def _run_launcher(argv: list[str], environment: dict[str, str], timeout: float) -> dict[str, Any]:
-    """Run the launcher in its own session; on timeout kill the whole group.
+class ActivationInterrupted(SyncError):
+    """SIGINT, SIGTERM or SIGHUP arrived while the launcher was running."""
 
-    A launcher child that outlived a timeout could still write the marker
-    after this run classified the root, so nothing of it may survive.
-    """
-    process = subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=environment,
-        start_new_session=True,
-    )
+    def __init__(self, signal_name: str) -> None:
+        super().__init__(f"activation interrupted by {signal_name}; launcher group killed")
+        self.signal_name = signal_name
+
+
+_ACTIVATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+def _kill_group(process: subprocess.Popen[str]) -> None:
     try:
-        _, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
         os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        return {"returncode": None, "error": "timeout; process group killed"}
-    except BaseException:
-        os.killpg(process.pid, signal.SIGKILL)
-        process.communicate()
-        raise
-    return {"returncode": process.returncode, "stderr": stderr[-2000:]}
+    except ProcessLookupError:
+        pass
+    process.communicate()
+
+
+def _run_launcher(argv: list[str], environment: dict[str, str], timeout: float) -> dict[str, Any]:
+    """Run the launcher in its own session; on timeout or signal kill the group.
+
+    The launcher runs in its own session, so a terminal hangup or a SIGTERM
+    to this process would not reach it. A launcher child that outlived this
+    run could still write the marker after the root was classified, so the
+    signals are caught for the duration, the whole group is killed, and the
+    interruption is recorded and re-raised.
+    """
+
+    def interrupted(signum: int, _frame: object) -> None:
+        raise ActivationInterrupted(signal.Signals(signum).name)
+
+    previous: dict[int, Any] = {}
+    try:
+        for signum in _ACTIVATION_SIGNALS:
+            previous[signum] = signal.signal(signum, interrupted)
+    except ValueError:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+        raise SyncError("activation must run in the main thread to own its signals") from None
+    try:
+        process = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=environment,
+            start_new_session=True,
+        )
+        try:
+            _, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _kill_group(process)
+            return {"returncode": None, "error": "timeout; process group killed"}
+        except BaseException:
+            _kill_group(process)
+            raise
+        return {"returncode": process.returncode, "stderr": stderr[-2000:]}
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
 
 
 def activate(
@@ -1557,6 +1623,7 @@ def activate(
             "root": str(root),
             "repo": str(repo),
             "launcher_argv": argv,
+            "launcher_interpreter_sha256": _sha256(request["interpreter"].read_bytes()),
             "launcher_script_sha256": _sha256(request["script"].read_bytes()),
             "release_lock": str(release_lock),
             "release_lock_sha256": _sha256(release_lock.read_bytes()),
@@ -1592,6 +1659,8 @@ def activate(
             # Interrupted after the intent: record what the root shows, then
             # let the interruption propagate. The marker may already exist.
             outcome["launcher"] = {"returncode": None, "error": type(exc).__name__}
+            if isinstance(exc, ActivationInterrupted):
+                outcome["launcher"]["signal"] = exc.signal_name
             outcome.update(_activation_outcome(home, repo, root))
             _activation_record(outcome_path, outcome)
             raise
