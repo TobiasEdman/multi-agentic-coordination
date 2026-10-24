@@ -232,9 +232,11 @@ approval.
 The argv file is a JSON list: the staged release's full verified-launcher
 invocation. It has this exact shape:
 
-- the absolute interpreter;
+- the absolute interpreter, which must resolve inside `--runtime-root` (the
+  verified launcher runs the runtime root's own interpreter);
 - `-I -S -B -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled`;
-- the absolute `…/agentic_task/verified_toolchain.py` inside `--operator-prefix`;
+- the absolute `…/agentic_task/verified_toolchain.py`, which must resolve inside
+  `--operator-prefix` (paths containing `..` are refused);
 - the launcher's ten required options, each once, in `--option value` form: `--repo`,
   `--operator-prefix`, `--install-profile`, `--runtime-root`, `--git`,
   `--author-name`, `--author-email`, `--trust-root`, `--release-lock`, `--wheel`;
@@ -247,7 +249,9 @@ regular file. `--repo` must be absolute and already resolved. An
 
 The step holds the home lock
 (`~/.agents/continuity/migration/home.lock`) throughout. A concurrent `--apply`
-waits for it, and a second activation refuses. The step runs in this order:
+waits for it, and a second activation refuses. Neither creates the lock
+through a symlinked `~/.agents`, `continuity` or `migration` directory; a
+symlink there refuses before any write. The step runs in this order:
 
 1. Install (or confirm an unchanged installation), then verify. Refuse unless
    `ok`, `status_agreement` and `library_agreement` all hold.
@@ -265,12 +269,14 @@ waits for it, and a second activation refuses. The step runs in this order:
 3. Write a durable intent record under
    `~/.agents/continuity/migration/activations/`. It binds:
    - the launcher argv;
-   - the launcher-script and release-lock digests;
+   - the launcher-interpreter, launcher-script and release-lock digests;
    - the payload digests;
    - the root, home and repository.
 4. Run the launcher in its own session with `HOME` set to the target home and a
-   minimal `PATH`. On timeout, the whole process group is killed, so no
-   leftover child can write the marker later.
+   minimal `PATH`. On a timeout, or on SIGINT, SIGTERM or SIGHUP to the sync
+   while the launcher runs, the whole process group is killed, so no leftover
+   child can write the marker later. A signal is recorded in the outcome
+   record and then reported as an interrupted activation.
 5. Inspect the root, whatever the launcher's exit status, and record the
    outcome:
    - `refused_before_marker`: no marker was written. Records are untouched.
@@ -280,6 +286,32 @@ waits for it, and a second activation refuses. The step runs in this order:
      status reader's forge keys do not yet check out.
    - `succeeded`: the marker, a completed migration of this repository, and the
      status reader's agreement on its forge key are all verified.
+
+The staged launcher enforces its own half of this contract, from 0.7.8 on. It
+admits `agentic-continuity` `key-scheme` only as
+`key-scheme enable --repo REPO --root ROOT`, with each option exactly once, in
+either the `--opt value` or the `--opt=value` form, and nothing else.
+- REPO must equal the launcher's verified `--repo`.
+- ROOT must be `$HOME/.agents/continuity` for the HOME it forwards. A
+  contradictory `AGENT_CONTINUITY_HOME` refuses.
+
+After verifying its wheel and before starting any child, the launcher refuses
+unless both of these hold:
+- the home's installed continuity payload, comms payload and status reader
+  equal the verified package's bytes;
+- the newest activation intent is still pending, and binds this repository,
+  root, release lock and those payload digests.
+
+It also requires that intent to be recent: recorded within the last 30
+minutes and not dated in the future. An intent left behind by a sync that died
+cannot authorize a later direct launcher run.
+
+The launcher itself compares only the payload bytes and the intent. The hook
+configuration and the sealed installation are verified by the sync and
+recorded in the intent. Through the staged launcher, a `key-scheme enable`
+outside this step never reaches the marker. The home wrapper
+`~/.agents/bin/agentic-continuity key-scheme enable` runs the library directly
+and is not gated, so enable forge keys only through this step.
 
 After the marker may exist, recovery is forward only. Run the same command
 again: the marker write is idempotent and the per-store migration retries.
@@ -569,8 +601,15 @@ agentic-task -- init /absolute/path/to/repo --profile coordination --apply --jso
 
 The previous receipt must be a canonical published schema-3 release receipt,
 whose exact SHA-256 is admitted by the replacement's authenticated source.
-Initial support admits the 0.7.1-ce102a6 receipt
-`64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0`.
+0.7.8 admits three published receipts, the `toolchain-lock.json` assets of:
+
+| Release | Tag | Receipt sha256 |
+|---|---|---|
+| 0.7.1 | `ce102a6` | `64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0` |
+| v0.7.6 | `19aba91` | `86ce4ad210edcff0091b53bbfbcbc844ffff7ccfe3c2767a53bbb60ec0d9a139` |
+| v0.7.7 | `369f367` | `cbca3ecb85d6f0ac236e0471afa4f25cf7a2cba9b84e53f731ed49130bfc1d90` |
+
+The 0.7.7 launcher admits only the 0.7.1 receipt.
 Other historical receipts require a reviewed digest addition; copying a
 repository lock into an operator directory does not establish its provenance.
 The replacement must have a strictly newer numeric `major.minor.patch` version.
