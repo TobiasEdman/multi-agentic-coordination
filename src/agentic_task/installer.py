@@ -2748,7 +2748,12 @@ class _DarwinXattr:
                 raise self._error()
             if size > self._MAX_BYTES:
                 raise OSError(errno.EFBIG, "extended attribute data is too large")
-            buffer = self._ctypes.create_string_buffer(max(size, 1))
+            if size == 0:
+                # A zero-size buffer makes the second call another size query:
+                # never read into it, or a value that grew meanwhile would
+                # come back as an invented NUL byte.
+                return b""
+            buffer = self._ctypes.create_string_buffer(size)
             read = call(buffer, size)
             if read >= 0:
                 return buffer.raw[:read]
@@ -2828,7 +2833,7 @@ def _list_extended_attributes_fd(descriptor: int, display: Path) -> list[str]:
         except (OSError, TypeError) as exc:
             if isinstance(exc, OSError) and exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
                 return []
-            raise InstallerError(f"could not inspect extended attributes: {display}") from exc
+            raise InstallerError(f"could not inspect extended attributes: {display}: {exc}") from exc
     result = _run_xattr_fd([], descriptor, display)
     if result.returncode != 0:
         raise InstallerError(
