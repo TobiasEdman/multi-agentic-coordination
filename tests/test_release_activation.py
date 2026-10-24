@@ -59,7 +59,7 @@ if MODE == "marker-then-fail":
 if MODE == "hang":
     # A grandchild that would write the marker after the parent's timeout.
     subprocess.Popen([sys.executable, "-I", "-S", "-c",
-        "import sys, time; sys.path[:0] = " + repr(sys.path[:2]) + "; time.sleep(3); "
+        "import sys, time; sys.path[:0] = " + repr(sys.path[:2]) + "; time.sleep(8); "
         "from pathlib import Path; from agentic_task import continuity; "
         "continuity.enable_forge_key_scheme(None, root=Path(" + repr(str(root)) + "))"])
     time.sleep(30)
@@ -71,7 +71,7 @@ if MODE == "verified":
 if MODE == "signal-parent":
     # The sync is told to stop while a grandchild would still write the marker.
     subprocess.Popen([sys.executable, "-I", "-S", "-c",
-        "import sys, time; sys.path[:0] = " + repr(sys.path[:2]) + "; time.sleep(3); "
+        "import sys, time; sys.path[:0] = " + repr(sys.path[:2]) + "; time.sleep(8); "
         "from pathlib import Path; from agentic_task import continuity; "
         "continuity.enable_forge_key_scheme(None, root=Path(" + repr(str(root)) + "))"])
     import signal
@@ -541,8 +541,8 @@ def test_launcher_timeout_kills_its_whole_process_group(tmp_path: Path, home: Pa
     )
     assert result["launcher"]["error"].startswith("timeout")
     assert result["status"] == "refused_before_marker"
-    # The grandchild would have written the marker at t=3s had it survived.
-    time.sleep(4)
+    # The grandchild would have written the marker at t=8s had it survived.
+    time.sleep(9)
     assert not _marker(home)
 
 
@@ -892,8 +892,8 @@ def test_signal_during_the_launcher_kills_its_group_and_is_recorded(
     )
     assert outcome["launcher"]["signal"] == "SIGTERM"
     assert outcome["status"] == "refused_before_marker"
-    # The grandchild would have written the marker at t=3s had it survived.
-    time.sleep(4)
+    # The grandchild would have written the marker at t=8s had it survived.
+    time.sleep(9)
     assert not _marker(home)
     assert sync.activate(home, repo, _argv(_launcher(tmp_path), repo, home))["status"] == (
         "succeeded"
@@ -1055,7 +1055,7 @@ def test_signal_before_the_launcher_is_bound_still_kills_its_group(
     monkeypatch.setattr(sync.subprocess, "Popen", popen_with_signal)
     with pytest.raises(sync.ActivationInterrupted, match="SIGTERM"):
         sync.activate(home, repo, _argv(_launcher(tmp_path, "hang"), repo, home))
-    time.sleep(4)
+    time.sleep(9)
     assert not _marker(home)
 
 
@@ -1103,3 +1103,32 @@ def test_launcher_interpreter_must_be_an_executable_in_the_runtime_root(
             ],
         )
     assert runtime.exists()
+
+
+def test_second_signal_during_the_group_kill_cannot_cut_it_short(
+    tmp_path: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A second SIGTERM lands exactly as the group kill starts. It must only be
+    # recorded: the kill completes and no launcher child survives.
+    import signal
+
+    repo = _repository(tmp_path)
+    sync.apply(home)
+    real_popen, real_kill = subprocess.Popen, sync._kill_group
+
+    def popen_with_signal(argv, *args, **kwargs):
+        process = real_popen(argv, *args, **kwargs)
+        if "key-scheme" in argv:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return process
+
+    def kill_with_second_signal(process):
+        os.kill(os.getpid(), signal.SIGTERM)
+        real_kill(process)
+
+    monkeypatch.setattr(sync.subprocess, "Popen", popen_with_signal)
+    monkeypatch.setattr(sync, "_kill_group", kill_with_second_signal)
+    with pytest.raises(sync.ActivationInterrupted, match="SIGTERM"):
+        sync.activate(home, repo, _argv(_launcher(tmp_path, "hang"), repo, home))
+    time.sleep(9)
+    assert not _marker(home)

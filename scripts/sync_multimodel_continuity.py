@@ -1506,6 +1506,14 @@ class ActivationInterrupted(SyncError):
 _ACTIVATION_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
+class _LauncherSignal(BaseException):
+    """Raised by the handler; turned into ActivationInterrupted after the kill."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name)
+        self.name = name
+
+
 def _kill_group(process: subprocess.Popen[str]) -> None:
     try:
         os.killpg(process.pid, signal.SIGKILL)
@@ -1526,14 +1534,17 @@ def _run_launcher(argv: list[str], environment: dict[str, str], timeout: float) 
 
     # A signal that lands while Popen is still starting the child cannot kill
     # a group that has no process yet: record it, and act once it is bound.
-    pending: dict[str, Any] = {"process": None, "signal": None}
+    # Once an interruption is being handled, later signals are only recorded,
+    # so a second one can never cut the group kill short.
+    pending: dict[str, Any] = {"process": None, "signal": None, "interrupting": False}
 
     def interrupted(signum: int, _frame: object) -> None:
         name = signal.Signals(signum).name
-        if pending["process"] is None:
+        if pending["process"] is None or pending["interrupting"]:
             pending["signal"] = pending["signal"] or name
             return
-        raise ActivationInterrupted(name)
+        pending["interrupting"] = True
+        raise _LauncherSignal(name)
 
     previous: dict[int, Any] = {}
     try:
@@ -1555,14 +1566,21 @@ def _run_launcher(argv: list[str], environment: dict[str, str], timeout: float) 
         )
         pending["process"] = process
         if pending["signal"] is not None:
+            pending["interrupting"] = True
             _kill_group(process)
             raise ActivationInterrupted(pending["signal"])
         try:
             _, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            pending["interrupting"] = True
             _kill_group(process)
             return {"returncode": None, "error": "timeout; process group killed"}
+        except _LauncherSignal as caught:
+            # The kill happens before the interruption is reported as done.
+            _kill_group(process)
+            raise ActivationInterrupted(caught.name) from None
         except BaseException:
+            pending["interrupting"] = True
             _kill_group(process)
             raise
         return {"returncode": process.returncode, "stderr": stderr[-2000:]}
