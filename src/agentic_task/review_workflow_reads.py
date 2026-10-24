@@ -8,6 +8,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, fields
+from datetime import datetime, timezone
 from functools import wraps
 import hashlib
 import math
@@ -22,7 +23,9 @@ from agentic_task.github_app import (
     GitHubError, HTTPSender, OperatorCommentTarget, require_pull_integration_effect,
     _GitHubJSONTransport, _default_jwt_encoder, _valid_bearer,
 )
-from agentic_task.review_gate_reader import AppIdentity, ReviewTarget, _branch
+from agentic_task.review_gate_reader import (
+    AppIdentity, ReviewTarget, VerifiedGateReader, _branch, _evidence_read,
+)
 from agentic_task.verdict_publication import COORDINATOR_APP_SLUG, commit_runtimes, select_author
 
 WORKFLOW_READ_PERMISSIONS = {"contents": "read", "metadata": "read", "pull_requests": "read"}
@@ -542,3 +545,149 @@ class WorkflowReadSession:
                 self._observation["parents"] = observed
         self._observation["tuple_current"] = self._current_tuple()
         return self.observation_snapshot
+
+
+def human_approval_ref(target: ReviewTarget, value: Any) -> bool:
+    """Whether ``value`` is a comment URL on exactly this pull request."""
+    return isinstance(value, str) and re.fullmatch(
+        rf"https://github\.com/{re.escape(target.repo)}/pull/{target.number}#issuecomment-[1-9][0-9]{{0,19}}",
+        value,
+    ) is not None
+
+
+class HumanApprovalGateReader(VerifiedGateReader):
+    """The canonical gate reader with one explicitly selected principal approval.
+
+    Routes, budgets, the read-only mint and cleanup are the parent's, unchanged.
+    Only selection differs: instead of discovering a runtime-reviewed
+    Coordinator PASS, this reader binds the single comment the digest-bound
+    request names, as ``reviewer=human author=<executing runtime>``. The
+    canonical ``merge_gate_reading`` refuses this type, so the ordinary
+    integrate operation can never reach it.
+    """
+
+    def __init__(self, target: ReviewTarget, *, approval_ref: str, **kwargs: Any) -> None:
+        super().__init__(target, **kwargs)
+        canonical._require(human_approval_ref(target, approval_ref),
+                           "human-approval: reference is not a comment on this exact PR")
+        self._approval_ref = approval_ref
+
+    @property
+    def approval_ref(self) -> str:
+        return self._approval_ref
+
+    @_evidence_read
+    def bind_verdict(self, verdict: dict) -> None:
+        canonical._require(
+            verdict["work_object"] == self.work_object
+            and verdict["durable_ref"] == self._approval_ref
+            and verdict["head_sha"] == self.target.head_sha
+            and verdict["base_ref_name"] == self.target.base_ref
+            and verdict["reviewer_runtime"] == "human"
+            and verdict["author_runtime"] == self.runtime,
+            "human-approval: approval target or author runtime mismatch",
+        )
+        self._selected = dict(verdict)
+
+
+def verify_human_approval_carrier(verdict: dict, comment: Any) -> None:
+    """``verify_durable_verdict(verdict, human_approval=True)`` over a comment
+    already read through the bounded reader.
+
+    The canonical function reads its carrier with gh and refuses a reader for
+    human approval; this restates its checks without either. A parity test
+    holds the two to the same decision for every accepted and refused carrier.
+    """
+    check = canonical._require
+    canonical.validate_verdict(verdict)
+    repo, number = canonical._split_work_object(verdict["work_object"])
+    match = re.fullmatch(rf"https://github\.com/{re.escape(repo)}/pull/{number}#issuecomment-(\d+)",
+                         str(verdict["durable_ref"]))
+    check(match is not None, "human approval must be a comment URL on this exact PR")
+    check(isinstance(comment, dict) and type(comment.get("id")) is int
+          and comment["id"] == int(match.group(1)), "unreadable human approval comment")
+    check(comment.get("html_url") == verdict["durable_ref"],
+          "comment html_url does not exact-match durable_ref")
+    check(comment.get("issue_url") == f"https://api.github.com/repos/{repo}/issues/{number}",
+          "comment issue_url is not the work object")
+    user = comment.get("user")
+    check(isinstance(user, dict) and isinstance(user.get("login"), str),
+          "unreadable verdict carrier author identity")
+    check(verdict["reviewer_runtime"] == "human" and verdict["author_runtime"] != "human"
+          and user["login"] in canonical.TRUSTED_PRINCIPALS and user.get("type") == "User"
+          and comment.get("performed_via_github_app") is None,
+          "human approval must be authored directly by a trusted principal")
+    check(canonical.parse_ts(comment.get("updated_at")) == canonical.parse_ts(comment.get("created_at")),
+          "durable verdict is an edited trusted carrier — refusing unknown history")
+    body = comment.get("body", "")
+    lines = canonical._verdict_lines(body)
+    canonical._refuse_hidden_block(body, lines, canonical._expected_verdict_key(verdict))
+    check(len(lines) == 1, "durable comment must carry exactly one canonical VERDICT line")
+    decision, work_object, head, base_ref, base, reviewer, author = lines[0]
+    check(decision == verdict["decision"] and work_object == verdict["work_object"]
+          and head == verdict["head_sha"] and base_ref == verdict["base_ref_name"]
+          and base == verdict["base_sha"],
+          "canonical VERDICT line does not exact-match the claimed verdict")
+    check(reviewer == verdict["reviewer_runtime"] and author == verdict["author_runtime"],
+          "canonical VERDICT line binds different reviewer/author roles than claimed")
+    check(canonical.parse_ts(comment.get("created_at")) == canonical.parse_ts(verdict["durable_ts"]),
+          "durable_ts does not match the comment's server-side created_at")
+
+
+def _select_human_approval(reader: HumanApprovalGateReader, history: Any) -> dict:
+    """The approval the request names; selection is by exact URL, never discovery."""
+    check = canonical._require
+    check(isinstance(history, list), "unreadable comment history")
+    matches = [c for c in history if isinstance(c, dict) and c.get("html_url") == reader.approval_ref]
+    check(len(matches) == 1, "human approval comment is absent or ambiguous")
+    lines = canonical._verdict_lines(matches[0].get("body", ""))
+    check(len(lines) == 1, "human approval needs exactly one canonical VERDICT line")
+    verdict = canonical._verdict_fields(lines[0])
+    check(verdict["work_object"] == reader.work_object and verdict["decision"] == "PASS",
+          "human approval must PASS this exact work object")
+    verdict.update(durable_ref=reader.approval_ref, durable_ts=matches[0].get("created_at"))
+    return verdict
+
+
+def human_approval_gate_reading(
+    reader: HumanApprovalGateReader, now: datetime | None = None,
+) -> tuple[bool, list[str], dict | None]:
+    """The canonical gate for an explicit human approval, through the bounded reader.
+
+    Mirrors the reader path of ``merge_gate_reading`` and the human branch of
+    ``_merge_gate_reading``: the principal's carrier replaces only
+    cross-runtime review. Protection, required checks and their producers,
+    mergeability, freshness and the exact tuple are the canonical evaluator's,
+    with carry-forward refused. Every BLOCK on the tuple in the whole history
+    refuses, including one that predates the approval.
+    """
+    if type(reader) is not HumanApprovalGateReader:
+        return False, ["human-approval: reader must be the fixed HumanApprovalGateReader"], None
+    result: tuple[bool, list[str], dict | None]
+    try:
+        with reader.session():
+            history = reader.comments()
+            verdict = _select_human_approval(reader, history)
+            reader.remember_carrier(verdict, history)
+            reader.bind_verdict(verdict)
+            carrier = reader.carrier(int(verdict["durable_ref"].rsplit("-", 1)[1]))
+            verify_human_approval_carrier(verdict, carrier)
+            declared = canonical.authenticated_gates(verdict["work_object"], reader=reader)
+            jit = canonical.gh_jit_snapshot(verdict, reader.runtime, declared, reader=reader)
+            observed = jit.get("later_blocks")
+            canonical._require(type(observed) is int and observed >= 0,
+                               "unreadable previously observed BLOCK count")
+            # Scan from the first comment, in both reads: a comment that
+            # disappears between them cannot erase an observed veto.
+            blocks = max(canonical._later_block_count(verdict, history, 0),
+                         canonical._later_block_count(verdict, reader.comments(), 0))
+            jit["later_blocks"] = max(observed, blocks)
+            allowed, failures = canonical.evaluate_gate_readings(
+                verdict, jit, now or datetime.now(timezone.utc), human_approval=True,
+            )
+            result = allowed, failures, jit
+    except (canonical.ProtocolError, ValueError, TypeError, KeyError, AttributeError):
+        result = False, [reader.failure_reason or "human-approval: authenticated evidence unavailable"], None
+    if reader.cleanup_status != "completed":
+        return False, result[1] + ["verified-reader: credential cleanup " + reader.cleanup_status], result[2]
+    return result

@@ -225,8 +225,52 @@ the closed reader session or the supplemental profile), then call the existing
 verification and authenticated readback. GitHub does not provide an atomic
 gate-plus-effect transaction; do not claim this closes that race.
 
-Keep legacy `agentic-task integrate` and human-approval behavior separate and
-unchanged. There is no human-approval fallback in this new workflow.
+Keep legacy `agentic-task integrate` and its human-approval behavior separate
+and unchanged.
+
+#### Human-approval mode (task 0095)
+
+This reverses the earlier statement that this workflow has no human-approval
+fallback. Tobias approved the reversal on 2026-10-23 (task 0095), choosing an
+operator-profile mode over admitting `agentic-task integrate` into the
+coordination profile.
+
+The digest-bound integrate request selects the mode; the launcher grammar has
+no option for it and refuses any added option. Its payload is exactly
+`{"human_approval_ref": "<comment URL>"}`, a comment URL on this PR. An empty
+payload is the ordinary mode. Duplicate, unknown or malformed payload fields
+refuse before any credential is read. The request's `runtime` is the
+executing runtime, which must be the approval's author runtime. It
+authenticates with its own reviewer App.
+
+The named comment must be a separate, unedited canonical
+`VERDICT PASS owner/repo#N head=<sha> baseRefName=<default> base=<sha>
+reviewer=human author=<runtime>`. A trusted principal must post it directly
+(`user.type` is `User` and `performed_via_github_app` is null). It is selected
+by exact URL from the comment history read through the bounded canonical
+gate reader, re-read by id, and checked by a restatement of
+`verify_durable_verdict(human_approval=True)`. That function reads with `gh`
+and refuses a reader. A parity test holds the two to the same decision.
+`HumanApprovalGateReader` reuses the canonical reader's routes, budgets, mint
+and cleanup and changes only selection. The canonical `merge_gate_reading`
+refuses that type, so the ordinary mode cannot reach the human mode.
+
+The canonical declared-gate, JIT-snapshot and evaluator code then runs with
+the reader, with `human_approval=True`. Protection, required checks and
+their producers, mergeability and freshness apply. The exact live head and
+base must equal the approved tuple, and carry-forward is refused. The same
+base is restated where the writer's first parent is bound. Every BLOCK on the
+tuple in the whole history refuses, including one predating the approval, in
+both comment reads. Edited trusted history refuses. Receipts reach
+`effect=attempted` before the single Coordinator write, as in the ordinary
+mode.
+
+The receipt records `approval_mode=human`, `human_approval_ref`,
+`human_approval_created_at`, `executing_runtime`, `reviewer_runtime=human` and
+`cross_runtime_review_replaced=true`; `selected_carrier` is the approval URL.
+The merge message is the legacy CLI's, byte for byte: it names the comment URL
+and says that no cross-runtime review is claimed. `observe` accepts such a
+receipt only with all six fields consistent.
 
 ### Observe
 
@@ -310,7 +354,8 @@ receipt directory must fail exclusivity rather than overwrite one another.
    reviewer check, gate invocation, tuple binding or single-write guard.
 3. Exercise an actual packaged wheel through the verified launcher with
    disposable repositories and a synthetic transport seam; prove no `gh`,
-   ambient credential, direct executable or human-approval path is reached.
+   ambient credential or direct executable is reached, and that the ordinary
+   mode never reaches the human-approval mode (task 0095).
    Retain existing integration, comment, reader and launcher regression tests.
 4. Obtain independent cross-runtime source review and required CI. Source-only
    tests do not prove actual App grants or native runtime readiness.
