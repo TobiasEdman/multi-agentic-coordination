@@ -592,8 +592,15 @@ agentic-task -- init /absolute/path/to/repo --profile coordination --apply --jso
 
 The previous receipt must be a canonical published schema-3 release receipt,
 whose exact SHA-256 is admitted by the replacement's authenticated source.
-Initial support admits the 0.7.1-ce102a6 receipt
-`64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0`.
+0.7.8 admits three published receipts, the `toolchain-lock.json` assets of:
+
+| Release | Tag | Receipt sha256 |
+|---|---|---|
+| 0.7.1 | `ce102a6` | `64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0` |
+| v0.7.6 | `19aba91` | `86ce4ad210edcff0091b53bbfbcbc844ffff7ccfe3c2767a53bbb60ec0d9a139` |
+| v0.7.7 | `369f367` | `cbca3ecb85d6f0ac236e0471afa4f25cf7a2cba9b84e53f731ed49130bfc1d90` |
+
+The 0.7.7 launcher admits only the 0.7.1 receipt.
 Other historical receipts require a reviewed digest addition; copying a
 repository lock into an operator directory does not establish its provenance.
 The replacement must have a strictly newer numeric `major.minor.patch` version.
