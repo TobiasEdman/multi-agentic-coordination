@@ -26,7 +26,7 @@ ARG SOURCE_COMMIT
 LABEL org.opencontainers.image.title="multi-agentic governance pilot" \
       org.opencontainers.image.description="Repository-scoped coordination service for example-consumer" \
       org.opencontainers.image.source="https://github.com/TobiasEdman/multi-agentic" \
-      org.opencontainers.image.version="0.7.7" \
+      org.opencontainers.image.version="0.7.8" \
       org.opencontainers.image.revision="${SOURCE_COMMIT}"
 
 ENV PATH=/app/.venv/bin:$PATH \

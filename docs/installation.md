@@ -304,12 +304,13 @@ unless both of these hold:
 
 It also requires that intent to be recent: recorded within the last 30
 minutes and not dated in the future. An intent left behind by a sync that died
-cannot authorize a later direct launcher run.
+cannot authorize a direct launcher run more than 30 minutes later.
 
 The launcher itself compares only the payload bytes and the intent. The hook
 configuration and the sealed installation are verified by the sync and
 recorded in the intent. Through the staged launcher, a `key-scheme enable`
-outside this step never reaches the marker. The home wrapper
+outside this step reaches the marker only if it runs within that 30-minute
+window of a pending intent whose payloads and release still match. The home wrapper
 `~/.agents/bin/agentic-continuity key-scheme enable` runs the library directly
 and is not gated, so enable forge keys only through this step.
 

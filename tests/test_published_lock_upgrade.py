@@ -247,7 +247,9 @@ PREVIOUS_077_SHA256 = "cbca3ecb85d6f0ac236e0471afa4f25cf7a2cba9b84e53f731ed49130
 PREVIOUS_RECEIPTS = {
     "0.7.1": (PREVIOUS_071_B85, PREVIOUS_071_SHA256),
     "0.7.6": (PREVIOUS_076_B85, PREVIOUS_076_SHA256),
+    "0.7.7": (PREVIOUS_077_B85, PREVIOUS_077_SHA256),
 }
+
 
 
 @pytest.fixture(params=sorted(PREVIOUS_RECEIPTS))
@@ -905,9 +907,8 @@ def test_forged_or_replayed_init_plan_has_no_receipt_recovery_authority(upgrade,
 
 
 # --- Published 0.7.7 receipt admission (task 0091) ----------------------------
-# The parametrized upgrade fixture above targets the current package lock, which
-# becomes newer than 0.7.7 only with the 0.7.8 version bump. Until then these
-# focused tests exercise the admission and ordering gates on the genuine bytes.
+# The parametrized upgrade fixture also runs on the genuine 0.7.7 receipt now
+# that the package is 0.7.8. These focused tests pin its admission and ordering.
 
 
 def _published_077_bytes() -> bytes:
