@@ -228,6 +228,11 @@ _LEGACY_RESOURCE_MIGRATIONS = {
     Path(".agents/review-resources.json"): ("review-resources-installer-v4.json",),
     _TOOLCHAIN_LOCK_PATH: (_INSTALLER_V4_PLACEHOLDER_LOCK,),
 }
+# Blocks earlier installer-v4 releases rendered. Receipt recovery accepts them
+# so an install made before a block changed can be recovered, then refreshed.
+_LEGACY_BLOCK_RENDERINGS = {
+    Path("CLAUDE.md"): ("claude-block-installer-v4.md",),
+}
 _COORDINATION_PATHS = {path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES}
 _REVIEW_PATHS = {path.as_posix() for path in _REVIEW_RESOURCES}
 _COORDINATION_DIRECTORIES = {".agents", ".agents/tasks", ".agents/handoffs"}
@@ -1936,10 +1941,17 @@ def _require_packaged_artifact_bytes(repo: Path, manifest: Mapping[str, Any]) ->
             except UnicodeDecodeError:
                 accepted = False
             else:
+                renderings = [blocks[relative]] + [
+                    _resource_bytes(name).decode("utf-8")
+                    for name in _LEGACY_BLOCK_RENDERINGS.get(relative, ())
+                ]
                 accepted = (
                     BLOCK_START not in text
                     and BLOCK_END not in text
-                    and content == prefix + _managed_fragment(text, blocks[relative]).encode()
+                    and any(
+                        content == prefix + _managed_fragment(text, block).encode()
+                        for block in renderings
+                    )
                 )
         else:
             accepted = content == resources.get(relative) or (
