@@ -64,6 +64,10 @@ class PreparedStateError(RuntimeError):
     """The prepared-state store or a record failed its trust contract."""
 
 
+class PreparedStateAbsent(PreparedStateError):
+    """A prepared-state directory does not exist yet (nothing was prepared)."""
+
+
 class PreparedRecordExists(PreparedStateError):
     """A reservation for this task already exists (this or another worktree)."""
 
@@ -94,6 +98,37 @@ def _safe_owner_directory(marker: os.stat_result, display: str) -> None:
         or stat.S_IMODE(marker.st_mode) != 0o700
     ):
         raise PreparedStateError(f"unsafe prepared-state directory: {display}")
+
+
+def _safe_shared_parent(marker: os.stat_result, display: str) -> None:
+    """The installer-created ``agentic-task`` parent: owner-only writable.
+
+    Init creates it with mode 0755 (umask 022) for the installer receipts, and
+    every repository bound by 0.7.6 or later has it that way. Readable names
+    are harmless; what matters is that no other user can create, rename or
+    replace entries, so only owner-only write is required here, as for the
+    common-directory path in cli.py. The store's own prepared/ and published/
+    directories stay exactly 0700 and their records 0600.
+    """
+    if (
+        not stat.S_ISDIR(marker.st_mode)
+        or marker.st_uid != os.geteuid()
+        or stat.S_IMODE(marker.st_mode) & 0o022
+    ):
+        raise PreparedStateError(f"unsafe prepared-state directory: {display}")
+
+
+def _reject_writable_acl(descriptor: int, display: str) -> None:
+    """Refuse an ACL that lets another principal write the directory."""
+    from agentic_task.verified_context import (
+        VerifiedContextError,
+        _reject_fd_access_controls,
+    )
+
+    try:
+        _reject_fd_access_controls(descriptor, Path(display))
+    except VerifiedContextError as exc:
+        raise PreparedStateError(f"unsafe prepared-state directory: {display}: {exc}") from exc
 
 
 def _fsync_directory(descriptor: int) -> None:
@@ -183,7 +218,9 @@ class PreparedStore:
             common = os.fstat(common_fd)
             if not stat.S_ISDIR(common.st_mode) or common.st_uid != os.geteuid():
                 raise PreparedStateError(f"unsafe Git common directory: {self.common_dir}")
-            root_fd = self._open_child(common_fd, "agentic-task", create=create)
+            root_fd = self._open_child(
+                common_fd, "agentic-task", create=create, check=_safe_shared_parent
+            )
         finally:
             os.close(common_fd)
         try:
@@ -191,7 +228,14 @@ class PreparedStore:
         finally:
             os.close(root_fd)
 
-    def _open_child(self, parent_fd: int, name: str, *, create: bool) -> int:
+    def _open_child(
+        self,
+        parent_fd: int,
+        name: str,
+        *,
+        create: bool,
+        check: Any = _safe_owner_directory,
+    ) -> int:
         display = f"{self.common_dir}/agentic-task/{name}" if name != "agentic-task" else (
             f"{self.common_dir}/agentic-task"
         )
@@ -199,7 +243,7 @@ class PreparedStore:
             marker = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             if not create:
-                raise PreparedStateError(f"prepared-state directory is absent: {display}") from None
+                raise PreparedStateAbsent(f"prepared-state directory is absent: {display}") from None
             try:
                 os.mkdir(name, 0o700, dir_fd=parent_fd)
             except FileExistsError:
@@ -207,13 +251,15 @@ class PreparedStore:
             marker = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
         if stat.S_ISLNK(marker.st_mode):
             raise PreparedStateError(f"symlinked prepared-state directory: {display}")
-        _safe_owner_directory(marker, display)
+        check(marker, display)
         descriptor = os.open(name, _directory_flags(), dir_fd=parent_fd)
         try:
             held = os.fstat(descriptor)
             if (held.st_dev, held.st_ino) != (marker.st_dev, marker.st_ino):
                 raise PreparedStateError(f"prepared-state directory changed: {display}")
-            _safe_owner_directory(held, display)
+            check(held, display)
+            if check is _safe_shared_parent:
+                _reject_writable_acl(descriptor, display)
         except BaseException:
             os.close(descriptor)
             raise
@@ -251,7 +297,9 @@ class PreparedStore:
             raise PreparedStateError("task id must be four digits")
         try:
             directory_fd = self._open_state_directory("prepared", create=False)
-        except PreparedStateError:
+        except PreparedStateAbsent:
+            # Only absence means "nothing prepared"; an unsafe directory is
+            # reported as itself so --resume names the real cause.
             return None
         try:
             try:
@@ -270,7 +318,7 @@ class PreparedStore:
             raise PreparedStateError("task id must be four digits")
         try:
             directory_fd = self._open_state_directory("published", create=False)
-        except PreparedStateError:
+        except PreparedStateAbsent:
             return []
         ordered: list[tuple[str, int, dict[str, Any]]] = []
         try:

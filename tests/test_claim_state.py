@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
+import subprocess
+import sys
 
 import pytest
 
@@ -264,3 +267,135 @@ def test_abandon_is_an_operation_with_its_own_tombstone_and_reason(store):
                           abandon_reason="other"))
     with pytest.raises(PreparedStateError, match="differs in abandon_reason"):
         store.publish({**abandon, "abandon_reason": "other"}, "e" * 40, "2026-09-18T09:10:00Z")
+
+
+# --- Task 0101: the installer-created shared parent ---------------------------
+# Init creates <common-dir>/agentic-task with mode 0755 under umask 022. The
+# store must accept that owner-only-writable parent, keep its own directories
+# exactly 0700, and never report an unsafe directory as "nothing there".
+
+
+def _parent(store: PreparedStore) -> Path:
+    return Path(store.common_dir) / "agentic-task"
+
+
+@pytest.mark.parametrize("mode", [0o755, 0o750, 0o711, 0o700])
+def test_owner_only_writable_shared_parent_is_accepted(store, mode):
+    _parent(store).mkdir(mode=0o700)
+    _parent(store).chmod(mode)
+    try:
+        store.reserve(_record())
+        assert store.load("0001")["phase"] == "reserved"
+        assert stat.S_IMODE((_parent(store) / "prepared").stat().st_mode) == 0o700
+    finally:
+        _parent(store).chmod(0o700)
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o777, 0o722, 0o770])
+def test_group_or_other_writable_shared_parent_is_refused(store, mode):
+    _parent(store).mkdir(mode=0o700)
+    _parent(store).chmod(mode)
+    try:
+        with pytest.raises(PreparedStateError, match="unsafe prepared-state directory"):
+            store.reserve(_record())
+    finally:
+        _parent(store).chmod(0o700)
+
+
+def test_shared_parent_must_be_a_real_directory(store, tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(mode=0o700)
+    _parent(store).symlink_to(elsewhere)
+    with pytest.raises(PreparedStateError, match="symlinked prepared-state directory"):
+        store.reserve(_record())
+    _parent(store).unlink()
+    _parent(store).write_text("not a directory\n")
+    with pytest.raises(PreparedStateError, match="unsafe prepared-state directory"):
+        store.reserve(_record())
+
+
+@pytest.mark.parametrize("sub", ["prepared", "published"])
+def test_store_directories_stay_exactly_owner_only(store, sub):
+    # Leave one live prepared record and one published tombstone behind.
+    prepared = store.rewrite({**store.reserve(_record()), "phase": "prepared", "new_sha": B})
+    store.publish(prepared, B, "2026-09-18T08:05:00Z")
+    store.reserve(_record(operation="complete", operation_id="2" * 32, expected_authority_sha=B))
+    (_parent(store) / sub).chmod(0o755)
+    try:
+        with pytest.raises(PreparedStateError, match="unsafe prepared-state directory"):
+            if sub == "prepared":
+                store.load("0001")
+            else:
+                store.tombstones("0001")
+    finally:
+        (_parent(store) / sub).chmod(0o700)
+
+
+def test_absent_state_reads_as_empty_but_unsafe_state_is_reported(store):
+    # Absence: nothing prepared or published yet.
+    assert store.load("0001") is None and store.tombstones("0001") == []
+    _parent(store).mkdir(mode=0o700)
+    assert store.load("0001") is None and store.tombstones("0001") == []
+    # An unsafe parent is reported as itself, not swallowed as "nothing there".
+    _parent(store).chmod(0o777)
+    try:
+        with pytest.raises(PreparedStateError, match="unsafe prepared-state directory"):
+            store.load("0001")
+        with pytest.raises(PreparedStateError, match="unsafe prepared-state directory"):
+            store.tombstones("0001")
+    finally:
+        _parent(store).chmod(0o700)
+
+
+def test_foreign_owned_shared_parent_is_refused():
+    # Chowning to another user needs root, so the owner rule is driven
+    # through the production predicate with fabricated stat results.
+    def marker(uid: int) -> os.stat_result:
+        return os.stat_result((stat.S_IFDIR | 0o755, 1, 1, 2, uid, 0, 0, 0, 0, 0))
+
+    claim_state._safe_shared_parent(marker(os.geteuid()), "parent")
+    with pytest.raises(PreparedStateError, match="unsafe prepared-state directory"):
+        claim_state._safe_shared_parent(marker(os.geteuid() + 1), "parent")
+
+
+def _grant_nobody(path: Path, *, deny: bool) -> None:
+    """Add an ACL entry for ``nobody`` on ``path``, or skip where unsupported.
+
+    The entry names ``nobody``, not ``everyone``, so the owner can still clean
+    up. On Linux the named entry is read-only: the ACL mask then keeps the
+    group bits at r-x, so only the ACL check, not the mode check, can refuse.
+    """
+    if sys.platform == "darwin":
+        effect = "deny" if deny else "allow"
+        command = ["/bin/chmod", "+a", f"user:nobody {effect} add_file", str(path)]
+    elif deny:
+        pytest.skip("POSIX ACLs have no deny entries")
+    else:
+        setfacl = shutil.which("setfacl")
+        if setfacl is None:
+            pytest.skip("setfacl is not installed")
+        command = [setfacl, "-m", "u:65534:r-x", str(path)]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        pytest.skip(f"cannot set an ACL here: {result.stderr.strip()}")
+
+
+def test_non_deny_acl_on_the_shared_parent_is_refused(store):
+    _parent(store).mkdir(mode=0o700)
+    _parent(store).chmod(0o755)
+    _grant_nobody(_parent(store), deny=False)
+    with pytest.raises(PreparedStateError, match="unsupported access controls"):
+        store.reserve(_record())
+    assert not (_parent(store) / "prepared").exists()
+    with pytest.raises(PreparedStateError, match="unsupported access controls"):
+        store.load("0001")
+    with pytest.raises(PreparedStateError, match="unsupported access controls"):
+        store.tombstones("0001")
+
+
+def test_deny_only_acl_on_the_shared_parent_is_accepted(store):
+    _parent(store).mkdir(mode=0o700)
+    _parent(store).chmod(0o755)
+    _grant_nobody(_parent(store), deny=True)
+    store.reserve(_record())
+    assert store.load("0001")["phase"] == "reserved"
