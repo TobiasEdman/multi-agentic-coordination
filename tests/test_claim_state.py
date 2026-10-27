@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import errno
+import getpass
 import json
 import os
 from pathlib import Path
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 
@@ -399,3 +402,180 @@ def test_deny_only_acl_on_the_shared_parent_is_accepted(store):
     _grant_nobody(_parent(store), deny=True)
     store.reserve(_record())
     assert store.load("0001")["phase"] == "reserved"
+
+
+# --- Task 0103: the store's own directories and an unusable parent ------------
+# prepared/ and published/ get the same access-control check as the parent and
+# the coordination lock, and a parent the owner cannot read, write or search is
+# refused up front instead of failing later with a raw PermissionError.
+
+C = "c" * 40
+UNUSABLE = "not readable, writable and searchable by its owner"
+
+
+def _grant_other_keeping_mode(path: Path) -> None:
+    """Give ``nobody`` write access on ``path`` without changing its mode bits.
+
+    On Linux a named entry normally recomputes the ACL mask, which shows up as
+    group bits, so the mode check would refuse before the ACL check runs. The
+    access ACL is therefore written with an explicit empty mask: the mode stays
+    0700 and only the ACL check can refuse. CI must exercise this, not skip it.
+    """
+    if sys.platform == "darwin":
+        result = subprocess.run(
+            ["/bin/chmod", "+a", "user:nobody allow add_file", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            pytest.skip(f"cannot set an ACL here: {result.stderr.strip()}")
+        return
+    if not sys.platform.startswith("linux"):
+        pytest.skip("no ACL construction for this platform")
+    undefined = 0xFFFFFFFF
+    entries = (
+        (0x01, 0o7, undefined),  # owner
+        (0x02, 0o7, 65534),  # nobody, rwx
+        (0x04, 0o0, undefined),  # owning group
+        (0x10, 0o0, undefined),  # mask: keeps the group bits at ---
+        (0x20, 0o0, undefined),  # other
+    )
+    value = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+    try:
+        os.setxattr(path, "system.posix_acl_access", value)
+    except OSError as exc:
+        if os.environ.get("CI"):
+            raise
+        pytest.skip(f"cannot set an ACL here: {exc}")
+
+
+def _published_and_live(store: PreparedStore) -> dict:
+    """One published claim tombstone and one live prepared completion."""
+    claim = store.rewrite({**store.reserve(_record()), "phase": "prepared", "new_sha": B})
+    store.publish(claim, B, "2026-09-18T08:05:00Z")
+    live = store.reserve(_record(operation="complete", operation_id="2" * 32, expected_authority_sha=B))
+    return store.rewrite({**live, "phase": "prepared", "new_sha": C})
+
+
+def _state(store: PreparedStore) -> tuple[list[str], list[str]]:
+    return _names(store, "prepared"), _names(store, "published")
+
+
+def test_non_deny_acl_on_prepared_is_refused_by_every_operation_that_opens_it(store):
+    live = _published_and_live(store)
+    prepared = _parent(store) / "prepared"
+    _grant_other_keeping_mode(prepared)
+    assert stat.S_IMODE(prepared.stat().st_mode) == 0o700
+    before = _state(store)
+    for operation in (
+        lambda: store.reserve(_record(task_id="0002", operation_id="3" * 32)),
+        lambda: store.rewrite(live),
+        lambda: store.load("0001"),
+    ):
+        with pytest.raises(PreparedStateError, match="unsupported access controls"):
+            operation()
+    assert _state(store) == before
+
+
+def test_non_deny_acl_on_published_is_refused_by_every_operation_that_opens_it(store):
+    live = _published_and_live(store)
+    published = _parent(store) / "published"
+    _grant_other_keeping_mode(published)
+    assert stat.S_IMODE(published.stat().st_mode) == 0o700
+    before = _state(store)
+    with pytest.raises(PreparedStateError, match="unsupported access controls"):
+        store.publish(live, C, "2026-09-18T08:10:00Z")
+    with pytest.raises(PreparedStateError, match="unsupported access controls"):
+        store.tombstones("0001")
+    assert _state(store) == before
+
+
+@pytest.mark.parametrize("sub", ["prepared", "published"])
+def test_deny_only_acl_on_a_store_directory_is_accepted(store, sub):
+    live = _published_and_live(store)
+    _grant_nobody(_parent(store) / sub, deny=True)
+    assert store.load("0001") == live
+    store.publish(live, C, "2026-09-18T08:10:00Z")
+    assert [t["operation"] for t in store.tombstones("0001")] == ["claim", "complete"]
+
+
+def test_publish_checks_prepared_before_it_writes_a_tombstone(store):
+    live = _published_and_live(store)
+    (_parent(store) / "prepared").chmod(0o755)
+    try:
+        before = _state(store)
+        with pytest.raises(PreparedStateError, match="unsafe prepared-state directory"):
+            store.publish(live, C, "2026-09-18T08:10:00Z")
+        assert _state(store) == before
+    finally:
+        (_parent(store) / "prepared").chmod(0o700)
+    store.publish(live, C, "2026-09-18T08:10:00Z")
+    assert [t["operation"] for t in store.tombstones("0001")] == ["claim", "complete"]
+
+
+@pytest.mark.parametrize("mode", [0o555, 0o500, 0o644, 0o600, 0o300])
+def test_shared_parent_the_owner_cannot_use_is_refused_before_any_write(store, mode):
+    _parent(store).mkdir(mode=0o700)
+    _parent(store).chmod(mode)
+    try:
+        for operation in (
+            lambda: store.reserve(_record()),
+            lambda: store.load("0001"),
+            lambda: store.tombstones("0001"),
+        ):
+            with pytest.raises(PreparedStateError, match=UNUSABLE):
+                operation()
+    finally:
+        _parent(store).chmod(0o700)
+    assert os.listdir(_parent(store)) == []
+
+
+def test_unusable_shared_parent_is_refused_even_with_its_store_directories_in_place(store):
+    # This state works with the store directories already created, but the
+    # parent rule refuses it on purpose: it is the same unusable parent.
+    live = _published_and_live(store)
+    _parent(store).chmod(0o555)
+    try:
+        for operation in (
+            lambda: store.reserve(_record(task_id="0002", operation_id="3" * 32)),
+            lambda: store.load("0001"),
+            lambda: store.tombstones("0001"),
+            lambda: store.publish(live, C, "2026-09-18T08:10:00Z"),
+        ):
+            with pytest.raises(PreparedStateError, match=UNUSABLE):
+                operation()
+    finally:
+        _parent(store).chmod(0o700)
+    assert store.load("0001") == live
+
+
+@pytest.mark.parametrize("call", ["mkdir", "open"])
+def test_os_refusal_on_a_state_directory_is_reported_not_raised(store, monkeypatch, call):
+    real = getattr(os, call)
+
+    def refuse(path, *args, **kwargs):
+        if path == "prepared":
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(claim_state.os, call, refuse)
+    with pytest.raises(PreparedStateError, match="refused by the operating system"):
+        store.reserve(_record())
+    if call == "open":
+        with pytest.raises(PreparedStateError, match="refused by the operating system"):
+            store.load("0001")
+
+
+def test_owner_deny_entry_on_the_shared_parent_is_reported_not_raised(store):
+    if sys.platform != "darwin":
+        pytest.skip("only macOS ACLs can deny the owner")
+    _parent(store).mkdir(mode=0o700)
+    _parent(store).chmod(0o755)
+    entry = f"user:{getpass.getuser()} deny add_subdirectory"
+    subprocess.run(["/bin/chmod", "+a", entry, str(_parent(store))], check=True)
+    try:
+        with pytest.raises(PreparedStateError, match="refused by the operating system"):
+            store.reserve(_record())
+    finally:
+        subprocess.run(["/bin/chmod", "-N", str(_parent(store))], check=True)

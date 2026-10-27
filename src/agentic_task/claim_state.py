@@ -109,6 +109,11 @@ def _safe_shared_parent(marker: os.stat_result, display: str) -> None:
     replace entries, so only owner-only write is required here, as for the
     common-directory path in cli.py. The store's own prepared/ and published/
     directories stay exactly 0700 and their records 0600.
+
+    The owner must also be able to read, write and search it. A parent the
+    owner cannot use would otherwise pass here and fail later with a raw
+    ``PermissionError`` at ``mkdir`` or ``open``, after ``--resume`` may already
+    have published.
     """
     if (
         not stat.S_ISDIR(marker.st_mode)
@@ -116,6 +121,19 @@ def _safe_shared_parent(marker: os.stat_result, display: str) -> None:
         or stat.S_IMODE(marker.st_mode) & 0o022
     ):
         raise PreparedStateError(f"unsafe prepared-state directory: {display}")
+    if stat.S_IMODE(marker.st_mode) & 0o700 != 0o700:
+        raise PreparedStateError(
+            f"prepared-state directory is not readable, writable and searchable by its owner: "
+            f"{display}"
+        )
+
+
+def _refused(display: str, exc: OSError) -> PreparedStateError:
+    """An operating-system refusal on a state directory, reported as a trust failure."""
+    return PreparedStateError(
+        f"prepared-state directory refused by the operating system: {display}: "
+        f"{exc.strerror or exc}"
+    )
 
 
 def _reject_writable_acl(descriptor: int, display: str) -> None:
@@ -212,7 +230,7 @@ class PreparedStore:
     # -- directory handling -------------------------------------------------
 
     def _open_state_directory(self, name: str, *, create: bool) -> int:
-        """Open ``<common-dir>/agentic-task/<name>`` no-follow, 0700, owner-only."""
+        """Open ``<common-dir>/agentic-task/<name>`` no-follow, 0700, owner-only, no ACL."""
         common_fd = os.open(self.common_dir, _directory_flags())
         try:
             common = os.fstat(common_fd)
@@ -244,26 +262,37 @@ class PreparedStore:
         except FileNotFoundError:
             if not create:
                 raise PreparedStateAbsent(f"prepared-state directory is absent: {display}") from None
-            try:
-                os.mkdir(name, 0o700, dir_fd=parent_fd)
-            except FileExistsError:
-                pass
-            marker = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            marker = self._create_child(parent_fd, name, display)
+        except OSError as exc:
+            raise _refused(display, exc) from exc
         if stat.S_ISLNK(marker.st_mode):
             raise PreparedStateError(f"symlinked prepared-state directory: {display}")
         check(marker, display)
-        descriptor = os.open(name, _directory_flags(), dir_fd=parent_fd)
+        try:
+            descriptor = os.open(name, _directory_flags(), dir_fd=parent_fd)
+        except OSError as exc:
+            raise _refused(display, exc) from exc
         try:
             held = os.fstat(descriptor)
             if (held.st_dev, held.st_ino) != (marker.st_dev, marker.st_ino):
                 raise PreparedStateError(f"prepared-state directory changed: {display}")
             check(held, display)
-            if check is _safe_shared_parent:
-                _reject_writable_acl(descriptor, display)
+            _reject_writable_acl(descriptor, display)
         except BaseException:
             os.close(descriptor)
             raise
         return descriptor
+
+    @staticmethod
+    def _create_child(parent_fd: int, name: str, display: str) -> os.stat_result:
+        try:
+            try:
+                os.mkdir(name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+            return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+        except OSError as exc:
+            raise _refused(display, exc) from exc
 
     # -- reading ------------------------------------------------------------
 
@@ -410,6 +439,9 @@ class PreparedStore:
         its own tombstone and finish the local cleanup rather than mutate the
         authority again. An existing tombstone is therefore an error only when
         it describes a *different* operation or outcome.
+
+        Both directories pass their checks before anything is written, so an
+        unsafe prepared/ is refused before a tombstone exists.
         """
         value = dict(record)
         value["phase"] = "published"
@@ -418,22 +450,24 @@ class PreparedStore:
         value = validate_record(value)
         tombstone = f"{value['task_id']}.{value['operation']}.{value['operation_id']}.json"
         temporary = f".{value['task_id']}.{value['operation_id']}.tmp"
-        published_fd = self._open_state_directory("published", create=True)
-        try:
-            self._sweep_temporaries(published_fd)
-            self._write_temporary(published_fd, temporary, _render(value))
-            try:
-                try:
-                    os.link(temporary, tombstone, src_dir_fd=published_fd, dst_dir_fd=published_fd)
-                except FileExistsError:
-                    value = self._accept_existing_tombstone(published_fd, tombstone, value)
-            finally:
-                os.unlink(temporary, dir_fd=published_fd)
-            _fsync_directory(published_fd)
-        finally:
-            os.close(published_fd)
         prepared_fd = self._open_state_directory("prepared", create=False)
         try:
+            published_fd = self._open_state_directory("published", create=True)
+            try:
+                self._sweep_temporaries(published_fd)
+                self._write_temporary(published_fd, temporary, _render(value))
+                try:
+                    try:
+                        os.link(
+                            temporary, tombstone, src_dir_fd=published_fd, dst_dir_fd=published_fd
+                        )
+                    except FileExistsError:
+                        value = self._accept_existing_tombstone(published_fd, tombstone, value)
+                finally:
+                    os.unlink(temporary, dir_fd=published_fd)
+                _fsync_directory(published_fd)
+            finally:
+                os.close(published_fd)
             try:
                 os.unlink(f"{value['task_id']}.json", dir_fd=prepared_fd)
             except FileNotFoundError:

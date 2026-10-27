@@ -1010,3 +1010,60 @@ def test_resume_reports_an_unsafe_state_directory_instead_of_nothing_prepared(re
     assert "unsafe prepared-state directory" in _text(result)
     assert "no prepared operation" not in _text(result)
     assert verified.refs == {} and _store(repo).load("0001")["new_sha"] == record["new_sha"]
+
+
+# --- Task 0103: a shared parent the owner cannot use --------------------------
+# Before 0103 such a parent passed the check and the first mkdir or open
+# escaped as a raw PermissionError traceback, after --resume had already
+# moved the authority ref.
+
+UNUSABLE = "not readable, writable and searchable by its owner"
+
+
+def _clean_exit(result) -> bool:
+    return result.exit_code == 1 and isinstance(result.exception, (SystemExit, type(None)))
+
+
+@pytest.mark.parametrize("operation", ["claim", "complete", "abandon"])
+def test_every_prepare_refuses_an_unusable_shared_parent_without_a_traceback(repo, verified, operation):
+    if operation != "claim":
+        _published_claim(repo, verified)
+    shared = cli._common_dir(repo) / "agentic-task"
+    shared.mkdir(mode=0o700, exist_ok=True)
+    if (shared / "prepared").exists():
+        (shared / "prepared").rmdir()  # the published claim left it empty
+    head, refs = _head(repo), dict(verified.refs)
+    task = (repo / ".agents/tasks/0001.json").read_bytes()
+    prepare = {
+        "claim": lambda: _claim(repo),
+        "complete": lambda: _complete(repo, "0001"),
+        "abandon": lambda: _abandon(repo, "0001"),
+    }[operation]
+    shared.chmod(0o555)
+    try:
+        result = prepare()
+    finally:
+        shared.chmod(0o700)
+    assert _clean_exit(result), (result.exception, _text(result))
+    assert UNUSABLE in _text(result)
+    assert _head(repo) == head and verified.refs == refs
+    assert (repo / ".agents/tasks/0001.json").read_bytes() == task
+    assert _git(repo, "status", "--porcelain").stdout == ""
+    assert not (shared / "prepared").exists() and _pin(repo) is None
+
+
+def test_resume_refuses_an_unusable_shared_parent_before_any_publication(repo, verified):
+    record = _prepare_claim(repo)
+    verified.pushed.add(record["new_sha"])
+    shared = cli._common_dir(repo) / "agentic-task"
+    assert (shared / "prepared").is_dir() and not (shared / "published").exists()
+    shared.chmod(0o555)
+    try:
+        result = _claim(repo, "--resume", "0001")
+    finally:
+        shared.chmod(0o700)
+    assert _clean_exit(result), (result.exception, _text(result))
+    assert UNUSABLE in _text(result)
+    assert verified.refs == {}
+    assert not [call for call in verified.calls if call[0] in {"create", "cas"}]
+    assert _store(repo).load("0001")["new_sha"] == record["new_sha"]
