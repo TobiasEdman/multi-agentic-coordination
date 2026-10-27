@@ -447,6 +447,77 @@ def queue_command(
         typer.echo(f"      next: {row['next_action']} [{row['next_owner'] or 'unassigned'}]")
 
 
+@app.command("dispatch")
+def dispatch_command(
+    repo: Path = typer.Argument(
+        ..., exists=True, file_okay=False, dir_okay=True, resolve_path=True,
+        help="Path to a checkout of the repository, used for ref, policy and worktree operations.",
+    ),
+    owner: str = typer.Option(..., "--owner", help="Repository owner."),
+    repository: str = typer.Option(..., "--repo-name", help="Repository name."),
+    repository_id: Optional[int] = typer.Option(
+        None, "--repo-id", help="Numeric repository id for App posts; required unless --dry-run.",
+    ),
+    runtime: Optional[str] = typer.Option(
+        None, "--runtime", help="Only requests addressed to this runtime (claude or codex).",
+    ),
+    base: str = typer.Option("main", "--base", help="Base (protected) branch."),
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Show the command, worktree and journal for each request; start nothing.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Emit the rows as JSON instead of lines."),
+) -> None:
+    """Run headless reviews for every current head awaiting the other runtime (task 0117).
+
+    One pass. A request is a pull request whose only blocker is a missing
+    verdict and whose reviewer runtime the repository's declaration on the
+    protected base allows to review headless. Findings and the verdict are
+    posted through the Coordinator App; nothing is claimed, edited, pushed
+    or integrated.
+    """
+    from agentic_task import review_dispatch as rd
+    from agentic_task.queue_state import QueueReadError, read_queue
+
+    if runtime is not None and runtime not in rd.RUNTIMES:
+        typer.echo(f"unknown runtime {runtime!r}; expected one of {', '.join(rd.RUNTIMES)}", err=True)
+        raise typer.Exit(code=2)
+    try:
+        rows = read_queue(owner, repository, repo_root=str(repo))
+    except QueueReadError as error:
+        typer.echo(f"queue unreadable: {error}", err=True)
+        raise typer.Exit(code=2) from None
+    poster = None
+    installation = 0
+    if not dry_run:
+        if repository_id is None:
+            typer.echo("--repo-id is required to post; use --dry-run to only report", err=True)
+            raise typer.Exit(code=2)
+        value = os.environ.get("AGENTIC_GITHUB_INSTALLATION_ID", "")
+        if not value.isdecimal():
+            typer.echo(
+                json.dumps({"error": "missing coordination credential environment",
+                            "missing": ["AGENTIC_GITHUB_INSTALLATION_ID"]}),
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        installation = int(value)
+        poster = rd.app_poster(owner, repository, repository_id, base)
+    context = rd.DispatchContext(
+        repo_root=repo, owner=owner, repository=repository, poster=poster, installation_id=installation,
+    )
+    results = rd.dispatch(context, rows=rows, runtime=runtime, dry_run=dry_run)
+    if as_json:
+        typer.echo(json.dumps(results, indent=2, sort_keys=True))
+        return
+    if not results:
+        typer.echo("no request is waiting for a headless review")
+    for row in results:
+        typer.echo(
+            f"#{row['number']:<4} {row['runtime']}/{row['lens']} head={row['head_sha'][:12]}"
+            f" {row['state']}: {row['reason'] or ''}"
+        )
+
+
 @app.command()
 def doctor(
     repo: Path = typer.Argument(
