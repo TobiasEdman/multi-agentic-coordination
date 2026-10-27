@@ -550,7 +550,7 @@ def test_unusable_shared_parent_is_refused_even_with_its_store_directories_in_pl
     assert store.load("0001") == live
 
 
-@pytest.mark.parametrize("call", ["mkdir", "open"])
+@pytest.mark.parametrize("call", ["stat", "mkdir", "open"])
 def test_os_refusal_on_a_state_directory_is_reported_not_raised(store, monkeypatch, call):
     real = getattr(os, call)
 
@@ -562,7 +562,7 @@ def test_os_refusal_on_a_state_directory_is_reported_not_raised(store, monkeypat
     monkeypatch.setattr(claim_state.os, call, refuse)
     with pytest.raises(PreparedStateError, match="refused by the operating system"):
         store.reserve(_record())
-    if call == "open":
+    if call != "mkdir":  # a failed mkdir leaves nothing for a read to find
         with pytest.raises(PreparedStateError, match="refused by the operating system"):
             store.load("0001")
 
