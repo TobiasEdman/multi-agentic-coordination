@@ -641,6 +641,28 @@ def test_generic_requests_and_mutations_denied_before_network(method, path, body
     assert sender.calls == []
 
 
+@pytest.mark.parametrize("method,path,body", [
+    ("GET", "/repos/owner/repo/git/ref/heads/main", None),
+    ("GET", "/repos/owner/repo/git/commits/" + "a" * 40, None),
+    ("POST", "/repos/owner/repo/git/refs", {
+        "ref": "refs/heads/agentic-integration/probe", "sha": "a" * 40,
+    }),
+])
+def test_open_publisher_cannot_use_integration_allowlist(method, path, body):
+    # Valid integration requests must be rejected by the PR profile guard,
+    # not merely by a later path/body check that also rejects malformed input.
+    sender = Sender()
+    client = transport(sender)
+    client.open_publisher()
+    before = list(sender.calls)
+    try:
+        with pytest.raises(GitHubError, match="not_allowed"):
+            client.request(method, path, body=body)
+        assert sender.calls == before
+    finally:
+        client.close_publisher()
+
+
 def test_inherited_authority_and_refresh_denied_before_network():
     sender = Sender()
     client = transport(sender)
