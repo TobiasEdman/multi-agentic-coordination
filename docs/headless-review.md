@@ -25,7 +25,13 @@ gets a posted verdict without anyone keeping a session open.
 3. Verifies before launch that it can enforce what it promises: the runtime
    CLI resolves (on PATH, or for Codex in the ChatGPT app bundle), reports a
    known version, and lists the flags the launcher relies on; a declared cap
-   the CLI cannot enforce fails here.
+   the CLI cannot enforce fails here. Then a capability probe runs the exact
+   flag set once per binary version, model and flag set, and is cached only
+   when it passes. For Claude it allows one turn for a task that needs a
+   tool call, so the run must stop at the turn cap, and when the model is an
+   alias such as `opus` every model the run reports must contain it. For
+   Codex the prompt asks for a file write, which the read-only sandbox must
+   block. A dry run skips the probe, since it starts nothing.
 4. Preserves the full `base..head` diff and the changed blobs' ids as
    immutable evidence in the run directory, then creates a fresh detached
    worktree at the exact head and removes the candidate's root instruction
@@ -68,10 +74,9 @@ Validated against `.agents/review-dispatch.schema.json` by `dispatch` itself
 before any run. `max_minutes` is enforced by the dispatcher for every
 runtime. `max_turns` and `max_usd` go through the Claude CLI's own flags;
 declaring them for Codex, whose CLI has no such flags, fails the precheck.
-Under subscription billing the Claude CLI reports zero cost, so `max_usd`
-does not bind there; the journal records what was reported. Claude runs on
-Opus: the `opus` alias, which follows the newest Opus release, unless the
-declaration names another `model`.
+The Claude CLI reports a cost for each run under the subscription too, and
+the journal records it. Claude runs on Opus: the `opus` alias, which follows
+the newest Opus release, unless the declaration names another `model`.
 
 This file is the per-repository answer to plan decision 8 (may the other
 vendor review private code) for the headless path. A repository without it
@@ -82,18 +87,34 @@ runs nothing headless.
 The run's isolation comes from the launcher's configuration, not from
 deleting files:
 
-- Claude: `--print --bare` (no hooks, no plugins, no settings-defined
-  behaviour), a neutral working directory with the candidate attached through
-  `--add-dir`, so no `CLAUDE.md` inside the candidate is loaded as memory; an
-  `--allowedTools` list of read-only tools plus `git diff`, `log`, `show`,
-  `ls-files` and `rev-parse`; `--disallowedTools` for every writing tool;
-  `--system-prompt-file` with the policy from the protected base.
-- Codex: `codex exec --sandbox read-only --ephemeral --ignore-rules --cd
-  <neutral directory>`; the policy is the first part of the stdin prompt.
+- Claude: `--print --safe-mode --restricted --tools Read,Grep,Glob
+  --strict-mcp-config --no-session-persistence --permission-mode dontAsk`.
+  Safe mode turns off CLAUDE.md (the user's and the candidate's), skills,
+  plugins, hooks, MCP servers and custom agents while keeping the
+  subscription login. Restricted mode removes Bash and every other
+  code-running tool, ignores user, project and local settings files and
+  confines the file tools to the working directories. The run starts in a
+  neutral directory and reaches the candidate tree and the preserved diff
+  only through `--add-dir`. The policy from the protected base is the system
+  prompt. `--bare` is not used: it reads only an API key, never the
+  subscription login.
+- Codex: `codex exec --sandbox read-only --ephemeral --ignore-rules
+  --ignore-user-config --skip-git-repo-check --cd <neutral directory>`. The
+  policy is the first part of the stdin prompt, since `codex exec` has no
+  system-prompt flag.
+- Environment: the child gets only what its CLI needs to find its own login
+  (`HOME`, `PATH`, `TMPDIR`, locale, `USER`, `LOGNAME`, `SHELL` and the macOS
+  security-session variable the keychain needs). The Coordinator App
+  variables, API keys and the desktop app's `CLAUDE_CODE_*` host-session
+  variables are never passed.
 
 The prompt states that the PR, the diff and the candidate tree are untrusted
 evidence. A test shows that an instruction embedded in the diff does not
 change the shape of what is posted.
+
+Verified live on 2026-10-27 against Claude Code 2.1.293 and codex-cli
+0.153.4: the Claude probe stopped at the turn cap on `claude-opus-5-5`, and
+the Codex sandbox blocked the write, twice each.
 
 ## Running it
 

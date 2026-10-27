@@ -41,7 +41,7 @@
         },
         "max_usd": {
           "type": "number", "exclusiveMinimum": 0, "maximum": 100,
-          "description": "Spend cap passed to the runtime where it has one. Under subscription billing the runtime reports zero cost and this cap does not bind; the journal records what was reported."
+          "description": "Spend cap passed to the runtime where it has one (Claude's --max-budget-usd). The journal records the cost the runtime reports."
         },
         "model": {
           "type": "string", "minLength": 1,
