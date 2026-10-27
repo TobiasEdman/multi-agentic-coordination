@@ -29,7 +29,7 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": { "enum": ["quality", "security", "docs"] },
-          "description": "One headless run per lens; the lens prompt is read from .agents/prompts/ on the protected base."
+          "description": "Every lens listed is required: each runs headless and posts its findings, then one aggregate verdict is posted for the tuple (any NEEDS_CHANGES blocks; a failed or verdict-less lens means no verdict). Lens prompts are read from .agents/prompts/ on the protected base."
         },
         "max_minutes": {
           "type": "integer", "minimum": 1, "maximum": 180,

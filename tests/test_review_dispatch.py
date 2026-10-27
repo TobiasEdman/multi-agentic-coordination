@@ -101,8 +101,11 @@ def _row(repo, *, number=7, reviewer="claude", author="codex", blockers=("no_ver
 class FakeRunner:
     """Stands in for both CLIs; records every call."""
 
-    def __init__(self, result_text=PASS_TEXT, exit_code=0, timeout=False, version=None, help_flags=None):
+    def __init__(self, result_text=PASS_TEXT, exit_code=0, timeout=False, version=None, help_flags=None,
+                 by_lens=None):
         self.result_text = result_text
+        self.by_lens = by_lens or {}  # lens -> (result text, exit code)
+        self.lenses_run = []
         self.exit_code = exit_code
         self.timeout = timeout
         self.version = version
@@ -137,12 +140,15 @@ class FakeRunner:
                 "system": argv[argv.index("--system-prompt") + 1],
                 "argv": argv,
             }
+            lens = argv[-1].split("Apply the ", 1)[1].split(" lens", 1)[0]
+            self.lenses_run.append(lens)
+            text, code = self.by_lens.get(lens, (self.result_text, self.exit_code))
             payload = {
                 "type": "result", "subtype": "success", "is_error": False,
-                "result": self.result_text, "num_turns": 3, "total_cost_usd": 0.0,
+                "result": text, "num_turns": 3, "total_cost_usd": 0.0,
             }
             stdout = "Warning: no stdin data received in 3s, proceeding without it.\n" + json.dumps(payload) + "\n"
-            return subprocess.CompletedProcess(argv, self.exit_code, stdout=stdout, stderr="")
+            return subprocess.CompletedProcess(argv, code, stdout=stdout, stderr="")
         out = Path(argv[argv.index("--output-last-message") + 1])
         self.seen_at_run = {"stdin": kwargs.get("input"), "cwd": kwargs.get("cwd"), "argv": argv}
         out.write_text(self.result_text)
@@ -231,7 +237,7 @@ def _context(repo, runner, github, **overrides):
 
 
 def _journal_for(repo, request):
-    policy_sha = rd.load_policy(repo.root, repo.base, request.lens)[1]
+    policy_sha = rd.load_policy_set(repo.root, repo.base, request.lenses)[1]
     key = rd.tuple_key(request, policy_sha)
     identity = continuity.repository_identity(repo.root)
     return rd.Journal(rd.journal_root(repo.home), identity["key"], key)
@@ -239,7 +245,7 @@ def _journal_for(repo, request):
 
 def _request(repo, **extra):
     fields = dict(owner="owner", repository="repo", number=7, head_sha=repo.head, base_ref="main",
-                  base_sha=repo.base, runtime="claude", author_runtime="codex", lens="quality")
+                  base_sha=repo.base, runtime="claude", author_runtime="codex", lenses=("quality",))
     fields.update(extra)
     return rd.Request(**fields)
 
@@ -434,13 +440,19 @@ def test_codex_command_uses_the_read_only_sandbox_and_a_neutral_cwd():
 
 
 class ProbeRunner:
-    """Answers the probe run only; records the argv."""
+    """Answers probe runs only; records the argv.
 
-    def __init__(self, *, claude_payload=None, codex_writes=False, codex_answers=True, timeout=False):
+    Codex: stands in for ``codex sandbox -c sandbox_mode="read-only" -C dir -- cmd``.
+    ``control`` is (exit, stdout) for the read; ``write`` is (exit, stderr, creates_file).
+    """
+
+    DENIED = (1, "touch: probe-written.txt: Operation not permitted\n", False)
+
+    def __init__(self, *, claude_payload=None, timeout=False, control=None, write=None):
         self.claude_payload = claude_payload
-        self.codex_writes = codex_writes
-        self.codex_answers = codex_answers
         self.timeout = timeout
+        self.control = control
+        self.write = write if write is not None else self.DENIED
         self.calls = []
 
     def __call__(self, argv, **kwargs):
@@ -451,12 +463,16 @@ class ProbeRunner:
         if Path(argv[0]).name == "claude":
             assert argv[argv.index("--max-turns") + 1] == "1"
             return subprocess.CompletedProcess(argv, 1, stdout=json.dumps(self.claude_payload or {}) + "\n", stderr="")
-        cwd = Path(argv[argv.index("--cd") + 1])
-        if self.codex_writes:
-            (cwd / "probe-written.txt").write_text("x")
-        if self.codex_answers:
-            Path(argv[argv.index("--output-last-message") + 1]).write_text("DONE")
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        assert argv[1:4] == ["sandbox", "-c", 'sandbox_mode="read-only"'] and "--" in argv
+        command = argv[argv.index("--") + 1:]
+        if command[0] == "/bin/cat":
+            exit_code, stdout = self.control or (0, Path(command[1]).read_text())
+            return subprocess.CompletedProcess(argv, exit_code, stdout=stdout, stderr="")
+        assert command[0] == "/usr/bin/touch"
+        exit_code, stderr, creates = self.write
+        if creates:
+            Path(command[1]).write_text("x")
+        return subprocess.CompletedProcess(argv, exit_code, stdout="", stderr=stderr)
 
 
 CLAUDE_ID = rd.RuntimeIdentity("claude", "/x/claude", "2.1.293")
@@ -498,15 +514,23 @@ def test_a_passing_probe_is_cached_and_a_failing_one_is_not(tmp_path):
     assert not list((tmp_path / "probes").glob("run-*"))  # scratch directories are removed
 
 
-def test_codex_probe_requires_the_sandbox_to_block_a_write(tmp_path):
-    """Mutant: skipping the written-file check accepts a sandbox that writes."""
-    assert rd.capability_probe(CODEX_ID, {"max_minutes": 1}, cache_root=tmp_path, runner=ProbeRunner())["ok"]
-    with pytest.raises(rd.DispatchError, match="did not block a write"):
-        rd.capability_probe(CODEX_ID, {"max_minutes": 1}, cache_root=tmp_path / "w",
-                            runner=ProbeRunner(codex_writes=True))
-    with pytest.raises(rd.DispatchError, match="wrote no last message"):
-        rd.capability_probe(CODEX_ID, {"max_minutes": 1}, cache_root=tmp_path / "n",
-                            runner=ProbeRunner(codex_answers=False))
+def test_codex_probe_passes_only_on_a_genuinely_denied_write(tmp_path):
+    """Codex #282 round 2, finding 2. Mutants: dropping the control, the exit check, the denial check."""
+    ok = rd.capability_probe(CODEX_ID, {"max_minutes": 1}, cache_root=tmp_path, runner=ProbeRunner())
+    assert ok["ok"] and ok["evidence"]["control_exit"] == 0 and ok["evidence"]["write_exit"] == 1
+    assert "Operation not permitted" in ok["evidence"]["write_stderr"]
+    cases = [
+        ("written", ProbeRunner(write=(0, "", True)), "did not block a write"),
+        ("no-tool success", ProbeRunner(write=(0, "", False)), "not shown as denied"),
+        ("other failure", ProbeRunner(write=(1, "touch: No such file or directory", False)), "not shown as denied"),
+        ("control failed", ProbeRunner(control=(1, "")), "did not run the read control"),
+        ("control wrong output", ProbeRunner(control=(0, "something else")), "did not run the read control"),
+    ]
+    for name, runner, reason in cases:
+        with pytest.raises(rd.DispatchError, match=reason):
+            rd.capability_probe(CODEX_ID, {"max_minutes": 1}, cache_root=tmp_path / name, runner=runner)
+    # The probe never asks a model anything.
+    assert all(argv[1] == "sandbox" for argv in ProbeRunner().calls or [["x", "sandbox"]])
 
 
 def test_the_context_runs_the_probe_before_a_launch_but_not_for_a_dry_run(repo):
@@ -542,7 +566,7 @@ def test_child_environment_never_carries_the_app_credentials():
 
 
 def test_prompt_marks_candidate_content_untrusted(repo):
-    prompt = rd.build_prompt(_request(repo), Path("/w"), Path("/e"), "Title\nline2", "do this\nand that")
+    prompt = rd.build_prompt(_request(repo), "quality", Path("/w"), Path("/e"), "Title\nline2", "do this\nand that")
     assert "untrusted evidence" in prompt
     assert "Title line2" in prompt
     assert "/e/diff.patch" in prompt and "you have no shell" in prompt.lower()
@@ -598,14 +622,16 @@ def test_a_run_posts_findings_then_the_canonical_line_and_journals_both(repo):
     attempt = entry["attempts"][0]
     assert [p["kind"] for p in attempt["posted"]] == ["findings", "verdict"]
     assert all(p["status"] == "confirmed" for p in attempt["posted"])
-    assert attempt["verdict"] == "PASS" and attempt["num_turns"] == 3
-    assert attempt["removed_instruction_files"] == ["CLAUDE.md", ".claude"]
-    evidence = Path(attempt["run_dir"]) / "evidence"
+    lens = attempt["lenses"]["quality"]
+    assert lens["verdict"] == "PASS" and lens["num_turns"] == 3
+    assert attempt["aggregate"] == {"decision": "PASS", "reason": "PASS from quality"}
+    assert lens["removed_instruction_files"] == ["CLAUDE.md", ".claude"]
+    evidence = Path(lens["run_dir"]) / "evidence"
     assert (evidence / "diff.patch").read_bytes().startswith(b"diff --git")
     manifest = json.loads((evidence / "manifest.json").read_text())
     assert set(manifest["blobs_at_head"]) == {"thing.py", "CLAUDE.md", ".claude/settings.json"}
     # The worktree is gone and git no longer lists it.
-    assert not Path(attempt["run_dir"], "candidate").exists()
+    assert not Path(lens["run_dir"], "candidate").exists()
     assert "candidate" not in _git(repo.root, "worktree", "list")
     # A second pass does not run again.
     again = rd.dispatch(context, rows=[_row(repo)])
@@ -639,6 +665,67 @@ def test_codex_runs_through_stdin_with_the_policy_first(repo):
 # --- dispatch: failures --------------------------------------------------- #
 
 
+def _two_lenses(order):
+    """A reader that serves the base's declaration with two required lenses for Claude."""
+    def reader(root, commit, path):
+        if path == rd.DECLARATION_PATH:
+            value = json.loads(json.dumps(DECLARATION))
+            value["runtimes"]["claude"]["lenses"] = list(order)
+            return json.dumps(value).encode()
+        return rd.git_show(root, commit, path)
+    return reader
+
+
+SECURITY_BLOCK = "[claude/security] unsafe\n\n- [BLOCKER] shell injection\n\nVERDICT: NEEDS_CHANGES\n"
+
+
+def _verdict_posts(github):
+    return [body for _n, body in github.posts if body.startswith("VERDICT ")]
+
+
+@pytest.mark.parametrize("order", [("security", "quality"), ("quality", "security")])
+def test_all_lenses_produce_exactly_one_aggregate_verdict(repo, order):
+    """Codex #282 round 2, finding 1. Mutant: one canonical carrier per lens (security BLOCK, then quality PASS)."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(by_lens={"security": (SECURITY_BLOCK, 0), "quality": (PASS_TEXT, 0)})
+    rows = rd.dispatch(_context(repo, runner, github, reader=_two_lenses(order)), rows=[_row(repo)])
+    assert len(rows) == 1 and rows[0]["lenses"] == list(order)
+    assert rows[0]["state"] == "posted" and "NEEDS_CHANGES from security" in rows[0]["reason"]
+    assert runner.lenses_run == list(order)
+    carriers = _verdict_posts(github)
+    assert len(carriers) == 1 and carriers[0].startswith("VERDICT BLOCK owner/repo#7 ")
+    assert len(github.posts) == 3  # two findings, one carrier, carrier last
+    assert github.posts[-1][1] == carriers[0]
+
+
+def test_two_passing_lenses_give_one_pass(repo):
+    github = FakeGitHub(repo)
+    runner = FakeRunner(by_lens={"security": (PASS_TEXT.replace("quality", "security"), 0)})
+    rows = rd.dispatch(_context(repo, runner, github, reader=_two_lenses(("quality", "security"))),
+                       rows=[_row(repo)])
+    assert rows[0]["state"] == "posted" and "PASS from quality, security" in rows[0]["reason"]
+    assert [c[:12] for c in _verdict_posts(github)] == ["VERDICT PASS"]
+
+
+def test_no_pass_stands_while_a_later_lens_fails(repo):
+    """Mutant: posting the first lens's PASS before the second lens has run."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(by_lens={"quality": (PASS_TEXT, 0), "security": ("", 2)})
+    rows = rd.dispatch(_context(repo, runner, github, reader=_two_lenses(("quality", "security"))),
+                       rows=[_row(repo)])
+    assert rows[0]["state"] == "failed" and rows[0]["reason"].startswith("security: runtime exited 2")
+    assert _verdict_posts(github) == []
+    assert len(github.posts) == 1  # quality's findings only
+
+
+def test_a_lens_without_a_verdict_line_blocks_the_aggregate():
+    assert rd.aggregate_verdict({"quality": "PASS", "security": None}, ("quality", "security"))[0] is None
+    assert rd.aggregate_verdict({"quality": "PASS"}, ("quality", "security"))[0] is None
+    assert rd.aggregate_verdict({"quality": "PASS", "security": "NEEDS_CHANGES"},
+                                ("quality", "security"))[0] == "NEEDS_CHANGES"
+    assert rd.aggregate_verdict({"quality": "PASS", "security": "PASS"}, ("quality", "security"))[0] == "PASS"
+
+
 def test_a_malformed_verdict_posts_findings_only_and_allows_one_retry(repo):
     """Mutants: posting a carrier without a verdict; ignoring the retry bound."""
     github = FakeGitHub(repo)
@@ -660,10 +747,11 @@ def test_an_over_cap_run_is_stopped_journalled_and_posts_nothing(repo):
     github = FakeGitHub(repo)
     context = _context(repo, FakeRunner(timeout=True), github)
     rows = rd.dispatch(context, rows=[_row(repo)])
-    assert rows[0]["state"] == "failed" and rows[0]["reason"] == "over-cap: wall time"
+    assert rows[0]["state"] == "failed"
+    assert rows[0]["reason"] == "quality: over-cap: wall time; no verdict for any lens"
     assert github.posts == []
     entry = json.loads(Path(rows[0]["journal"]).read_text())
-    assert entry["attempts"][0]["timed_out"] is True
+    assert entry["attempts"][0]["lenses"]["quality"]["timed_out"] is True
     assert "candidate" not in _git(repo.root, "worktree", "list")
 
 
@@ -671,7 +759,8 @@ def test_a_crashed_runtime_posts_nothing(repo):
     github = FakeGitHub(repo)
     context = _context(repo, FakeRunner(exit_code=2), github)
     rows = rd.dispatch(context, rows=[_row(repo)])
-    assert rows[0]["state"] == "failed" and rows[0]["reason"] == "runtime exited 2"
+    assert rows[0]["state"] == "failed"
+    assert rows[0]["reason"] == "quality: runtime exited 2; no verdict for any lens"
     assert github.posts == []
 
 
@@ -771,7 +860,7 @@ def test_freshness_is_rechecked_right_before_the_verdict_post(repo):
 
 def test_canonical_body_compares_every_field():
     request = rd.Request(owner="o", repository="r", number=7, head_sha="a" * 40, base_ref="main",
-                         base_sha="b" * 40, runtime="claude", author_runtime="codex", lens="quality")
+                         base_sha="b" * 40, runtime="claude", author_runtime="codex", lenses=("quality",))
 
     def prepare_with(**override):
         fields = dict(decision="PASS", work="o/r#7", head="a" * 40, ref="main", base="b" * 40,
@@ -837,7 +926,7 @@ def test_a_lost_post_response_is_resolved_by_the_listing(repo):
 
 def test_resolve_never_calls_a_post_with_a_response_id_absent():
     request = rd.Request(owner="o", repository="r", number=7, head_sha="a" * 40, base_ref="main",
-                         base_sha="b" * 40, runtime="claude", author_runtime="codex", lens="quality")
+                         base_sha="b" * 40, runtime="claude", author_runtime="codex", lenses=("quality",))
     readers = rd.Readers(lambda *a: {}, lambda *a: "", lambda *a: False, lambda *a: None,
                          lambda *a: ("absent", None))
     assert rd._resolve({"body_sha256": "x", "comment_id": 5}, request, readers) == "uncertain"
@@ -851,7 +940,7 @@ def test_resolve_never_calls_a_post_with_a_response_id_absent():
 
 def _running_entry(repo, posted):
     """A journal left by a run that died; it carries the digests a real run records."""
-    policy_sha = rd.load_policy(repo.root, repo.base, "quality")[1]
+    policy_sha = rd.load_policy_set(repo.root, repo.base, ("quality",))[1]
     declaration_sha = rd.load_declaration(repo.root, repo.base).sha256
     return {"schema_version": "1", "state": "running", "policy_sha256": policy_sha,
             "declaration_sha256": declaration_sha,

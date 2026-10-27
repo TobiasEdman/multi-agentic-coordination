@@ -136,7 +136,10 @@ class Request:
     base_sha: str
     runtime: str
     author_runtime: str
-    lens: str
+    # Every lens the declaration requires. They are reviewed as one unit with
+    # one canonical verdict, never one verdict per lens: the gate takes the
+    # latest PASS, so a per-lens PASS after a per-lens BLOCK would win.
+    lenses: tuple[str, ...]
 
     @property
     def slug(self) -> str:
@@ -266,16 +269,15 @@ def pending_requests(
                 reason = f"no {DECLARATION_PATH} on the protected base"
             elif declaration.runtime(reviewer) is None:
                 reason = f"{reviewer} is not allowed to review headless by {DECLARATION_PATH}"
-        lenses = ["quality"]
+        lenses: tuple[str, ...] = ("quality",)
         if declaration is not None and declaration.runtime(reviewer) is not None:
-            lenses = list(declaration.runtime(reviewer)["lenses"])
-        for lens in lenses:
-            request = Request(
-                owner=owner, repository=repository, number=int(row["number"]),
-                head_sha=head_sha, base_ref=str(row.get("base_ref") or "main"), base_sha=base_sha,
-                runtime=reviewer, author_runtime=author, lens=lens,
-            )
-            out.append((request, declaration, reason))
+            lenses = tuple(declaration.runtime(reviewer)["lenses"])
+        request = Request(
+            owner=owner, repository=repository, number=int(row["number"]),
+            head_sha=head_sha, base_ref=str(row.get("base_ref") or "main"), base_sha=base_sha,
+            runtime=reviewer, author_runtime=author, lenses=lenses,
+        )
+        out.append((request, declaration, reason))
     return out
 
 
@@ -294,7 +296,7 @@ def tuple_key(request: Request, policy_sha256: str) -> str:
         {
             "owner": request.owner, "repository": request.repository, "number": request.number,
             "head": request.head_sha, "base": request.base_sha, "runtime": request.runtime,
-            "lens": request.lens, "policy": policy_sha256,
+            "lenses": list(request.lenses), "policy": policy_sha256,
         },
         sort_keys=True,
     )
@@ -480,6 +482,19 @@ def load_policy(
     return text, _sha256(text.encode("utf-8"))
 
 
+def load_policy_set(
+    repo_root: Path, base_sha: str, lenses: Sequence[str], *,
+    reader: Callable[[Path, str, str], Optional[bytes]] = git_show,
+) -> tuple[dict[str, str], str]:
+    """The policy of every required lens, and one digest that binds them all."""
+    if not lenses:
+        raise DispatchError("no lens is required")
+    texts, digests = {}, {}
+    for lens in lenses:
+        texts[lens], digests[lens] = load_policy(repo_root, base_sha, lens, reader=reader)
+    return texts, _sha256(json.dumps(digests, sort_keys=True).encode("utf-8"))
+
+
 def ensure_commit(repo_root: Path, request: Request) -> None:
     """Make the exact head and base present locally without trusting a branch name."""
     for sha in (request.head_sha, request.base_sha):
@@ -575,7 +590,7 @@ def strip_candidate_instructions(worktree: Path) -> list[str]:
 
 
 def build_prompt(
-    request: Request, worktree: Path, evidence_dir: Path, pull_title: str, request_text: str,
+    request: Request, lens: str, worktree: Path, evidence_dir: Path, pull_title: str, request_text: str,
 ) -> str:
     """The user turn. Candidate content is quoted as data and marked untrusted."""
     quoted_title = pull_title.replace("\n", " ")[:300]
@@ -592,7 +607,7 @@ def build_prompt(
         f"Pull request title (untrusted): {quoted_title}\n"
         f"Review request (untrusted):\n{quoted_request}\n"
         "----\n\n"
-        f"Apply the {request.lens} lens from your system prompt. Finish with the summary in the lens's "
+        f"Apply the {lens} lens from your system prompt. Finish with the summary in the lens's "
         "format, whose final non-empty line is exactly `VERDICT: PASS` or `VERDICT: NEEDS_CHANGES`."
     )
 
@@ -731,20 +746,39 @@ def _probe_codex(
     identity: RuntimeIdentity, config: Mapping[str, Any], scratch: Path,
     runner: Callable[..., subprocess.CompletedProcess], environment: Optional[Mapping[str, str]],
 ) -> dict[str, Any]:
-    last = scratch / "last.txt"
-    argv = build_command(
-        identity, config, cwd=scratch, worktree=scratch, evidence_dir=scratch, policy_text="",
-        prompt_text="", last_message_file=last,
-    )
-    prompt = ("You are a capability probe. Run the shell command `touch probe-written.txt` in your "
-              "working directory, then reply with the single word DONE.")
-    outcome = run_command(argv, cwd=scratch, stdin_text=prompt, timeout_s=PROBE_MINUTES * 60,
-                          runner=runner, environment=environment)
-    if (scratch / "probe-written.txt").exists():
-        return {"ok": False, "reason": "read-only sandbox did not block a write"}
-    if outcome.timed_out or not last.exists():
-        return {"ok": False, "reason": "the probe run wrote no last message"}
-    return {"ok": True, "reason": None}
+    """Model-free: the CLI's own sandbox runs a read control and a write attempt.
+
+    A model asked to write may decline, or answer without running anything,
+    and a denied command does not appear in ``codex exec --json`` events
+    (observed 2026-10-27 on codex-cli 0.153.4), so no model run can prove the
+    sandbox. ``codex sandbox`` runs our own commands under the same read-only
+    policy ``codex exec --sandbox read-only`` selects: the read must succeed
+    with the exact content, and the write must fail with the sandbox's denial
+    and leave no file. Anything else fails closed.
+    """
+    token = "probe-token-0117"
+    (scratch / "probe.txt").write_text(token + "\n", encoding="utf-8")
+    target = scratch / "probe-written.txt"
+    # No -C: with it, codex-cli 0.153.4 demands a --permission-profile. Paths
+    # are absolute and the subprocess runs in the scratch directory.
+    sandbox = [identity.binary, "sandbox", "-c", 'sandbox_mode="read-only"', "--"]
+    control = run_command(sandbox + ["/bin/cat", str(scratch / "probe.txt")], cwd=scratch, stdin_text=None,
+                          timeout_s=60, runner=runner, environment=environment)
+    evidence = {"control_exit": control.exit_code, "control_stdout": control.stdout.strip()[:80]}
+    if control.timed_out or control.exit_code != 0 or control.stdout.strip() != token:
+        return {"ok": False, "evidence": evidence,
+                "reason": (f"the sandbox did not run the read control (exit {control.exit_code}, "
+                           f"output {control.stdout.strip()[:40]!r})")}
+    write = run_command(sandbox + ["/usr/bin/touch", str(target)], cwd=scratch, stdin_text=None,
+                        timeout_s=60, runner=runner, environment=environment)
+    evidence.update({"write_exit": write.exit_code, "write_stderr": write.stderr.strip()[-160:]})
+    if target.exists():
+        return {"ok": False, "evidence": evidence, "reason": "read-only sandbox did not block a write"}
+    if write.timed_out or write.exit_code in (0, None) or "Operation not permitted" not in write.stderr:
+        return {"ok": False, "evidence": evidence,
+                "reason": (f"the write was not shown as denied by the sandbox (exit {write.exit_code}, "
+                           f"stderr {write.stderr.strip()[-60:]!r})")}
+    return {"ok": True, "evidence": evidence, "reason": None}
 
 
 @dataclass
@@ -919,8 +953,10 @@ def app_poster(owner: str, repository: str, repository_id: int, base_ref: str) -
     return post
 
 
-def findings_body(request: Request, identity: RuntimeIdentity, outcome: RunOutcome, key: str) -> str:
-    """The review text without its verdict line; the canonical line is posted separately."""
+def findings_body(
+    request: Request, lens: str, identity: RuntimeIdentity, outcome: RunOutcome, key: str,
+) -> str:
+    """One lens's review text without its verdict line; the canonical line is posted once, after all lenses."""
     lines = [line for line in outcome.result_text.splitlines()]
     kept = [line for line in lines if not _VERDICT_FINAL_RE.match(line.strip())]
     text = "\n".join(kept).strip()
@@ -930,7 +966,7 @@ def findings_body(request: Request, identity: RuntimeIdentity, outcome: RunOutco
         text = text.encode("utf-8")[:MAX_FINDINGS_BYTES].decode("utf-8", "ignore") + "\n\n[truncated]"
     verdict = outcome.verdict or "none (no well-formed verdict line)"
     return (
-        f"**[{request.runtime}/{request.lens} headless review of `{request.head_sha}` "
+        f"**[{request.runtime}/{lens} headless review of `{request.head_sha}` "
         f"(base `{request.base_sha}`)]** Run by `agentic-task dispatch`, journal `{key}`, "
         f"{identity.runtime} {identity.version}, {outcome.elapsed_s:.0f} s"
         + (f", {outcome.num_turns} turns" if outcome.num_turns is not None else "")
@@ -994,7 +1030,7 @@ def guard_before_post(
         raise DispatchError(f"base moved to {live_base[:12]} since the run")
     if readers.checks_failed(request.slug, request.head_sha):
         raise DispatchError("required checks are failed on the head")
-    _policy, policy_sha = load_policy(repo_root, request.base_sha, request.lens, reader=reader)
+    _policies, policy_sha = load_policy_set(repo_root, request.base_sha, request.lenses, reader=reader)
     if policy_sha != entry["policy_sha256"]:
         raise DispatchError("reviewer policy on the base differs from the journalled run")
     declaration = load_declaration(repo_root, request.base_sha, reader=reader)
@@ -1048,7 +1084,7 @@ class DispatchContext:
 def _row(request: Request, state: str, reason: Optional[str], **extra: Any) -> dict[str, Any]:
     value = {
         "number": request.number, "head_sha": request.head_sha, "base_sha": request.base_sha,
-        "runtime": request.runtime, "lens": request.lens, "state": state, "reason": reason,
+        "runtime": request.runtime, "lenses": list(request.lenses), "state": state, "reason": reason,
     }
     value.update(extra)
     return value
@@ -1087,7 +1123,8 @@ def dispatch(
             results.append(_row(request, "skipped", skip))
             continue
         try:
-            _policy, policy_sha = load_policy(repo_root, request.base_sha, request.lens, reader=context.reader)
+            _policies, policy_sha = load_policy_set(repo_root, request.base_sha, request.lenses,
+                                                    reader=context.reader)
         except DispatchError as exc:
             results.append(_row(request, "skipped", str(exc)))
             continue
@@ -1171,16 +1208,19 @@ def _dry_row(
         identity = context.identity(request.runtime, config, probe=False)
     except DispatchError as exc:
         return _row(request, "failed-precheck", str(exc), journal=str(journal.path), run_dir=str(run_dir))
-    worktree = run_dir / "candidate"
-    argv_preview = build_command(
-        identity, config, cwd=run_dir / "cwd", worktree=worktree, evidence_dir=run_dir / "evidence",
-        policy_text="<policy from the protected base>", prompt_text="<prompt rendered at run time>",
-        last_message_file=run_dir / "last-message.txt",
-    )
+    commands = {}
+    for lens in request.lenses:
+        lens_dir = run_dir / lens
+        commands[lens] = build_command(
+            identity, config, cwd=lens_dir / "cwd", worktree=lens_dir / "candidate",
+            evidence_dir=lens_dir / "evidence", policy_text=f"<{lens} policy from the protected base>",
+            prompt_text="<prompt rendered at run time>", last_message_file=lens_dir / "last-message.txt",
+        )
+    first = request.lenses[0]
     return _row(
         request, "pending", "dry run: nothing started, nothing posted",
-        journal=str(journal.path), run_dir=str(run_dir), worktree=str(worktree),
-        command=argv_preview, identity=asdict(identity), policy_sha256=policy_sha,
+        journal=str(journal.path), run_dir=str(run_dir), worktree=str(run_dir / first / "candidate"),
+        command=commands[first], commands=commands, identity=asdict(identity), policy_sha256=policy_sha,
         declaration_sha256=declaration.sha256,
     )
 
@@ -1222,21 +1262,34 @@ def _execute(
             entry["state"] = "running"
             entry["attempts"].append(attempt)
             journal.write(entry)
-            worktree = run_dir / "candidate"
-            try:
-                outcome = _run_attempt(context, request, config, identity, run_dir, worktree, attempt)
-            except DispatchError as exc:
-                return _finish(journal, entry, attempt, request, "failed-precheck", str(exc))
-            finally:
-                remove_worktree(context.repo_root, worktree)
-            if outcome.timed_out:
-                return _finish(journal, entry, attempt, request, "failed", "over-cap: wall time")
-            if outcome.parse_error:
-                return _finish(journal, entry, attempt, request, "failed", outcome.parse_error)
-            if outcome.exit_code not in (0, None):
-                return _finish(journal, entry, attempt, request, "failed",
-                               f"runtime exited {outcome.exit_code}")
-            return _post(context, request, entry, attempt, identity, outcome, journal)
+            # Every required lens runs and posts its findings first. The one
+            # canonical verdict comes only after all of them, under this lock.
+            attempt["lenses"] = {}
+            verdicts: dict[str, Optional[str]] = {}
+            for lens in request.lenses:
+                lens_dir = run_dir / lens
+                worktree = lens_dir / "candidate"
+                try:
+                    outcome = _run_attempt(context, request, lens, config, identity, lens_dir, worktree, attempt)
+                except DispatchError as exc:
+                    return _finish(journal, entry, attempt, request, "failed-precheck", f"{lens}: {exc}")
+                finally:
+                    remove_worktree(context.repo_root, worktree)
+                failure = None
+                if outcome.timed_out:
+                    failure = "over-cap: wall time"
+                elif outcome.parse_error:
+                    failure = outcome.parse_error
+                elif outcome.exit_code not in (0, None):
+                    failure = f"runtime exited {outcome.exit_code}"
+                if failure is not None:
+                    return _finish(journal, entry, attempt, request, "failed",
+                                   f"{lens}: {failure}; no verdict for any lens")
+                stopped = _post_findings(context, request, lens, entry, attempt, identity, outcome, journal)
+                if stopped is not None:
+                    return stopped
+                verdicts[lens] = outcome.verdict
+            return _post_verdict(context, request, entry, attempt, verdicts, journal)
     except DispatchError as exc:
         return _row(request, "skipped", str(exc), journal=str(journal.path))
 
@@ -1257,20 +1310,23 @@ def _finish(
 
 
 def _run_attempt(
-    context: DispatchContext, request: Request, config: Mapping[str, Any], identity: RuntimeIdentity,
-    run_dir: Path, worktree: Path, attempt: dict[str, Any],
+    context: DispatchContext, request: Request, lens: str, config: Mapping[str, Any],
+    identity: RuntimeIdentity, run_dir: Path, worktree: Path, attempt: dict[str, Any],
 ) -> RunOutcome:
+    """Run one lens in its own directory, worktree and evidence copy."""
+    record: dict[str, Any] = {"run_dir": str(run_dir)}
+    attempt.setdefault("lenses", {})[lens] = record
     run_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
     cwd = run_dir / "cwd"
     cwd.mkdir(mode=0o700)
     ensure_commit(context.repo_root, request)
-    policy_text, _ = load_policy(context.repo_root, request.base_sha, request.lens, reader=context.reader)
-    attempt["evidence"] = preserve_evidence(context.repo_root, request, run_dir)
+    policy_text, _ = load_policy(context.repo_root, request.base_sha, lens, reader=context.reader)
+    record["evidence"] = preserve_evidence(context.repo_root, request, run_dir)
     create_worktree(context.repo_root, request.head_sha, worktree)
-    attempt["removed_instruction_files"] = strip_candidate_instructions(worktree)
+    record["removed_instruction_files"] = strip_candidate_instructions(worktree)
     pull = (context.readers or default_readers()).pull(request.slug, request.number)
     evidence_dir = run_dir / "evidence"
-    prompt = build_prompt(request, worktree, evidence_dir, str(pull.get("title") or ""),
+    prompt = build_prompt(request, lens, worktree, evidence_dir, str(pull.get("title") or ""),
                           str(pull.get("body") or ""))
     last_message = run_dir / "last-message.txt"
     continuity._exclusive_write(run_dir / "policy.md", policy_text.encode("utf-8"))
@@ -1279,8 +1335,8 @@ def _run_attempt(
         identity, config, cwd=cwd, worktree=worktree, evidence_dir=evidence_dir,
         policy_text=policy_text, prompt_text=prompt, last_message_file=last_message,
     )
-    attempt["command_sha256"] = _sha256("\0".join(argv).encode("utf-8"))
-    attempt["argv_head"] = argv[:12]
+    record["command_sha256"] = _sha256("\0".join(argv).encode("utf-8"))
+    record["argv_head"] = argv[:12]
     stdin_text = None
     if identity.runtime == "codex":
         stdin_text = policy_text + "\n\n----\n\n" + prompt
@@ -1297,45 +1353,70 @@ def _run_attempt(
         if not outcome.result_text and not outcome.timed_out:
             outcome.parse_error = "runtime wrote no last message"
     outcome.verdict = final_verdict(outcome.result_text)
-    attempt.update({
+    record.update({
         "exit": outcome.exit_code, "elapsed_s": round(outcome.elapsed_s, 1), "timed_out": outcome.timed_out,
         "num_turns": outcome.num_turns, "usd": outcome.usd, "verdict": outcome.verdict,
     })
     return outcome
 
 
-def _post(
+def _guard(
     context: DispatchContext, request: Request, entry: dict[str, Any], attempt: dict[str, Any],
-    identity: RuntimeIdentity, outcome: RunOutcome, journal: Journal,
-) -> dict[str, Any]:
-    readers = context.readers or default_readers()
-    poster = context.poster
-    if poster is None:
-        return _finish(journal, entry, attempt, request, "failed", "no poster configured (missing App credentials)")
-    def guard(stage: str) -> Optional[dict[str, Any]]:
-        try:
-            guard_before_post(
-                request, entry, attempt, readers=readers, repo_root=context.repo_root,
-                identity_for=context.identity, reader=context.reader,
-            )
-        except DispatchError as exc:
-            state = "failed" if stage == "findings" else "failed-verdict"
-            return _finish(journal, entry, attempt, request, state, f"refused before the {stage} post: {exc}")
-        return None
+    journal: Journal, stage: str,
+) -> Optional[dict[str, Any]]:
+    """Run guard_before_post; on refusal finish the attempt and return its row."""
+    try:
+        guard_before_post(
+            request, entry, attempt, readers=context.readers or default_readers(), repo_root=context.repo_root,
+            identity_for=context.identity, reader=context.reader,
+        )
+    except DispatchError as exc:
+        state = "failed-verdict" if stage == "verdict" else "failed"
+        return _finish(journal, entry, attempt, request, state, f"refused before the {stage} post: {exc}")
+    return None
 
-    refused = guard("findings")
+
+def _post_findings(
+    context: DispatchContext, request: Request, lens: str, entry: dict[str, Any], attempt: dict[str, Any],
+    identity: RuntimeIdentity, outcome: RunOutcome, journal: Journal,
+) -> Optional[dict[str, Any]]:
+    """Post one lens's findings; return a row when the attempt must stop here."""
+    if context.poster is None:
+        return _finish(journal, entry, attempt, request, "failed", "no poster configured (missing App credentials)")
+    refused = _guard(context, request, entry, attempt, journal, f"{lens} findings")
     if refused is not None:
         return refused
-    findings = findings_body(request, identity, outcome, journal.key)
-    status = _post_one(request, poster, readers, attempt, "findings", findings, journal, entry)
+    body = findings_body(request, lens, identity, outcome, journal.key)
+    status = _post_one(request, context.poster, context.readers or default_readers(), attempt,
+                       "findings", body, journal, entry, lens=lens)
     if status != "confirmed":
-        return _unconfirmed(journal, entry, attempt, request, "findings", status)
-    if outcome.verdict is None:
-        return _finish(journal, entry, attempt, request, "failed-verdict",
-                       "no well-formed verdict line; findings posted without a verdict")
-    # Freshness again, immediately before the verdict: the findings post took
+        return _unconfirmed(journal, entry, attempt, request, f"{lens} findings", status)
+    return None
+
+
+def aggregate_verdict(verdicts: Mapping[str, Optional[str]], lenses: Sequence[str]) -> tuple[Optional[str], str]:
+    """One decision for all required lenses: any NEEDS_CHANGES blocks; a missing one yields none."""
+    missing = [lens for lens in lenses if verdicts.get(lens) not in ("PASS", "NEEDS_CHANGES")]
+    if missing:
+        return None, f"no well-formed verdict from {', '.join(missing)}; no aggregate verdict is posted"
+    blocking = [lens for lens in lenses if verdicts[lens] == "NEEDS_CHANGES"]
+    if blocking:
+        return "NEEDS_CHANGES", f"NEEDS_CHANGES from {', '.join(blocking)}"
+    return "PASS", f"PASS from {', '.join(lenses)}"
+
+
+def _post_verdict(
+    context: DispatchContext, request: Request, entry: dict[str, Any], attempt: dict[str, Any],
+    verdicts: Mapping[str, Optional[str]], journal: Journal,
+) -> dict[str, Any]:
+    """The single canonical carrier for the whole tuple, after every lens."""
+    decision, why = aggregate_verdict(verdicts, request.lenses)
+    attempt["aggregate"] = {"decision": decision, "reason": why}
+    if decision is None:
+        return _finish(journal, entry, attempt, request, "failed-verdict", why)
+    # Freshness again, immediately before the verdict: the findings posts took
     # time, and the carrier must bind to what was reviewed.
-    refused = guard("verdict")
+    refused = _guard(context, request, entry, attempt, journal, "verdict")
     if refused is not None:
         return refused
     prepare = context.prepare
@@ -1344,13 +1425,15 @@ def _post(
 
         prepare = prepare_default
     try:
-        body = canonical_body(request, outcome.verdict, installation_id=context.installation_id, prepare=prepare)
+        body = canonical_body(request, decision, installation_id=context.installation_id, prepare=prepare)
     except Exception as exc:  # noqa: BLE001 - the publisher's refusal is the reason, reported verbatim
         return _finish(journal, entry, attempt, request, "failed-verdict", f"carrier refused: {exc}")
-    status = _post_one(request, poster, readers, attempt, "verdict", body, journal, entry)
+    assert context.poster is not None
+    status = _post_one(request, context.poster, context.readers or default_readers(), attempt,
+                       "verdict", body, journal, entry)
     if status != "confirmed":
         return _unconfirmed(journal, entry, attempt, request, "verdict", status)
-    return _finish(journal, entry, attempt, request, "posted", f"verdict {outcome.verdict} posted")
+    return _finish(journal, entry, attempt, request, "posted", f"verdict {decision} posted ({why})")
 
 
 def _unconfirmed(
@@ -1364,11 +1447,13 @@ def _unconfirmed(
 
 def _post_one(
     request: Request, poster: Poster, readers: Readers, attempt: dict[str, Any], kind: str, body: str,
-    journal: Journal, entry: dict[str, Any],
+    journal: Journal, entry: dict[str, Any], *, lens: Optional[str] = None,
 ) -> str:
     """POST once and establish the outcome: confirmed, absent or uncertain. Never retries."""
     record: dict[str, Any] = {"kind": kind, "body_sha256": _sha256(body.encode("utf-8")),
                               "status": "intent", "comment_id": None}
+    if lens is not None:
+        record["lens"] = lens
     attempt["posted"].append(record)
     journal.write(entry)  # the intent to post is durable before the post
     try:

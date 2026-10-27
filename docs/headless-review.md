@@ -30,29 +30,47 @@ gets a posted verdict without anyone keeping a session open.
    when it passes. For Claude it allows one turn for a task that needs a
    tool call, so the run must stop at the turn cap, and when the model is an
    alias such as `opus` every model the run reports must contain it. For
-   Codex the prompt asks for a file write, which the read-only sandbox must
-   block. A dry run skips the probe, since it starts nothing.
+   Codex no model is asked anything: `codex sandbox` runs our own read
+   control and write attempt under the same read-only policy, and the read
+   must succeed with the exact content while the write fails with the
+   sandbox's denial and leaves no file. A model asked to write can decline
+   or answer without running anything, and a denied command does not appear
+   in `codex exec --json` events, so a model run proves nothing about the
+   sandbox. A dry run skips the probe, since it starts nothing.
 4. Preserves the full `base..head` diff and the changed blobs' ids as
    immutable evidence in the run directory, then creates a fresh detached
    worktree at the exact head and removes the candidate's root instruction
    files (`CLAUDE.md`, `AGENTS.md`, `CODEX.md`, `.claude/`, `.codex/`,
    `.cursor/`) as a secondary measure.
-5. Starts the runtime with its own CLI from a neutral working directory
-   outside the candidate tree, with the reviewer contract and lens prompt from
-   the protected base as the policy, read-only tools, and the declared caps.
-   The Coordinator credentials are never in the child's environment.
-6. Posts the findings through the Coordinator App as that runtime's review.
-   Only when the output ends in exactly one well-formed `VERDICT: PASS` or
-   `VERDICT: NEEDS_CHANGES` line does it build the canonical carrier with
-   `verdict_publication.prepare` and post that too. Immediately before any
-   post it re-reads the PR and refuses when the head or base moved, when
+5. Runs every lens the declaration requires for that runtime, one after
+   another, each with its own CLI run from a neutral working directory
+   outside the candidate tree, the reviewer contract and that lens's prompt
+   from the protected base as the policy, read-only tools, and the declared
+   caps. The Coordinator credentials are never in the child's environment.
+6. Posts each lens's findings through the Coordinator App as that runtime's
+   review, then exactly one canonical verdict for the whole tuple: BLOCK when
+   any lens ends in `VERDICT: NEEDS_CHANGES`, PASS only when every lens ends
+   in `VERDICT: PASS`, and nothing at all when a lens failed or produced no
+   well-formed verdict line. One verdict per lens would be wrong, because the
+   gate takes the latest PASS. The carrier is built by
+   `verdict_publication.prepare`, parsed back with the gate's own parser and
+   compared field by field with the reviewed tuple. Before each post the
+   dispatcher re-reads the PR and refuses when the head or base moved, when
    required checks are failed, or when the runtime identity, policy digest or
-   declaration digest differ from the journalled run.
+   declaration digest differ from the journalled run; it does so again right
+   before the verdict.
 7. Journals every attempt under `~/.agents/continuity/dispatch/<repository
-   key>/`, keyed on PR, head, base, runtime, lens and policy digest, with an
-   exclusive lock while a run or post is in progress, a readback of each
-   posted comment, and a bounded retry after a readback shows nothing was
-   posted. A new head or base is a new tuple.
+   key>/`, keyed on PR, head, base, runtime, the set of lenses and one policy
+   digest over them. The journal is read, reconciled and decided only under
+   the tuple's exclusive lock. Each post is `confirmed` (GitHub shows the
+   exact body, by id or in the full listing of the App's comments),
+   `absent` (the full listing was read and no POST response named a
+   comment) or `uncertain`. An uncertain tuple is reported as
+   `uncertain-post` and never posted to again until a later pass
+   establishes the outcome. An entry still marked running under the lock
+   belongs to a run that died: its posts are resolved and the attempt is
+   closed. Failed attempts get a bounded retry. A new head or base is a new
+   tuple.
 
 The dispatcher never claims, edits, pushes or integrates. A headless verdict
 authorises exactly what a live one does; the gate, `integrate` and the
@@ -114,7 +132,8 @@ change the shape of what is posted.
 
 Verified live on 2026-10-27 against Claude Code 2.1.293 and codex-cli
 0.153.4: the Claude probe stopped at the turn cap on `claude-opus-5-5`, and
-the Codex sandbox blocked the write, twice each.
+the Codex sandbox ran the read control and denied the write with "Operation
+not permitted", twice each.
 
 ## Running it
 
