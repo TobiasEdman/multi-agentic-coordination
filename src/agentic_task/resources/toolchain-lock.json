@@ -95,6 +95,7 @@
             "agentic-active-binding",
             "agentic-claim-authority-mint",
             "agentic-coordinator-comment",
+            "agentic-coordinator-pr",
             "agentic-operator-sign",
             "agentic-policy-verify",
             "agentic-review-workflow"
@@ -476,6 +477,7 @@
             "agentic-active-binding",
             "agentic-claim-authority-mint",
             "agentic-coordinator-comment",
+            "agentic-coordinator-pr",
             "agentic-operator-sign",
             "agentic-policy-verify",
             "agentic-review-workflow"
