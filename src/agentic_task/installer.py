@@ -228,6 +228,11 @@ _LEGACY_RESOURCE_MIGRATIONS = {
     Path(".agents/review-resources.json"): ("review-resources-installer-v4.json",),
     _TOOLCHAIN_LOCK_PATH: (_INSTALLER_V4_PLACEHOLDER_LOCK,),
 }
+# Blocks earlier installer-v4 releases rendered. Receipt recovery accepts them
+# so an install made before a block changed can be recovered, then refreshed.
+_LEGACY_BLOCK_RENDERINGS = {
+    Path("CLAUDE.md"): ("claude-block-installer-v4.md",),
+}
 _COORDINATION_PATHS = {path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES}
 _REVIEW_PATHS = {path.as_posix() for path in _REVIEW_RESOURCES}
 _COORDINATION_DIRECTORIES = {".agents", ".agents/tasks", ".agents/handoffs"}
@@ -637,6 +642,9 @@ def _plan_upgrade(
             artifacts.append(artifact)
             continue
         before, metadata = _read_file(repo, relative)
+        if relative == _TOOLCHAIN_LOCK_PATH:
+            after = _retained_release_lock(before, after)
+            resources[relative] = after
         artifact = dict(old_artifact)
         artifact["after_sha256"] = _sha256(after)
         if before != after and not old_artifact["owned"] and old_artifact["kind"] == "file":
@@ -683,7 +691,7 @@ def _plan_upgrade(
         "created_directories": [path.as_posix() for path in created_directories],
         "artifacts": artifacts,
     }
-    _validate_manifest(manifest, Path("<planned upgrade manifest>"))
+    _validate_manifest(manifest, Path("<planned upgrade manifest>"), resources=resources)
     manifest_bytes = _canonical_json(manifest)
     if recovery is None and not changes and manifest_bytes == old_manifest_bytes:
         return InstallPlan(
@@ -805,6 +813,60 @@ def _plan_upgrade(
         preconditions=preconditions,
         repository_preconditions=(repository_precondition,),
     )
+
+
+def _retained_release_lock(current: bytes, packaged: bytes) -> bytes:
+    """Return the lock bytes a refresh leaves in the repository.
+
+    Only the verified launcher serves a published release lock as the lock
+    resource; the ordinary CLI serves the packaged template, whose detached
+    provenance is blank. Writing that template over a published lock breaks
+    every later launcher call, so a plain refresh keeps the release lock of
+    the installed version and refuses to replace any other.
+    """
+    current_lock = _split_lock(current)
+    packaged_lock = _split_lock(packaged)
+    if current_lock is None or not _published_provenance(current_lock[1]):
+        return packaged
+    if packaged_lock is not None and _published_provenance(packaged_lock[1]):
+        return packaged
+    if packaged_lock is not None and current_lock[0] == packaged_lock[0]:
+        return current
+    raise InstallerError(
+        f"refusing to replace the published {current_lock[0]['package'].get('version')} "
+        f"release lock in {_TOOLCHAIN_LOCK_PATH} with this package's unpublished "
+        "template; run init through the verified launcher described in .agents/README.md"
+    )
+
+
+def _split_lock(content: bytes) -> tuple[dict[str, Any], list[object]] | None:
+    """Split a lock into its contract and the provenance only a release carries.
+
+    Mirrors verified_toolchain._lock_contract. The installer must not import
+    the launcher: the pinned installer archive ships without it.
+    """
+    try:
+        lock = json.loads(content)
+        package = lock["package"]
+        fields = [
+            (package["reviewed_source"], "commit", "0" * 40),
+            (package["wheel"], "sha256", "0" * 64),
+            (package["wheel"], "embedded_lock_sha256", "0" * 64),
+            *(
+                (profile["distributions"]["multi-agentic"]["artifact"], "sha256", "0" * 64)
+                for profile in lock["runtime_profiles"].values()
+            ),
+        ]
+        provenance = [owner[key] for owner, key, _ in fields]
+        for owner, key, blank in fields:
+            owner[key] = blank
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+    return lock, provenance
+
+
+def _published_provenance(provenance: list[object]) -> bool:
+    return all(isinstance(value, str) and value.strip("0") for value in provenance)
 
 
 def plan_materialize_receipt(repo: Path, source_receipt: Path) -> InstallPlan:
@@ -1571,6 +1633,7 @@ def _validate_manifest(
     path: Path,
     *,
     permit_current_resource_drift: bool = False,
+    resources: Mapping[Path, bytes] | None = None,
 ) -> None:
     if not isinstance(manifest, dict):
         raise InstallerError(f"invalid install manifest: {path}")
@@ -1593,7 +1656,8 @@ def _validate_manifest(
         raise InstallerError(f"invalid artifacts in install manifest: {path}")
     artifact_paths: list[str] = []
     blocks = _instruction_blocks(installer_version)
-    resources = _profile_resources(profile, installer_version)
+    if resources is None:
+        resources = _profile_resources(profile, installer_version)
     allowed_paths = {path.as_posix() for path in set(blocks) | set(resources)}
     for artifact in artifacts:
         if not isinstance(artifact, dict):
@@ -1877,10 +1941,17 @@ def _require_packaged_artifact_bytes(repo: Path, manifest: Mapping[str, Any]) ->
             except UnicodeDecodeError:
                 accepted = False
             else:
+                renderings = [blocks[relative]] + [
+                    _resource_bytes(name).decode("utf-8")
+                    for name in _LEGACY_BLOCK_RENDERINGS.get(relative, ())
+                ]
                 accepted = (
                     BLOCK_START not in text
                     and BLOCK_END not in text
-                    and content == prefix + _managed_fragment(text, blocks[relative]).encode()
+                    and any(
+                        content == prefix + _managed_fragment(text, block).encode()
+                        for block in renderings
+                    )
                 )
         else:
             accepted = content == resources.get(relative) or (

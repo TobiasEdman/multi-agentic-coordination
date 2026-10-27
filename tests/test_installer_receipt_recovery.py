@@ -728,3 +728,31 @@ def _commit_all(repo: Path, message: str) -> None:
 
 def _status(repo: Path) -> str:
     return _git(repo, "status", "--porcelain=v1", "--untracked-files=all")
+
+
+@pytest.mark.parametrize("instruction_files", [False, True])
+def test_previous_v4_claude_block_is_recovered_then_refreshed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, instruction_files: bool
+) -> None:
+    """Installs through 0.7.7 carry the previous Claude block (task 0102)."""
+    previous = _RESOURCES.joinpath("claude-block-installer-v4.md").read_bytes()
+    current = installer._instruction_blocks()[Path("CLAUDE.md")]
+    assert previous.decode() != current
+    original = installer._resource_bytes
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            installer,
+            "_resource_bytes",
+            lambda name: previous if name == "claude-block.md" else original(name),
+        )
+        install = _make_install(tmp_path, instruction_files=instruction_files)
+    install.receipt.unlink()
+
+    plan = plan_init(install.repo)
+
+    assert "recover trusted receipt (missing)" in {a["action"] for a in plan.actions}
+    apply_plan(plan)
+    assert (install.repo / "CLAUDE.md").read_text().endswith(
+        installer._managed_fragment("", current)
+    )
+    assert plan_init(install.repo).status == "unchanged"
