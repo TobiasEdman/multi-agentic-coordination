@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import errno
-import getpass
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import stat
 import struct
@@ -572,9 +572,19 @@ def test_owner_deny_entry_on_the_shared_parent_is_reported_not_raised(store):
         pytest.skip("only macOS ACLs can deny the owner")
     _parent(store).mkdir(mode=0o700)
     _parent(store).chmod(0o755)
-    entry = f"user:{getpass.getuser()} deny add_subdirectory"
+    entry = f"user:{pwd.getpwuid(os.geteuid()).pw_name} deny add_subdirectory"
     subprocess.run(["/bin/chmod", "+a", entry, str(_parent(store))], check=True)
     try:
+        # Some sandboxes store the entry but do not enforce it for the owner;
+        # without a real refusal there is nothing for this test to observe.
+        probe = _parent(store) / "probe"
+        try:
+            probe.mkdir()
+        except PermissionError:
+            pass
+        else:
+            probe.rmdir()
+            pytest.skip("this environment does not enforce an owner deny entry")
         with pytest.raises(PreparedStateError, match="refused by the operating system"):
             store.reserve(_record())
     finally:
