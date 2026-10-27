@@ -150,7 +150,13 @@ class FakeRunner:
 
 
 class FakeGitHub:
-    """Pull request, live base, checks and comment store, all in memory."""
+    """Pull request, live base, checks and the App's comments, all in memory.
+
+    Switches: ``readback_unavailable`` (single-comment reads fail),
+    ``listing_unavailable`` (the full listing fails), ``lose_response`` (the
+    POST creates the comment, then the response is lost), ``on_post`` (a
+    callback run before each POST, used to move the base mid-flight).
+    """
 
     def __init__(self, repo):
         self.head = repo.head
@@ -159,7 +165,19 @@ class FakeGitHub:
         self.failed = False
         self.comments = {}
         self.posts = []
-        self.lose_readback = False
+        self.readback_unavailable = False
+        self.listing_unavailable = False
+        self.lose_response = False
+        self.on_post = None
+        self.prepare_base = None  # None: the live base, as the real publisher reads it
+
+    def _lookup(self, slug, number, body_sha):
+        if self.listing_unavailable:
+            return "unknown", None
+        for cid, body in self.comments.items():
+            if rd._sha256(body.encode("utf-8")) == body_sha:
+                return "found", cid
+        return "absent", None
 
     def readers(self):
         return rd.Readers(
@@ -169,32 +187,40 @@ class FakeGitHub:
             },
             lambda slug, ref: self.base,
             lambda slug, head: self.failed,
-            lambda slug, cid: self.comments.get(cid),
+            lambda slug, cid: None if self.readback_unavailable else self.comments.get(cid),
+            self._lookup,
         )
 
     def poster(self):
         def post(number, body):
+            if self.on_post is not None:
+                self.on_post(body)
             cid = 100 + len(self.posts)
             self.posts.append((number, body))
-            if not self.lose_readback:
-                self.comments[cid] = body
+            self.comments[cid] = body
+            if self.lose_response:
+                raise RuntimeError("connection reset after the request was sent")
             return {"id": cid, "html_url": f"https://example.invalid/{cid}"}
 
         return post
 
-
-def _prepare(slug, number, *, decision, reviewer, reviewed_head, installation_id, author=None):
-    body = (
-        f"VERDICT {decision} {slug}#{number} head={reviewed_head} baseRefName=main "
-        f"base={'b' * 40} reviewer={reviewer} author=codex\n"
-    )
-    return {}, body
+    def prepare(self, slug, number, *, decision, reviewer, reviewed_head, installation_id, author=None):
+        """Like verdict_publication.prepare: refuses a moved head, reads the LIVE base."""
+        if reviewed_head != self.head:
+            raise ValueError("live head differs from the reviewed head")
+        base = self.prepare_base or self.base
+        author_runtime = "codex" if reviewer == "claude" else "claude"
+        body = (
+            f"VERDICT {decision} {slug}#{number} head={reviewed_head} baseRefName=main "
+            f"base={base} reviewer={reviewer} author={author_runtime}\n"
+        )
+        return {}, body
 
 
 def _context(repo, runner, github, **overrides):
     kwargs = dict(
         repo_root=repo.root, owner="owner", repository="repo", home=repo.home, runner=runner,
-        readers=github.readers(), poster=github.poster(), prepare=_prepare, installation_id=1,
+        readers=github.readers(), poster=github.poster(), prepare=github.prepare, installation_id=1,
         binaries=dict(repo.binaries),
         environment={"HOME": str(repo.home), "PATH": "/usr/bin:/bin", "AGENTIC_GITHUB_APP_ID": "1",
                      "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE": "/secret"},
@@ -571,7 +597,7 @@ def test_a_run_posts_findings_then_the_canonical_line_and_journals_both(repo):
     assert entry["state"] == "posted"
     attempt = entry["attempts"][0]
     assert [p["kind"] for p in attempt["posted"]] == ["findings", "verdict"]
-    assert all(p["readback"] is True for p in attempt["posted"])
+    assert all(p["status"] == "confirmed" for p in attempt["posted"])
     assert attempt["verdict"] == "PASS" and attempt["num_turns"] == 3
     assert attempt["removed_instruction_files"] == ["CLAUDE.md", ".claude"]
     evidence = Path(attempt["run_dir"]) / "evidence"
@@ -715,41 +741,171 @@ def test_a_tuple_locked_by_another_dispatcher_is_skipped(repo):
     assert github.posts == []
 
 
-def test_an_uncertain_post_is_reconciled_by_readback_before_any_rerun(repo):
-    """Mutant: retrying without readback posts the verdict twice."""
+# --- Codex #282 round 1, finding 1: the carrier binds to the reviewed base ------- #
+
+
+def test_a_carrier_prepared_for_a_moved_base_is_refused(repo):
+    """Mutant: returning prepare's body unchecked emits a PASS for a base the model never saw."""
     github = FakeGitHub(repo)
-    github.lose_readback = True
+    github.prepare_base = "c" * 40  # the publisher read a newer live base
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "failed-verdict"
+    assert "carrier tuple differs from the reviewed tuple in base_sha" in rows[0]["reason"]
+    assert len(github.posts) == 1 and github.posts[0][1].startswith("**[claude/quality headless")
+
+
+def test_freshness_is_rechecked_right_before_the_verdict_post(repo):
+    """Mutant: guarding only before the findings lets a base that moved during that post through."""
+    github = FakeGitHub(repo)
+
+    def move_base_after_findings(body):
+        if body.startswith("**["):
+            github.base = "d" * 40
+
+    github.on_post = move_base_after_findings
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "failed-verdict"
+    assert "refused before the verdict post: base moved" in rows[0]["reason"]
+    assert len(github.posts) == 1
+
+
+def test_canonical_body_compares_every_field():
+    request = rd.Request(owner="o", repository="r", number=7, head_sha="a" * 40, base_ref="main",
+                         base_sha="b" * 40, runtime="claude", author_runtime="codex", lens="quality")
+
+    def prepare_with(**override):
+        fields = dict(decision="PASS", work="o/r#7", head="a" * 40, ref="main", base="b" * 40,
+                      reviewer="claude", author="codex")
+        fields.update(override)
+
+        def prepare(*args, **kwargs):
+            return {}, (f"VERDICT {fields['decision']} {fields['work']} head={fields['head']} "
+                        f"baseRefName={fields['ref']} base={fields['base']} reviewer={fields['reviewer']} "
+                        f"author={fields['author']}\n")
+        return prepare
+
+    assert rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare_with()).startswith("VERDICT PASS")
+    for override, name in [({"author": "claude"}, "author_runtime"), ({"ref": "dev"}, "base_ref_name"),
+                           ({"decision": "BLOCK"}, "decision"), ({"work": "o/r#8"}, "work_object")]:
+        with pytest.raises(rd.DispatchError, match=name):
+            rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare_with(**override))
+
+
+# --- finding 2: an unknown publication outcome is never success or a reason to repost --- #
+
+
+def test_an_unverifiable_post_is_uncertain_and_never_reposted(repo):
+    """Mutants: treating a failed readback as posted; letting the next pass POST again."""
+    github = FakeGitHub(repo)
+    github.readback_unavailable = True
+    github.listing_unavailable = True
     context = _context(repo, FakeRunner(PASS_TEXT), github)
     first = rd.dispatch(context, rows=[_row(repo)])
-    assert first[0]["state"] == "posted"
+    assert first[0]["state"] == "uncertain-post" and "publication outcome unknown" in first[0]["reason"]
+    assert len(github.posts) == 1  # the findings were attempted; no verdict after an unknown outcome
     entry = json.loads(Path(first[0]["journal"]).read_text())
-    assert [p["readback"] for p in entry["attempts"][0]["posted"]] == [False, False]
-    # GitHub had the comments all along; the next pass confirms instead of reposting.
-    for cid, (_number, body) in zip((100, 101), github.posts):
-        github.comments[cid] = body
+    assert entry["state"] == "uncertain-post"
+    assert entry["attempts"][0]["posted"][0]["status"] == "uncertain"
     second = rd.dispatch(context, rows=[_row(repo)])
-    assert second[0]["state"] == "skipped" and "confirmed on readback" in second[0]["reason"]
-    assert len(github.posts) == 2
-    # And when GitHub really has nothing, the bounded retry runs once more.
-    github.comments.clear()
-    github.lose_readback = False
-    entry = json.loads(Path(first[0]["journal"]).read_text())
-    for posted in entry["attempts"][0]["posted"]:
-        posted["readback"] = None
-    Path(first[0]["journal"]).write_text(json.dumps(entry))
+    assert second[0]["state"] == "uncertain-post"
+    assert len(github.posts) == 1
+    # When the listing works again it establishes that the post exists; the
+    # attempt's verdict was never posted, so one bounded retry follows.
+    github.listing_unavailable = False
     third = rd.dispatch(context, rows=[_row(repo)])
-    assert third[0]["state"] == "posted"
-    assert len(github.posts) == 4
+    entry = json.loads(Path(third[0]["journal"]).read_text())
+    assert entry["attempts"][0]["posted"][0]["status"] == "confirmed"
+    assert third[0]["state"] == "posted" and len(github.posts) == 3
 
 
-def test_a_journal_marked_running_is_not_rerun(repo):
+def test_a_lost_post_response_is_resolved_by_the_listing(repo):
+    """Mutant: _resolve marking a POST without a response id absent instead of looking it up."""
     github = FakeGitHub(repo)
-    context = _context(repo, FakeRunner(), github)
+    github.lose_response = True
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "posted"
+    entry = json.loads(Path(rows[0]["journal"]).read_text())
+    assert [p["status"] for p in entry["attempts"][0]["posted"]] == ["confirmed", "confirmed"]
+    assert [p["comment_id"] for p in entry["attempts"][0]["posted"]] == [100, 101]
+    github2 = FakeGitHub(repo)
+    github2.lose_response = True
+    github2.listing_unavailable = True
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github2, home=repo.home / "other"),
+                       rows=[_row(repo)])
+    assert rows[0]["state"] == "uncertain-post" and len(github2.posts) == 1
+
+
+def test_resolve_never_calls_a_post_with_a_response_id_absent():
+    request = rd.Request(owner="o", repository="r", number=7, head_sha="a" * 40, base_ref="main",
+                         base_sha="b" * 40, runtime="claude", author_runtime="codex", lens="quality")
+    readers = rd.Readers(lambda *a: {}, lambda *a: "", lambda *a: False, lambda *a: None,
+                         lambda *a: ("absent", None))
+    assert rd._resolve({"body_sha256": "x", "comment_id": 5}, request, readers) == "uncertain"
+    assert rd._resolve({"body_sha256": "x", "comment_id": None}, request, readers) == "absent"
+    no_lookup = rd.Readers(lambda *a: {}, lambda *a: "", lambda *a: False, lambda *a: None)
+    assert rd._resolve({"body_sha256": "x", "comment_id": None}, request, no_lookup) == "uncertain"
+
+
+# --- finding 3: reconciliation under the lock, journal reloaded under it ---------- #
+
+
+def _running_entry(repo, posted):
+    """A journal left by a run that died; it carries the digests a real run records."""
+    policy_sha = rd.load_policy(repo.root, repo.base, "quality")[1]
+    declaration_sha = rd.load_declaration(repo.root, repo.base).sha256
+    return {"schema_version": "1", "state": "running", "policy_sha256": policy_sha,
+            "declaration_sha256": declaration_sha,
+            "attempts": [{"n": 1, "state": "running", "posted": posted, "run_dir": "/gone"}]}
+
+
+def test_a_crash_after_the_verdict_post_is_recovered_without_reposting(repo):
+    """Mutant: skipping every running entry leaves a crash after POST stranded forever."""
+    github = FakeGitHub(repo)
+    carrier = f"VERDICT PASS owner/repo#7 head={repo.head} baseRefName=main base={repo.base} reviewer=claude author=codex\n"
+    github.comments[555] = carrier
     journal = _journal_for(repo, _request(repo))
-    journal.write({"state": "running", "attempts": [{"n": 1, "posted": []}], "policy_sha256": "x",
-                   "declaration_sha256": "y"})
-    rows = rd.dispatch(context, rows=[_row(repo)])
-    assert rows[0]["state"] == "skipped" and "running" in rows[0]["reason"]
+    journal.write(_running_entry(repo, [{"kind": "verdict", "status": "intent", "comment_id": None,
+                                         "body_sha256": rd._sha256(carrier.encode())}]))
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "skipped" and "verdict already posted" in rows[0]["reason"]
+    assert github.posts == []
+    entry = json.loads(journal.path.read_text())
+    assert entry["state"] == "posted" and entry["attempts"][0]["posted"][0]["comment_id"] == 555
+
+
+def test_a_crash_before_any_post_is_closed_and_retried_within_the_bound(repo):
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    journal.write(_running_entry(repo, [{"kind": "findings", "status": "intent", "comment_id": None,
+                                         "body_sha256": "f" * 64}]))
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "posted" and len(github.posts) == 2
+    entry = json.loads(journal.path.read_text())
+    assert entry["attempts"][0]["state"] == "failed"
+    assert entry["attempts"][0]["posted"][0]["status"] == "absent"
+    assert entry["attempts"][1]["state"] == "posted"
+
+
+def test_the_journal_is_reloaded_under_the_lock(repo, monkeypatch):
+    """Mutant: reading the journal before taking the lock overwrites another dispatcher's result."""
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    finished = {"schema_version": "1", "state": "posted", "policy_sha256": "x", "declaration_sha256": "y",
+                "attempts": [{"n": 1, "state": "posted",
+                              "posted": [{"kind": "verdict", "status": "confirmed", "comment_id": 9,
+                                          "body_sha256": "v" * 64}]}]}
+    original = rd.Journal.locked
+
+    def locked_after_another_dispatcher_finished(self):
+        if self.path == journal.path:
+            self.write(finished)  # it finished while this one waited for the lock
+        return original(self)
+
+    monkeypatch.setattr(rd.Journal, "locked", locked_after_another_dispatcher_finished)
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "skipped" and "verdict already posted" in rows[0]["reason"]
+    assert github.posts == []
+    assert json.loads(journal.path.read_text()) == finished
 
 
 # --- CLI ------------------------------------------------------------------ #

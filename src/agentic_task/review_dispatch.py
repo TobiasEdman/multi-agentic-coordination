@@ -61,6 +61,7 @@ CLAUDE_DEFAULT_MODEL = "opus"
 CODEX_DESKTOP_EXECUTABLE = Path("/Applications/ChatGPT.app/Contents/Resources/codex")
 STATES = (
     "pending", "skipped", "running", "posted", "failed", "failed-precheck", "failed-verdict",
+    "uncertain-post",
 )
 # The caps each runtime's CLI can enforce. Declaring a cap the binary cannot
 # enforce is a precheck failure, never a silent pass-through.
@@ -359,12 +360,27 @@ def new_entry(
     }
 
 
+def _post_status(record: Mapping[str, Any]) -> str:
+    """confirmed, absent, uncertain or intent; journals before 2026-10-27 used ``readback``."""
+    status = record.get("status")
+    if status in ("confirmed", "absent", "uncertain", "intent"):
+        return str(status)
+    return "confirmed" if record.get("readback") is True else "uncertain"
+
+
 def _confirmed_post(entry: Mapping[str, Any], kind: str) -> Optional[Mapping[str, Any]]:
     for attempt in entry.get("attempts", []):
         for posted in attempt.get("posted", []):
-            if posted.get("kind") == kind and posted.get("readback") is True:
+            if posted.get("kind") == kind and _post_status(posted) == "confirmed":
                 return posted
     return None
+
+
+def _uncertain_posts(entry: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    return [
+        posted for attempt in entry.get("attempts", []) for posted in attempt.get("posted", [])
+        if _post_status(posted) in ("uncertain", "intent")
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -814,12 +830,19 @@ def run_command(
 
 @dataclass(frozen=True)
 class Readers:
-    """Live reads used before any post. Defaults go through ``gh``; tests inject."""
+    """Live reads used before any post. Defaults go through ``gh``; tests inject.
+
+    ``lookup(slug, number, body_sha256)`` searches every comment the
+    Coordinator App posted on the pull request for one with exactly that body.
+    It returns ``("found", id)``, ``("absent", None)`` only when the full
+    listing was read, or ``("unknown", None)``; ``None`` means no lookup.
+    """
 
     pull: Callable[[str, int], Mapping[str, Any]]
     live_base: Callable[[str, str], str]
     checks_failed: Callable[[str, str], bool]
     comment_body: Callable[[str, int], Optional[str]]
+    lookup: Optional[Callable[[str, int, str], tuple[str, Optional[int]]]] = None
 
 
 def _gh_pull(slug: str, number: int) -> Mapping[str, Any]:
@@ -857,8 +880,26 @@ def _gh_comment_body(slug: str, comment_id: int) -> Optional[str]:
     return body if isinstance(body, str) else None
 
 
+def _gh_lookup(slug: str, number: int, body_sha256: str) -> tuple[str, Optional[int]]:
+    from agentic_task.verdict_publication import COORDINATOR_APP_SLUG
+
+    bot = f"{COORDINATOR_APP_SLUG}[bot]"
+    try:
+        comments = cp._gh_json_all(f"repos/{slug}/issues/{number}/comments")
+    except Exception:  # noqa: BLE001 - an unreadable listing establishes nothing
+        return "unknown", None
+    if not isinstance(comments, list):
+        return "unknown", None
+    for comment in comments:
+        body = comment.get("body") if isinstance(comment, Mapping) else None
+        login = ((comment.get("user") or {}).get("login")) if isinstance(comment, Mapping) else None
+        if login == bot and isinstance(body, str) and _sha256(body.encode("utf-8")) == body_sha256:
+            return "found", comment.get("id")
+    return "absent", None
+
+
 def default_readers() -> Readers:
-    return Readers(_gh_pull, _gh_live_base, _gh_checks_failed, _gh_comment_body)
+    return Readers(_gh_pull, _gh_live_base, _gh_checks_failed, _gh_comment_body, _gh_lookup)
 
 
 Poster = Callable[[int, str], Mapping[str, Any]]
@@ -902,12 +943,32 @@ def findings_body(request: Request, identity: RuntimeIdentity, outcome: RunOutco
 def canonical_body(
     request: Request, decision: str, *, installation_id: int, prepare: Callable[..., tuple[dict, str]],
 ) -> str:
-    """The one-line carrier, built and read back by the gate's own code."""
+    """The one-line carrier, built by the publisher and bound to the reviewed tuple.
+
+    ``prepare`` reads the live head and base itself. Its body is parsed back
+    with the gate's own parser and every field is compared with the request,
+    so a base that moved after the run can never be carried by a verdict
+    the model gave for the old base.
+    """
     mapped = {"PASS": "PASS", "NEEDS_CHANGES": "BLOCK"}[decision]
     _intent, body = prepare(
         request.slug, request.number, decision=mapped, reviewer=request.runtime,
         reviewed_head=request.head_sha, installation_id=installation_id,
     )
+    lines = cp._verdict_lines(body)
+    if len(lines) != 1:
+        raise DispatchError("the prepared carrier is not exactly one VERDICT line")
+    fields = cp._verdict_fields(lines[0])
+    expected = {
+        "decision": mapped, "work_object": request.work_object, "head_sha": request.head_sha,
+        "base_ref_name": request.base_ref, "base_sha": request.base_sha,
+        "reviewer_runtime": request.runtime, "author_runtime": request.author_runtime,
+    }
+    differing = sorted(name for name, value in expected.items() if fields.get(name) != value)
+    if differing:
+        raise DispatchError(
+            "carrier tuple differs from the reviewed tuple in " + ", ".join(differing)
+        )
     return body
 
 
@@ -1033,39 +1094,73 @@ def dispatch(
         key = tuple_key(request, policy_sha)
         journal = Journal(root, identity["key"], key)
         config = declaration.runtime(request.runtime) or {}
-        try:
-            existing = journal.load()
-        except DispatchError as exc:
-            results.append(_row(request, "skipped", str(exc), journal=str(journal.path)))
-            continue
-        decision = _decide(existing, config)
-        if decision is not None:
-            results.append(_row(request, decision[0], decision[1], journal=str(journal.path)))
-            continue
-        attempt_number = len((existing or {}).get("attempts", [])) + 1
-        run_dir = journal.runs / f"{key}-{attempt_number}"
         if dry_run:
+            # A dry run takes no lock and writes nothing; it reports what the
+            # journal says now, without reconciling.
+            try:
+                existing = journal.load()
+            except DispatchError as exc:
+                results.append(_row(request, "skipped", str(exc), journal=str(journal.path)))
+                continue
+            decision = _decide(existing, config)
+            if decision is not None:
+                results.append(_row(request, decision[0], decision[1], journal=str(journal.path)))
+                continue
+            run_dir = journal.runs / f"{key}-{len((existing or {}).get('attempts', [])) + 1}"
             results.append(_dry_row(context, request, declaration, config, journal, run_dir, policy_sha))
             continue
-        results.append(
-            _execute(context, request, declaration, config, journal, existing, run_dir, policy_sha, identity["key"])
-        )
+        results.append(_execute(context, request, declaration, config, journal, policy_sha, identity["key"]))
     return results
 
 
+UNCERTAIN_REASON = (
+    "publication outcome unknown: a post was attempted and neither a readback nor a full listing "
+    "of the App's comments could establish whether it exists. Nothing is posted again for this "
+    "tuple until a later pass establishes it; to recover by hand, check the pull request's "
+    "Coordinator App comments against the journal's body_sha256."
+)
+
+
 def _decide(existing: Optional[Mapping[str, Any]], config: Mapping[str, Any]) -> Optional[tuple[str, str]]:
-    """Skip reason from the journal, or None when a (re)run is allowed."""
+    """Skip reason from a (reconciled) journal, or None when a (re)run is allowed."""
     if existing is None:
         return None
     if _confirmed_post(existing, "verdict") is not None:
         return "skipped", "verdict already posted for this tuple"
+    if _uncertain_posts(existing):
+        return "uncertain-post", UNCERTAIN_REASON
     if existing.get("state") == "running":
-        return "skipped", "an attempt is journalled as running; reconcile it first"
+        return "skipped", "an attempt is journalled as running; the next locked pass reconciles it"
     attempts = existing.get("attempts", [])
     allowed = 1 + int(config.get("retries", 1))
     if len(attempts) >= allowed:
         return "skipped", f"retry bound reached ({len(attempts)} of {allowed} attempts)"
     return None
+
+
+def _reconcile(entry: dict[str, Any], request: Request, readers: Readers) -> None:
+    """Resolve every unresolved post and close a crashed attempt. Runs under the tuple lock.
+
+    Holding the lock means no other dispatcher is inside this tuple, so an
+    entry still marked ``running`` belongs to a run that died. Each post it
+    left behind is resolved by readback or by a full listing; one that stays
+    unknown keeps the whole tuple in ``uncertain-post``.
+    """
+    for posted in _uncertain_posts(entry):
+        posted["status"] = _resolve(posted, request, readers)  # type: ignore[index]
+    if _confirmed_post(entry, "verdict") is not None:
+        entry["state"] = "posted"
+        return
+    if _uncertain_posts(entry):
+        entry["state"] = "uncertain-post"
+        return
+    if entry.get("state") in ("running", "uncertain-post"):
+        for attempt in entry.get("attempts", []):
+            if attempt.get("state") in ("running", "uncertain-post"):
+                attempt["state"] = "failed"
+                attempt["reason"] = "did not complete; no post from it exists"
+                attempt.setdefault("finished_at", _now())
+        entry["state"] = "failed"
 
 
 def _dry_row(
@@ -1092,22 +1187,32 @@ def _dry_row(
 
 def _execute(
     context: DispatchContext, request: Request, declaration: Declaration, config: Mapping[str, Any],
-    journal: Journal, existing: Optional[dict[str, Any]], run_dir: Path, policy_sha: str, repository_key: str,
+    journal: Journal, policy_sha: str, repository_key: str,
 ) -> dict[str, Any]:
-    entry = existing or new_entry(
-        request, repository_key=repository_key, key=journal.key,
-        policy_sha256=policy_sha, declaration_sha256=declaration.sha256,
-    )
-    attempt: dict[str, Any] = {"n": len(entry["attempts"]) + 1, "started_at": _now(), "run_dir": str(run_dir),
-                               "posted": [], "state": "running", "reason": None}
+    readers = context.readers or default_readers()
     try:
         with journal.locked():
-            # Reconcile an uncertain earlier post before spending anything.
-            if _reconcile_uncertain(entry, request, context):
-                entry["state"] = "posted"
-                entry["updated_at"] = _now()
-                journal.write(entry)
-                return _row(request, "skipped", "earlier post confirmed on readback", journal=str(journal.path))
+            # Everything below holds the tuple lock: the journal is read here,
+            # never before, so a dispatcher that finished while this one waited
+            # is seen and never overwritten.
+            existing = journal.load()
+            if existing is not None:
+                before = json.dumps(existing, sort_keys=True)
+                _reconcile(existing, request, readers)
+                if json.dumps(existing, sort_keys=True) != before:
+                    existing["updated_at"] = _now()
+                    journal.write(existing)
+            decision = _decide(existing, config)
+            if decision is not None:
+                return _row(request, decision[0], decision[1], journal=str(journal.path))
+            entry = existing or new_entry(
+                request, repository_key=repository_key, key=journal.key,
+                policy_sha256=policy_sha, declaration_sha256=declaration.sha256,
+            )
+            run_dir = journal.runs / f"{journal.key}-{len(entry['attempts']) + 1}"
+            attempt: dict[str, Any] = {"n": len(entry["attempts"]) + 1, "started_at": _now(),
+                                       "run_dir": str(run_dir), "posted": [], "state": "running",
+                                       "reason": None}
             try:
                 identity = context.identity(request.runtime, config)
             except DispatchError as exc:
@@ -1207,18 +1312,32 @@ def _post(
     poster = context.poster
     if poster is None:
         return _finish(journal, entry, attempt, request, "failed", "no poster configured (missing App credentials)")
-    try:
-        guard_before_post(
-            request, entry, attempt, readers=readers, repo_root=context.repo_root,
-            identity_for=context.identity, reader=context.reader,
-        )
-    except DispatchError as exc:
-        return _finish(journal, entry, attempt, request, "failed", f"refused before post: {exc}")
+    def guard(stage: str) -> Optional[dict[str, Any]]:
+        try:
+            guard_before_post(
+                request, entry, attempt, readers=readers, repo_root=context.repo_root,
+                identity_for=context.identity, reader=context.reader,
+            )
+        except DispatchError as exc:
+            state = "failed" if stage == "findings" else "failed-verdict"
+            return _finish(journal, entry, attempt, request, state, f"refused before the {stage} post: {exc}")
+        return None
+
+    refused = guard("findings")
+    if refused is not None:
+        return refused
     findings = findings_body(request, identity, outcome, journal.key)
-    _post_one(request, poster, readers, attempt, "findings", findings, journal, entry)
+    status = _post_one(request, poster, readers, attempt, "findings", findings, journal, entry)
+    if status != "confirmed":
+        return _unconfirmed(journal, entry, attempt, request, "findings", status)
     if outcome.verdict is None:
         return _finish(journal, entry, attempt, request, "failed-verdict",
                        "no well-formed verdict line; findings posted without a verdict")
+    # Freshness again, immediately before the verdict: the findings post took
+    # time, and the carrier must bind to what was reviewed.
+    refused = guard("verdict")
+    if refused is not None:
+        return refused
     prepare = context.prepare
     if prepare is None:
         from agentic_task.verdict_publication import prepare as prepare_default
@@ -1228,40 +1347,58 @@ def _post(
         body = canonical_body(request, outcome.verdict, installation_id=context.installation_id, prepare=prepare)
     except Exception as exc:  # noqa: BLE001 - the publisher's refusal is the reason, reported verbatim
         return _finish(journal, entry, attempt, request, "failed-verdict", f"carrier refused: {exc}")
-    _post_one(request, poster, readers, attempt, "verdict", body, journal, entry)
+    status = _post_one(request, poster, readers, attempt, "verdict", body, journal, entry)
+    if status != "confirmed":
+        return _unconfirmed(journal, entry, attempt, request, "verdict", status)
     return _finish(journal, entry, attempt, request, "posted", f"verdict {outcome.verdict} posted")
+
+
+def _unconfirmed(
+    journal: Journal, entry: dict[str, Any], attempt: dict[str, Any], request: Request, kind: str, status: str,
+) -> dict[str, Any]:
+    if status == "absent":
+        return _finish(journal, entry, attempt, request, "failed",
+                       f"the {kind} post does not exist on the pull request (full listing read)")
+    return _finish(journal, entry, attempt, request, "uncertain-post", f"{kind}: {UNCERTAIN_REASON}")
 
 
 def _post_one(
     request: Request, poster: Poster, readers: Readers, attempt: dict[str, Any], kind: str, body: str,
     journal: Journal, entry: dict[str, Any],
-) -> None:
-    record: dict[str, Any] = {"kind": kind, "body_sha256": _sha256(body.encode("utf-8")), "readback": None}
+) -> str:
+    """POST once and establish the outcome: confirmed, absent or uncertain. Never retries."""
+    record: dict[str, Any] = {"kind": kind, "body_sha256": _sha256(body.encode("utf-8")),
+                              "status": "intent", "comment_id": None}
     attempt["posted"].append(record)
     journal.write(entry)  # the intent to post is durable before the post
-    response = poster(request.number, body)
-    record["comment_id"] = response.get("id")
-    record["url"] = response.get("html_url")
+    try:
+        response = poster(request.number, body)
+    except Exception as exc:  # noqa: BLE001 - a lost response can follow a successful POST
+        record["error"] = str(exc)[:200]
+    else:
+        record["comment_id"] = response.get("id") if isinstance(response, Mapping) else None
+        record["url"] = response.get("html_url") if isinstance(response, Mapping) else None
     journal.write(entry)
-    read = readers.comment_body(request.slug, int(record["comment_id"])) if record["comment_id"] else None
-    record["readback"] = read is not None and _sha256(read.encode("utf-8")) == record["body_sha256"]
+    record["status"] = _resolve(record, request, readers)
     journal.write(entry)
+    return record["status"]
 
 
-def _reconcile_uncertain(entry: dict[str, Any], request: Request, context: DispatchContext) -> bool:
-    """Confirm or clear an earlier post whose readback was lost. True when a verdict stands."""
-    readers = context.readers or default_readers()
-    confirmed = False
-    for attempt in entry.get("attempts", []):
-        for posted in attempt.get("posted", []):
-            if posted.get("readback") is True:
-                confirmed |= posted.get("kind") == "verdict"
-                continue
-            comment_id = posted.get("comment_id")
-            if comment_id is None:
-                posted["readback"] = False
-                continue
-            read = readers.comment_body(request.slug, int(comment_id))
-            posted["readback"] = read is not None and _sha256(read.encode("utf-8")) == posted.get("body_sha256")
-            confirmed |= posted["readback"] and posted.get("kind") == "verdict"
-    return confirmed
+def _resolve(record: dict[str, Any], request: Request, readers: Readers) -> str:
+    """confirmed when GitHub shows the exact body; absent only when a full listing shows no such
+    comment and no POST response ever named one; uncertain otherwise."""
+    body_sha = str(record.get("body_sha256"))
+    comment_id = record.get("comment_id")
+    if comment_id is not None:
+        read = readers.comment_body(request.slug, int(comment_id))
+        if read is not None and _sha256(read.encode("utf-8")) == body_sha:
+            return "confirmed"
+    if readers.lookup is None:
+        return "uncertain"
+    found, found_id = readers.lookup(request.slug, request.number, body_sha)
+    if found == "found":
+        record["comment_id"] = found_id
+        return "confirmed"
+    if found == "absent" and comment_id is None:
+        return "absent"
+    return "uncertain"
