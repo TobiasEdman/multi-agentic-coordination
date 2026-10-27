@@ -45,6 +45,11 @@ def _git(repo: Path, *args: str) -> str:
 @pytest.fixture
 def repo(tmp_path, monkeypatch):
     monkeypatch.delenv("AGENT_CONTINUITY_HOME", raising=False)
+    # continuity bounds its git reads at 5 s; on a loaded machine that bound
+    # trips and is not what these tests are about. The refusal it causes has
+    # its own test below.
+    monkeypatch.setattr(continuity, "repository_identity",
+                        lambda _root: {"key": "owner-repo--test", "legacy_key": "owner-repo--test"})
     root = tmp_path / "repo"
     root.mkdir()
     _git(root, "init", "-q", "-b", "main")
@@ -373,6 +378,7 @@ def test_claude_command_isolates_through_flags(repo):
     without = rd.build_command(identity, {"max_turns": 4}, cwd=Path("/c"), worktree=Path("/w"),
                                policy_file=Path("/p"), prompt_text="P", last_message_file=Path("/l"))
     assert "--max-budget-usd" not in without
+    assert without[without.index("--model") + 1] == "opus"  # Opus unless declared otherwise
 
 
 def test_codex_command_uses_the_read_only_sandbox_and_a_neutral_cwd():
@@ -653,3 +659,28 @@ def test_cli_dry_run_reports_without_credentials(repo, monkeypatch):
         "dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--runtime", "mistral", "--dry-run",
     ])
     assert bad_runtime.exit_code == 2
+
+
+def test_an_unreadable_repository_identity_is_a_refusal_not_a_crash(repo, monkeypatch):
+    """Mutant: letting continuity's 5-second git bound raise through gives a traceback and exit 1.
+
+    Observed on 2026-10-27 at load average 80: ``git rev-parse`` took longer than the
+    continuity store allows, and Codex hit the same bound in its own review run.
+    """
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    monkeypatch.setattr(queue_state, "read_queue", lambda owner, repository, repo_root: [_row(repo)])
+
+    def slow(_repo):
+        raise subprocess.TimeoutExpired(["git", "rev-parse"], 5)
+
+    monkeypatch.setattr(continuity, "repository_identity", slow)
+    github = FakeGitHub(repo)
+    with pytest.raises(rd.DispatchError, match="repository identity unreadable"):
+        rd.dispatch(_context(repo, FakeRunner(), github), rows=[_row(repo)], dry_run=True)
+    result = CliRunner().invoke(cli_module.app, [
+        "dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--dry-run",
+    ])
+    assert result.exit_code == 2 and "dispatch refused: repository identity unreadable" in result.output
+    assert github.posts == []

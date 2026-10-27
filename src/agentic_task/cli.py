@@ -505,7 +505,11 @@ def dispatch_command(
     context = rd.DispatchContext(
         repo_root=repo, owner=owner, repository=repository, poster=poster, installation_id=installation,
     )
-    results = rd.dispatch(context, rows=rows, runtime=runtime, dry_run=dry_run)
+    try:
+        results = rd.dispatch(context, rows=rows, runtime=runtime, dry_run=dry_run)
+    except rd.DispatchError as error:
+        typer.echo(f"dispatch refused: {error}", err=True)
+        raise typer.Exit(code=2) from None
     if as_json:
         typer.echo(json.dumps(results, indent=2, sort_keys=True))
         return

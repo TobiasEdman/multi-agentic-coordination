@@ -58,7 +58,7 @@ required checks are unchanged.
 {
   "schema_version": "1",
   "runtimes": {
-    "claude": {"lenses": ["quality"], "max_minutes": 30, "max_turns": 25, "max_usd": 5, "retries": 1},
+    "claude": {"model": "opus", "lenses": ["quality"], "max_minutes": 30, "max_turns": 25, "max_usd": 5, "retries": 1},
     "codex":  {"lenses": ["quality"], "max_minutes": 30, "retries": 1}
   }
 }
@@ -69,7 +69,9 @@ before any run. `max_minutes` is enforced by the dispatcher for every
 runtime. `max_turns` and `max_usd` go through the Claude CLI's own flags;
 declaring them for Codex, whose CLI has no such flags, fails the precheck.
 Under subscription billing the Claude CLI reports zero cost, so `max_usd`
-does not bind there; the journal records what was reported.
+does not bind there; the journal records what was reported. Claude runs on
+Opus: the `opus` alias, which follows the newest Opus release, unless the
+declaration names another `model`.
 
 This file is the per-repository answer to plan decision 8 (may the other
 vendor review private code) for the headless path. A repository without it

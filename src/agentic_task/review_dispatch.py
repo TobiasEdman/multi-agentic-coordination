@@ -55,6 +55,9 @@ LENS_PROMPTS = {
     "docs": ".agents/prompts/docs-reviewer.md",
 }
 RUNTIMES = ("claude", "codex")
+# Headless Claude reviews run on Opus unless the declaration names another
+# model (decided 2026-10-27). The alias follows the newest Opus release.
+CLAUDE_DEFAULT_MODEL = "opus"
 CODEX_DESKTOP_EXECUTABLE = Path("/Applications/ChatGPT.app/Contents/Resources/codex")
 STATES = (
     "pending", "skipped", "running", "posted", "failed", "failed-precheck", "failed-verdict",
@@ -578,6 +581,7 @@ def build_command(
     """The exact argv. Isolation is in these flags, not in file deletion."""
     model = config.get("model")
     if identity.runtime == "claude":
+        model = model or CLAUDE_DEFAULT_MODEL
         argv = [
             identity.binary, "--print", "--bare",
             "--output-format", "json",
@@ -861,7 +865,13 @@ def dispatch(
 ) -> list[dict[str, Any]]:
     """One pass over the queue. Returns one row per request with its state."""
     repo_root = context.repo_root
-    identity = continuity.repository_identity(repo_root)
+    try:
+        identity = continuity.repository_identity(repo_root)
+    except (continuity.ContinuityError, subprocess.TimeoutExpired) as exc:
+        # The continuity store bounds its git reads at a few seconds; on a
+        # loaded machine that bound trips. Nothing may run without a
+        # repository key for the journal, so this is a refusal, not a crash.
+        raise DispatchError(f"repository identity unreadable: {exc}") from None
     root = journal_root(context.home)
     cache: dict[str, Optional[Declaration]] = {}
 
