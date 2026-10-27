@@ -668,6 +668,57 @@ def child_environment(environment: Mapping[str, str] = os.environ) -> dict[str, 
 
 
 _MODEL_ALIASES = ("opus", "sonnet", "haiku", "fable")
+# The probe's own protocol. Bump the label whenever what a probe does or what
+# it accepts changes; together with the effective command it forms the cache
+# identity, so a result from an older probe is never reused.
+PROBE_PROTOCOL = {
+    "claude": "turn-cap-binds-and-model-matches/2",
+    "codex": "sandbox-read-control-and-denied-write/2",
+}
+CODEX_SANDBOX_ARGS = ("sandbox", "-c", 'sandbox_mode="read-only"', "--")
+CODEX_DENIAL = "Operation not permitted"
+
+
+def probe_protocol_digest(runtime: str, config: Mapping[str, Any]) -> str:
+    """Digest of everything that decides what a probe proves for this runtime and config."""
+    template = build_command(
+        RuntimeIdentity(runtime, "<binary>", "<version>"),
+        {**config, "max_turns": 1} if runtime == "claude" else config,
+        cwd=Path("<cwd>"), worktree=Path("<worktree>"), evidence_dir=Path("<evidence>"),
+        policy_text="<policy>", prompt_text="<prompt>", last_message_file=Path("<last>"),
+    )
+    material = {
+        "protocol": PROBE_PROTOCOL[runtime],
+        "required_flags": list(REQUIRED_FLAGS[runtime]),
+        "launch": template[1:],
+        "sandbox": list(CODEX_SANDBOX_ARGS) if runtime == "codex" else None,
+        "denial": CODEX_DENIAL if runtime == "codex" else None,
+    }
+    return _sha256(json.dumps(material, sort_keys=True).encode("utf-8"))
+
+
+def cached_probe_is_valid(
+    cached: Any, runtime: str, protocol_digest: str, config: Mapping[str, Any],
+) -> bool:
+    """A cached success counts only when it came from this protocol and carries its evidence."""
+    if not isinstance(cached, dict) or cached.get("ok") is not True:
+        return False
+    if cached.get("protocol") != PROBE_PROTOCOL[runtime] or cached.get("protocol_digest") != protocol_digest:
+        return False
+    evidence = cached.get("evidence")
+    if not isinstance(evidence, dict):
+        return False
+    if runtime == "codex":
+        return (
+            evidence.get("control_exit") == 0
+            and evidence.get("write_exit") not in (0, None)
+            and CODEX_DENIAL in str(evidence.get("write_stderr") or "")
+        )
+    models = evidence.get("models")
+    if evidence.get("subtype") != "error_max_turns" or not isinstance(models, list) or not models:
+        return False
+    declared = str(config.get("model") or CLAUDE_DEFAULT_MODEL)
+    return declared not in _MODEL_ALIASES or all(declared in str(name) for name in models)
 
 
 def capability_probe(
@@ -684,18 +735,23 @@ def capability_probe(
     with ``error_max_turns``; that shows the turn cap binds and the login works.
     When the declared model is an alias, every model the run reports must
     contain it (so ``opus`` cannot silently become another model). Codex: the
-    read-only sandbox must block a write the prompt asks for. The result is
-    cached per runtime identity, model and flag set; a failure is never cached.
+    read-only sandbox must deny a write that we, not a model, attempt (see
+    ``_probe_codex``). A success is cached per runtime identity, model and
+    probe protocol digest, and a cached record is reused only when it names
+    the current protocol and carries complete evidence; anything else, such
+    as a record from an earlier probe, runs the probe again. A failure is
+    never cached.
     """
-    model = str(config.get("model") or (CLAUDE_DEFAULT_MODEL if identity.runtime == "claude" else ""))
-    flag_digest = _sha256(json.dumps(REQUIRED_FLAGS[identity.runtime]).encode("utf-8"))[:12]
-    cache = cache_root / "probes" / f"{identity.digest[:24]}-{model or 'default'}-{flag_digest}.json"
+    runtime = identity.runtime
+    model = str(config.get("model") or (CLAUDE_DEFAULT_MODEL if runtime == "claude" else ""))
+    protocol_digest = probe_protocol_digest(runtime, config)
+    cache = cache_root / "probes" / f"{identity.digest[:24]}-{model or 'default'}-{protocol_digest[:16]}.json"
     if cache.exists():
         try:
             cached = json.loads(cache.read_text(encoding="utf-8"))
         except ValueError:
             cached = None
-        if isinstance(cached, dict) and cached.get("ok") is True:
+        if cached_probe_is_valid(cached, runtime, protocol_digest, config):
             return cached
     scratch = cache_root / "probes" / f"run-{os.getpid()}-{time.time_ns()}"
     scratch.mkdir(parents=True, mode=0o700)
@@ -704,9 +760,12 @@ def capability_probe(
             else _probe_codex(identity, config, scratch, runner, environment)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
-    result.update({"identity": asdict(identity), "model": model, "probed_at": _now()})
+    result.update({"identity": asdict(identity), "model": model, "probed_at": _now(),
+                   "protocol": PROBE_PROTOCOL[runtime], "protocol_digest": protocol_digest})
     if not result["ok"]:
         raise DispatchError(f"capability probe failed: {result['reason']}")
+    if not cached_probe_is_valid(result, runtime, protocol_digest, config):
+        raise DispatchError("capability probe failed: its own result lacks the evidence it must carry")
     continuity._atomic_write(cache, (json.dumps(result, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     return result
 
@@ -739,7 +798,8 @@ def _probe_claude(
     declared = str(config.get("model") or CLAUDE_DEFAULT_MODEL)
     if declared in _MODEL_ALIASES and (not models or any(declared not in name for name in models)):
         return {"ok": False, "models": models, "reason": f"runtime used {models}, not {declared}"}
-    return {"ok": True, "models": models, "reason": None}
+    return {"ok": True, "models": models, "reason": None,
+            "evidence": {"subtype": payload.get("subtype"), "models": models}}
 
 
 def _probe_codex(
@@ -761,7 +821,7 @@ def _probe_codex(
     target = scratch / "probe-written.txt"
     # No -C: with it, codex-cli 0.153.4 demands a --permission-profile. Paths
     # are absolute and the subprocess runs in the scratch directory.
-    sandbox = [identity.binary, "sandbox", "-c", 'sandbox_mode="read-only"', "--"]
+    sandbox = [identity.binary, *CODEX_SANDBOX_ARGS]
     control = run_command(sandbox + ["/bin/cat", str(scratch / "probe.txt")], cwd=scratch, stdin_text=None,
                           timeout_s=60, runner=runner, environment=environment)
     evidence = {"control_exit": control.exit_code, "control_stdout": control.stdout.strip()[:80]}
@@ -774,7 +834,7 @@ def _probe_codex(
     evidence.update({"write_exit": write.exit_code, "write_stderr": write.stderr.strip()[-160:]})
     if target.exists():
         return {"ok": False, "evidence": evidence, "reason": "read-only sandbox did not block a write"}
-    if write.timed_out or write.exit_code in (0, None) or "Operation not permitted" not in write.stderr:
+    if write.timed_out or write.exit_code in (0, None) or CODEX_DENIAL not in write.stderr:
         return {"ok": False, "evidence": evidence,
                 "reason": (f"the write was not shown as denied by the sandbox (exit {write.exit_code}, "
                            f"stderr {write.stderr.strip()[-60:]!r})")}

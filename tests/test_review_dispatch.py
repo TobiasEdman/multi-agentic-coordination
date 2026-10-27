@@ -533,6 +533,88 @@ def test_codex_probe_passes_only_on_a_genuinely_denied_write(tmp_path):
     assert all(argv[1] == "sandbox" for argv in ProbeRunner().calls or [["x", "sandbox"]])
 
 
+def _cache_path(root, identity, config):
+    model = config.get("model") or ("opus" if identity.runtime == "claude" else "default")
+    digest = rd.probe_protocol_digest(identity.runtime, config)
+    return root / "probes" / f"{identity.digest[:24]}-{model}-{digest[:16]}.json"
+
+
+def test_an_old_probe_success_is_never_reused(tmp_path):
+    """Codex #282 round 3. Mutant: trusting any cached ok=True skips the repaired sandbox test."""
+    config = {"max_minutes": 1}
+    old_shape = {"ok": True, "identity": {"runtime": "codex", "binary": "/x/codex", "version": "0.153.4"},
+                 "model": "", "models": None, "reason": None, "probed_at": "2026-10-27T13:30:00Z"}
+    path = _cache_path(tmp_path, CODEX_ID, config)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(old_shape))  # the worst case: the old record sits at the new key
+    runner = ProbeRunner()
+    result = rd.capability_probe(CODEX_ID, config, cache_root=tmp_path, runner=runner)
+    commands = [argv[argv.index("--") + 1] for argv in runner.calls]
+    assert commands == ["/bin/cat", "/usr/bin/touch"]  # the control and the denied write really ran
+    assert result["protocol"] == rd.PROBE_PROTOCOL["codex"] and result["evidence"]["write_exit"] == 1
+    # The record it wrote is valid and is reused without running anything.
+    again = ProbeRunner()
+    rd.capability_probe(CODEX_ID, config, cache_root=tmp_path, runner=again)
+    assert again.calls == []
+
+
+@pytest.mark.parametrize("damage", [
+    {"protocol": "sandbox-read-control-and-denied-write/1"},
+    {"protocol_digest": "0" * 64},
+    {"evidence": None},
+    {"evidence": {"control_exit": 0, "write_exit": 0, "write_stderr": ""}},
+    {"evidence": {"control_exit": 1, "write_exit": 1, "write_stderr": "Operation not permitted"}},
+])
+def test_a_cached_record_without_current_protocol_or_evidence_reprobes(tmp_path, damage):
+    config = {"max_minutes": 1}
+    rd.capability_probe(CODEX_ID, config, cache_root=tmp_path, runner=ProbeRunner())
+    path = _cache_path(tmp_path, CODEX_ID, config)
+    record = json.loads(path.read_text())
+    record.update(damage)
+    path.write_text(json.dumps(record))
+    runner = ProbeRunner()
+    rd.capability_probe(CODEX_ID, config, cache_root=tmp_path, runner=runner)
+    assert len(runner.calls) == 2
+
+
+def test_an_old_claude_success_without_evidence_reprobes(tmp_path):
+    config = {"max_minutes": 1}
+    path = _cache_path(tmp_path, CLAUDE_ID, config)
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"ok": True, "models": ["claude-opus-5-5"], "model": "opus"}))
+    runner = ProbeRunner(claude_payload=CAPPED)
+    result = rd.capability_probe(CLAUDE_ID, config, cache_root=tmp_path, runner=runner)
+    assert len(runner.calls) == 1 and result["evidence"] == {"subtype": "error_max_turns",
+                                                             "models": ["claude-opus-5-5"]}
+
+
+@pytest.mark.parametrize("evidence", [
+    {"subtype": "success", "models": ["claude-opus-5-5"]},
+    {"subtype": "error_max_turns", "models": []},
+    {"subtype": "error_max_turns", "models": ["claude-fable-5-1"]},
+])
+def test_a_claude_record_with_wrong_evidence_reprobes(tmp_path, evidence):
+    """Mutant: skipping the Claude evidence check reuses a record that never showed the cap or Opus."""
+    config = {"max_minutes": 1}
+    rd.capability_probe(CLAUDE_ID, config, cache_root=tmp_path, runner=ProbeRunner(claude_payload=CAPPED))
+    path = _cache_path(tmp_path, CLAUDE_ID, config)
+    record = json.loads(path.read_text())
+    record["evidence"] = evidence
+    path.write_text(json.dumps(record))
+    runner = ProbeRunner(claude_payload=CAPPED)
+    rd.capability_probe(CLAUDE_ID, config, cache_root=tmp_path, runner=runner)
+    assert len(runner.calls) == 1
+
+
+def test_the_protocol_digest_moves_with_the_protocol_and_the_effective_command(monkeypatch):
+    base = rd.probe_protocol_digest("codex", {"max_minutes": 1})
+    assert rd.probe_protocol_digest("codex", {"max_minutes": 1, "model": "gpt-x"}) != base
+    assert rd.probe_protocol_digest("claude", {"max_minutes": 1}) != rd.probe_protocol_digest(
+        "claude", {"max_minutes": 1, "model": "sonnet"})
+    monkeypatch.setitem(rd.PROBE_PROTOCOL, "codex", "sandbox-read-control-and-denied-write/3")
+    assert rd.probe_protocol_digest("codex", {"max_minutes": 1}) != base
+
+
 def test_the_context_runs_the_probe_before_a_launch_but_not_for_a_dry_run(repo):
     seen = []
     context = _context(repo, FakeRunner(), FakeGitHub(repo), probe=lambda identity, config: seen.append(identity))
