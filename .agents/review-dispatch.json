@@ -1,0 +1,19 @@
+{
+  "schema_version": "1",
+  "_note": "Headless review declaration for this repository (task 0117). Both runtimes already review each other's pull requests here through live sessions, so both may do so headless. Caps are per run; the dispatcher enforces the wall-clock cap itself and the turn cap through the runtime's flag. Read from the protected base only.",
+  "runtimes": {
+    "claude": {
+      "model": "opus",
+      "lenses": ["quality"],
+      "max_minutes": 30,
+      "max_turns": 25,
+      "max_usd": 5,
+      "retries": 1
+    },
+    "codex": {
+      "lenses": ["quality"],
+      "max_minutes": 30,
+      "retries": 1
+    }
+  }
+}

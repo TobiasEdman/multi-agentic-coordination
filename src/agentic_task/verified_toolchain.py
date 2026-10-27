@@ -33,7 +33,7 @@ import tomllib
 import urllib.parse
 import zipfile
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
 from collections.abc import Callable
@@ -51,13 +51,17 @@ EMBEDDED_LOCK = "agentic_task/resources/toolchain-lock.json"
 # the authenticated operator package rather than from the repository.
 LEGACY_INSTALLER_V4_LOCK = "agentic_task/resources/toolchain-lock-installer-v4.json"
 # Immutable detached receipts of authenticated, published previous releases:
-# 0.7.1-ce102a6, and 0.7.6-19aba91 (the toolchain-lock.json asset of GitHub
-# release v0.7.6, tagged at 19aba911f597577fb99048aaca3a829f567d5bae).
+# 0.7.1-ce102a6; 0.7.6-19aba91 (the toolchain-lock.json asset of GitHub
+# release v0.7.6, tagged at 19aba911f597577fb99048aaca3a829f567d5bae); and
+# 0.7.7-369f367 (the toolchain-lock.json asset of GitHub release v0.7.7,
+# tagged at 369f36777159dbfc775882584c415cdff17c7ba4; the asset's bytes,
+# SHA256SUMS and GitHub's server-side digest agree).
 # A directory chosen by the operator cannot admit new historical provenance.
 # Supporting another previous release requires a reviewed digest addition.
 _PUBLISHED_PREVIOUS_RECEIPTS = frozenset({
     "64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0",
     "86ce4ad210edcff0091b53bbfbcbc844ffff7ccfe3c2767a53bbb60ec0d9a139",
+    "cbca3ecb85d6f0ac236e0471afa4f25cf7a2cba9b84e53f731ed49130bfc1d90",
 })
 BUILD_CONSTRAINTS = "build-constraints.txt"
 _RELEASE_REQUIREMENT_INPUTS = (
@@ -106,6 +110,7 @@ _SAFE_LOCAL_CONFIG_PATTERNS = (
 _WHEEL_METADATA_NAMES = ("METADATA", "WHEEL", "entry_points.txt", "top_level.txt")
 _RUNTIME_TOOL_NAMES = ("docker", "git", "hash", "provisioner")
 _EXPECTED_CONSOLE_SCRIPTS = {
+    "agentic-review-workflow": "agentic_task.review_workflow:main",
     "agentic-coordinator-comment": "agentic_task.coordinator_comment:main",
     "agentic-coordinator-pr": "agentic_task.coordinator_pr:main",
     "agentic-active-binding": "agentic_task.active_binding:main",
@@ -134,6 +139,7 @@ _INSTALL_PROFILE_ENTRYPOINTS = {
         "agentic-coordinator-pr",
         "agentic-operator-sign",
         "agentic-policy-verify",
+        "agentic-review-workflow",
     ),
     "service": (
         "agentic-pilot-provision",
@@ -183,6 +189,7 @@ _INSTALL_PROFILE_IMPORT_PROBES = {
     "worker": ("cryptography", "jwt", "psycopg", "psycopg_binary", "uvicorn"),
 }
 _LAUNCHER_TOOL_PROFILES = {
+    "agentic-review-workflow": "operator",
     "agentic-coordinator-comment": "operator",
     "agentic-coordinator-pr": "operator",
     "agentic-active-binding": "operator",
@@ -6774,6 +6781,46 @@ def _configure_watcher_environment(
     environment.update(values)
 
 
+_REVIEW_WORKFLOW_ROLES = {
+    "prepare": ("reviewer", "reader"),
+    "publish": ("reviewer", "reader", "coordinator"),
+    "integrate": ("reviewer", "reader", "coordinator"),
+    "observe": ("reader",),
+}
+
+
+def _review_workflow_arguments(arguments: list[str]) -> dict[str, str]:
+    """Closed operation/credential grammar, before importing the workflow."""
+    if (not arguments or not isinstance(arguments[0], str)
+            or arguments[0] not in _REVIEW_WORKFLOW_ROLES):
+        raise VerificationError("invalid-operation")
+    operation = arguments[0]
+    required = {"--repo", "--request-file", "--request-sha256", "--receipt"}
+    required.update(f"--{role}-key-file" for role in _REVIEW_WORKFLOW_ROLES[operation])
+    if len(arguments) != 1 + 2 * len(required):
+        raise VerificationError("invalid-options")
+    values = {"operation": operation}
+    for index in range(1, len(arguments), 2):
+        option, value = arguments[index:index + 2]
+        if (not isinstance(option, str) or option not in required or option in values
+                or not isinstance(value, str) or not value or value.startswith("-")):
+            raise VerificationError("invalid-options")
+        values[option] = value
+    if set(values) != required | {"operation"}:
+        raise VerificationError("invalid-options")
+    if re.fullmatch(r"[0-9a-f]{64}", values["--request-sha256"]) is None:
+        raise VerificationError("invalid-request-digest")
+    for option in required - {"--request-sha256"}:
+        raw = values[option]
+        try:
+            path = _absolute_normalized(Path(raw), "workflow path")
+        except (ValueError, OSError, VerificationError):
+            raise VerificationError("invalid-path") from None
+        if str(path) != raw:
+            raise VerificationError("invalid-path")
+    return values
+
+
 def _coordinator_comment_arguments(arguments: list[str]) -> dict[str, str]:
     """One exact grammar shared by the pre-import launcher and verified child."""
     required = {"--repo", "--intent-file", "--intent-sha256", "--body-file", "--key-file"}
@@ -6950,6 +6997,173 @@ _STRICT_GRAMMARS: dict[str, Callable[[list[str]], dict[str, str]]] = {
 }
 
 
+def _continuity_root_from_environment() -> Path:
+    """The continuity root the child will use, from the HOME this launcher forwards.
+
+    The forge key-scheme marker is root-wide, so activation binds one root
+    explicitly: the canonical ``$HOME/.agents/continuity``. An
+    AGENT_CONTINUITY_HOME naming any other root would split the stores.
+    """
+    home = os.environ.get("HOME", "")
+    if not home or not os.path.isabs(home):
+        raise VerificationError("key-scheme activation requires an absolute HOME")
+    root = Path(home) / ".agents" / "continuity"
+    override = os.environ.get("AGENT_CONTINUITY_HOME")
+    if override is not None and Path(override) != root:
+        raise VerificationError(
+            "key-scheme activation refuses an AGENT_CONTINUITY_HOME other than "
+            "$HOME/.agents/continuity"
+        )
+    return root
+
+
+def _key_scheme_arguments(arguments: list[str], repo: Path) -> dict[str, str]:
+    """Admit exactly ``key-scheme enable --repo REPO --root ROOT`` (task 0091).
+
+    Each option once, as ``--opt value`` or ``--opt=value``; no help,
+    abbreviation, separator or trailing argument. REPO is the verified
+    --repo and ROOT the canonical continuity root of the forwarded HOME.
+    Parsed before any import, verification side effect or child.
+    """
+    if arguments[:2] != ["key-scheme", "enable"]:
+        raise VerificationError("key-scheme admits only: key-scheme enable --repo --root")
+    values: dict[str, str] = {}
+    index = 2
+    while index < len(arguments):
+        option, separator, inline = arguments[index].partition("=")
+        if option not in {"--repo", "--root"}:
+            raise VerificationError("key-scheme enable has an unsupported argument")
+        if option in values:
+            raise VerificationError(f"key-scheme enable option is repeated: {option}")
+        if separator:
+            value = inline
+            index += 1
+        else:
+            if index + 1 >= len(arguments):
+                raise VerificationError(f"key-scheme enable option has no value: {option}")
+            value = arguments[index + 1]
+            index += 2
+        if not value or value.startswith("-"):
+            raise VerificationError(f"key-scheme enable option has no value: {option}")
+        values[option] = value
+    if set(values) != {"--repo", "--root"}:
+        raise VerificationError("key-scheme enable requires --repo and --root")
+    if values["--repo"] != os.fspath(repo):
+        raise VerificationError("key-scheme --repo must equal the verified absolute --repo")
+    if values["--root"] != os.fspath(_continuity_root_from_environment()):
+        raise VerificationError("key-scheme --root must be $HOME/.agents/continuity")
+    return values
+
+
+# Installed payload under ~/.agents -> the verified package file it must equal.
+_ACTIVATION_PAYLOADS = (
+    (("lib", "agentic-continuity.py"), ("continuity.py",), "continuity"),
+    (("lib", "agentic-comms-protocol.py"), ("comms_protocol.py",), "comms_protocol"),
+    (("bin", "agentic-status"), ("resources", "agentic-status"), "status"),
+)
+_MAX_ACTIVATION_RECORD_BYTES = 1024 * 1024
+# The sync writes the intent and starts the launcher at once; verification of
+# the wheel and runtime fits well inside this window.
+_MAX_ACTIVATION_INTENT_AGE = timedelta(minutes=30)
+
+
+def _regular_file_bytes(path: Path, limit: int, label: str) -> bytes:
+    """Read a bounded regular file without following a final symlink."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise VerificationError(f"key-scheme activation: {label} is unreadable") from exc
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > limit:
+            raise VerificationError(
+                f"key-scheme activation: {label} is not a bounded regular file"
+            )
+        with os.fdopen(os.dup(descriptor), "rb") as handle:
+            return handle.read(limit + 1)
+    finally:
+        os.close(descriptor)
+
+
+def _require_activation_preconditions(
+    site_root: Path, arguments: list[str], repo: Path, release_lock: Path
+) -> None:
+    """Refuse key-scheme enable unless the home runs this release's readers.
+
+    After verification and before any child: the installed continuity and
+    comms payloads and the status reader must equal the verified package's
+    bytes, and the newest activation intent written by the sync must still
+    be pending, for this repository and root, with these payload digests and
+    this release lock. A key-scheme enable outside that orchestration, or
+    against a home still holding older readers, never reaches the marker.
+    """
+    values = _key_scheme_arguments(arguments, repo)
+    root = Path(values["--root"])
+    agents = root.parent
+    digests: dict[str, str] = {}
+    for installed, packaged, name in _ACTIVATION_PAYLOADS:
+        expected = _regular_file_bytes(
+            site_root.joinpath("agentic_task", *packaged), _MAX_WHEEL_BYTES, f"package {name}"
+        )
+        actual = _regular_file_bytes(
+            agents.joinpath(*installed), _MAX_WHEEL_BYTES, f"installed {name}"
+        )
+        if actual != expected:
+            raise VerificationError(
+                f"key-scheme activation: installed {name} differs from the verified release"
+            )
+        digests[name] = hashlib.sha256(actual).hexdigest()
+    records = root / "migration" / "activations"
+    try:
+        names = sorted(entry.name for entry in os.scandir(records))
+    except OSError as exc:
+        raise VerificationError("key-scheme activation: no activation intent record") from exc
+    intents = [name for name in names if name.endswith("-intent.json")]
+    if not intents:
+        raise VerificationError("key-scheme activation: no activation intent record")
+    newest = intents[-1]
+    if newest.removesuffix("-intent.json") + "-outcome.json" in names:
+        raise VerificationError("key-scheme activation: the newest intent already has an outcome")
+    try:
+        intent = json.loads(
+            _regular_file_bytes(records / newest, _MAX_ACTIVATION_RECORD_BYTES, "intent record")
+        )
+    except ValueError as exc:
+        raise VerificationError("key-scheme activation: intent record is not JSON") from exc
+    release_digest = hashlib.sha256(
+        _regular_file_bytes(release_lock, _MAX_LOCK_BYTES, "release lock")
+    ).hexdigest()
+    installation = intent.get("installation") if isinstance(intent, dict) else None
+    try:
+        recorded = datetime.fromisoformat(str(intent.get("recorded_at")))
+    except (AttributeError, ValueError):
+        recorded = None
+    now = datetime.now(timezone.utc)
+    if (
+        recorded is None
+        or recorded.tzinfo is None
+        or recorded > now + timedelta(seconds=60)
+        or now - recorded > _MAX_ACTIVATION_INTENT_AGE
+    ):
+        # A pending intent left by a sync that died must not authorize a later
+        # direct launcher run, nor may a clock step back make it look fresh.
+        raise VerificationError("key-scheme activation: the pending intent is not recent")
+    if not (
+        isinstance(intent, dict)
+        and intent.get("kind") == "forge-key-activation"
+        and intent.get("status") == "intent"
+        and intent.get("repo") == os.fspath(repo)
+        and intent.get("root") == os.fspath(root)
+        and intent.get("release_lock_sha256") == release_digest
+        and isinstance(installation, dict)
+        and installation.get("payload_sha256") == digests
+    ):
+        raise VerificationError(
+            "key-scheme activation: the pending intent does not bind this repository, root, "
+            "release and installed payloads"
+        )
+
+
 def _require_bound_repo(
     tool: str, arguments: list[str], repo: Path, trust_root: Path | None = None
 ) -> bool:
@@ -6968,6 +7182,13 @@ def _require_bound_repo(
         raise VerificationError(
             "agentic-claim-authority-mint runs only as the launcher's internal mint step"
         )
+    if tool == "agentic-review-workflow":
+        if arguments == ["--help"]:
+            return False
+        values = _review_workflow_arguments(arguments)
+        if values["--repo"] != os.fspath(repo):
+            raise VerificationError("review workflow repository differs from verified --repo")
+        return False
     if not arguments:
         raise VerificationError("verified dispatch requires an explicit command")
     if arguments[0] in {"-h", "--help"}:
@@ -7090,6 +7311,9 @@ def _require_bound_repo(
 
     if tool != "agentic-continuity":
         raise VerificationError("unknown verified child tool")
+    if arguments[:1] == ["key-scheme"]:
+        _key_scheme_arguments(arguments, repo)
+        return False
     command_options: dict[str, tuple[set[str], set[str]]] = {
         "checkpoint": (
             {"--repo", "--runtime", "--session", "--slug", "--mode", "--turn"},
@@ -7225,6 +7449,13 @@ def main(argv: list[str] | None = None) -> int:
             install_profile=args.install_profile,
             **upgrade_options,
         )
+        if args.tool == "agentic-continuity" and forwarded[:1] == ["key-scheme"]:
+            _require_activation_preconditions(
+                Path(environment["AGENTIC_VERIFIED_SITE_ROOT"]),
+                forwarded,
+                args.repo,
+                args.release_lock,
+            )
         _configure_governance_service(
             environment,
             service_command=service_command,
@@ -7275,6 +7506,13 @@ def main(argv: list[str] | None = None) -> int:
                 os.fspath(args.release_lock),
             ),
         )
+        if args.tool == "agentic-review-workflow":
+            environment["AGENTIC_VERIFIED_WORKFLOW_ROOTS"] = json.dumps([
+                os.fspath(args.repo), os.fspath(args.operator_prefix),
+                os.fspath(args.runtime_root), os.fspath(args.trust_root),
+                environment["AGENTIC_VERIFIED_GIT_DIR"],
+                environment["AGENTIC_VERIFIED_GIT_COMMON_DIR"],
+            ])
         if args.tool == "agentic-coordinator-comment":
             # Only this verified operator dispatch creates the context. Ambient
             # AGENTIC_* values are excluded by _trusted_environment's allowlist.
@@ -7444,7 +7682,9 @@ def main(argv: list[str] | None = None) -> int:
                 cwd=args.repo,
                 environment=environment,
                 max_bytes=_MAX_COMMAND_OUTPUT_BYTES,
-                timeout=120,
+                # One workflow includes a 120s reader, separate cleanup,
+                # bounded writer requests and local-context rechecks.
+                timeout=600 if args.tool == "agentic-review-workflow" else 120,
             )
         except VerificationError as exc:
             print(f"verified toolchain refused execution: {exc}", file=sys.stderr)

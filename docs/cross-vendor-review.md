@@ -14,13 +14,19 @@ route, not the acceptance criteria, required evidence or merge checks. It does
 not activate a standing mode or authorize future merges.
 
 Before requesting a human approval, confirm the consumer's supported integration
-entrypoint. In installed 0.7.7, the CLI implements `integrate --human-approval`,
-but the verified launcher's command grammar does not admit `integrate`.
-CLI availability is not proof of verified-launcher support or permission to
-invoke it directly. Check the consumer's policy and documented operator route;
-if that route requires verified dispatch, resolve the dispatch prerequisite
-through a reviewed change first. Do not bypass it with a direct import or web
-merge, and do not request an approval that cannot yet be executed.
+entrypoint. The supported verified route is the human-approval mode of the
+operator-profile `agentic-review-workflow integrate` operation (task 0095, from
+the release that ships it; see the
+[workflow contract](verified-review-workflow.md#human-approval-mode-task-0095)).
+Its digest-bound request carries the principal's comment URL. The coordination
+profile still does not admit `agentic-task integrate`, and installed 0.7.7 has
+no verified human-approval route; there the CLI's `integrate --human-approval`
+is the only implementation. CLI availability is not proof of verified-launcher
+support or permission to invoke it directly. Check the consumer's policy and
+installed release; if its route requires verified dispatch and the installed
+release predates task 0095, upgrade through the supported migration first. Do
+not bypass it with a direct import or web merge, and do not request an approval
+that cannot yet be executed.
 
 1. Continue already authorized work on pending tasks or tasks owned by the
    executing identity, using normal registration, claims and isolated worktrees.
@@ -38,7 +44,7 @@ merge, and do not request an approval that cannot yet be executed.
 4. Once ready to integrate, provide the exact approval text and PR destination
    from the linked fallback contract. The trusted human posts it directly;
    an agent relay or chat approval cannot replace that carrier. Verify it and
-   integrate through the existing command. Each registration or delivery PR
+   integrate through the consumer's supported route above. Each registration or delivery PR
    needs its own exact-head/base approval. Sequence dependent landings and
    request approvals just before integration; if the tuple changes, explain
    the delta and obtain fresh approval.
@@ -153,6 +159,28 @@ through the reviewer App key at merge time.
 
 Availability: `agentic-coordinator-comment` is installed in all 0.7.7
 profiles. `agentic-task verdict` ships in the first release after 0.7.7.
+
+### Verified operator workflow (unreleased)
+
+The new [review workflow](verified-review-workflow.md) combines digest-bound
+preparation/publication, canonical gate integration and exact-operation
+observation under one operator-only entry point. It authenticates the reviewer
+App separately from the Coordinator that carries verdicts and performs merges.
+The actual reviewer still owns the reasoning and verdict; key possession in a
+shared operator account does not prove an isolated reviewing process.
+
+Use only the verified launcher and explicit role key files. `integrate` reads
+its own durable PASS and all current gate evidence; a prepared intent or
+selected verdict accessor is not permission to merge. `observe` confirms a
+historical comment or merge separately from whether its tuple is current and
+cannot prove which identical invocation caused an effect. Never republish an
+uncertain PASS automatically: a newer duplicate could supersede an intervening
+BLOCK. The workflow contract describes the deliberate reconciliation path.
+
+Source review, release publication, supported consumer upgrade and native
+Claude-reviewing-Codex/Codex-reviewing-Claude acceptance are separate milestones.
+The ordinary CLI and its human-approval lane retain their existing behavior;
+the workflow's own human-approval mode is the verified route for that fallback.
 
 ## 2. Advisory CI review lane (optional)
 

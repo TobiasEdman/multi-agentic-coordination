@@ -28,9 +28,9 @@ sys.modules[SPEC.name] = rollout
 SPEC.loader.exec_module(rollout)
 
 V4_INSTALLER_FILES = {
-    "agentic_task/__init__.py": "e50a1a611272e73d85202fda93de8a7ccb4212abdfb2a694a5194e74fcf82280",
+    "agentic_task/__init__.py": "9fd9db2eb604da17dd3ba834085f00dcdb183165e159bb0259d573a018bd8d29",
     "agentic_task/governance_git.py": "5c9574ba20a94e5d7ed67db4aba23a0a21f6eb7721400f9d4b8134a1ec698b63",
-    "agentic_task/installer.py": "a0ceefd7c8c9e8c4396149448ae3f7d9927eea8b478acadfa22e7917bda9e8bb",
+    "agentic_task/installer.py": "6b9dd00d52a0d102731a0990d71e1815cf2a5e1e0420f1daed92b968eff92af3",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
     "agentic_task/resources/agent-review-installer-v3.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
     "agentic_task/resources/agent-review-installer-v4.yml": "20c96927fc3f26f93b65b668ab2bcf1a260f897c6527dc4d56b3b6addbb3eff1",
@@ -47,11 +47,12 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
     "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
     "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
-    "agentic_task/resources/agents-readme.md": "5aea085c4d4e702835b0b52102742a4336332de9068b7427175f8caccaebdbe2",
+    "agentic_task/resources/agents-readme.md": "81a342b69bb2b621812ca46517e599ee4eaf2dd24a0cb63efa3b1dd3d273f8bb",
     "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
     "agentic_task/resources/claude-block-installer-v2.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
     "agentic_task/resources/claude-block-installer-v3.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
-    "agentic_task/resources/claude-block.md": "427406bb3804062eac4dcf8fd2bb85d35f6810da9b0af3a72d4d61aafbdc0416",
+    "agentic_task/resources/claude-block-installer-v4.md": "427406bb3804062eac4dcf8fd2bb85d35f6810da9b0af3a72d4d61aafbdc0416",
+    "agentic_task/resources/claude-block.md": "8be685c88aad77eb2ba20a9adc01b922d21687cd0c04b8392e38522a57a6c0d3",
     "agentic_task/resources/docs-reviewer-installer-v3.md": "030d3ad225510eeff93442f7b9f5cc2c7ee030a6ab2ebfaf503bf4e3b5d1094e",
     "agentic_task/resources/docs-reviewer-installer-v4.md": "a0bfbf91727d39d31ec1af42c4804390986fd0d02d43bb4ac178abee73e6ade9",
     "agentic_task/resources/docs-reviewer.md": "8740a21a7a421b88fb3d4341dc9ecd3d64d2a69b3a1552aca2fad3143ccf1ff4",
@@ -76,7 +77,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/security-reviewer.md": "355d8e86529145c56ad7f5e5a3aaf78b9bf06ab971c0420f1bd856f0d4475ca7",
     "agentic_task/resources/tasks.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "agentic_task/resources/toolchain-lock-installer-v4.json": "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3",
-    "agentic_task/resources/toolchain-lock.json": "de43524599396632cfeabf5ee4e03a3324e15fd05881c0102132b64c4584d872",
+    "agentic_task/resources/toolchain-lock.json": "a38b6c4d7ed75d9916fe6fe8d5b7e5b05c5f279a6903916348c1e36cd7da5c64",
     "agentic_task/verified_context.py": "7c35f926c5c6098a41d2000165f2b8d5797bd12cc8768e158a8b11aad2974ad5"
 }
 

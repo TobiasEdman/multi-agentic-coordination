@@ -4,28 +4,28 @@
     "name": "multi-agentic",
     "preflight": {
       "filename": "verified_toolchain.py",
-      "sha256": "e0250689beb651d09d71815c90255acaed5698a7677bdaf625aef15a4a7777b6"
+      "sha256": "12d31dc6d088a528046c31c69a1cbc03f0cc28cd45bd13c997dc6b746cf28c4c"
     },
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",
       "repository": "https://github.com/TobiasEdman/multi-agentic.git",
-      "uv_lock_sha256": "3afafd3e30fb1bb4eb1c6902d385033edde83b5c1b37b5e3c7dcd5ef9611afb6"
+      "uv_lock_sha256": "ff607d5d2d515752ee2dcd20acac7d29045fa0c329a411cbf8853bb17546cfbb"
     },
-    "version": "0.7.7",
+    "version": "0.7.8",
     "wheel": {
       "embedded_lock_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "filename": "multi_agentic-0.7.7-py3-none-any.whl",
+      "filename": "multi_agentic-0.7.8-py3-none-any.whl",
       "metadata_sha256": {
-        "METADATA": "5e1803e3fb5677e449b73aaf3eb1609a750556269003794416d8c701dd0a9e1c",
+        "METADATA": "5a2c7dff50bf36d68ba67e5169554940aa407218e351e7508a7529685ad2ac05",
         "WHEEL": "61532836a2b3111b7ec23519c09df7c41180c27165fb872a6d8913b566b88ad1",
-        "entry_points.txt": "4a96518d9995ddcd274eae3ee981d2ba5b1ecb4a980f0df5a43b286f153068e0",
+        "entry_points.txt": "8e9d521f358be80d1a33a89b2debddb131e4abe448bd3dc5aacb318024b543d0",
         "top_level.txt": "6409d146d1f6ce742b0338d1be33f8da344a0cadfef1c24467cc71d706cbe332"
       },
       "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
-  "package_file_count": 115,
-  "package_tree_sha256": "e885a4dbc6671d4818ea2f0c32b5d6563b3c397ef40155c5b24d78f50f7b0409",
+  "package_file_count": 126,
+  "package_tree_sha256": "9dec1dfa3cdb4c23029358495325fbf5a32e885c31270911f4a32e1f8201b4dc",
   "runtime_profiles": {
     "Darwin-arm64-cpython-314": {
       "authentication": {
@@ -97,7 +97,8 @@
             "agentic-coordinator-comment",
             "agentic-coordinator-pr",
             "agentic-operator-sign",
-            "agentic-policy-verify"
+            "agentic-policy-verify",
+            "agentic-review-workflow"
           ],
           "extras": [
             "operator"
@@ -352,11 +353,11 @@
         },
         "multi-agentic": {
           "artifact": {
-            "filename": "multi_agentic-0.7.7-py3-none-any.whl",
+            "filename": "multi_agentic-0.7.8-py3-none-any.whl",
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
-          "version": "0.7.7",
-          "tree_sha256": "153ac8541f0bb744a156c18d780122d173a1cca6032a845f773e447519f8545e"
+          "version": "0.7.8",
+          "tree_sha256": "fad0bebd5a98e05e1c60b8846946e6609f642c54a7bacbbbf9130749f8c1e08d"
         },
         "pygments": {
           "artifact": {
@@ -478,7 +479,8 @@
             "agentic-coordinator-comment",
             "agentic-coordinator-pr",
             "agentic-operator-sign",
-            "agentic-policy-verify"
+            "agentic-policy-verify",
+            "agentic-review-workflow"
           ],
           "extras": [
             "operator"
@@ -733,11 +735,11 @@
         },
         "multi-agentic": {
           "artifact": {
-            "filename": "multi_agentic-0.7.7-py3-none-any.whl",
+            "filename": "multi_agentic-0.7.8-py3-none-any.whl",
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
-          "version": "0.7.7",
-          "tree_sha256": "153ac8541f0bb744a156c18d780122d173a1cca6032a845f773e447519f8545e"
+          "version": "0.7.8",
+          "tree_sha256": "fad0bebd5a98e05e1c60b8846946e6609f642c54a7bacbbbf9130749f8c1e08d"
         },
         "pygments": {
           "artifact": {

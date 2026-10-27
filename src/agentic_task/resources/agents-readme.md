@@ -34,7 +34,7 @@ and human contributors.
    OPERATOR_RELEASE_ROOT=/absolute/authenticated-release
    OPERATOR_RUNTIME_ROOT=/absolute/reviewed-runtime
    OPERATOR_PREFIX=/absolute/dedicated-operator-venv
-   OPERATOR_WHEEL="$OPERATOR_RELEASE_ROOT/multi_agentic-0.7.7-py3-none-any.whl"
+   OPERATOR_WHEEL="$OPERATOR_RELEASE_ROOT/multi_agentic-0.7.8-py3-none-any.whl"
    RELEASE_LOCK="$OPERATOR_RELEASE_ROOT/toolchain-lock.json"
    OPERATOR_PROFILE=Darwin-arm64-cpython-314
    INSTALL_PROFILE=coordination
@@ -184,8 +184,8 @@ and human contributors.
    Provision each advertised install profile into a distinct prefix. The
    coordination prefix enables only agentic-task and agentic-continuity; the
    operator prefix enables policy verification, operator signing, host active
-   bindings, scoped claim-token minting and bounded Coordinator comment and PR
-   operations. The worker prefix enables only the host worker; the service
+   bindings, scoped claim-token minting, bounded Coordinator comment and PR
+   operations, and the verified review workflow. The worker prefix enables only the host worker; the service
    profile is confined to the immutable service image. A launcher command is
    refused if its `--install-profile` does not match this matrix.
 
@@ -199,6 +199,22 @@ and human contributors.
    is uncertain, inspect the observed PR through `observe` before deciding on
    any new invocation; never automatically retry creation. Candidate tests do
    not establish installed acceptance: use a reviewed published operator wheel.
+
+   `agentic-review-workflow` has four closed operator operations: `prepare`,
+   `publish`, `integrate`, and read-only `observe`. Supply an explicit digest-bound
+   JSON request, a new exclusive receipt directory, and the operation's exact
+   reviewer/reader/Coordinator key-file options through the verified launcher.
+   Keys are owner-only files in a separate owner-only directory; no ambient
+   credential discovery is supported. The canonical gate and Coordinator-only
+   writes remain required. An integrate request whose payload names a trusted
+   principal's directly posted, unedited `reviewer=human` VERDICT comment runs the
+   explicit human-approval fallback: only the approval's author runtime executes
+   it, every other gate check still applies, it never carries forward or
+   overrides a BLOCK, and the receipt and merge message record the substitution.
+   It is never a launcher option. An uncertain receipt never authorizes an automatic
+   retry; `observe` reconciles the bound historical effect without writing it.
+   Release, consumer migration and actual two-runtime acceptance are separate
+   milestones; source tests alone do not establish an operational installation.
 
    Editable, symlinked, hard-linked, same-version-but-different, unrecorded,
    cached-bytecode, .pth, sitecustomize, extra wheel payload, and unexpected
@@ -406,7 +422,7 @@ next invocation of the deterministic generator:
 ~~~bash
 PROFILE_TEMPLATE_INPUT=/absolute/external/previous-toolchain-template.json
 PROFILE_TEMPLATE_OUTPUT=/absolute/external/next-toolchain-template.json
-PROFILE_WHEEL=/absolute/external/provisional/multi_agentic-0.7.7-py3-none-any.whl
+PROFILE_WHEEL=/absolute/external/provisional/multi_agentic-0.7.8-py3-none-any.whl
 
 "$OPERATOR_PYTHON" -I -S -B \
   -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled \
@@ -469,7 +485,7 @@ preflight before one candidate is promoted:
 
 ~~~bash
 "$OPERATOR_PYTHON" -I -S -B -c \
-  'import pathlib,sys; roots=[pathlib.Path(p) for p in sys.argv[1:]]; names=("multi_agentic-0.7.7-py3-none-any.whl","toolchain-lock.json","verified_toolchain.py"); assert roots and all((root/name).read_bytes()==(roots[0]/name).read_bytes() for root in roots[1:] for name in names)' \
+  'import pathlib,sys; roots=[pathlib.Path(p) for p in sys.argv[1:]]; names=("multi_agentic-0.7.8-py3-none-any.whl","toolchain-lock.json","verified_toolchain.py"); assert roots and all((root/name).read_bytes()==(roots[0]/name).read_bytes() for root in roots[1:] for name in names)' \
   "$RELEASE_OUTPUT_PARENT/Darwin-arm64-cpython-314-coordination" \
   "$RELEASE_OUTPUT_PARENT/Darwin-arm64-cpython-314-operator" \
   "$RELEASE_OUTPUT_PARENT/Darwin-arm64-cpython-314-worker" \

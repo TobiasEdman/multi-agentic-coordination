@@ -16,7 +16,7 @@ import secrets
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from agentic_task.governance_git import run_bounded_process
 from agentic_task.verified_context import (
@@ -227,6 +227,11 @@ _LEGACY_RESOURCE_MIGRATIONS = {
     Path(".agents/review-resource-check.py"): ("review-resource-check-installer-v4.py",),
     Path(".agents/review-resources.json"): ("review-resources-installer-v4.json",),
     _TOOLCHAIN_LOCK_PATH: (_INSTALLER_V4_PLACEHOLDER_LOCK,),
+}
+# Blocks earlier installer-v4 releases rendered. Receipt recovery accepts them
+# so an install made before a block changed can be recovered, then refreshed.
+_LEGACY_BLOCK_RENDERINGS = {
+    Path("CLAUDE.md"): ("claude-block-installer-v4.md",),
 }
 _COORDINATION_PATHS = {path.as_posix() for path in _INSTRUCTION_RESOURCES | _COORDINATION_RESOURCES}
 _REVIEW_PATHS = {path.as_posix() for path in _REVIEW_RESOURCES}
@@ -637,6 +642,9 @@ def _plan_upgrade(
             artifacts.append(artifact)
             continue
         before, metadata = _read_file(repo, relative)
+        if relative == _TOOLCHAIN_LOCK_PATH:
+            after = _retained_release_lock(before, after)
+            resources[relative] = after
         artifact = dict(old_artifact)
         artifact["after_sha256"] = _sha256(after)
         if before != after and not old_artifact["owned"] and old_artifact["kind"] == "file":
@@ -683,7 +691,7 @@ def _plan_upgrade(
         "created_directories": [path.as_posix() for path in created_directories],
         "artifacts": artifacts,
     }
-    _validate_manifest(manifest, Path("<planned upgrade manifest>"))
+    _validate_manifest(manifest, Path("<planned upgrade manifest>"), resources=resources)
     manifest_bytes = _canonical_json(manifest)
     if recovery is None and not changes and manifest_bytes == old_manifest_bytes:
         return InstallPlan(
@@ -805,6 +813,60 @@ def _plan_upgrade(
         preconditions=preconditions,
         repository_preconditions=(repository_precondition,),
     )
+
+
+def _retained_release_lock(current: bytes, packaged: bytes) -> bytes:
+    """Return the lock bytes a refresh leaves in the repository.
+
+    Only the verified launcher serves a published release lock as the lock
+    resource; the ordinary CLI serves the packaged template, whose detached
+    provenance is blank. Writing that template over a published lock breaks
+    every later launcher call, so a plain refresh keeps the release lock of
+    the installed version and refuses to replace any other.
+    """
+    current_lock = _split_lock(current)
+    packaged_lock = _split_lock(packaged)
+    if current_lock is None or not _published_provenance(current_lock[1]):
+        return packaged
+    if packaged_lock is not None and _published_provenance(packaged_lock[1]):
+        return packaged
+    if packaged_lock is not None and current_lock[0] == packaged_lock[0]:
+        return current
+    raise InstallerError(
+        f"refusing to replace the published {current_lock[0]['package'].get('version')} "
+        f"release lock in {_TOOLCHAIN_LOCK_PATH} with this package's unpublished "
+        "template; run init through the verified launcher described in .agents/README.md"
+    )
+
+
+def _split_lock(content: bytes) -> tuple[dict[str, Any], list[object]] | None:
+    """Split a lock into its contract and the provenance only a release carries.
+
+    Mirrors verified_toolchain._lock_contract. The installer must not import
+    the launcher: the pinned installer archive ships without it.
+    """
+    try:
+        lock = json.loads(content)
+        package = lock["package"]
+        fields = [
+            (package["reviewed_source"], "commit", "0" * 40),
+            (package["wheel"], "sha256", "0" * 64),
+            (package["wheel"], "embedded_lock_sha256", "0" * 64),
+            *(
+                (profile["distributions"]["multi-agentic"]["artifact"], "sha256", "0" * 64)
+                for profile in lock["runtime_profiles"].values()
+            ),
+        ]
+        provenance = [owner[key] for owner, key, _ in fields]
+        for owner, key, blank in fields:
+            owner[key] = blank
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return None
+    return lock, provenance
+
+
+def _published_provenance(provenance: list[object]) -> bool:
+    return all(isinstance(value, str) and value.strip("0") for value in provenance)
 
 
 def plan_materialize_receipt(repo: Path, source_receipt: Path) -> InstallPlan:
@@ -1571,6 +1633,7 @@ def _validate_manifest(
     path: Path,
     *,
     permit_current_resource_drift: bool = False,
+    resources: Mapping[Path, bytes] | None = None,
 ) -> None:
     if not isinstance(manifest, dict):
         raise InstallerError(f"invalid install manifest: {path}")
@@ -1593,7 +1656,8 @@ def _validate_manifest(
         raise InstallerError(f"invalid artifacts in install manifest: {path}")
     artifact_paths: list[str] = []
     blocks = _instruction_blocks(installer_version)
-    resources = _profile_resources(profile, installer_version)
+    if resources is None:
+        resources = _profile_resources(profile, installer_version)
     allowed_paths = {path.as_posix() for path in set(blocks) | set(resources)}
     for artifact in artifacts:
         if not isinstance(artifact, dict):
@@ -1751,11 +1815,16 @@ def _verify_manifest(repo: Path, manifest: Mapping[str, Any]) -> None:
         relative = _artifact_path(artifact["path"])
         content, _ = _read_file(repo, relative)
         if artifact["kind"] == "block":
-            # Bytes before the block belong to the repository, so only the
-            # managed suffix is verified; refresh re-records both hashes.
+            # Repository text before the block may change, but the managed
+            # suffix must retain the file's only pair of block markers.
             fragment = artifact["fragment"].encode()
             if not fragment or not content.endswith(fragment):
                 raise InstallerError(f"managed block is not the expected suffix: {relative}")
+            if content.count(BLOCK_START.encode()) != 1 or content.count(BLOCK_END.encode()) != 1:
+                raise InstallerError(
+                    f"managed artifact is not a packaged rendering: {relative}; "
+                    "duplicate managed block markers"
+                )
         elif _sha256(content) != artifact["after_sha256"]:
             raise InstallerError(f"managed artifact drifted: {relative}")
 
@@ -1872,10 +1941,17 @@ def _require_packaged_artifact_bytes(repo: Path, manifest: Mapping[str, Any]) ->
             except UnicodeDecodeError:
                 accepted = False
             else:
+                renderings = [blocks[relative]] + [
+                    _resource_bytes(name).decode("utf-8")
+                    for name in _LEGACY_BLOCK_RENDERINGS.get(relative, ())
+                ]
                 accepted = (
                     BLOCK_START not in text
                     and BLOCK_END not in text
-                    and content == prefix + _managed_fragment(text, blocks[relative]).encode()
+                    and any(
+                        content == prefix + _managed_fragment(text, block).encode()
+                        for block in renderings
+                    )
                 )
         else:
             accepted = content == resources.get(relative) or (
@@ -2694,6 +2770,106 @@ def _validate_file_descriptor(
     return metadata, attributes
 
 
+class _DarwinXattr:
+    """Descriptor xattr calls through libSystem, for macOS CPython.
+
+    CPython exposes os.listxattr and friends only on Linux. On macOS the
+    installer used to run /usr/bin/xattr on /dev/fd/N with the descriptor in
+    pass_fds. Under load the child intermittently got EBADF for /dev/fd/N while
+    the parent's descriptor was still open on the same inode (task 0089: 8 of
+    360 stressed runs). Calling flistxattr/fgetxattr/fsetxattr/fremovexattr on
+    the descriptor itself needs no child process and no /dev/fd lookup.
+    """
+
+    _MAX_BYTES = 16 * 1024 * 1024
+
+    def __init__(self) -> None:
+        import ctypes
+
+        self._ctypes = ctypes
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        self._flistxattr = libc.flistxattr
+        self._flistxattr.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+        self._flistxattr.restype = ctypes.c_ssize_t
+        self._fgetxattr = libc.fgetxattr
+        self._fgetxattr.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_uint32, ctypes.c_int,
+        ]
+        self._fgetxattr.restype = ctypes.c_ssize_t
+        self._fsetxattr = libc.fsetxattr
+        self._fsetxattr.argtypes = [
+            ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+            ctypes.c_uint32, ctypes.c_int,
+        ]
+        self._fsetxattr.restype = ctypes.c_int
+        self._fremovexattr = libc.fremovexattr
+        self._fremovexattr.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        self._fremovexattr.restype = ctypes.c_int
+
+    def _error(self) -> OSError:
+        number = self._ctypes.get_errno()
+        return OSError(number, os.strerror(number))
+
+    def _sized(self, call: Callable[[Any, int], int]) -> bytes:
+        # Size, allocate, read; retry if the data grew in between (ERANGE).
+        for _ in range(3):
+            size = call(None, 0)
+            if size < 0:
+                raise self._error()
+            if size > self._MAX_BYTES:
+                raise OSError(errno.EFBIG, "extended attribute data is too large")
+            if size == 0:
+                # A zero-size buffer makes the second call another size query:
+                # never read into it, or a value that grew meanwhile would
+                # come back as an invented NUL byte.
+                return b""
+            buffer = self._ctypes.create_string_buffer(size)
+            read = call(buffer, size)
+            if read >= 0:
+                return buffer.raw[:read]
+            if self._ctypes.get_errno() != errno.ERANGE:
+                raise self._error()
+        raise OSError(errno.ERANGE, "extended attributes kept changing while read")
+
+    def listxattr(self, descriptor: int) -> list[str]:
+        raw = self._sized(lambda buffer, size: self._flistxattr(descriptor, buffer, size, 0))
+        return [os.fsdecode(name) for name in raw.split(b"\0") if name]
+
+    def getxattr(self, descriptor: int, name: str) -> bytes:
+        encoded = os.fsencode(name)
+        return self._sized(
+            lambda buffer, size: self._fgetxattr(descriptor, encoded, buffer, size, 0, 0)
+        )
+
+    def setxattr(self, descriptor: int, name: str, value: bytes) -> None:
+        if self._fsetxattr(descriptor, os.fsencode(name), value, len(value), 0, 0) != 0:
+            raise self._error()
+
+    def removexattr(self, descriptor: int, name: str) -> None:
+        if self._fremovexattr(descriptor, os.fsencode(name), 0) != 0:
+            raise self._error()
+
+
+_DARWIN_XATTR: _DarwinXattr | None = None
+
+
+def _native_xattr(name: str) -> Callable[..., Any] | None:
+    """os.<name> where CPython has it (Linux), libSystem on macOS, else None.
+
+    None leaves only the /usr/bin/xattr fallback, kept for other platforms.
+    """
+    function = getattr(os, name, None)
+    if function is not None:
+        return function
+    if sys.platform != "darwin":
+        return None
+    global _DARWIN_XATTR
+    if _DARWIN_XATTR is None:
+        _DARWIN_XATTR = _DarwinXattr()
+    return getattr(_DARWIN_XATTR, name)
+
+
 def _run_xattr_fd(arguments: list[str], descriptor: int, display: Path) -> subprocess.CompletedProcess[str]:
     xattr = shutil.which("xattr")
     if xattr is None:
@@ -2710,8 +2886,14 @@ def _run_xattr_fd(arguments: list[str], descriptor: int, display: Path) -> subpr
         raise InstallerError(f"could not inspect extended attributes: {display}") from exc
 
 
+def _xattr_failure(result: subprocess.CompletedProcess[str]) -> str:
+    """The xattr child's exit status and bounded stderr, for a raised error."""
+    detail = " ".join(result.stderr.split())[-500:]
+    return f"xattr exited {result.returncode}" + (f": {detail}" if detail else "")
+
+
 def _list_extended_attributes_fd(descriptor: int, display: Path) -> list[str]:
-    listxattr = getattr(os, "listxattr", None)
+    listxattr = _native_xattr("listxattr")
     if listxattr is not None:
         try:
             return sorted(
@@ -2722,10 +2904,12 @@ def _list_extended_attributes_fd(descriptor: int, display: Path) -> list[str]:
         except (OSError, TypeError) as exc:
             if isinstance(exc, OSError) and exc.errno in {errno.ENOTSUP, errno.EOPNOTSUPP}:
                 return []
-            raise InstallerError(f"could not inspect extended attributes: {display}") from exc
+            raise InstallerError(f"could not inspect extended attributes: {display}: {exc}") from exc
     result = _run_xattr_fd([], descriptor, display)
     if result.returncode != 0:
-        raise InstallerError(f"could not inspect extended attributes: {display}")
+        raise InstallerError(
+            f"could not inspect extended attributes: {display}: {_xattr_failure(result)}"
+        )
     return sorted(
         line
         for line in result.stdout.splitlines()
@@ -2736,7 +2920,7 @@ def _list_extended_attributes_fd(descriptor: int, display: Path) -> list[str]:
 def _read_extended_attributes_fd(
     descriptor: int, display: Path
 ) -> tuple[tuple[str, bytes], ...]:
-    getxattr = getattr(os, "getxattr", None)
+    getxattr = _native_xattr("getxattr")
     result: list[tuple[str, bytes]] = []
     for name in _list_extended_attributes_fd(descriptor, display):
         try:
@@ -2745,10 +2929,10 @@ def _read_extended_attributes_fd(
             else:
                 completed = _run_xattr_fd(["-px", name], descriptor, display)
                 if completed.returncode != 0:
-                    raise OSError(completed.stderr.strip())
+                    raise OSError(_xattr_failure(completed))
                 value = bytes.fromhex(completed.stdout)
         except (OSError, TypeError, ValueError) as exc:
-            raise InstallerError(f"could not read extended attributes: {display}") from exc
+            raise InstallerError(f"could not read extended attributes: {display}: {exc}") from exc
         result.append((name, value))
     return tuple(result)
 
@@ -2758,8 +2942,8 @@ def _write_extended_attributes_fd(
     display: Path,
     attributes: tuple[tuple[str, bytes], ...],
 ) -> None:
-    setxattr = getattr(os, "setxattr", None)
-    removexattr = getattr(os, "removexattr", None)
+    setxattr = _native_xattr("setxattr")
+    removexattr = _native_xattr("removexattr")
     for name in _list_extended_attributes_fd(descriptor, display):
         try:
             if removexattr is not None:
@@ -2767,9 +2951,9 @@ def _write_extended_attributes_fd(
             else:
                 completed = _run_xattr_fd(["-d", name], descriptor, display)
                 if completed.returncode != 0:
-                    raise OSError(completed.stderr.strip())
+                    raise OSError(_xattr_failure(completed))
         except (OSError, TypeError) as exc:
-            raise InstallerError(f"could not reset extended attributes: {display}") from exc
+            raise InstallerError(f"could not reset extended attributes: {display}: {exc}") from exc
     for name, value in attributes:
         try:
             if setxattr is not None:
@@ -2777,9 +2961,9 @@ def _write_extended_attributes_fd(
             else:
                 completed = _run_xattr_fd(["-wx", name, value.hex()], descriptor, display)
                 if completed.returncode != 0:
-                    raise OSError(completed.stderr.strip())
+                    raise OSError(_xattr_failure(completed))
         except (OSError, TypeError) as exc:
-            raise InstallerError(f"could not preserve extended attributes: {display}") from exc
+            raise InstallerError(f"could not preserve extended attributes: {display}: {exc}") from exc
 
 
 def _capture_repository_path(path: Path) -> RepositoryPathPrecondition:

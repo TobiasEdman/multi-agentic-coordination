@@ -348,16 +348,16 @@ try:
     receipt_path = None
     receipt_bytes = None
     if command == "init":
+        receipt_relative = _receipt_path(plan.repo)
+        receipt_path = plan.trusted_root / receipt_relative
         receipt_changes = [
             change
             for change in plan.changes
-            if change.scope == "trusted" and change.after is not None
+            if change.scope == "trusted" and change.path == receipt_relative
         ]
-        if len(receipt_changes) == 1:
-            receipt_path = plan.trusted_root / receipt_changes[0].path
+        if len(receipt_changes) == 1 and receipt_changes[0].after is not None:
             receipt_bytes = receipt_changes[0].after
-        elif not receipt_changes:
-            receipt_path = plan.trusted_root / _receipt_path(plan.repo)
+        elif not plan.changes and plan.status == "unchanged":
             receipt_bytes = read_receipt(receipt_path)
         else:
             raise InstallerError("ambiguous trusted receipt plan")

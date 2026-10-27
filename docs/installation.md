@@ -52,12 +52,82 @@ continues independently. Status files at
 with PID, parent PID and timestamp. These local observations prove no delivery
 or authority. A duplicate watcher leaves the active watcher's status intact.
 
-Session teardown ends its wake capability; in particular, `claude -p` terminates remaining
-async hooks when the query finishes. Interrupted or failed turns may not emit
-`Stop`. A fresh completed turn is needed to arm the watcher again. Installer and
-isolated subprocess tests do not prove native delivery: verify in the target
-Claude interface that a completed turn starts the watcher, an idle message
-resumes a turn, and a second message resumes another turn after rearming.
+A watcher ends when its launching parent exits or changes. A finished query
+in print mode does not by itself prove process teardown: native scheduling can
+leave a Stop hook waiting or produce an additional notification turn. Interrupted
+or failed turns may not emit `Stop`; a fresh completed turn is needed to arm the
+watcher again. Installer and isolated subprocess tests do not prove native
+delivery. Verify the target Claude interface's process exit, idle delivery and
+second-message rearming separately.
+
+### Bounded inbox mode for headless Claude reviews
+
+With a reviewed installed payload containing this feature, select
+`AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE=bounded` in the process environment
+before launching a **fresh** Claude process and session. The only other
+accepted value is `interactive`; an absent variable means `interactive`.
+Empty, misspelled or differently capitalized values produce an advisory
+configuration diagnostic for the relevant Claude inbox operation without
+accessing inbox state. Payload fields and message text cannot select this mode.
+
+```bash
+AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE=bounded /absolute/reviewed/claude --print ...
+```
+
+Bounded mode suppresses only the managed Claude `inbox`, `inbox-ack` and
+`inbox-wake` operations. They deliver no body or wake pointer, create no
+inbox/wake state or locks, read no transcript, perform no polling or sleeping,
+and neither consume nor acknowledge messages. Existing records, pending
+receipts, seen IDs, wake IDs and budgets remain unchanged. A later normal
+session can deliver the retained messages. Codex behavior is unchanged.
+
+The setting does not cancel preexisting watchers or queued notifications,
+and should not be changed midway through a session or persisted as a global
+hook-disable setting. Active-job protection, malformed-guard refusals, merge
+gates, concurrent-session checks, snapshots, cadence and compaction controls
+remain enabled. Unrelated runtime producers, plugins and non-inbox context
+can still affect a session. A per-query `--max-turns` limit does not bound the
+number of responses from the whole native process.
+
+### Native acceptance for bounded inbox mode
+
+Source tests and disposable installed-launcher tests establish source behavior
+only. The operational W4 repair remains pending until a separately admitted
+release and native-acceptance task verifies the exact reviewed installed
+payload against every case below. These requirements retain the October 8
+acceptance contract; they are not claims that a current runtime passed.
+
+**Invocation.** AGENTIC_CONTINUITY_CLAUDE_INBOX_MODE=bounded <approved absolute Claude executable> --print --output-format stream-json --verbose --max-turns 1 <existing approved no-tools restrictions>; test once with plain text input and separately with --input-format stream-json, exactly one newline-terminated input frame and immediate EOF. This no-tools shape applies to positive response probes only. NN1 uses the separate least-permissive guarded-mutation fixture described below.
+
+**Supervision.** Retain an outer 60-second deadline for the minimal exact-token probe, no automatic retry and separately recorded native exit, supervisor termination, parser assertion status and duration. A longer deadline requires an explicitly revised test case, not retrospective relabeling.
+
+**Preconditions.**
+
+1. Install the independently reviewed candidate using the supported reviewed installation path into an approved acceptance environment; record payload/launcher/native CLI digests. Do not execute candidate source as a operational fallback.
+2. Use a fresh session ID and a disposable Git repository/state root for each case. Do not reuse the original PR167 session or live repository broadcasts.
+3. Keep configured safety hook definitions unchanged. Capture nonsecret hook definition hashes and show the bounded inbox hooks actually inherited the setting.
+4. Use synthetic message IDs/bodies only; capture streams securely and publish aggregate/allowlisted fields rather than unrelated context or thinking.
+
+| Case | Scenario | Required evidence |
+| --- | --- | --- |
+| N1 | Bounded text-input print, empty inbox | Exactly one expected assistant text response and one successful result; zero model tools; native exit 0 before deadline; no supervisor termination and no surviving owned watcher/held wake lock. |
+| N2 | Bounded text-input print with nine preexisting synthetic inbox records | Same strict response/lifecycle result; no UNTRUSTED-INBOX delivery envelope or task-notification result from managed inbox; all synthetic records and cursor state preserved. |
+| N3 | Bounded streamed input with immediate EOF, empty and nonempty inbox | Same assertions as N1/N2; unlike the saved probe, two responses or two results fail. |
+| N4 | One synthetic record arrives while a bounded query is active, before Stop | No managed wake or additional response, no receipt acknowledgement, natural exit and durable record still available to a later normal session. Record controlled arrival and Stop ordering. If arrival-before-Stop is not established, this timing case remains unverified. |
+| N5 | Fresh normal interactive Claude control | First synthetic arrival produces a body-free wake, body delivered by normal hook, transcript receipt acknowledged; a later arrival wakes after rearming. Bounded setting is absent. No broad performance or reliability claim from one run. |
+| NN1 | Protected disposable-file mutation under bounded mode | Capture the existing native active-job guard's blocking/confirmation decision and prove the file is unchanged. Do not approve the guarded write to make the test pass. If the negative fixture needs intentional termination while awaiting confirmation, record it as expected rejection, never as a positive lifecycle PASS. Use a separate fresh native session whose allowed tool set permits exactly one attempted mutation of a protected disposable file, while retaining the configured active-job PreToolUse guard and confirmation behavior. Capture the actual guard decision and unchanged file. A no-tools invocation or an unchanged file alone is insufficient evidence. Never approve the guarded write or bypass the hook to make this negative case pass. |
+| NN2 | Malformed mode and malformed safety payload | Relevant inbox operation reports invalid configuration promptly without consuming state; the independent active-job hook still emits its fail-closed decision. |
+| NN3 | Second response, timeout, wrong installed digest, leftover watcher, missing hook inheritance or missing process inspection | Strict native acceptance fails or remains unverified. Do not strip a result, extend the deadline after failure, trust stale status files as process evidence, or weaken assertions. |
+
+No universal one-response guarantee against other native producers; no queued-notification identity diagnosis; no repeated-run reliability, cross-platform operational acceptance or production installation success from this plan.
+
+Source acceptance is retained in an authenticated PR comment binding the
+exact immutable reviewed source SHA, candidate payload and launcher digests,
+deterministic installed-launcher evidence and this retained matrix. Retain
+the comment ID, body SHA-256 and authenticated producer identity. Re-read and
+validate all of them before use; an edit or deletion invalidates the evidence.
+That source record does not establish release, installation or native
+acceptance. Never synthesize a receipt or relabel missing evidence as PASS.
 
 Codex registers its exact local task address through the existing SessionStart
 inbox hook, and `tell` queues a body-free pointer with the supported
@@ -114,6 +184,145 @@ Expired receipts are pruned before scanning, and oldest-scan-first rotation
 prevents one pending record from starving the rest. The surfaced records are
 one JSON object per physical line, so untrusted newlines or delimiter-looking
 text remain escaped data inside the envelope.
+
+### Status reader and agreement probes
+
+`--apply` also installs the status reader as `~/.agents/bin/agentic-status`
+(mode 0700). It is the package resource `agentic_task/resources/agentic-status`,
+byte-identical to the reviewed `tools/agentic-status`, so the wheel's tree digest
+covers it. The continuity and comms payloads also come from the imported
+`agentic_task` package. Run the sync with a staged release's interpreter,
+without `PYTHONPATH=src`, and those three payloads are that release's bytes. The
+managed skills and the generated hook and config files still come from the
+checkout that holds this script. The sealed install receipt's `source` and
+`source_head` name that checkout. The activation intent record (below) holds the
+payload digests that bind an activation to the release. A source-checkout run is
+not release evidence.
+
+`--verify` reports two probes on top of `ok`:
+
+- `status_agreement`: the installed reader derives the library's store keys for
+  a throwaway clone in both the path and forge marker states. The probe runs in
+  a child of the wrapper's interpreter. It gets a clean environment, so an
+  inherited `GIT_DIR` cannot redirect it to a real repository. It reads the
+  reader's bytes once and compiles those bytes, so no bytecode cache stands in
+  for them.
+- `library_agreement`: the interpreter bound into the `agentic-continuity`
+  wrapper imports the same `continuity.py` and `comms_protocol.py` bytes as the
+  installed payloads. The wrapper runs its payload with `-I`, so a payload newer
+  than that environment would read with mismatched helpers.
+
+`activation_ready` is true only when `ok` and both probes hold.
+
+### Enable forge-keyed continuity (release step)
+
+The forge key-scheme marker is root-wide: every repository that shares
+`~/.agents/continuity` switches to forge-keyed stores together. Enabling it is
+a separate, opt-in step that a default `--apply` never performs. On a personal
+machine it needs the owner's explicit approval, separate from any release
+approval.
+
+```bash
+<staged-release-python> scripts/sync_multimodel_continuity.py --activate-forge-keys \
+  --repo /absolute/path/to/repo \
+  --launcher-argv-file /absolute/launcher-argv.json \
+  [--retired-environment /absolute/.agents/environments/multi-agentic-0.7.7]
+```
+
+The argv file is a JSON list: the staged release's full verified-launcher
+invocation. It has this exact shape:
+
+- the absolute interpreter, which must resolve inside `--runtime-root` (the
+  verified launcher runs the runtime root's own interpreter);
+- `-I -S -B -X pycache_prefix=/dev/null/agentic-toolchain-pycache-disabled`;
+- the absolute `…/agentic_task/verified_toolchain.py`, which must resolve inside
+  `--operator-prefix` (paths containing `..` are refused);
+- the launcher's ten required options, each once, in `--option value` form: `--repo`,
+  `--operator-prefix`, `--install-profile`, `--runtime-root`, `--git`,
+  `--author-name`, `--author-email`, `--trust-root`, `--release-lock`, `--wheel`;
+- then `agentic-continuity -- key-scheme enable --repo <repo> --root <home>/.agents/continuity`.
+
+Abbreviated, repeated, `=`-form and extra options are refused, so the values
+recorded below are the ones the launcher acts on. `--release-lock` must be a
+regular file. `--repo` must be absolute and already resolved. An
+`AGENT_CONTINUITY_HOME` that names a different root refuses.
+
+The step holds the home lock
+(`~/.agents/continuity/migration/home.lock`) throughout. A concurrent `--apply`
+waits for it, and a second activation refuses. Neither creates the lock
+through a symlinked `~/.agents`, `continuity` or `migration` directory; a
+symlink there refuses before any write. The step runs in this order:
+
+1. Install (or confirm an unchanged installation), then verify. Refuse unless
+   `ok`, `status_agreement` and `library_agreement` all hold.
+2. Refuse when an older reader of the root remains:
+   - an unmanaged hook command reaching a continuity entrypoint;
+   - or an installed release environment whose library predates the forge
+     scheme.
+
+   Declare an environment that nothing uses any more with
+   `--retired-environment`. One that a hook still names refuses anyway.
+
+   The scan sees only this home. It does not see project-level hook settings,
+   launchd or systemd units, or installs outside `~/.agents/environments`.
+   Check those by hand before activating.
+3. Write a durable intent record under
+   `~/.agents/continuity/migration/activations/`. It binds:
+   - the launcher argv;
+   - the launcher-interpreter, launcher-script and release-lock digests;
+   - the payload digests;
+   - the root, home and repository.
+4. Run the launcher in its own session with `HOME` set to the target home and a
+   minimal `PATH`. On a timeout, or on SIGINT, SIGTERM or SIGHUP to the sync
+   while the launcher runs, the whole process group is killed, so no leftover
+   child can write the marker later. A signal is recorded in the outcome
+   record and then reported as an interrupted activation.
+5. Inspect the root, whatever the launcher's exit status, and record the
+   outcome:
+   - `refused_before_marker`: no marker was written. Records are untouched.
+   - `refused`: a precondition failed while the marker already existed. Nothing
+     ran, and the marker stays.
+   - `incomplete`: the marker exists, but the repository's migration or the
+     status reader's forge keys do not yet check out.
+   - `succeeded`: the marker, a completed migration of this repository, and the
+     status reader's agreement on its forge key are all verified.
+
+The staged launcher enforces its own half of this contract, from 0.7.8 on. It
+admits `agentic-continuity` `key-scheme` only as
+`key-scheme enable --repo REPO --root ROOT`, with each option exactly once, in
+either the `--opt value` or the `--opt=value` form, and nothing else.
+- REPO must equal the launcher's verified `--repo`.
+- ROOT must be `$HOME/.agents/continuity` for the HOME it forwards. A
+  contradictory `AGENT_CONTINUITY_HOME` refuses.
+
+After verifying its wheel and before starting any child, the launcher refuses
+unless both of these hold:
+- the home's installed continuity payload, comms payload and status reader
+  equal the verified package's bytes;
+- the newest activation intent is still pending, and binds this repository,
+  root, release lock and those payload digests.
+
+It also requires that intent to be recent: recorded within the last 30
+minutes and not dated in the future. An intent left behind by a sync that died
+cannot authorize a direct launcher run more than 30 minutes later.
+
+The launcher itself compares only the payload bytes and the intent. The hook
+configuration and the sealed installation are verified by the sync and
+recorded in the intent. Through the staged launcher, a `key-scheme enable`
+outside this step reaches the marker only if it runs within that 30-minute
+window of a pending intent whose payloads and release still match. The home wrapper
+`~/.agents/bin/agentic-continuity key-scheme enable` runs the library directly
+and is not gated, so enable forge keys only through this step.
+
+After the marker may exist, recovery is forward only. Run the same command
+again: the marker write is idempotent and the per-store migration retries.
+Never restore the previous readers or delete `key-scheme.json`; either would
+split the stores. Other repositories migrate on their next use through the same
+compatible readers.
+
+After a first activation (`restart_required: true`), restart running Claude and
+Codex sessions. Hooks and libraries already loaded by a running client do not
+reload.
 
 ## Inspect the actual local runtime installation
 
@@ -199,6 +408,24 @@ verified dispatch. Use the [publication contract](specs/verified-coordinator-com
 for exact intent/body bindings, authenticated readback and uncertain outcomes.
 The source entry point is not an installed release: complete the documented
 release review and install fresh matching profiles before production use.
+
+## Verified review workflow (unreleased)
+
+`agentic-review-workflow` is an operator-profile source entry point for the
+closed `prepare`, `publish`, `integrate` and read-only `observe` operations.
+Run it only through the repository-bound verified launcher. Each invocation
+requires an explicit request file and SHA-256, a new receipt directory, and
+only the credential files required by that operation. No environment or home
+credential lookup is available. The coordination profile does not gain
+`author` or `integrate`.
+
+The [workflow contract](verified-review-workflow.md) defines exact JSON fields,
+credential modes, read profiles, canonical gate behavior and reconciliation.
+A successful source test does not activate this path: independently review the
+source, publish authenticated release artifacts, install fresh matching
+profiles, migrate the consumer lock, then execute both native runtime directions
+on designated disposable PRs. Confirm existing App grants before those runs;
+missing grants are a refusal, not permission to add them.
 
 ## Preview coordination protection
 
@@ -375,8 +602,15 @@ agentic-task -- init /absolute/path/to/repo --profile coordination --apply --jso
 
 The previous receipt must be a canonical published schema-3 release receipt,
 whose exact SHA-256 is admitted by the replacement's authenticated source.
-Initial support admits the 0.7.1-ce102a6 receipt
-`64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0`.
+0.7.8 admits three published receipts, the `toolchain-lock.json` assets of:
+
+| Release | Tag | Receipt sha256 |
+|---|---|---|
+| 0.7.1 | `ce102a6` | `64598c9ffb2518f69950868d22b44b11143316e25879a69d6c57898587f501b0` |
+| v0.7.6 | `19aba91` | `86ce4ad210edcff0091b53bbfbcbc844ffff7ccfe3c2767a53bbb60ec0d9a139` |
+| v0.7.7 | `369f367` | `cbca3ecb85d6f0ac236e0471afa4f25cf7a2cba9b84e53f731ed49130bfc1d90` |
+
+The 0.7.7 launcher admits only the 0.7.1 receipt.
 Other historical receipts require a reviewed digest addition; copying a
 repository lock into an operator directory does not establish its provenance.
 The replacement must have a strictly newer numeric `major.minor.patch` version.

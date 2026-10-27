@@ -57,7 +57,7 @@ local supervision tests, but it cannot contribute the toolchain evidence needed
 for physical acceptance.
 
 Note also that the systemd unit's `--wheel` names
-`multi_agentic-0.7.7-py3-none-any.whl`. The Linux path requires that exact
+`multi_agentic-0.7.8-py3-none-any.whl`. The Linux path requires that exact
 authenticated release bundle and matching runtime profiles before use. A source
 version bump alone does not make either platform a verified deployment.
 

@@ -7,6 +7,7 @@ only the endpoints used by :class:`agentic_task.github_integration.GitHubIntegra
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 import base64
@@ -1217,11 +1218,20 @@ class OperatorCommentTransport(GitHubAppTransport):
         self.target, self.body = target, body
         self.post_attempted = False
         self.observed_comment_id: int | None = None
+        self._observed_artifact: dict[str, Any] | None = None
         self._operator_token: str | None = None
         self._operator_credential: _CachedToken | None = None
         self._operator_started = False
         self._operator_ready = False
         self.cleanup_state = "not_needed"
+
+    @property
+    def observed_artifact(self) -> dict[str, Any] | None:
+        """Detached exact-ID GET readback for canonical carrier validation.
+
+        This is evidence only; it is not a gate result or fresh merge authority.
+        """
+        return deepcopy(self._observed_artifact)
 
     def open_publisher(self) -> None:
         if self._operator_started:
@@ -1389,9 +1399,11 @@ class OperatorCommentTransport(GitHubAppTransport):
         if type(identifier) is not int or not 0 < identifier < 10**20:
             raise GitHubError("operator_comment_invalid_comment_id")
         current = self.require_target(fresh=False)
-        result = self._artifact(self._operator_get(f"{self.target.prefix}/issues/comments/{identifier}"))
+        value = self._operator_get(f"{self.target.prefix}/issues/comments/{identifier}")
+        result = self._artifact(value)
         if result["id"] != identifier:
             raise GitHubError("operator_comment_readback_mismatch")
+        self._observed_artifact = deepcopy(dict(value))
         return {**result, "tuple_current": current}
 
     def close_publisher(self) -> None:
@@ -2561,6 +2573,45 @@ class PullBranchUpdateTransport(GitHubAppTransport):
             self.close()
 
 
+def require_pull_integration_effect(target: OperatorCommentTarget, result_sha: str,
+                                    pull: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Pure historical effect predicates shared by writer and bounded observer.
+
+    Ordered commit parents are checked separately. Post-merge base.sha is not
+    bound: a correct merge advances it. This does not grant mutation authority.
+    """
+    base, head = pull.get("base"), pull.get("head")
+    merged_by = pull.get("merged_by")
+    if (not isinstance(base, Mapping) or not isinstance(head, Mapping)
+            or not isinstance(merged_by, Mapping)):
+        raise GitHubError("pull_integration_effect_unverified")
+    repository = base.get("repo")
+    head_repository = head.get("repo")
+    if (type(pull.get("number")) is not int or pull["number"] != target.pr_number
+            or pull.get("node_id") != target.pr_node_id
+            or not isinstance(repository, Mapping)
+            or type(repository.get("id")) is not int
+            or repository.get("id") != target.repository_id
+            or repository.get("node_id") != target.repository_node_id
+            or pull.get("merged") is not True
+            or pull.get("state") != "closed"
+            or base.get("ref") != target.base_ref
+            or head.get("ref") != target.head_ref
+            or head.get("sha") != target.head_sha
+            or not isinstance(head_repository, Mapping)
+            or type(head_repository.get("id")) is not int
+            or head_repository.get("id") != target.repository_id
+            or head_repository.get("node_id") != target.repository_node_id
+            or pull.get("merge_commit_sha") != result_sha
+            or type(merged_by.get("id")) is not int
+            or merged_by.get("id") != target.bot_id
+            or merged_by.get("node_id") != target.bot_node_id
+            or merged_by.get("login") != target.bot_login
+            or merged_by.get("type") != "Bot"):
+        raise GitHubError("pull_integration_effect_unverified")
+    return pull
+
+
 class PullIntegrationTransport(GitHubAppTransport):
     """One mint and at most one integration of one prevalidated pull request.
 
@@ -2765,36 +2816,7 @@ class PullIntegrationTransport(GitHubAppTransport):
             f"{target.prefix}/pulls/{target.pr_number}",
             api_version=GITHUB_EFFECT_READ_API_VERSION,
         )
-        base, head = pull.get("base"), pull.get("head")
-        merged_by = pull.get("merged_by")
-        if (not isinstance(base, Mapping) or not isinstance(head, Mapping)
-                or not isinstance(merged_by, Mapping)):
-            raise GitHubError("pull_integration_effect_unverified")
-        repository = base.get("repo")
-        head_repository = head.get("repo")
-        if (type(pull.get("number")) is not int or pull["number"] != target.pr_number
-                or pull.get("node_id") != target.pr_node_id
-                or not isinstance(repository, Mapping)
-                or type(repository.get("id")) is not int
-                or repository.get("id") != target.repository_id
-                or repository.get("node_id") != target.repository_node_id
-                or pull.get("merged") is not True
-                or pull.get("state") != "closed"
-                or base.get("ref") != target.base_ref
-                or head.get("ref") != target.head_ref
-                or head.get("sha") != target.head_sha
-                or not isinstance(head_repository, Mapping)
-                or type(head_repository.get("id")) is not int
-                or head_repository.get("id") != target.repository_id
-                or head_repository.get("node_id") != target.repository_node_id
-                or pull.get("merge_commit_sha") != result_sha
-                or type(merged_by.get("id")) is not int
-                or merged_by.get("id") != target.bot_id
-                or merged_by.get("node_id") != target.bot_node_id
-                or merged_by.get("login") != target.bot_login
-                or merged_by.get("type") != "Bot"):
-            raise GitHubError("pull_integration_effect_unverified")
-        return pull
+        return require_pull_integration_effect(target, result_sha, pull)
 
     def integrate(self, *, commit_message: str) -> dict[str, Any]:
         """Integrate the bound pull request once, pinned to its reviewed head."""
