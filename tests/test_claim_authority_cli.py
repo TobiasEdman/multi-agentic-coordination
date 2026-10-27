@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 from typing import Any
 
@@ -966,3 +967,46 @@ def test_reclaim_after_abandon_swaps_from_the_abandonment_and_keeps_history(
             "abandon_reason": REASON,
         }
     ]
+
+
+# --- Task 0101: a repository bound by init -------------------------------------
+
+
+def test_app_backed_claim_works_on_a_repository_bound_by_init(repo, verified):
+    # Init under the usual umask creates <common-dir>/agentic-task as 0755 for
+    # its receipts. The App-backed claim used to refuse that parent as an
+    # unsafe prepared-state directory on every init-bound repository.
+    from agentic_task.installer import apply_plan, plan_init
+
+    previous = os.umask(0o022)
+    try:
+        apply_plan(plan_init(repo))
+    finally:
+        os.umask(previous)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "bind")
+    shared = cli._common_dir(repo) / "agentic-task"
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+    assert (shared / "receipts").is_dir()
+
+    record = _prepare_claim(repo)
+    assert stat.S_IMODE((shared / "prepared").stat().st_mode) == 0o700
+    verified.pushed.add(record["new_sha"])
+    result = _claim(repo, "--resume", "0001")
+    assert result.exit_code == 0, _text(result)
+    assert verified.refs == {"0001": record["new_sha"]}
+    assert stat.S_IMODE(shared.stat().st_mode) == 0o755
+
+
+def test_resume_reports_an_unsafe_state_directory_instead_of_nothing_prepared(repo, verified):
+    record = _prepare_claim(repo)
+    shared = cli._common_dir(repo) / "agentic-task"
+    shared.chmod(0o777)
+    try:
+        result = _claim(repo, "--resume", "0001")
+    finally:
+        shared.chmod(0o700)
+    assert result.exit_code != 0
+    assert "unsafe prepared-state directory" in _text(result)
+    assert "no prepared operation" not in _text(result)
+    assert verified.refs == {} and _store(repo).load("0001")["new_sha"] == record["new_sha"]
