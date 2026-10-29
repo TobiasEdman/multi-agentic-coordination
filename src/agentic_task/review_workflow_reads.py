@@ -359,6 +359,12 @@ class WorkflowReadSession:
         self._used = True
 
     def _pagination(self, headers: dict, page: int, last: int) -> None:
+        # GitHub may identify the repository numerically in Link metadata;
+        # page requests still use the fixed owner/name route in _commits.
+        commit_paths = {
+            self._pull_path() + "/commits",
+            f"/repositories/{self.target.repository_id}/pulls/{self.target.number}/commits",
+        }
         links = [value for key, value in headers.items() if key.lower() == "link"]
         _require(len(links) <= 1, "workflow_pagination_duplicate_header")
         relations = {}
@@ -368,7 +374,7 @@ class WorkflowReadSession:
             url, relation = match.groups()
             parsed = urlsplit(url)
             _require(parsed.scheme == "https" and parsed.netloc == "api.github.com"
-                     and parsed.path == self._pull_path() + "/commits" and not parsed.fragment,
+                     and parsed.path in commit_paths and not parsed.fragment,
                      "workflow_pagination_route_mismatch")
             pairs = parse_qsl(parsed.query, keep_blank_values=True)
             query = dict(pairs)
