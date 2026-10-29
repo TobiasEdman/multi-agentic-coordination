@@ -432,13 +432,93 @@ def test_explicit_evidenced_author_resolves_multiple_nonreviewer_runtimes(pem):
     assert run_preflight(peer, author_runtime="mistral")["author_runtime"] == "mistral"
 
 
+def full_pagination_links(peer, *, style="numeric"):
+    """Supply GitHub's full Link relations without changing request routes."""
+    def transform(method, path, data, headers):
+        if path.startswith(PULL + "/commits?"):
+            page = int(parse_qs(urlsplit(path).query)["page"][0])
+            last = (peer.pull["commits"] + 99) // 100
+            relations = []
+            if page < last:
+                relations.extend((("next", page + 1), ("last", last)))
+            if page > 1:
+                relations.extend((("prev", page - 1), ("first", 1)))
+            links = []
+            for index, (relation, number) in enumerate(relations):
+                route = (PULL if style == "mixed" and index % 2
+                         else "/repositories/101/pulls/7")
+                links.append(f'<https://api.github.com{route}/commits?per_page=100&page={number}>; rel="{relation}"')
+            if links:
+                headers["Link"] = ", ".join(links)
+        return data
+    peer.transform = transform
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("count", [138, 250])
+@pytest.mark.parametrize("style", ["numeric", "mixed"])
+def test_numeric_pagination_keeps_fixed_requests_and_complete_attribution(pem, runtime, count, style):
+    peer = SyntheticWorkflowGitHub(pem, runtime=runtime, count=count)
+    full_pagination_links(peer, style=style)
+    result = run_preflight(peer)
+    assert result["commits"] == peer.commits
+    assert result["author_runtime"] == ("claude" if runtime == "codex" else "codex")
+    assert [path for method, path, _ in peer.calls if "/commits?" in path] == [
+        PULL + f"/commits?per_page=100&page={page}"
+        for page in range(1, (count + 99) // 100 + 1)
+    ]
+    assert_cleanup(peer)
+
+
+@pytest.mark.parametrize("route", [
+    "/repositories/102/pulls/7", "/repositories/101/pulls/8",
+    "/repositories/0101/pulls/7", "/repositories/101/pulls/07",
+    "/repositories/%31%30%31/pulls/7", "/repositories/101/pulls/7/",
+])
+def test_numeric_pagination_rejects_wrong_target_and_path_aliases(pem, route):
+    peer = SyntheticWorkflowGitHub(pem, count=138)
+    full_pagination_links(peer)
+    original = peer.transform
+    def transform(method, path, data, headers):
+        data = original(method, path, data, headers)
+        if "Link" in headers:
+            headers["Link"] = headers["Link"].replace("/repositories/101/pulls/7", route)
+        return data
+    peer.transform = transform
+    with pytest.raises(WorkflowReadError, match="pagination_route_mismatch"):
+        run_preflight(peer)
+    assert_cleanup(peer)
+    assert not any(path.endswith("page=2") for _, path, _ in peer.calls)
+
+
+@pytest.mark.parametrize("case", ["short", "duplicate", "missing-head"])
+def test_numeric_pagination_refuses_incomplete_commit_evidence(pem, case):
+    peer = SyntheticWorkflowGitHub(pem, count=138)
+    full_pagination_links(peer)
+    if case == "short":
+        peer.commits.pop()
+    elif case == "duplicate":
+        peer.commits[100] = deepcopy(peer.commits[0])
+    else:
+        peer.commits[-1]["sha"] = LATER
+    code = {"short": "commit_collection_incomplete", "duplicate": "commit_identity_invalid",
+            "missing-head": "reviewed_head_missing"}[case]
+    with pytest.raises(WorkflowReadError, match=code):
+        run_preflight(peer)
+    assert_cleanup(peer)
+
+
+@pytest.mark.parametrize("numeric", [False, True])
 @pytest.mark.parametrize("case", ["missing-next", "cross-origin", "query-extra", "query-duplicate", "page-four", "loop",
                                   "duplicate-relation", "duplicate-header", "path-alias", "fragment", "malformed", "wrong-last"])
-def test_pagination_metadata_is_complete_and_closed(pem, case):
+def test_pagination_metadata_is_complete_and_closed(pem, case, numeric):
     peer = SyntheticWorkflowGitHub(pem, count=101)
     def mutation(method, path, data, headers):
         if path == PULL + "/commits?per_page=100&page=1":
             value = headers["Link"]
+            if numeric:
+                value = value.replace(PULL, "/repositories/101/pulls/7")
+                headers["Link"] = value
             if case == "missing-next":
                 headers.clear()
             elif case == "cross-origin":
