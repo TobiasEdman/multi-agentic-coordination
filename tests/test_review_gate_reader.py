@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+from pathlib import Path
+import re
 from urllib.parse import urlsplit, parse_qs
 
 import pytest
@@ -51,8 +53,7 @@ def check(
     name="test",
     conclusion="SUCCESS",
     started=STAMP,
-    workflow="build",
-    event="pull_request",
+    suite="suite-1",
 ):
     return {
         "__typename": "CheckRun",
@@ -61,7 +62,7 @@ def check(
         "status": "COMPLETED",
         "conclusion": conclusion,
         "startedAt": started,
-        "checkSuite": {"workflowRun": {"event": event, "workflow": {"name": workflow}}},
+        "checkSuite": {"id": suite},
     }
 
 
@@ -890,41 +891,47 @@ def test_cli_check_buckets_are_scored_by_canonical_gate(github, conclusion, buck
     assert_cleanup(github)
 
 
+SUITE_IDENTITY = "verified-reader: check suite identity unavailable"
+
+
 @pytest.mark.parametrize(
-    "kind,allowed",
+    "kind,allowed,observed,reason",
     [
-        ("new-success", True),
-        ("new-cancel", False),
-        ("workflow", False),
-        ("event", False),
-        ("ambiguous-time", False),
-        ("slash-collision", False),
-        ("null-workflow", True),
-        ("missing-workflow", False),
-        ("status-separate", False),
+        ("new-success", True, 1, None),
+        ("new-cancel", False, 1, None),
+        ("other-suite", False, 2, None),
+        ("other-suite-pass", True, 2, None),
+        ("sibling-jobs", True, 2, None),
+        ("ambiguous-time", False, None, "verified-reader: ambiguous equal-time check winner"),
+        ("null-suite", False, None, SUITE_IDENTITY),
+        ("missing-suite-id", False, None, SUITE_IDENTITY),
+        ("empty-suite-id", False, None, SUITE_IDENTITY),
+        ("status-separate", False, 2, None),
     ],
 )
-def test_graphql_all_pages_then_cli_deduplication(github, kind, allowed):
+def test_graphql_all_pages_then_cli_deduplication(github, kind, allowed, observed, reason):
+    # A rerun attempt stays in its run's check suite; a new run gets a new suite.
+    # Reader refusals start from an otherwise passing pair, so only the guard can refuse.
     old = check("old", conclusion="CANCELLED")
     new = check("new", started=datetime.fromtimestamp(NOW - 1, timezone.utc).isoformat())
+    if reason is not None:
+        old["conclusion"] = "SUCCESS"
     if kind == "new-cancel":
         old["conclusion"], new["conclusion"] = "SUCCESS", "CANCELLED"
-    if kind == "workflow":
-        new["checkSuite"]["workflowRun"]["workflow"]["name"] = "other"
-    if kind == "event":
-        new["checkSuite"]["workflowRun"]["event"] = "push"
+    if kind == "other-suite":
+        new["checkSuite"]["id"] = "suite-2"
+    if kind == "other-suite-pass":
+        old["conclusion"], new["checkSuite"]["id"] = "SUCCESS", "suite-2"
+    if kind == "sibling-jobs":
+        old.update(name="lint", conclusion="SUCCESS")
     if kind == "ambiguous-time":
-        new["startedAt"] = old["startedAt"]
-    if kind == "slash-collision":
-        old.update(name="test/build")
-        old["checkSuite"]["workflowRun"]["workflow"]["name"] = "x"
-        new["checkSuite"]["workflowRun"]["workflow"]["name"] = "build/x"
-    if kind == "null-workflow":
-        old = check("old")
-        old["checkSuite"]["workflowRun"] = None
-        new["checkSuite"]["workflowRun"] = None
-    if kind == "missing-workflow":
-        del new["checkSuite"]["workflowRun"]["event"]
+        new.update(startedAt=old["startedAt"], conclusion="CANCELLED")
+    if kind == "null-suite":
+        new["checkSuite"] = None
+    if kind == "missing-suite-id":
+        del new["checkSuite"]["id"]
+    if kind == "empty-suite-id":
+        new["checkSuite"]["id"] = ""
     if kind == "status-separate":
         old = {
             "__typename": "StatusContext",
@@ -934,7 +941,11 @@ def test_graphql_all_pages_then_cli_deduplication(github, kind, allowed):
             "createdAt": STAMP,
         }
     github.rollup_pages = [[old], [new]]
-    assert github.evaluate()[0] is allowed
+    result, _, snapshot = github.evaluate()
+    assert result is allowed
+    assert github.reader.failure_reason == reason
+    if observed is not None:
+        assert len(snapshot["checks"]) == observed
     assert_cleanup(github)
 
 
@@ -1034,7 +1045,7 @@ def test_canonical_later_veto_presentations(github, kind):
     [
         "partial-error",
         "missing-review",
-        "missing-workflow",
+        "missing-suite",
         "unknown-status",
         "unknown-conclusion",
         "duplicate-node",
@@ -1063,7 +1074,7 @@ def test_graphql_partial_unknown_or_inconsistent_pages_refuse(github, kind):
         commit = pull["commits"]["nodes"][0]["commit"]
         connection = commit["statusCheckRollup"]["contexts"]
         item = connection["nodes"][0]
-        if kind == "missing-workflow":
+        if kind == "missing-suite":
             del item["checkSuite"]
         if kind == "unknown-status":
             item["status"] = "NOT_KNOWN"
@@ -1088,6 +1099,130 @@ def test_graphql_partial_unknown_or_inconsistent_pages_refuse(github, kind):
 
     github.mutate = mutate
     assert not github.evaluate()[0]
+    assert_cleanup(github)
+
+
+def _spec_operations():
+    text = (Path(__file__).resolve().parents[1] / "docs/verified-reviewer-integration.md").read_text()
+    spec = json.loads(re.search(r"```json\n(.*?)\n```", text, re.S).group(1))
+    return {op["id"]: op["query"] for op in spec["allowed_readonly_graphql"]["operations"]}
+
+
+def _parse_graphql_query(source):
+    """Parse the query-operation subset Q01/Q02 use; raise ValueError on any syntax error."""
+    tokens = re.findall(r"\.\.\.|[!$():{}=@\[\]|]|-?\d+|[_A-Za-z][_0-9A-Za-z]*|\"[^\"]*\"|[^\s,]", source)
+    position = 0
+
+    def peek():
+        return tokens[position] if position < len(tokens) else None
+
+    def take(expected=None):
+        nonlocal position
+        token = peek()
+        if token is None or (expected is not None and token != expected):
+            raise ValueError(f"expected {expected or 'token'}, got {token} at token {position}")
+        position += 1
+        return token
+
+    def name():
+        token = take()
+        if not re.fullmatch(r"[_A-Za-z][_0-9A-Za-z]*", token):
+            raise ValueError(f"expected name, got {token}")
+        return token
+
+    def value():
+        if peek() == "$":
+            take("$")
+            return name()
+        token = take()
+        if not re.fullmatch(r"-?\d+|\"[^\"]*\"|[_A-Za-z][_0-9A-Za-z]*", token):
+            raise ValueError(f"invalid value {token}")
+        return token
+
+    def pairs(read_key, read_value):
+        take("(")
+        while peek() != ")":
+            read_key()
+            take(":")
+            read_value()
+        take(")")
+
+    def variable():
+        take("$")
+        name()
+
+    def type_ref():
+        name()
+        if peek() == "!":
+            take("!")
+
+    def selection_set():
+        take("{")
+        if peek() == "}":
+            raise ValueError("empty selection set")
+        while peek() != "}":
+            if peek() == "...":
+                take("...")
+                take("on")
+                name()
+                selection_set()
+            else:
+                name()
+                if peek() == "(":
+                    pairs(name, value)
+                if peek() == "{":
+                    selection_set()
+        take("}")
+
+    take("query")
+    name()
+    if peek() == "(":
+        pairs(variable, type_ref)
+    selection_set()
+    if peek() is not None:
+        raise ValueError(f"trailing token {peek()}")
+
+
+def test_source_queries_equal_the_amended_spec_and_parse():
+    spec = _spec_operations()
+    assert (Q01, Q02) == (spec["Q01"], spec["Q02"])
+    for query in (Q01, Q02):
+        _parse_graphql_query(query)
+    assert "checkSuite { id }" in Q02 and "workflowRun" not in Q02
+
+
+@pytest.mark.parametrize(
+    "broken",
+    [
+        Q02.replace("checkSuite { id }", "checkSuite { workflowRun { event workflow { name } } }")[:-2],
+        Q02[:-1],
+        Q02 + " }",
+        Q02.replace("checkSuite { id }", "checkSuite { }"),
+        Q02.replace("(first: 100, after: $after)", "(first: 100, after: $after"),
+        Q01.replace("$number: Int!", "number: Int!"),
+    ],
+)
+def test_graphql_syntax_check_rejects_the_released_brace_defect(broken):
+    with pytest.raises(ValueError):
+        _parse_graphql_query(broken)
+
+
+@pytest.mark.parametrize(
+    "conclusions,expected",
+    [
+        (("FAILURE", "SUCCESS"), [{"name": "test", "bucket": "pass"}]),
+        (("SUCCESS", "FAILURE"), [{"name": "test", "bucket": "fail"}]),
+    ],
+)
+def test_rerun_attempts_in_one_suite_collapse_across_pages(github, conclusions, expected):
+    later = datetime.fromtimestamp(NOW - 1, timezone.utc).isoformat()
+    github.rollup_pages = [
+        [check("attempt-1", conclusion=conclusions[0])],
+        [check("attempt-2", conclusion=conclusions[1], started=later)],
+    ]
+    allowed, _, snapshot = github.evaluate()
+    assert snapshot["checks"] == expected
+    assert allowed is (expected[0]["bucket"] == "pass")
     assert_cleanup(github)
 
 

@@ -1,6 +1,7 @@
 """Fixed authenticated observations for the canonical merge gate.
 
-Source contract: verified-gate-reader-v1, immutable blob d27d20b340f2c14a5ac9ee0b36f80d4b348d12db.
+Source contract: verified-gate-reader-v1, immutable blob d27d20b340f2c14a5ac9ee0b36f80d4b348d12db,
+as amended by task 0121 (Q02 check identity is the check suite id, which the six-read token can see).
 This library confers no publication or merge authority. Synthetic source tests
 cannot establish operational App grants or GraphQL field visibility.
 """
@@ -35,7 +36,7 @@ READ_PERMISSIONS = {
     "statuses": "read",
 }
 Q01 = "query VerifiedGatePull($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { id nameWithOwner pullRequest(number: $number) { id number state isDraft headRefName headRefOid baseRefName mergeable reviewDecision } } }"
-Q02 = "query VerifiedGateChecks($id: ID!, $after: String) { node(id: $id) { __typename ... on PullRequest { id number repository { id nameWithOwner } headRefOid baseRefName commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { __typename ... on StatusContext { id context state createdAt } ... on CheckRun { id name status conclusion startedAt checkSuite { workflowRun { event workflow { name } } } } } } } } } } } }"
+Q02 = "query VerifiedGateChecks($id: ID!, $after: String) { node(id: $id) { __typename ... on PullRequest { id number repository { id nameWithOwner } headRefOid baseRefName commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { __typename ... on StatusContext { id context state createdAt } ... on CheckRun { id name status conclusion startedAt checkSuite { id } } } } } } } } } } }"
 
 
 def _require(ok: bool, reason: str) -> None:
@@ -867,8 +868,7 @@ def _normalize_checks(items: list[dict]) -> list[dict]:
         }.items()
         for v in values
     }
-    winners: dict[tuple[str, str], tuple[float, str, set[str]]] = {}
-    components: dict[str, tuple[str, str, str]] = {}
+    winners: dict[tuple[str, ...], tuple[float, str, set[str]]] = {}
     for item in items:
         typ = item.get("__typename")
         if typ == "StatusContext":
@@ -911,30 +911,14 @@ def _normalize_checks(items: list[dict]) -> list[dict]:
                 if item["startedAt"] is None
                 else _timestamp(item["startedAt"]).timestamp()
             )
+            # One check suite is one workflow run, and rerun attempts stay in it,
+            # so per-suite winners are a superset of gh's name/workflow/event winners.
             suite = item.get("checkSuite")
             _require(
-                isinstance(suite, dict) and "workflowRun" in suite, "workflow metadata unavailable"
+                isinstance(suite, dict) and _text(suite.get("id")), "check suite identity unavailable"
             )
-            run = suite["workflowRun"]
-            workflow = event = ""
-            if run is not None:
-                _require(
-                    isinstance(run, dict)
-                    and isinstance(run.get("event"), str)
-                    and isinstance(run.get("workflow"), dict)
-                    and isinstance(run["workflow"].get("name"), str),
-                    "workflow metadata unavailable",
-                )
-                workflow, event = run["workflow"]["name"], run["event"]
             _require(_text(name), "check name missing")
-            parts = (name, workflow, event)
-            slash = "/".join(parts)
-            _require(
-                slash not in components or components[slash] == parts,
-                "ambiguous slash deduplication key",
-            )
-            components[slash] = parts
-            key = (typ, slash)
+            key = (typ, name, suite["id"])
         else:
             raise canonical.ProtocolError("verified-reader: unknown GraphQL check type")
         _require(_text(name) and state in buckets, "unknown check state or name")

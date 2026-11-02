@@ -5,6 +5,11 @@ It is admitted with the task registration before implementation. R01-R15, Q01-Q0
 and P01-P23 below are defined here, not in local working notes. No code or live
 acceptance is supplied by admitting this specification.
 
+Amended by task 0121 (2026-11-02). Under the exact six-read token GitHub returns
+FORBIDDEN for `checkSuite.workflowRun`, so Q02 selects `checkSuite { id }` instead
+and CheckRuns deduplicate by name and check suite. The 0.7.8 source copy of Q02 had
+also dropped one closing brace; the source must now equal the Q02 text below.
+
 ```json
 {
   "schema_version": "1",
@@ -385,10 +390,10 @@ acceptance is supplied by admitting this specification.
           "id": "the exact authenticated PR node id",
           "after": "null initially, then previous authenticated advancing endCursor only"
         },
-        "query": "query VerifiedGateChecks($id: ID!, $after: String) { node(id: $id) { __typename ... on PullRequest { id number repository { id nameWithOwner } headRefOid baseRefName commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { __typename ... on StatusContext { id context state createdAt } ... on CheckRun { id name status conclusion startedAt checkSuite { workflowRun { event workflow { name } } } } } } } } } } } } }",
+        "query": "query VerifiedGateChecks($id: ID!, $after: String) { node(id: $id) { __typename ... on PullRequest { id number repository { id nameWithOwner } headRefOid baseRefName commits(last: 1) { nodes { commit { oid statusCheckRollup { contexts(first: 100, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { __typename ... on StatusContext { id context state createdAt } ... on CheckRun { id name status conclusion startedAt checkSuite { id } } } } } } } } } } }",
         "consumed_outputs": [
           "The bound PR last commit rollup, authenticated by commit.oid == reviewed_head_sha.",
-          "CheckRun name/status/conclusion/startedAt/workflow/event and StatusContext context/state for exact gh normalization.",
+          "CheckRun name/status/conclusion/startedAt/checkSuite.id and StatusContext context/state for the amended gh normalization (task 0121).",
           "Independent REST R10 producer map remains separate and must never be narrowed to the rollup winner."
         ],
         "pagination": "graphql_contexts_all_pages"
@@ -396,11 +401,11 @@ acceptance is supplied by admitting this specification.
     ],
     "response_rules": [
       "Reject any GraphQL errors even with partial data; require exact repository/PR/last-commit identities on every page and final target recheck.",
-      "Require expected key presence and schema types. An explicit nullable value is distinguished from a missing key or access error; null workflowRun means non-Actions workflow metadata and normalizes to empty workflow/event only when the complete authenticated response reports it without errors.",
+      "Require expected key presence and schema types. An explicit nullable value is distinguished from a missing key or access error. Every CheckRun must carry a nonempty checkSuite.id; a missing or null checkSuite or id refuses, with no fallback key.",
       "Collect every raw page before normalization. Preserve raw ids/count for pagination checks; then apply the pinned normalization once across all pages. Every resulting observation remains visible to the canonical evaluator.",
-      "Unknown enums/union cases, conflicting max-time duplicate winners, delimiter-key collisions and unprovable workflow/event metadata refuse rather than guessing a passing winner.",
+      "Unknown enums/union cases, conflicting max-time duplicate winners and unprovable check-suite identity refuse rather than guessing a passing winner.",
       "Null rollup/empty contexts cannot satisfy the existing mandatory nonempty-check condition. Null reviewDecision handling is exactly Q01 null_normalization.",
-      "Current GitHub.com workflow event field is present in the schema; no runtime feature-detection fallback that silently omits it is admitted."
+      "CheckRun.checkSuite.id is required; no runtime feature-detection fallback that silently omits it is admitted."
     ],
     "normalization_evidence": {
       "immutable_source": "https://github.com/cli/cli/blob/b62671151b7c98852b7023dd672f5092d1c9dab0/pkg/cmd/pr/checks/aggregate.go",
@@ -408,9 +413,9 @@ acceptance is supplied by admitting this specification.
       "selection": "RequiredStatusCheckRollupGraphQL uses PR commits(last:1), all contexts pages. No --required flag is used by the toolkit gate, so IsRequired never filters these observations.",
       "deduplication": {
         "sort": "Descending StartedAt using Go sort.Slice (not stable on equal times).",
-        "check_run_key": "The literal slash-joined string name/workflow.name/workflowRun.event; keep first after sorting. Different workflow or event normally remains a distinct observation even with the same name.",
+        "check_run_key": "Amended by task 0121: the tuple (CheckRun.name, checkSuite.id); keep the latest StartedAt. gh keys on name/workflow.name/workflowRun.event, which the six-read token cannot see. One check suite belongs to exactly one workflow run and rerun attempts stay in their run's suite, so every gh winner is also a per-suite winner: the kept set is a superset of gh's and the gate is at least as strict. A failing check is never hidden by a later check of the same name in another workflow.",
         "status_context_key": "context, in a separate namespace. Real StatusContext query supplies createdAt but not startedAt; CheckContext.CreatedAt is not used by eliminateDuplicates, so StartedAt is zero. Do not invent latest-createdAt selection.",
-        "conservative_explicit_refusals": "If contenders at the maximum StartedAt for one dedup key have different resulting gate buckets, refuse ambiguity rather than depend on unstable Go ordering. Also refuse distinct component tuples that collide under literal slash concatenation. Identical name/bucket contenders may collapse; lower strictly older runs are removed as gh does. These are documented additional refusals, not claimed exact tie behavior."
+        "conservative_explicit_refusals": "If contenders at the maximum StartedAt for one dedup key have different resulting gate buckets, refuse ambiguity rather than depend on unstable Go ordering. Identical name/bucket contenders may collapse; strictly older runs in the same suite are removed as gh does. Separate runs of one workflow and event on the same head stay separate observations, so an older non-passing required run refuses where gh would keep only the newest (0 such groups in 1000 multi-agentic pull_request/push runs, 2026-11-02). These are documented additional refusals, not claimed exact gh behavior."
       },
       "state_choice": "Use StatusContext.state when nonempty. Otherwise a CheckRun with status COMPLETED uses conclusion; other CheckRun states use status. name is CheckRun.name, falling back to StatusContext.context.",
       "bucket_mapping": {
@@ -591,7 +596,7 @@ acceptance is supplied by admitting this specification.
     {
       "id": "P19",
       "case": "Pinned CLI normalization",
-      "must_preserve": "PR last-commit rollup; all pages then name/workflow/event dedup by startedAt; separate StatusContext namespace; exact pass/skipping/fail/cancel/pending mapping. Old cancelled/new success and inverse, different workflow/event same name, neutral/skipped required/advisory, empty rollup, metadata null/missing, cross-page duplicates and ambiguous equal-time winners are explicit fixtures."
+      "must_preserve": "PR last-commit rollup; all pages then name/check-suite dedup by startedAt; separate StatusContext namespace; exact pass/skipping/fail/cancel/pending mapping. Old cancelled/new success and inverse in one suite, the same name in different suites, neutral/skipped required/advisory, empty rollup, suite identity null/missing/empty, cross-page duplicates and ambiguous equal-time winners are explicit fixtures. Source Q01/Q02 equal the text here and parse as GraphQL."
     },
     {
       "id": "P20",
@@ -620,7 +625,8 @@ acceptance is supplied by admitting this specification.
     "fact": "An explicitly identified App installation can issue the exact six-read one-repository token and provide complete Q01/Q02 fields and REST target/policy/carry-forward data.",
     "why_not_static": "Official GitHub guidance expressly requires testing GraphQL queries with the App; SDL lacks per-field permission guarantees. This review did not access keys, grants or live target records.",
     "minimal_closure": "Using separately authorized credentials, authenticate App/installation/repository; record exact token scope without secrets; execute these literal Q01/Q02 queries under the six-read profile against representative checks/statuses and workflow metadata, plus fixed REST reads including classic/rulesets-only policy and narrow-version merge_commit_sha. Verify nulls/field visibility, complete pages and revoke. Any needed additional grant or query change requires explicit reviewed scope; no automatic permission expansion.",
-    "not_a_new_claim": "No existing App grant, live success or native readiness is inferred from public source or public anonymous endpoint success."
+    "not_a_new_claim": "No existing App grant, live success or native readiness is inferred from public source or public anonymous endpoint success.",
+    "observed_2026_11_02": "Codex, under the six-read token on TobiasEdman/example-consumer#10: the released Q02 fails to parse, and once balanced, checkSuite.workflowRun is FORBIDDEN for every check (example-consumer#10 issuecomment-6586783762). Claude, same token and target with the amended Q02: 14 of 14 CheckRuns return checkSuite.id across 3 suites, no errors, complete pages, token revoked (task 0121 evidence suite-id-visibility.json). The remaining REST reads are not covered by these observations."
   },
   "permission_boundary": "Keep the exact profile. No silent Actions-read addition, no write grant, no human token/gh fallback. If the query needs another grant, obtain a reviewed registration correction before claim or a separately scoped successor after claim.",
   "limits": [
@@ -628,8 +634,8 @@ acceptance is supplied by admitting this specification.
     "The pure evaluator's allowed result is not independent authority.",
     "Fixed App-authenticated reads do not make multiple GitHub reads atomic and do not solve mutable/deleted comment history.",
     "The future native PR merge endpoint remains head-pinned only, not atomic expected-base CAS. This reader does not add service authority or merge capability.",
-    "Public GraphQL schema proves field existence/nullability, not App field visibility. The six-read profile is fixed and fail-closed, not statically certified sufficient. Workflow metadata permission gaps cannot be hidden with empty strings.",
-    "gh equal-time dedup selection is unstable; this proposal intentionally refuses conflicting winner buckets and slash-key collisions. It does not falsely claim byte-for-byte parity on those ambiguous inputs."
+    "Public GraphQL schema proves field existence/nullability, not App field visibility. The six-read profile is fixed and fail-closed, not statically certified sufficient. Check-suite identity gaps cannot be hidden with empty strings.",
+    "gh equal-time dedup selection is unstable; this proposal intentionally refuses conflicting winner buckets. It does not falsely claim byte-for-byte parity on those ambiguous inputs."
   ],
   "evidence": {
     "cli_version": "v2.89.0",
