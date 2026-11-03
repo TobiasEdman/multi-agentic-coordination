@@ -4,17 +4,17 @@
     "name": "multi-agentic",
     "preflight": {
       "filename": "verified_toolchain.py",
-      "sha256": "12d31dc6d088a528046c31c69a1cbc03f0cc28cd45bd13c997dc6b746cf28c4c"
+      "sha256": "4c6a6b73f5dbb92bfa0191442ebdb58247285b717edcaebfc20d1777d718a033"
     },
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",
       "repository": "https://github.com/TobiasEdman/multi-agentic.git",
-      "uv_lock_sha256": "ff607d5d2d515752ee2dcd20acac7d29045fa0c329a411cbf8853bb17546cfbb"
+      "uv_lock_sha256": "3351d2ad31cbc96fd8ff31be38ce68f0b6b2083cfa0551056892cfab5d9b53bd"
     },
-    "version": "0.7.8",
+    "version": "0.7.9",
     "wheel": {
       "embedded_lock_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
-      "filename": "multi_agentic-0.7.8-py3-none-any.whl",
+      "filename": "multi_agentic-0.7.9-py3-none-any.whl",
       "metadata_sha256": {
         "METADATA": "5a2c7dff50bf36d68ba67e5169554940aa407218e351e7508a7529685ad2ac05",
         "WHEEL": "61532836a2b3111b7ec23519c09df7c41180c27165fb872a6d8913b566b88ad1",
@@ -353,10 +353,10 @@
         },
         "multi-agentic": {
           "artifact": {
-            "filename": "multi_agentic-0.7.8-py3-none-any.whl",
+            "filename": "multi_agentic-0.7.9-py3-none-any.whl",
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
-          "version": "0.7.8",
+          "version": "0.7.9",
           "tree_sha256": "fad0bebd5a98e05e1c60b8846946e6609f642c54a7bacbbbf9130749f8c1e08d"
         },
         "pygments": {
@@ -735,10 +735,10 @@
         },
         "multi-agentic": {
           "artifact": {
-            "filename": "multi_agentic-0.7.8-py3-none-any.whl",
+            "filename": "multi_agentic-0.7.9-py3-none-any.whl",
             "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
           },
-          "version": "0.7.8",
+          "version": "0.7.9",
           "tree_sha256": "fad0bebd5a98e05e1c60b8846946e6609f642c54a7bacbbbf9130749f8c1e08d"
         },
         "pygments": {

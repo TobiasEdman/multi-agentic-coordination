@@ -359,7 +359,7 @@ def test_lock_binds_reproducible_source_wheel_and_dependency_trees() -> None:
     assert source["repository"].startswith("https://github.com/")
     assert len(source["commit"]) == 40
     assert len(source["uv_lock_sha256"]) == 64
-    assert wheel["filename"] == "multi_agentic-0.7.8-py3-none-any.whl"
+    assert wheel["filename"] == "multi_agentic-0.7.9-py3-none-any.whl"
     assert len(wheel["sha256"]) == 64
     assert set(lock["runtime_profiles"]) == {
         "Darwin-arm64-cpython-314",
@@ -878,7 +878,7 @@ def test_release_preparation_scripts_validate_before_writing_and_clean_partial_s
         )
         assert script.index("validate-release-inputs") < script.index("-m venv")
         assert '--snapshot-root "$input_root"' in script
-        assert 'wheel="$input_root/multi_agentic-0.7.8-py3-none-any.whl"' in script
+        assert 'wheel="$input_root/multi_agentic-0.7.9-py3-none-any.whl"' in script
         assert 'template="$input_root/template.json"' in script
         assert 'uv_lock="$input_root/uv.lock"' in script
         assert 'verifier="$input_root/verified_toolchain.py"' in script
@@ -914,7 +914,7 @@ def test_private_release_snapshot_survives_source_path_tampering(tmp_path: Path)
         snapshot,
         {
             "coordination.txt": source.read_bytes(),
-            "multi_agentic-0.7.8-py3-none-any.whl": b"reviewed-wheel",
+            "multi_agentic-0.7.9-py3-none-any.whl": b"reviewed-wheel",
         },
     )
     source.write_bytes(b"tampered after validation\n")
@@ -966,7 +966,7 @@ def test_profile_publication_is_atomic_and_never_replaces(tmp_path: Path) -> Non
 def test_release_bundle_inventory_accepts_canonical_artifacts(tmp_path: Path) -> None:
     root = tmp_path / "release"
     root.mkdir()
-    wheel_name = "multi_agentic-0.7.8-py3-none-any.whl"
+    wheel_name = "multi_agentic-0.7.9-py3-none-any.whl"
     for name in (wheel_name, "toolchain-lock.json", "verified_toolchain.py"):
         root.joinpath(name).write_bytes(b"reviewed\n")
 

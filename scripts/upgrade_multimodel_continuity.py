@@ -28,7 +28,7 @@ sys.modules[SPEC.name] = rollout
 SPEC.loader.exec_module(rollout)
 
 V4_INSTALLER_FILES = {
-    "agentic_task/__init__.py": "9fd9db2eb604da17dd3ba834085f00dcdb183165e159bb0259d573a018bd8d29",
+    "agentic_task/__init__.py": "cdb98a8d6b9a8bb3517986954786a6ab3c0a4e6a1f6e641ed90e7528ed47e4ad",
     "agentic_task/governance_git.py": "5c9574ba20a94e5d7ed67db4aba23a0a21f6eb7721400f9d4b8134a1ec698b63",
     "agentic_task/installer.py": "6b9dd00d52a0d102731a0990d71e1815cf2a5e1e0420f1daed92b968eff92af3",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
@@ -47,7 +47,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
     "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
     "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
-    "agentic_task/resources/agents-readme.md": "81a342b69bb2b621812ca46517e599ee4eaf2dd24a0cb63efa3b1dd3d273f8bb",
+    "agentic_task/resources/agents-readme.md": "861d719f2f8c4eaa4e8eb3c4a14554cbbdb6e998f0f96ef73757bb34135ade01",
     "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
     "agentic_task/resources/claude-block-installer-v2.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
     "agentic_task/resources/claude-block-installer-v3.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
@@ -77,7 +77,7 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/security-reviewer.md": "355d8e86529145c56ad7f5e5a3aaf78b9bf06ab971c0420f1bd856f0d4475ca7",
     "agentic_task/resources/tasks.gitkeep": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
     "agentic_task/resources/toolchain-lock-installer-v4.json": "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3",
-    "agentic_task/resources/toolchain-lock.json": "a38b6c4d7ed75d9916fe6fe8d5b7e5b05c5f279a6903916348c1e36cd7da5c64",
+    "agentic_task/resources/toolchain-lock.json": "b9b85e4a00eaf13ba5becc8bd37516f796112a7ff44290662ba904665c185cd8",
     "agentic_task/verified_context.py": "7c35f926c5c6098a41d2000165f2b8d5797bd12cc8768e158a8b11aad2974ad5"
 }
 

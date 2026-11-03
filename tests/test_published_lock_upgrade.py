@@ -318,6 +318,7 @@ PREVIOUS_RECEIPTS = {
     "0.7.1": (PREVIOUS_071_B85, PREVIOUS_071_SHA256),
     "0.7.6": (PREVIOUS_076_B85, PREVIOUS_076_SHA256),
     "0.7.7": (PREVIOUS_077_B85, PREVIOUS_077_SHA256),
+    "0.7.8": (PREVIOUS_078_B85, PREVIOUS_078_SHA256),
 }
 
 
@@ -1023,9 +1024,8 @@ def test_077_receipt_upgrades_only_to_a_newer_release():
 
 
 # --- Published 0.7.8 receipt admission (task 0120) ----------------------------
-# The parametrized upgrade fixture above targets the current package lock, which
-# becomes newer than 0.7.8 only with the 0.7.9 version bump. Until then these
-# focused tests exercise the admission and ordering gates on the genuine bytes.
+# The parametrized upgrade fixture also runs on the genuine 0.7.8 receipt now
+# that the package is 0.7.9. These focused tests pin its admission and ordering.
 
 
 def _published_078_bytes() -> bytes:
