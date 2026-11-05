@@ -47,6 +47,7 @@ SKILLS_ROOT = REPO_ROOT / "skills"
 PACKAGE_ROOT = Path(agentic_task.__file__).resolve().parent
 CONTINUITY_SOURCE = PACKAGE_ROOT / "continuity.py"
 COMMS_PROTOCOL_SOURCE = PACKAGE_ROOT / "comms_protocol.py"
+COMMIT_TRAILERS_SOURCE = PACKAGE_ROOT / "commit_trailers.py"
 # Byte-identical copy of tools/agentic-status, shipped inside the wheel so the
 # tree digest covers it. The tool replicates the continuity key recipe.
 STATUS_SOURCE = PACKAGE_ROOT / "resources" / "agentic-status"
@@ -73,7 +74,16 @@ RETIRED_HOOK_COMMANDS = {
     # writes; nothing read it.
     "checkpoint-pattern-scan.sh": "checkpoint-index",
 }
+# One shared commit-trailer payload for both runtimes, one hook per trailer.
+# Keys are the per-runtime scripts it replaces, so their hand-made
+# `bash ~/.<runtime>/hooks/<name>` registrations are recognised and removed.
+TRAILER_HOOKS = {
+    "co-authored-by.sh": "Co-Authored-By",
+    "verify-artefakt.sh": "Verified-by",
+}
 HOOK_REGISTRATIONS = (
+    ("PreToolUse", "Bash", "co-authored-by.sh"),
+    ("PreToolUse", "Bash", "verify-artefakt.sh"),
     ("PreToolUse", "Bash", "cadence-reminder.sh"),
     ("PreToolUse", "Bash", "pre-compact-warn.sh"),
     ("PreToolUse", "Bash", "session-inbox-surface.sh"),
@@ -157,6 +167,11 @@ def _hook_command(home: Path, runtime: str, hook_name: str) -> str:
         interpreter = shlex.quote(str(_bound_python()))
         payload = shlex.quote(str(_comms_protocol_payload(home)))
         return f"{interpreter} -I {payload} --hook-runtime {shlex.quote(runtime)}"
+    if hook_name in TRAILER_HOOKS:
+        return shlex.join([
+            str(_bound_python()), "-I", str(_commit_trailers_payload(home)),
+            "hook", "--runtime", runtime, TRAILER_HOOKS[hook_name],
+        ])
     executable = home / ".agents" / "bin" / "agentic-continuity"
     return (
         f"{shlex.quote(str(executable))} hook --runtime {shlex.quote(runtime)} "
@@ -186,6 +201,10 @@ def _continuity_payload(home: Path) -> Path:
 
 def _comms_protocol_payload(home: Path) -> Path:
     return home / ".agents" / "lib" / "agentic-comms-protocol.py"
+
+
+def _commit_trailers_payload(home: Path) -> Path:
+    return home / ".agents" / "lib" / "agentic-commit-trailers.py"
 
 
 def _status_payload(home: Path) -> Path:
@@ -235,7 +254,7 @@ def _legacy_managed_hook(command: str, home: Path, runtime: str) -> bool:
         f"{prefix}/{adapter}/hooks/{filename}"
         for prefix in (str(home), "~", "$HOME", "${HOME}")
         for adapter in adapters
-        for filename in (*HOOK_COMMANDS, *RETIRED_HOOK_COMMANDS)
+        for filename in (*HOOK_COMMANDS, *RETIRED_HOOK_COMMANDS, *TRAILER_HOOKS)
     }
 
 
@@ -250,11 +269,23 @@ def _is_managed_hook_command(command: str, home: Path, runtime: str) -> bool:
     # The installer owns this exact isolated payload invocation across Python
     # upgrades. The previous environment may already have been removed. Match
     # only our emitted shell form, not wrappers, expansions or incidental text.
+    bound_python = bool(arguments) and Path(arguments[0]).is_absolute() and bool(
+        re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", Path(arguments[0]).name)
+    )
     if (
-        len(arguments) == 5
-        and Path(arguments[0]).is_absolute()
-        and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", Path(arguments[0]).name)
+        bound_python
+        and len(arguments) == 5
         and arguments[1:] == ["-I", str(_comms_protocol_payload(home)), "--hook-runtime", runtime]
+        and command == shlex.join(arguments)
+    ):
+        return True
+    if (
+        bound_python
+        and len(arguments) == 7
+        and arguments[1:6] == [
+            "-I", str(_commit_trailers_payload(home)), "hook", "--runtime", runtime,
+        ]
+        and arguments[6] in TRAILER_HOOKS.values()
         and command == shlex.join(arguments)
     ):
         return True
@@ -527,6 +558,7 @@ def _desired_files(home: Path) -> dict[Path, tuple[bytes, int]]:
         ),
         _continuity_payload(home): (CONTINUITY_SOURCE.read_bytes(), 0o600),
         _comms_protocol_payload(home): (COMMS_PROTOCOL_SOURCE.read_bytes(), 0o600),
+        _commit_trailers_payload(home): (COMMIT_TRAILERS_SOURCE.read_bytes(), 0o600),
         _status_payload(home): (STATUS_SOURCE.read_bytes(), 0o700),
         home / ".claude" / "settings.json": (_claude_settings(home), 0o600),
         home / ".codex" / "hooks.json": (_codex_hooks(home), 0o600),
