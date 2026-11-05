@@ -3752,7 +3752,6 @@ def test_claude_inbox_mode_cannot_bypass_cli_active_job_guard(
         "snapshot",
         "pre-compact",
         "post-compact",
-        "checkpoint-index",
     ],
 )
 def test_claude_inbox_mode_preserves_other_hook_decisions_and_writes(
@@ -3811,11 +3810,6 @@ def test_claude_inbox_mode_preserves_other_hook_decisions_and_writes(
     if operation == "snapshot":
         assert captured.out == ""
         assert list((root / "session-snapshots" / "claude").glob("*.md"))
-    elif operation == "checkpoint-index":
-        assert json.loads(captured.out)["index_dirty_marker"] == str(
-            root / "index" / "dirty.json"
-        )
-        assert (root / "index" / "dirty.json").exists()
     else:
         result = json.loads(captured.out)["hookSpecificOutput"]
         if operation == "post-compact":
@@ -3824,3 +3818,33 @@ def test_claude_inbox_mode_preserves_other_hook_decisions_and_writes(
             assert result["permissionDecision"] == "ask"
         if operation in ("cadence", "concurrent", "pre-compact"):
             assert list((root / "active-sessions").glob("*.json"))
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_retired_checkpoint_index_hook_is_a_silent_noop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    runtime: str,
+) -> None:
+    # A session started before the upgrade still calls the retired hook with
+    # its old configuration. It must neither fail nor write the duplicate
+    # marker that write_checkpoint() owns.
+    root = tmp_path / "retired-hook-state"
+    checkpoint = root / "checkpoints" / "demo" / "note.md"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_text("checkpoint\n")
+    payload = {"hook_event_name": "PostToolUse", "tool_name": "Write",
+               "tool_input": {"file_path": str(checkpoint), "content": "x" * 200_000}}
+    stdin = io.StringIO(json.dumps(payload))
+    monkeypatch.setattr(sys, "stdin", stdin)
+
+    assert continuity_main(
+        ["hook", "--runtime", runtime, "--root", str(root), "checkpoint-index"]
+    ) == 0
+
+    captured = capsys.readouterr()
+    assert captured.out == "" and captured.err == ""
+    assert not (root / "index").exists()
+    # The whole payload is consumed, so the runtime's write never hits EPIPE.
+    assert stdin.read() == ""

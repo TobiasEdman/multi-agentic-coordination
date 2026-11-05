@@ -56,7 +56,6 @@ CODEX_WRITABLE_ROOT_MARKER = "# multi-agentic:multimodel-continuity writable roo
 HOOK_COMMANDS = {
     "active-jobs-guard.sh": "active-jobs",
     "cadence-reminder.sh": "cadence",
-    "checkpoint-pattern-scan.sh": "checkpoint-index",
     "comms-merge-gate.py": "merge-gate",
     "concurrent-session-warn.sh": "concurrent",
     "post-compact-anchor.sh": "post-compact",
@@ -66,13 +65,20 @@ HOOK_COMMANDS = {
     "session-inbox-wake.sh": "inbox-wake",
     "session-snapshot.sh": "snapshot",
 }
+# Hooks an earlier release registered and this one does not. They stay
+# recognizable as managed so an upgrade removes them; dropping the name
+# outright would leave an orphan registration the installer no longer owns.
+RETIRED_HOOK_COMMANDS = {
+    # Duplicated the index/dirty.json marker write_checkpoint() already
+    # writes; nothing read it.
+    "checkpoint-pattern-scan.sh": "checkpoint-index",
+}
 HOOK_REGISTRATIONS = (
     ("PreToolUse", "Bash", "cadence-reminder.sh"),
     ("PreToolUse", "Bash", "pre-compact-warn.sh"),
     ("PreToolUse", "Bash", "session-inbox-surface.sh"),
     ("PreToolUse", "Bash", "comms-merge-gate.py"),
     ("PreToolUse", "Edit|Write", "active-jobs-guard.sh"),
-    ("PostToolUse", "Write", "checkpoint-pattern-scan.sh"),
     ("SessionStart", None, "concurrent-session-warn.sh"),
     ("SessionStart", None, "session-inbox-surface.sh"),
     ("SessionStart", "compact", "post-compact-anchor.sh"),
@@ -229,7 +235,7 @@ def _legacy_managed_hook(command: str, home: Path, runtime: str) -> bool:
         f"{prefix}/{adapter}/hooks/{filename}"
         for prefix in (str(home), "~", "$HOME", "${HOME}")
         for adapter in adapters
-        for filename in HOOK_COMMANDS
+        for filename in (*HOOK_COMMANDS, *RETIRED_HOOK_COMMANDS)
     }
 
 
@@ -256,7 +262,7 @@ def _is_managed_hook_command(command: str, home: Path, runtime: str) -> bool:
         len(arguments) == 5
         and arguments[0] == executable
         and arguments[1:4] == ["hook", "--runtime", runtime]
-        and arguments[4] in HOOK_COMMANDS.values()
+        and arguments[4] in {*HOOK_COMMANDS.values(), *RETIRED_HOOK_COMMANDS.values()}
     )
 
 
@@ -265,6 +271,7 @@ def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
     if not isinstance(hooks, dict):
         raise SyncError(f"{runtime} hooks config must be an object")
 
+    emptied_events = []
     for event, groups in hooks.items():
         if not isinstance(groups, list):
             raise SyncError(f"{runtime} hook event {event} must be a list")
@@ -288,6 +295,10 @@ def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
             # previous independent wake group. Preserve unrelated empty groups.
             if group["hooks"] or not entries:
                 retained.append(group)
+        if groups and not retained:
+            # Every group held only managed hooks. A retired registration
+            # (one no longer re-added below) must not leave `"Event": []`.
+            emptied_events.append(event)
         groups[:] = retained
 
     for event, matcher, hook_name in HOOK_REGISTRATIONS:
@@ -326,6 +337,9 @@ def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
         if matcher is not None:
             group["matcher"] = matcher
         groups.append(group)
+    for event in emptied_events:
+        if not hooks[event]:
+            del hooks[event]
 
 
 def _claude_settings(home: Path) -> bytes:

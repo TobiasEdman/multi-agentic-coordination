@@ -1345,6 +1345,79 @@ def test_exact_legacy_launcher_is_migrated(tmp_path, prefix, launcher):
     assert not sync._is_managed_hook_command(command, home, "codex")
 
 
+def _retired_checkpoint_index_commands(home: Path, runtime: str) -> list[str]:
+    """Both forms an earlier release could have left registered."""
+    managed = shlex.join([
+        str(home / ".agents" / "bin" / "agentic-continuity"),
+        "hook", "--runtime", runtime, "checkpoint-index",
+    ])
+    return [managed, f"bash ~/.{runtime}/hooks/checkpoint-pattern-scan.sh"]
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_upgrade_removes_retired_checkpoint_index_registration(tmp_path, runtime):
+    home = tmp_path / "home"
+    unrelated = {"type": "command", "command": "bash /custom/post-write.sh"}
+    value = {"hooks": {"PostToolUse": [
+        {"matcher": "Write", "hooks": [
+            {"type": "command", "command": command}
+            for command in _retired_checkpoint_index_commands(home, runtime)
+        ]},
+        {"matcher": "Edit", "hooks": [dict(unrelated)]},
+    ]}}
+
+    sync._normalize_hooks(value, home, runtime)
+
+    commands = [command for commands in _hook_locations(value).values()
+                for command in commands]
+    assert not any("checkpoint-index" in c or "checkpoint-pattern-scan" in c
+                   for c in commands)
+    # The emptied Write group goes; the unrelated PostToolUse hook stays.
+    assert value["hooks"]["PostToolUse"] == [{"matcher": "Edit", "hooks": [unrelated]}]
+    once = json.dumps(value)
+    sync._normalize_hooks(value, home, runtime)
+    assert json.dumps(value) == once
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_upgrade_drops_event_emptied_by_retired_registration(tmp_path, runtime):
+    home = tmp_path / "home"
+    value = {"hooks": {
+        "PostToolUse": [{"matcher": "Write", "hooks": [
+            {"type": "command", "command": _retired_checkpoint_index_commands(home, runtime)[0]},
+        ]}],
+        "Notification": [{"hooks": []}],
+    }}
+
+    sync._normalize_hooks(value, home, runtime)
+
+    assert "PostToolUse" not in value["hooks"]
+    # An empty group nobody managed is still preserved untouched.
+    assert value["hooks"]["Notification"] == [{"hooks": []}]
+
+
+def test_apply_over_previous_install_removes_checkpoint_index(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed(home)
+    for runtime, path in (
+        ("claude", home / ".claude" / "settings.json"),
+        ("codex", home / ".codex" / "hooks.json"),
+    ):
+        value = json.loads(path.read_text())
+        value["hooks"]["PostToolUse"] = [{"matcher": "Write", "hooks": [{
+            "type": "command",
+            "command": _retired_checkpoint_index_commands(home.resolve(), runtime)[0],
+        }]}]
+        path.write_text(json.dumps(value))
+
+    result = sync.apply(home)
+
+    assert result["verification"]["ok"] is True
+    for path in (home / ".claude" / "settings.json", home / ".codex" / "hooks.json"):
+        assert "checkpoint-index" not in path.read_text()
+        assert "PostToolUse" not in json.loads(path.read_text())["hooks"]
+
+
 @pytest.mark.parametrize("runtime", ["claude", "codex"])
 @pytest.mark.parametrize("old_name", ["python", "python3", "python3.14"])
 def test_migrate_gate_from_previous_interpreter(tmp_path, runtime, old_name):

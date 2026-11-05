@@ -3218,34 +3218,6 @@ def hook_concurrent(
     return {"hookSpecificOutput": output}
 
 
-def hook_checkpoint_index(
-    payload: Mapping[str, Any], *, root: Path | None = None
-) -> dict[str, Any] | None:
-    tool_input = payload.get("tool_input")
-    path_text = tool_input.get("file_path") if isinstance(tool_input, dict) else None
-    if not isinstance(path_text, str):
-        return None
-    checkpoint_root = (root or continuity_root()) / "checkpoints"
-    try:
-        candidate = Path(path_text).expanduser().resolve()
-        candidate.relative_to(checkpoint_root.resolve())
-    except (OSError, ValueError):
-        return None
-    marker = (root or continuity_root()) / "index" / "dirty.json"
-    _atomic_write(
-        marker,
-        _json_bytes(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "checkpoint": str(candidate),
-                "updated_at": utc_now(),
-                "index": "agent-checkpoints",
-            }
-        ),
-    )
-    return {"index_dirty_marker": str(marker)}
-
-
 def _active_job_expired(record: Mapping[str, Any], now: datetime | None = None) -> bool:
     value = record.get("expires_at")
     if not isinstance(value, str) or not value:
@@ -3980,6 +3952,11 @@ def _emit(value: Mapping[str, Any]) -> None:
 # other hook is an advisory context emitter and may fail open so it can
 # never prevent a runtime from starting, stopping, or compacting.
 _GUARD_HOOKS = frozenset({"active-jobs"})
+# Hook names a previous release registered. A session keeps the hook
+# configuration it started with, so until it restarts it still calls these
+# against the upgraded payload; accept them as silent no-ops instead of
+# failing argument parsing on every call.
+_RETIRED_HOOKS = frozenset({"checkpoint-index"})
 
 
 def _guard_block(payload: Mapping[str, Any], reason: str) -> dict[str, Any]:
@@ -4008,7 +3985,6 @@ def _hook(command: str, runtime: str, root: Path | None) -> None:
     functions = {
         "active-jobs": lambda: hook_active_jobs(payload, root=root),
         "cadence": lambda: hook_cadence(payload, runtime, root=root),
-        "checkpoint-index": lambda: hook_checkpoint_index(payload, root=root),
         "concurrent": lambda: hook_concurrent(payload, runtime, root=root),
         "inbox": lambda: hook_inbox(payload, runtime, root=root),
         "inbox-ack": lambda: hook_inbox_ack(payload, runtime, root=root),
@@ -4162,6 +4138,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "hook":
+        if args.hook_name in _RETIRED_HOOKS:
+            # Drain the payload so a large write never meets a closed pipe.
+            try:
+                sys.stdin.read()
+            except (OSError, ValueError):
+                pass
+            return 0
         if args.hook_name == "inbox-wake":
             try:
                 return _inbox_wake_hook(args.runtime, args.root)
