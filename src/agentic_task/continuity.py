@@ -3322,23 +3322,100 @@ def list_active_jobs(*, root: Path | None = None) -> dict[str, Any]:
     return {"active_jobs": jobs}
 
 
+def _guard_decision(payload: Mapping[str, Any], runtime: str, reason: str) -> dict[str, Any]:
+    """A PreToolUse refusal in the form the runtime honours.
+
+    Claude honours ``ask``. Codex parses ``ask`` but marks the hook run
+    failed and carries on, so a Codex guard must ``deny`` (OpenAI Codex
+    hooks documentation, cited in docs/reviews/hook-failure-matrix-codex-2026-10.md).
+    """
+    if runtime == "codex":
+        decision = "deny"
+        reason += " Codex hooks cannot ask, so the mutation is refused."
+    else:
+        decision = "ask"
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": str(payload.get("hook_event_name") or "PreToolUse"),
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+# Codex edits files through apply_patch. Its hook input names that tool and
+# carries the patch envelope in tool_input.command; these headers name every
+# path the patch adds, updates, deletes or moves a file to.
+_PATCH_TARGET_PREFIXES = (
+    "*** Add File: ",
+    "*** Update File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+)
+
+
+def _patch_targets(command: object) -> list[str]:
+    if isinstance(command, list) and all(isinstance(part, str) for part in command):
+        command = "\n".join(command)
+    if not isinstance(command, str):
+        return []
+    targets = []
+    for raw in command.split("\n"):
+        # Codex's patch parser trims padding around header lines, so an
+        # indented header still edits its file. Match trimmed lines; a hunk
+        # context line that happens to look like a header only over-refuses.
+        line = raw.strip()
+        for prefix in (prefix.strip() for prefix in _PATCH_TARGET_PREFIXES):
+            if line.startswith(prefix):
+                path = line[len(prefix):].strip()
+                if path:
+                    targets.append(path)
+                break
+    return targets
+
+
+def _active_job_targets(payload: Mapping[str, Any]) -> list[str] | None:
+    """Absolute mutation targets; None when the tool is not a file mutation.
+
+    An apply_patch call whose targets cannot be read returns an empty list,
+    which the guard treats as unprovable rather than as harmless.
+    """
+    tool_name = payload.get("tool_name")
+    tool_input = payload.get("tool_input")
+    if tool_name in {"Edit", "Write"}:
+        path_text = tool_input.get("file_path") if isinstance(tool_input, dict) else None
+        if not isinstance(path_text, str) or not path_text:
+            return None
+        return [os.path.abspath(os.path.expanduser(path_text))]
+    if tool_name == "apply_patch":
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        cwd = payload.get("cwd")
+        base = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else os.getcwd()
+        targets = []
+        for path in _patch_targets(command):
+            # apply_patch does not expand "~"; check the literal path it
+            # writes and the expanded one, so neither spelling slips a lock.
+            for spelling in dict.fromkeys((path, os.path.expanduser(path))):
+                targets.append(os.path.abspath(os.path.join(base, spelling)))
+        return targets
+    return None
+
+
 def hook_active_jobs(
     payload: Mapping[str, Any],
     *,
     root: Path | None = None,
+    runtime: str = "claude",
 ) -> dict[str, Any] | None:
-    if payload.get("tool_name") not in {"Edit", "Write"}:
+    targets = _active_job_targets(payload)
+    if targets is None:
         return None
-    tool_input = payload.get("tool_input")
-    path_text = tool_input.get("file_path") if isinstance(tool_input, dict) else None
-    if not isinstance(path_text, str) or not path_text:
-        return None
-    target = os.path.abspath(os.path.expanduser(path_text))
     paths = sorted(
         (root or continuity_root()).joinpath("active-jobs").glob("*.json"),
         key=lambda path: ("--" in path.stem, path.name),
     )
     corrupt: list[str] = []
+    live: list[str] = []
     seen_slugs: set[str] = set()
     for path in paths:
         try:
@@ -3361,37 +3438,40 @@ def hook_active_jobs(
         if not isinstance(globs, list) or not all(isinstance(item, str) and item for item in globs):
             corrupt.append(f"{path.name} (malformed paths)")
             continue
+        live.append(slug)
         for raw_glob in globs:
             expanded = os.path.abspath(os.path.expanduser(raw_glob))
             prefix = expanded.split("**", 1)[0].rstrip(os.sep)
-            if fnmatch.fnmatch(target, expanded) or (
-                "**" in expanded and prefix and target.startswith(prefix + os.sep)
-            ):
-                note = str(value.get("note") or "")
-                return {
-                    "hookSpecificOutput": {
-                        "hookEventName": str(payload.get("hook_event_name") or "PreToolUse"),
-                        "permissionDecision": "ask",
-                        "permissionDecisionReason": (
-                            f"{target} matches shared active job '{slug}' via "
-                            f"'{raw_glob}'. Note: {note}. Running code is read-only "
-                            "until the user confirms an explicit imperative."
-                        ),
-                    }
-                }
+            for target in targets:
+                if fnmatch.fnmatch(target, expanded) or (
+                    "**" in expanded and prefix and target.startswith(prefix + os.sep)
+                ):
+                    note = str(value.get("note") or "")
+                    release = (
+                        f"; the user removes the lock (agentic-continuity active-job "
+                        f"remove {slug}) to allow the edit."
+                        if runtime == "codex"
+                        else " until the user confirms an explicit imperative."
+                    )
+                    return _guard_decision(payload, runtime, (
+                        f"{target} matches shared active job '{slug}' via "
+                        f"'{raw_glob}'. Note: {note}. Running code is read-only"
+                        + release
+                    ))
     if corrupt:
-        return {
-            "hookSpecificOutput": {
-                "hookEventName": str(payload.get("hook_event_name") or "PreToolUse"),
-                "permissionDecision": "ask",
-                "permissionDecisionReason": (
-                    "active-job guard state is corrupt and the mutation cannot "
-                    "be proven safe: " + ", ".join(sorted(corrupt)) + ". Repair or "
-                    "remove these records (agentic-continuity active-job list) "
-                    "before writing, or explicitly confirm."
-                ),
-            }
-        }
+        return _guard_decision(payload, runtime, (
+            "active-job guard state is corrupt and the mutation cannot "
+            "be proven safe: " + ", ".join(sorted(corrupt)) + ". Repair or "
+            "remove these records (agentic-continuity active-job list) "
+            "before writing" + ("." if runtime == "codex" else ", or explicitly confirm.")
+        ))
+    if not targets and live:
+        # An apply_patch whose paths cannot be read could touch any lock.
+        return _guard_decision(payload, runtime, (
+            "apply_patch names no Add/Update/Delete File or Move to path the "
+            "active-job guard can read, so it cannot be proven clear of the live "
+            "locks (" + ", ".join(sorted(live)) + ")."
+        ))
     return None
 
 
@@ -3959,18 +4039,12 @@ _GUARD_HOOKS = frozenset({"active-jobs"})
 _RETIRED_HOOKS = frozenset({"checkpoint-index"})
 
 
-def _guard_block(payload: Mapping[str, Any], reason: str) -> dict[str, Any]:
-    return {
-        "hookSpecificOutput": {
-            "hookEventName": str(payload.get("hook_event_name") or "PreToolUse"),
-            "permissionDecision": "ask",
-            "permissionDecisionReason": (
-                f"agentic-continuity safety guard failed closed: {reason}. "
-                "The mutation is blocked until the guard state is repaired "
-                "or the user explicitly confirms."
-            ),
-        }
-    }
+def _guard_block(payload: Mapping[str, Any], reason: str, runtime: str) -> dict[str, Any]:
+    return _guard_decision(payload, runtime, (
+        f"agentic-continuity safety guard failed closed: {reason}. "
+        "The mutation is blocked until the guard state is repaired"
+        + ("." if runtime == "codex" else " or the user explicitly confirms.")
+    ))
 
 
 def _hook(command: str, runtime: str, root: Path | None) -> None:
@@ -3979,11 +4053,13 @@ def _hook(command: str, runtime: str, root: Path | None) -> None:
         payload = _payload()
     except Exception as exc:
         if guard:
-            _emit(_guard_block({}, f"unreadable hook payload ({type(exc).__name__}: {exc})"))
+            _emit(_guard_block(
+                {}, f"unreadable hook payload ({type(exc).__name__}: {exc})", runtime
+            ))
             return
         raise
     functions = {
-        "active-jobs": lambda: hook_active_jobs(payload, root=root),
+        "active-jobs": lambda: hook_active_jobs(payload, root=root, runtime=runtime),
         "cadence": lambda: hook_cadence(payload, runtime, root=root),
         "concurrent": lambda: hook_concurrent(payload, runtime, root=root),
         "inbox": lambda: hook_inbox(payload, runtime, root=root),
@@ -3996,7 +4072,7 @@ def _hook(command: str, runtime: str, root: Path | None) -> None:
         result = functions[command]()
     except Exception as exc:
         if guard:
-            _emit(_guard_block(payload, f"{type(exc).__name__}: {exc}"))
+            _emit(_guard_block(payload, f"{type(exc).__name__}: {exc}", runtime))
             return
         raise
     # Snapshot receipts are internal return values, not hook protocol output.

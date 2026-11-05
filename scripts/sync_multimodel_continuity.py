@@ -97,6 +97,10 @@ HOOK_REGISTRATIONS = (
     ("SessionEnd", None, "session-inbox-ack.sh"),
     ("SessionEnd", None, "session-snapshot.sh"),
 )
+# Codex edits files through apply_patch and names that tool in hook input.
+# Its matchers are regexes in which apply_patch, Edit and Write all select
+# that tool (OpenAI Codex hooks documentation); name the real tool first.
+CODEX_MATCHERS = {"active-jobs-guard.sh": "apply_patch|Edit|Write"}
 CLAUDE_WAKE_REGISTRATION = ("Stop", None, "session-inbox-wake.sh")
 CLAUDE_WAKE_TIMEOUT_SECONDS = 24 * 60 * 60
 MANAGED_SKILLS = ("checkpoint", "recall", "tell", "handoff")
@@ -297,6 +301,15 @@ def _is_managed_hook_command(command: str, home: Path, runtime: str) -> bool:
     )
 
 
+def _registrations(runtime: str) -> tuple[tuple[str, str | None, str], ...]:
+    """HOOK_REGISTRATIONS with this runtime's matcher overrides applied."""
+    overrides = CODEX_MATCHERS if runtime == "codex" else {}
+    return tuple(
+        (event, overrides.get(hook_name, matcher), hook_name)
+        for event, matcher, hook_name in HOOK_REGISTRATIONS
+    )
+
+
 def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
     hooks = value.setdefault("hooks", {})
     if not isinstance(hooks, dict):
@@ -332,7 +345,7 @@ def _normalize_hooks(value: dict[str, Any], home: Path, runtime: str) -> None:
             emptied_events.append(event)
         groups[:] = retained
 
-    for event, matcher, hook_name in HOOK_REGISTRATIONS:
+    for event, matcher, hook_name in _registrations(runtime):
         groups = hooks.setdefault(event, [])
         matching = next(
             (

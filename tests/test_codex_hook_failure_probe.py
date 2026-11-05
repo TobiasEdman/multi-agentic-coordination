@@ -31,9 +31,11 @@ def test_exact_launch_failures_and_existing_malformed_guard_contract(home):
     assert rows["merge-missing-interpreter"]["invoked"] is False
     assert rows["merge-denial"]["emitted_decision"] == "deny"
     assert rows["merge-malformed-input"]["emitted_decision"] == "deny"
-    assert rows["active-malformed-input"]["emitted_decision"] == "ask"
-    assert rows["active-edit-control"]["emitted_decision"] == "ask"
-    assert rows["active-apply-patch"]["emitted_decision"] is None
+    # The 2026-10-14 baseline recorded ask, ask and no decision here. The
+    # Codex active-jobs fix denies (Codex ignores ask) and reads apply_patch.
+    assert rows["active-malformed-input"]["emitted_decision"] == "deny"
+    assert rows["active-edit-control"]["emitted_decision"] == "deny"
+    assert rows["active-apply-patch"]["emitted_decision"] == "deny"
     assert not (home / "repo" / probe.MARKER).exists()
     assert all(row["evidence_level"] == "deterministic-launcher" for row in rows.values())
     assert all(row["native_outcome"] == "not-yet-observed" for row in rows.values())

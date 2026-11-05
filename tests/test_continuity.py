@@ -2287,7 +2287,10 @@ def test_active_job_guard_match_wins_over_other_corrupt_records(repo: Path, tmp_
     assert "training" in reason
 
 
-def test_cli_guard_hook_fails_closed_on_bad_payload(tmp_path: Path) -> None:
+@pytest.mark.parametrize("runtime,expected", [("claude", "ask"), ("codex", "deny")])
+def test_cli_guard_hook_fails_closed_on_bad_payload(
+    tmp_path: Path, runtime: str, expected: str
+) -> None:
     env = {**os.environ, "AGENT_CONTINUITY_HOME": str(tmp_path / "state")}
     result = subprocess.run(
         [
@@ -2296,7 +2299,7 @@ def test_cli_guard_hook_fails_closed_on_bad_payload(tmp_path: Path) -> None:
             "agentic_task.continuity",
             "hook",
             "--runtime",
-            "codex",
+            runtime,
             "active-jobs",
         ],
         input="not-json",
@@ -2307,8 +2310,163 @@ def test_cli_guard_hook_fails_closed_on_bad_payload(tmp_path: Path) -> None:
 
     assert result.returncode == 0
     decision = json.loads(result.stdout)["hookSpecificOutput"]
-    assert decision["permissionDecision"] == "ask"
+    # Codex parses ask but marks the hook run failed and continues.
+    assert decision["permissionDecision"] == expected
     assert "failed closed" in decision["permissionDecisionReason"]
+
+
+def _apply_patch_payload(cwd: Path, patch: str) -> dict:
+    return {
+        "hook_event_name": "PreToolUse",
+        "tool_name": "apply_patch",
+        "cwd": str(cwd),
+        "tool_input": {"command": patch},
+    }
+
+
+@pytest.mark.parametrize(
+    "header",
+    ["*** Update File: {path}", "*** Add File: {path}", "*** Delete File: {path}",
+     "*** Update File: other.py\n*** Move to: {path}"],
+)
+@pytest.mark.parametrize("spelling", ["relative", "absolute"])
+def test_active_job_guard_denies_codex_apply_patch_to_locked_path(
+    repo: Path, tmp_path: Path, header: str, spelling: str
+) -> None:
+    root = tmp_path / "continuity"
+    register_active_job("training", "live training", [str(repo / "running" / "**")], root=root)
+    path = "running/model.py" if spelling == "relative" else str(repo / "running" / "model.py")
+    patch = f"*** Begin Patch\n{header.format(path=path)}\n@@\n-old\n+new\n*** End Patch\n"
+
+    result = hook_active_jobs(_apply_patch_payload(repo, patch), root=root, runtime="codex")
+
+    assert result is not None
+    output = result["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert str(repo / "running" / "model.py") in output["permissionDecisionReason"]
+    assert "training" in output["permissionDecisionReason"]
+
+
+def test_active_job_guard_checks_every_file_in_one_patch(repo: Path, tmp_path: Path) -> None:
+    root = tmp_path / "continuity"
+    register_active_job("training", "live training", [str(repo / "locked.py")], root=root)
+    patch = ("*** Begin Patch\n*** Update File: free.py\n@@\n-a\n+b\n"
+             "*** Update File: locked.py\n@@\n-a\n+b\n*** End Patch\n")
+
+    result = hook_active_jobs(_apply_patch_payload(repo, patch), root=root, runtime="codex")
+
+    assert result is not None
+    assert str(repo / "locked.py") in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize(
+    "locked_header",
+    [
+        "  *** Update File: locked.py",      # Codex trims header padding
+        "\t*** Delete File: locked.py",
+        "*** Update File: locked.py\r",      # CRLF patch
+        "*** Update File: sub/../locked.py",
+    ],
+)
+def test_active_job_guard_reads_headers_codex_would_apply(
+    repo: Path, tmp_path: Path, locked_header: str
+) -> None:
+    # One readable unlocked header must not hide a locked one that Codex
+    # would still apply.
+    root = tmp_path / "continuity"
+    register_active_job("training", "live training", [str(repo / "locked.py")], root=root)
+    patch = ("*** Begin Patch\n*** Update File: free.py\n@@\n-a\n+b\n"
+             f"{locked_header}\n@@\n-a\n+b\n*** End Patch\n")
+
+    result = hook_active_jobs(_apply_patch_payload(repo, patch), root=root, runtime="codex")
+
+    assert result is not None
+    assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert str(repo / "locked.py") in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+def test_active_job_guard_checks_literal_tilde_patch_path(repo: Path, tmp_path: Path) -> None:
+    # apply_patch writes "~/x" under cwd; the guard must not only check $HOME/x.
+    root = tmp_path / "continuity"
+    register_active_job("training", "live training", [str(repo / "**")], root=root)
+    patch = "*** Begin Patch\n*** Add File: ~/x.py\n+a\n*** End Patch\n"
+
+    result = hook_active_jobs(_apply_patch_payload(repo, patch), root=root, runtime="codex")
+
+    assert result is not None
+    assert str(repo / "~" / "x.py") in result["hookSpecificOutput"]["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("state", ["locked", "corrupt", "unreadable-patch", "bad-payload"])
+def test_codex_guard_reasons_never_ask_for_confirmation(
+    repo: Path, tmp_path: Path, state: str
+) -> None:
+    root = tmp_path / "continuity"
+    if state == "corrupt":
+        (root / "active-jobs").mkdir(parents=True)
+        (root / "active-jobs" / "broken.json").write_text("{not json")
+    else:
+        register_active_job("training", "live", [str(repo / "locked.py")], root=root)
+    if state == "bad-payload":
+        result = _bounded_cli(tmp_path, root, "active-jobs", "not-json", mode=None,
+                              runtime="codex")
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+    else:
+        body = "" if state == "unreadable-patch" else "*** Update File: locked.py\n"
+        payload = _apply_patch_payload(repo, f"*** Begin Patch\n{body}*** End Patch\n")
+        output = hook_active_jobs(payload, root=root, runtime="codex")["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "confirm" not in output["permissionDecisionReason"]
+    assert "cannot ask" in output["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_active_job_guard_allows_apply_patch_to_unlocked_paths(
+    repo: Path, tmp_path: Path, runtime: str
+) -> None:
+    root = tmp_path / "continuity"
+    register_active_job("training", "live training", [str(repo / "running" / "**")], root=root)
+    patch = ("*** Begin Patch\n*** Update File: src/free.py\n@@\n-a\n+b\n"
+             "*** Add File: notes/running.md\n+text\n*** End Patch\n")
+
+    assert hook_active_jobs(_apply_patch_payload(repo, patch), root=root, runtime=runtime) is None
+
+
+def test_apply_patch_without_readable_targets_is_refused_only_under_live_locks(
+    repo: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "continuity"
+    unreadable = _apply_patch_payload(repo, "*** Begin Patch\n*** End Patch\n")
+    assert hook_active_jobs(unreadable, root=root, runtime="codex") is None
+
+    register_active_job("training", "live training", [str(repo / "running.py")], root=root)
+    for payload in (unreadable, {**unreadable, "tool_input": {"command": 7}}):
+        result = hook_active_jobs(payload, root=root, runtime="codex")
+        assert result is not None
+        output = result["hookSpecificOutput"]
+        assert output["permissionDecision"] == "deny"
+        assert "cannot be proven clear" in output["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("runtime,expected", [("claude", "ask"), ("codex", "deny")])
+def test_cli_active_jobs_guard_reads_apply_patch_end_to_end(
+    repo: Path, tmp_path: Path, runtime: str, expected: str
+) -> None:
+    root = tmp_path / "guard-state"
+    target = repo / "protected.txt"
+    target.write_text("unchanged\n")
+    register_active_job("protected", "running job", [str(target)], root=root)
+    patch = "*** Begin Patch\n*** Update File: protected.txt\n@@\n-unchanged\n+changed\n*** End Patch\n"
+
+    result = _bounded_cli(tmp_path, root, "active-jobs",
+                          json.dumps(_apply_patch_payload(repo, patch)),
+                          mode=None, runtime=runtime)
+
+    assert result.returncode == 0 and result.stderr == ""
+    decision = json.loads(result.stdout)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == expected
+    assert "protected" in decision["permissionDecisionReason"]
+    assert target.read_text() == "unchanged\n"
 
 
 def test_cli_hook_fails_open_on_bad_payload(tmp_path: Path) -> None:

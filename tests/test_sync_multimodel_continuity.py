@@ -313,7 +313,7 @@ def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) ->
         ("codex", home / ".codex" / "hooks.json"),
     ):
         locations = _hook_locations(json.loads(path.read_text()))
-        for event, matcher, hook_name in sync.HOOK_REGISTRATIONS:
+        for event, matcher, hook_name in sync._registrations(runtime):
             expected = sync._hook_command(home, runtime, hook_name)
             assert locations[(event, matcher)].count(expected) == 1
         commands = [command for commands in locations.values() for command in commands]
@@ -1512,6 +1512,53 @@ def test_installed_trailer_hooks_run_the_shared_payload(tmp_path: Path) -> None:
             assert result.returncode == 0, result.stderr
             output = json.loads(result.stdout)["hookSpecificOutput"]
             assert output["permissionDecision"] == decision
+
+
+def test_codex_active_jobs_moves_to_the_apply_patch_matcher(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    guard = {"type": "command", "command": sync._hook_command(home, "codex", "active-jobs-guard.sh")}
+    unrelated = {"type": "command", "command": "bash /custom/on-edit.sh"}
+    value = {"hooks": {"PreToolUse": [
+        {"matcher": "Edit|Write", "hooks": [dict(guard)]},
+        {"matcher": "Edit", "hooks": [dict(unrelated)]},
+    ]}}
+
+    sync._normalize_hooks(value, home, "codex")
+
+    locations = _hook_locations(value)
+    assert ("PreToolUse", "Edit|Write") not in locations
+    assert locations[("PreToolUse", "apply_patch|Edit|Write")] == [guard["command"]]
+    assert locations[("PreToolUse", "Edit")] == [unrelated["command"]]
+    claude = {"hooks": {}}
+    sync._normalize_hooks(claude, home, "claude")
+    assert ("PreToolUse", "Edit|Write") in _hook_locations(claude)
+
+
+def test_installed_codex_guard_denies_apply_patch_to_locked_path(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    sync.apply(home)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    continuity = home.resolve() / ".agents" / "continuity"
+    from agentic_task.continuity import register_active_job
+
+    register_active_job("training", "live training", [str(repo / "running.py")], root=continuity)
+    codex = json.loads((home / ".codex" / "hooks.json").read_text())
+    [command] = _hook_locations(codex)[("PreToolUse", "apply_patch|Edit|Write")]
+    environment = {"HOME": str(home.resolve()), "PATH": ""}
+
+    def run(path: str) -> subprocess.CompletedProcess[str]:
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                   "cwd": str(repo), "tool_input": {"command": (
+                       f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch\n")}}
+        return subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
+                              capture_output=True, text=True, env=environment)
+
+    locked = run("running.py")
+    assert locked.returncode == 0, locked.stderr
+    assert json.loads(locked.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    free = run("other.py")
+    assert (free.returncode, free.stdout) == (0, "")
 
 
 @pytest.mark.parametrize("runtime", ["claude", "codex"])
