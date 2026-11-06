@@ -313,7 +313,7 @@ def test_clean_home_installs_complete_hooks_for_both_runtimes(tmp_path: Path) ->
         ("codex", home / ".codex" / "hooks.json"),
     ):
         locations = _hook_locations(json.loads(path.read_text()))
-        for event, matcher, hook_name in sync.HOOK_REGISTRATIONS:
+        for event, matcher, hook_name in sync._registrations(runtime):
             expected = sync._hook_command(home, runtime, hook_name)
             assert locations[(event, matcher)].count(expected) == 1
         commands = [command for commands in locations.values() for command in commands]
@@ -364,17 +364,21 @@ def test_hook_commands_quote_spaces_and_apostrophes(tmp_path: Path) -> None:
     sync.apply(home)
 
     settings = json.loads((home / ".claude" / "settings.json").read_text())
-    command = _hook_locations(settings)[("PreToolUse", "Bash")][0]
+    commands = _hook_locations(settings)[("PreToolUse", "Bash")]
+    launcher = str(home / ".agents" / "bin" / "agentic-continuity")
+    trailers = str(sync._commit_trailers_payload(home.resolve()))
 
-    assert shlex.split(command)[0] == str(home / ".agents" / "bin" / "agentic-continuity")
-    result = subprocess.run(
-        ["/bin/sh", "-c", command],
-        input="{}",
-        env={"HOME": str(home), "PATH": ""},
-        capture_output=True,
-        text=True,
-    )
-    assert result.returncode == 0, result.stderr
+    assert any(shlex.split(command)[0] == launcher for command in commands)
+    assert sum(trailers in shlex.split(command) for command in commands) == 2
+    for command in commands:
+        result = subprocess.run(
+            ["/bin/sh", "-c", command],
+            input="{}",
+            env={"HOME": str(home), "PATH": ""},
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, (command, result.stderr)
 
 
 def test_installed_runtime_is_bound_and_smokes_without_path(tmp_path: Path) -> None:
@@ -1345,6 +1349,218 @@ def test_exact_legacy_launcher_is_migrated(tmp_path, prefix, launcher):
     assert not sync._is_managed_hook_command(command, home, "codex")
 
 
+def _retired_checkpoint_index_commands(home: Path, runtime: str) -> list[str]:
+    """Both forms an earlier release could have left registered."""
+    managed = shlex.join([
+        str(home / ".agents" / "bin" / "agentic-continuity"),
+        "hook", "--runtime", runtime, "checkpoint-index",
+    ])
+    return [managed, f"bash ~/.{runtime}/hooks/checkpoint-pattern-scan.sh"]
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_upgrade_removes_retired_checkpoint_index_registration(tmp_path, runtime):
+    home = tmp_path / "home"
+    unrelated = {"type": "command", "command": "bash /custom/post-write.sh"}
+    value = {"hooks": {"PostToolUse": [
+        {"matcher": "Write", "hooks": [
+            {"type": "command", "command": command}
+            for command in _retired_checkpoint_index_commands(home, runtime)
+        ]},
+        {"matcher": "Edit", "hooks": [dict(unrelated)]},
+    ]}}
+
+    sync._normalize_hooks(value, home, runtime)
+
+    commands = [command for commands in _hook_locations(value).values()
+                for command in commands]
+    assert not any("checkpoint-index" in c or "checkpoint-pattern-scan" in c
+                   for c in commands)
+    # The emptied Write group goes; the unrelated PostToolUse hook stays.
+    assert value["hooks"]["PostToolUse"] == [{"matcher": "Edit", "hooks": [unrelated]}]
+    once = json.dumps(value)
+    sync._normalize_hooks(value, home, runtime)
+    assert json.dumps(value) == once
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_upgrade_drops_event_emptied_by_retired_registration(tmp_path, runtime):
+    home = tmp_path / "home"
+    value = {"hooks": {
+        "PostToolUse": [{"matcher": "Write", "hooks": [
+            {"type": "command", "command": _retired_checkpoint_index_commands(home, runtime)[0]},
+        ]}],
+        "Notification": [{"hooks": []}],
+    }}
+
+    sync._normalize_hooks(value, home, runtime)
+
+    assert "PostToolUse" not in value["hooks"]
+    # An empty group nobody managed is still preserved untouched.
+    assert value["hooks"]["Notification"] == [{"hooks": []}]
+
+
+def test_apply_over_previous_install_removes_checkpoint_index(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed(home)
+    for runtime, path in (
+        ("claude", home / ".claude" / "settings.json"),
+        ("codex", home / ".codex" / "hooks.json"),
+    ):
+        value = json.loads(path.read_text())
+        value["hooks"]["PostToolUse"] = [{"matcher": "Write", "hooks": [{
+            "type": "command",
+            "command": _retired_checkpoint_index_commands(home.resolve(), runtime)[0],
+        }]}]
+        path.write_text(json.dumps(value))
+
+    result = sync.apply(home)
+
+    assert result["verification"]["ok"] is True
+    for path in (home / ".claude" / "settings.json", home / ".codex" / "hooks.json"):
+        assert "checkpoint-index" not in path.read_text()
+        assert "PostToolUse" not in json.loads(path.read_text())["hooks"]
+
+
+def _per_runtime_trailer_commands(home: Path, runtime: str) -> list[str]:
+    """The hand-made registrations observed on 2026-11-05, one per runtime."""
+    if runtime == "claude":
+        return [f"bash $HOME/.claude/hooks/{name}" for name in sync.TRAILER_HOOKS]
+    return [f"bash {shlex.quote(str(home / '.codex' / 'hooks' / name))}"
+            for name in sync.TRAILER_HOOKS]
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+def test_upgrade_replaces_per_runtime_trailer_hooks_with_shared_payload(tmp_path, runtime):
+    home = tmp_path / "home"
+    unrelated = {"type": "command", "command": "bash /custom/pre-bash.sh", "timeout": 7}
+    value = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [
+        *({"type": "command", "command": c} for c in _per_runtime_trailer_commands(home, runtime)),
+        dict(unrelated),
+    ]}]}}
+
+    sync._normalize_hooks(value, home, runtime)
+
+    bash = _hook_locations(value)[("PreToolUse", "Bash")]
+    assert not any(name in command for name in sync.TRAILER_HOOKS for command in bash)
+    shared = [sync._hook_command(home, runtime, name) for name in sync.TRAILER_HOOKS]
+    assert [command for command in bash if command in shared] == shared
+    assert unrelated in value["hooks"]["PreToolUse"][0]["hooks"]
+    once = json.dumps(value)
+    sync._normalize_hooks(value, home, runtime)
+    assert json.dumps(value) == once
+
+
+@pytest.mark.parametrize("runtime", ["claude", "codex"])
+@pytest.mark.parametrize("variant", [
+    "other_runtime", "other_payload", "extra_argument", "unknown_key", "relative_python",
+])
+def test_trailer_hook_match_preserves_nonmanaged_commands(tmp_path, runtime, variant):
+    home = tmp_path / "home"
+    arguments = [str(tmp_path / "old/bin/python3.14"), "-I",
+                 str(sync._commit_trailers_payload(home)), "hook", "--runtime", runtime,
+                 "Co-Authored-By"]
+    assert sync._is_managed_hook_command(shlex.join(arguments), home, runtime)
+    if variant == "other_runtime":
+        arguments[5] = "codex" if runtime == "claude" else "claude"
+    elif variant == "other_payload":
+        arguments[2] = str(home / "elsewhere" / "agentic-commit-trailers.py")
+    elif variant == "extra_argument":
+        arguments.append("--extra")
+    elif variant == "unknown_key":
+        arguments[6] = "Signed-off-by"
+    else:
+        arguments[0] = "python3"
+    assert not sync._is_managed_hook_command(shlex.join(arguments), home, runtime)
+
+
+def test_installed_trailer_hooks_run_the_shared_payload(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    _seed(home)
+    for runtime, path in (
+        ("claude", home / ".claude" / "settings.json"),
+        ("codex", home / ".codex" / "hooks.json"),
+    ):
+        value = json.loads(path.read_text())
+        value["hooks"]["PreToolUse"] = [{"matcher": "Bash", "hooks": [
+            {"type": "command", "command": command}
+            for command in _per_runtime_trailer_commands(home.resolve(), runtime)
+        ]}]
+        path.write_text(json.dumps(value))
+
+    assert sync.apply(home)["verification"]["ok"] is True
+
+    installed = sync._commit_trailers_payload(home.resolve())
+    assert installed.read_bytes() == sync.COMMIT_TRAILERS_SOURCE.read_bytes()
+    assert stat.S_IMODE(installed.stat().st_mode) == 0o600
+    payload = json.dumps({"tool_name": "Bash", "hook_event_name": "PreToolUse",
+                          "tool_input": {"command": "git commit -m 'feat: x'"}})
+    environment = {"HOME": str(home), "PATH": os.environ.get("PATH", ""),
+                   "AGENT_CONTINUITY_HOME": str(home / ".agents" / "continuity")}
+    for runtime, path, decision in (
+        ("claude", home / ".claude" / "settings.json", "ask"),
+        ("codex", home / ".codex" / "hooks.json", "deny"),
+    ):
+        text = path.read_text()
+        assert "co-authored-by.sh" not in text and "verify-artefakt.sh" not in text
+        bash = _hook_locations(json.loads(text))[("PreToolUse", "Bash")]
+        trailer_commands = [c for c in bash if str(installed) in c]
+        assert len(trailer_commands) == 2
+        for command in trailer_commands:
+            result = subprocess.run(["/bin/sh", "-c", command], input=payload,
+                                    capture_output=True, text=True, env=environment)
+            assert result.returncode == 0, result.stderr
+            output = json.loads(result.stdout)["hookSpecificOutput"]
+            assert output["permissionDecision"] == decision
+
+
+def test_codex_active_jobs_moves_to_the_apply_patch_matcher(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    guard = {"type": "command", "command": sync._hook_command(home, "codex", "active-jobs-guard.sh")}
+    unrelated = {"type": "command", "command": "bash /custom/on-edit.sh"}
+    value = {"hooks": {"PreToolUse": [
+        {"matcher": "Edit|Write", "hooks": [dict(guard)]},
+        {"matcher": "Edit", "hooks": [dict(unrelated)]},
+    ]}}
+
+    sync._normalize_hooks(value, home, "codex")
+
+    locations = _hook_locations(value)
+    assert ("PreToolUse", "Edit|Write") not in locations
+    assert locations[("PreToolUse", "apply_patch|Edit|Write")] == [guard["command"]]
+    assert locations[("PreToolUse", "Edit")] == [unrelated["command"]]
+    claude = {"hooks": {}}
+    sync._normalize_hooks(claude, home, "claude")
+    assert ("PreToolUse", "Edit|Write") in _hook_locations(claude)
+
+
+def test_installed_codex_guard_denies_apply_patch_to_locked_path(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    sync.apply(home)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    continuity = home.resolve() / ".agents" / "continuity"
+    from agentic_task.continuity import register_active_job
+
+    register_active_job("training", "live training", [str(repo / "running.py")], root=continuity)
+    codex = json.loads((home / ".codex" / "hooks.json").read_text())
+    [command] = _hook_locations(codex)[("PreToolUse", "apply_patch|Edit|Write")]
+    environment = {"HOME": str(home.resolve()), "PATH": ""}
+
+    def run(path: str) -> subprocess.CompletedProcess[str]:
+        payload = {"hook_event_name": "PreToolUse", "tool_name": "apply_patch",
+                   "cwd": str(repo), "tool_input": {"command": (
+                       f"*** Begin Patch\n*** Update File: {path}\n@@\n-a\n+b\n*** End Patch\n")}}
+        return subprocess.run(["/bin/sh", "-c", command], input=json.dumps(payload),
+                              capture_output=True, text=True, env=environment)
+
+    locked = run("running.py")
+    assert locked.returncode == 0, locked.stderr
+    assert json.loads(locked.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
+    free = run("other.py")
+    assert (free.returncode, free.stdout) == (0, "")
+
+
 @pytest.mark.parametrize("runtime", ["claude", "codex"])
 @pytest.mark.parametrize("old_name", ["python", "python3", "python3.14"])
 def test_migrate_gate_from_previous_interpreter(tmp_path, runtime, old_name):
@@ -1712,3 +1928,25 @@ def test_installed_claude_mode_preserves_codex_delivery_and_safety(
     })
     assert snapshot.returncode == 0, snapshot.stderr
     assert list((root / "session-snapshots").rglob("*.md"))
+
+
+def test_trailer_hooks_share_the_bound_release_interpreter(tmp_path: Path) -> None:
+    # Owner decision 2026-11-05: the trailer hooks run on the interpreter of
+    # the toolkit release environment that ran the installer, as the
+    # continuity launcher and the merge gate do, never on a PATH python3.
+    # Re-running the installer under a newer release moves all of them.
+    home = tmp_path / "home"
+    sync.apply(home)
+    bound = str(sync._bound_python())
+    wrapper = (home / ".agents" / "bin" / "agentic-continuity").read_text()
+    assert shlex.quote(bound) in wrapper
+    for path in (home / ".claude" / "settings.json", home / ".codex" / "hooks.json"):
+        bash = _hook_locations(json.loads(path.read_text()))[("PreToolUse", "Bash")]
+        python_hooks = [
+            shlex.split(command) for command in bash
+            if "agentic-commit-trailers.py" in command or "agentic-comms-protocol.py" in command
+        ]
+        assert len(python_hooks) == 3
+        assert {words[0] for words in python_hooks} == {bound}
+        assert all(words[1] == "-I" for words in python_hooks)
+        assert all(Path(shlex.split(command)[0]).is_absolute() for command in bash)

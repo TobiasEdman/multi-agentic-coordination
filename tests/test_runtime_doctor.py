@@ -29,7 +29,7 @@ def installation(tmp_path, monkeypatch):
     home = tmp_path / "personal home"
     reference = tmp_path / "source"
     reference.mkdir()
-    for name in ("continuity.py", *CLI_MODULES):
+    for name in {*rd._PAYLOADS, *CLI_MODULES}:
         (reference / name).write_text(f"# reference {name}\n")
     (home / ".agents/lib").mkdir(parents=True)
     for source, target in rd._PAYLOADS.items():
@@ -113,6 +113,19 @@ def test_drift_is_against_loaded_source_not_a_receipt(installation):
     assert finding.severity == "error"
     assert rd._digest(payload) in finding.message
     assert rd._digest(reference / "comms_protocol.py") in finding.message
+
+
+@pytest.mark.parametrize("change", ["missing", "changed"])
+def test_commit_trailer_payload_is_compared(installation, change):
+    home, reference, *_ = installation
+    payload = home / ".agents/lib/agentic-commit-trailers.py"
+    if change == "missing":
+        payload.unlink()
+    else:
+        payload.write_text("# per-runtime copy that drifted\n")
+    code = "runtime-file-unreadable" if change == "missing" else "runtime-file-drift"
+    assert any(f.code == code and str(payload) in f.message
+               for f in rd.inspect_runtime(home, reference))
 
 
 def test_missing_publisher_is_not_hidden_by_matching_version(installation):

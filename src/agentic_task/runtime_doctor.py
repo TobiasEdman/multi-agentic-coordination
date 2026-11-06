@@ -23,6 +23,7 @@ _MAX_BYTES = 4 * 1024 * 1024
 _PAYLOADS = {
     "continuity.py": "agentic-continuity.py",
     "comms_protocol.py": "agentic-comms-protocol.py",
+    "commit_trailers.py": "agentic-commit-trailers.py",
 }
 _CLI_FILES = (
     "cli.py", "coordinator_comment.py", "pull_integration.py", "comms_protocol.py",
