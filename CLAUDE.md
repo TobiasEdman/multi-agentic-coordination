@@ -19,12 +19,8 @@
 - Claude checkpoints, snapshots and live inbox messages use the shared
   `~/.agents/continuity/` store. The corresponding `~/.claude/` directories
   are read-only migration sources after rollout.
-- Claude worktree hooks are registered by [`.claude/settings.json`](.claude/settings.json)
-  and implemented by [`hooks/worktree-create.sh`](hooks/worktree-create.sh) and
-  [`hooks/worktree-remove.sh`](hooks/worktree-remove.sh).
-- Per-user worktree overrides belong under
-  `~/.claude/worktree-config/<repo>.env`; they must not be copied into shared
-  governance.
+- Worktrees come from Claude Code's own `claude -w` or from `git worktree add`;
+  the repository registers no worktree hook.
 
 ## Verification
 

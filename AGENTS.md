@@ -57,7 +57,7 @@ Smoke gate: `PYTHONPATH=src python -c "import agentic_task"` must succeed (catch
 
 ### Worktree bootstrap
 
-When you start in a fresh `.claude/worktrees/<slug>/` (created by `claude -w "<slug>"`), the `WorktreeCreate` hook intentionally does **not** install dependencies — `uv` is not on the system `$PATH` of the non-interactive shell the hook runs in. Run the build & test commands above yourself as the first action in a new worktree session, then proceed with the task. The hook does set up `.env.local` with a deterministic `DEV_PORT` and copies any `.env*` files from the parent.
+Nothing installs dependencies in a fresh worktree. That holds for one Claude Code creates (`claude -w "<slug>"` → `.claude/worktrees/<slug>/`) and for one made with `git worktree add`. Run the build & test commands above yourself as the first action in a new worktree session, then proceed with the task.
 
 ## Paths
 
@@ -65,7 +65,6 @@ When you start in a fresh `.claude/worktrees/<slug>/` (created by `claude -w "<s
 |---|---|
 | `src/agentic_task/` | CLI package (`agentic-task` entrypoint, when wired). Stub today. |
 | `templates/` | Vendor-neutral templates the CLI materialises into target repos (AGENTS.md, `.agents/`, `.github/workflows/agent-review.yml`, `.claude/agents/*-reviewer.md`). |
-| `hooks/` | Optional `~/.claude/hooks/` extensions (worktree-create, worktree-remove, co-authored-by-dual). |
 | `docs/` | `installation.md`, `conventions-base.md` (universal spec) + `conventions-multi-agent.md` (cross-runtime extension; this repo uses both), `tracks.md` (per-vendor status). |
 | `tests/` | pytest tests. Smoke today; real tests as pieces land. |
 
@@ -73,7 +72,7 @@ When you start in a fresh `.claude/worktrees/<slug>/` (created by `claude -w "<s
 
 - **Per-task commits.** Each scaffolding step, each feature, each fix is its own commit. No "init everything" or "WIP" commits.
 - **Verify-artefakt before declaring done.** Per global rule §6: every non-trivial change ships with a passing test, a confirming command output, or an explicit "I cannot verify in this environment" note.
-- **Attribution names the true contributor** (global rule §7). The agent is `author` *and* committer of work it wrote — `claude-agent <noreply@anthropic.com>`, `codex-agent <noreply@openai.com>` — and the `Co-Authored-By` trailer names the exact model. The Coordinator App identity is scoped to PR/comment authorship (task 0010) and is never a git author, because a local commit does not authenticate as the App. See `hooks/co-authored-by-dual.sh` for the multi-vendor extension; it validates trailers only and cannot enforce the author line.
+- **Attribution names the true contributor** (global rule §7). The agent is `author` *and* committer of work it wrote — `claude-agent <noreply@anthropic.com>`, `codex-agent <noreply@openai.com>` — and the `Co-Authored-By` trailer names the exact model. The Coordinator App identity is scoped to PR/comment authorship (task 0010) and is never a git author, because a local commit does not authenticate as the App. Trailers are checked by the user-level `co-authored-by` hook and read by the merge gate; neither can enforce the author line.
 - **Dogfooding.** This repo's own `AGENTS.md` (this file) is the canonical example of what the toolkit produces. If the template in `templates/AGENTS.md.tmpl` drifts from this file, fix the template.
 
 ## Convention spec
@@ -91,8 +90,8 @@ Quick pointers:
   `~/.agents/continuity/` store and is never committed wholesale.
 - **Branch-per-agent** — `agent/<initials>/<runtime>/<area>-<slug>` so `git branch --list 'agent/te/codex/*'` filters per runtime.
 - **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
-- **Multi-vendor attribution** — [`hooks/co-authored-by-dual.sh`](hooks/co-authored-by-dual.sh) accepts `Co-Authored-By: <Claude|Codex|Mistral>`, `Assisted-by:`, or `Codex-Generated:`.
-- **Worktree lifecycle** — Claude-track hooks live in `~/.claude/hooks/` and [`hooks/worktree-{create,remove}.sh`](hooks/) (stubs today, Track 1 #3).
+- **Multi-vendor attribution** — `Co-Authored-By: <model> <noreply@vendor>` per the shared attribution policy; the user-level `co-authored-by` hook checks it on every commit, and the merge gate reads the vendor from each PR commit's author e-mail or trailer.
+- **Worktree lifecycle** — one worktree per writing session. Claude Code's `claude -w` or `git worktree add` creates it; the repo ships no worktree hook.
 - **Agent-as-CI-bot** — risk-tier × lens × model matrix in `.github/workflows/agent-review.yml` (Track 1 #6, separate session).
 
 ## Tracks

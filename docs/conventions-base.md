@@ -110,7 +110,7 @@ Worktree path (Claude default, others may differ): `.claude/worktrees/<slug>`.
 
 **Concurrent writing sessions never share a working tree.** This binds every runtime, as [`governance/session-governance.md`](governance/session-governance.md) §11 already states. A tree is handed off or resumed by one session at a time; it is never written by two sessions at once. Reviews run in a detached worktree at the exact reviewed head. Decided by Tobias 2026-10-05 as a consolidation of the existing rule, not a new one; the decision record is `docs/decisions/phase6-one-worktree-per-agent-binds-all-runtimes-2026-10-05.md`, landing with pull request #127.
 
-Implementation: `~/.claude/hooks/worktree-{create,remove}.sh` — global-canonical hooks per `multi-agentic/CLAUDE.md` § Files that must match other files. Per-repo behaviour overrides via `~/.claude/worktree-config/<repo>.env`.
+Implementation: Claude Code's built-in worktree handling (`claude -w`); other runtimes use `git worktree add`. No worktree hook is shipped. The earlier `hooks/worktree-{create,remove}.sh` were removed on 2026-11-05.
 
 ## <a id="writer-reviewer"></a>7. Writer/reviewer pattern
 
