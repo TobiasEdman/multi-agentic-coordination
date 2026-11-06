@@ -239,7 +239,7 @@ Reserve `claude/<slug>`, `copilot/<slug>`, `codex/<slug>` for **fully autonomous
 └── settings.json                          # WorktreeCreate/Remove block
 ```
 
-Claude-track hooks are adapted from `tfriedel/claude-worktree-hooks` (MIT) — see [v1 details](https://github.com/anthropics/claude-code/issues) for the exact shell code (unchanged from v1 §B.2). Macports fixes (`md5 -q` / `awk -F=` / `uv sync`) remain.
+*(2026-11-05: these hooks were removed. The upstream repository grants no license, and nothing in the toolkit depended on them.)* Claude-track hooks are adapted from `tfriedel/claude-worktree-hooks` — see [v1 details](https://github.com/anthropics/claude-code/issues) for the exact shell code (unchanged from v1 §B.2). Macports fixes (`md5 -q` / `awk -F=` / `uv sync`) remain.
 
 ### B.3 Files (Codex track + Mistral track)
 

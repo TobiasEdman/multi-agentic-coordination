@@ -51,7 +51,7 @@ The trailer names the **exact model** as the runtime reports it, not the
 generic vendor name — a generic `Co-Authored-By: Claude` under-specifies who
 wrote the change and defeats the point of the trailer.
 
-Validation: [`hooks/co-authored-by-dual.sh`](../hooks/co-authored-by-dual.sh) accepts any of the patterns above. Use it as a `git commit-msg` hook (per agent session) or as a CI check (per PR commit). Single-vendor repos can keep using `~/.claude/hooks/co-authored-by.sh`; this hook is what survives the move to multi-vendor.
+Validation: the user-level `co-authored-by` hook checks it on every commit, and the merge gate reads the vendor from each PR commit's author e-mail or trailer. The repository no longer ships `hooks/co-authored-by-dual.sh`: it was never wired into any repository or CI, so it was removed on 2026-11-05.
 
 ## <a id="branch-per-agent-extended"></a>3. Branch-per-agent (runtime-aware)
 

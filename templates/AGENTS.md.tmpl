@@ -58,7 +58,7 @@ way to reach anyone, however well documented.
 - **Verify-artefakt before declaring done.** Per global rule §6: every non-trivial change ships with a passing test, a confirming command output, or an explicit "I cannot verify in this environment" note.
 - **Attribution names the true contributor** (global rule §7). The agent is `author` *and* committer of work it wrote — `claude-agent <noreply@anthropic.com>`, `codex-agent <noreply@openai.com>` — and the `Co-Authored-By` trailer names the exact model.
 <!--IF multi-agent-->
-- **Multi-vendor trailers.** This repo coordinates more than one runtime; see `hooks/co-authored-by-dual.sh` for the validation hook that accepts Claude / Codex / Mistral trailer forms.
+- **Multi-vendor trailers.** This repo coordinates more than one runtime; each commit names the exact model in a `Co-Authored-By` trailer with the vendor's noreply address.
 <!--/IF multi-agent-->
 
 ## Convention spec
@@ -72,8 +72,8 @@ Quick pointers:
 - **Durable handoffs** — `.agents/handoffs/<task-id>/*.json`, immutable and schema-valid. Personal Claude/Codex checkpoint history stays in the shared local `~/.agents/continuity/` store and is not committed wholesale.
 - **Branch-per-agent** — `agent/<initials>/<runtime>/<area>-<slug>` so `git branch --list 'agent/te/codex/*'` filters per runtime.
 - **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
-- **Multi-vendor attribution** — `hooks/co-authored-by-dual.sh` accepts `Co-Authored-By: <Claude|Codex|Mistral>`, `Assisted-by:`, or `Codex-Generated:`.
-- **Worktree lifecycle** — repo-canonical `hooks/worktree-{create,remove}.sh`, registered via project-scoped `.claude/settings.json` (these `WorktreeCreate`/`WorktreeRemove` events are not valid at user-global scope). Per-user behaviour override at `~/.claude/worktree-config/{{NAME}}.env`. The hook does **not** install dependencies — agents must run the build & test commands themselves on first entry into a fresh worktree.
+- **Multi-vendor attribution** — `Co-Authored-By: <model> <noreply@vendor>`; the merge gate reads the vendor from each commit.
+- **Worktree lifecycle** — one worktree per writing session, created by Claude Code's `claude -w` or by `git worktree add`. Nothing installs dependencies: agents run the build & test commands themselves on first entry into a fresh worktree.
 - **Agent-as-CI-bot** — risk-tier × lens × model matrix in `.github/workflows/agent-review.yml`.
 <!--/IF multi-agent-->
 <!--IF single-agent-->
@@ -84,7 +84,7 @@ Quick pointers:
 
 - **Branch-per-agent** — `agent/<initials>/<area>-<slug>`. Reserved `claude/<slug>` for fully autonomous PRs.
 - **Writer/reviewer pattern** — three vendor-neutral reviewer prompts in [`.agents/prompts/`](.agents/prompts/) (pragmatic / security / docs lenses).
-- **Worktree lifecycle** — repo-canonical `hooks/worktree-{create,remove}.sh`, registered via project-scoped `.claude/settings.json` (these `WorktreeCreate`/`WorktreeRemove` events are not valid at user-global scope). Per-user behaviour override at `~/.claude/worktree-config/{{NAME}}.env`. The hook does **not** install dependencies — agents must run the build & test commands themselves on first entry into a fresh worktree.
+- **Worktree lifecycle** — one worktree per writing session, created by Claude Code's `claude -w` or by `git worktree add`. Nothing installs dependencies: agents run the build & test commands themselves on first entry into a fresh worktree.
 - **Agent-as-CI-bot** — risk-tier × lens matrix in `.github/workflows/agent-review.yml`.
 <!--/IF single-agent-->
 <!--IF multi-agent-->

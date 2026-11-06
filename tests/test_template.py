@@ -116,7 +116,7 @@ def test_multi_agent_render_includes_extension_pointer(template_text: str) -> No
     assert "conventions-multi-agent.md" in out
     assert "conventions-base.md" in out
     assert ".agents/tasks/" in out
-    assert "co-authored-by-dual.sh" in out
+    assert "Multi-vendor attribution" in out
     assert "## Tracks" in out
     assert "Multi-vendor trailers." in out
 
@@ -127,7 +127,7 @@ def test_single_agent_render_omits_multi_agent_pieces(template_text: str) -> Non
     # Multi-agent-only artefacts must not leak in:
     assert "conventions-multi-agent.md" in out  # OK — appears in the negation phrase
     assert ".agents/tasks/" not in out
-    assert "co-authored-by-dual.sh" not in out
+    assert "Multi-vendor attribution" not in out
     assert "## Tracks" not in out
     assert "Multi-vendor trailers." not in out
     # Sanity: the single-agent prose appears
