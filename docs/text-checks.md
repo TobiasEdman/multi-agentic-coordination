@@ -57,8 +57,20 @@ secret in a frozen copy is still a leak. The configuration is validated
 before any check runs: an unknown key, a value of the wrong type, an empty
 `text_globs` or `forbidden_globs`, a malformed rule, an invalid regular
 expression or unreadable JSON exits with code 2 and no findings, so a broken
-configuration cannot pass as a clean run. Glob patterns must be relative to
-the repository root. A `--root` that is not an existing directory also exits 2.
+configuration cannot pass as a clean run. The same holds for a list the
+configuration sets that, as a whole, matches no file once `exclude_dirs`
+apply, checked for each check that runs: `text_globs` (outside `frozen_dirs`)
+for the reference and link checks, and `forbidden_globs` (at least one
+non-binary file) for the forbidden scan. So `"text_globs": ["**/*.mdd"]` fails
+instead of switching the checks off. Not caught: one mistyped pattern among
+others that still match (`["**/*.mdd", "**/*.tex"]` selects only `.tex`
+files, so the link check, which reads Markdown, has nothing to read), and
+exclusions that remove every file a default would select. The defaults may
+match nothing, so the workflow still runs unedited on an empty repository. A
+key copied from the example above counts as set, even when it equals the
+default, so an empty repository that copies the example exits 2 until it has a
+matching file. Glob patterns must be relative to the repository root. A
+`--root` that is not an existing directory also exits 2.
 
 The configuration file itself is scanned only for the built-in secret
 patterns: it declares the repository's own `forbidden` patterns, so matching

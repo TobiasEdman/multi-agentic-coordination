@@ -27,7 +27,12 @@ frozen directories included), independent of the citation inputs.
 
 The whole configuration is validated before any check runs. A wrong type, an
 empty file selection, an unknown key or an invalid regex exits 2, so a broken
-configuration can never pass as a clean run.
+configuration can never pass as a clean run. So does a list the configuration
+sets that, as a whole, matches no file once exclusions apply, for each check
+that runs: ``text_globs`` for the reference and link checks, ``forbidden_globs``
+(non-binary files) for the forbidden scan. One mistyped pattern among others
+that still match is not caught. The defaults may match nothing, so the workflow
+still runs unedited on an empty repository.
 """
 from __future__ import annotations
 
@@ -112,6 +117,7 @@ class Finding:
 
 def load_config(root: Path, config_path: Path | None) -> dict:
     config = dict(DEFAULTS)
+    configured: frozenset[str] = frozenset()
     if config_path is None:
         candidate = root / ".agents" / "text-checks.json"
         config_path = candidate if candidate.is_file() else None
@@ -123,8 +129,10 @@ def load_config(root: Path, config_path: Path | None) -> dict:
         if unknown:
             raise ValueError(f"unknown text-checks config keys: {sorted(unknown)}")
         config.update(loaded)
+        configured = frozenset(loaded)
     validated = validate_config(config)
     validated["_config_path"] = config_path.resolve() if config_path is not None else None
+    validated["_configured"] = configured
     return validated
 
 
@@ -475,6 +483,17 @@ CHECKS = {
 
 
 def run(root: Path, config: dict, checks: list[str]) -> list[Finding]:
+    # Only selections the repository configured: a default may match nothing.
+    configured = config.get("_configured", frozenset())
+    uses_text = bool({"references", "links"}.intersection(checks))
+    if "text_globs" in configured and uses_text and not _files(
+        root, config["text_globs"], config, skip_frozen=True
+    ):
+        raise ValueError("'text_globs' selected no files after exclusions")
+    if "forbidden_globs" in configured and "forbidden" in checks:
+        candidates = _files(root, config["forbidden_globs"], config, skip_frozen=False)
+        if not any(not _is_binary(path) for path in candidates):
+            raise ValueError("'forbidden_globs' selected no non-binary files after exclusions")
     findings: list[Finding] = []
     for name in checks:
         findings.extend(CHECKS[name](root, config))

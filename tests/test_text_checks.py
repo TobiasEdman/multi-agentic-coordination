@@ -516,3 +516,95 @@ def test_sibling_or_new_list_markers_still_end_the_item_paragraph(tmp_path, caps
     root = _repo(tmp_path, {"README.md": content})
     code, findings = _run_json(root, capsys, "--check", "links")
     assert code == 1 and [(f["path"], f["line"]) for f in findings] == [("README.md", line)]
+
+
+# ------------------------------- regression from consumer-b PR #5 review
+#
+# Codex BLOCK of 4 November 2026: a non-empty glob list that matched no file
+# disabled its checks and the run passed with zero findings. Ported from the
+# reviewed proposal in that review's record, narrowed to selections the
+# configuration sets (Tobias, 9 November 2026): the defaults may match nothing,
+# so the template still runs unedited on an empty repository.
+
+
+def _run_selection(tmp_path: Path, capsys, files: dict, config: dict | None = None,
+                   checks: tuple[str, ...] = ()) -> tuple[int, str, str]:
+    # The configuration lives outside the root so it never enters a selection.
+    root = tmp_path / "repo"
+    root.mkdir(parents=True)
+    for relative, content in files.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content if isinstance(content, bytes) else content.encode())
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config or {}))
+    argv = ["--root", str(root), "--config", str(config_path), "--json"]
+    for check in checks:
+        argv += ["--check", check]
+    code = text_checks.main(argv)
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+@pytest.mark.parametrize("key", ["text_globs", "forbidden_globs"])
+def test_glob_matching_no_file_is_a_configuration_error(tmp_path, capsys, key):
+    code, _, err = _run_selection(tmp_path, capsys, {"README.md": "# Valid text\n"}, {key: ["**/*.mdd"]})
+    assert code == 2 and key in err
+
+
+def test_both_mistyped_selections_still_fail(tmp_path, capsys):
+    files = {"README.md": "[missing](absent.md)\nREVIEW_SENTINEL\n"}
+    config = {"text_globs": ["**/*.mdd"], "forbidden_globs": ["**/*.mdd"]}
+    code, _, err = _run_selection(tmp_path, capsys, files, config)
+    assert code == 2 and "text_globs" in err
+
+
+@pytest.mark.parametrize("key,check", [("text_globs", "links"), ("forbidden_globs", "forbidden")])
+def test_exclusions_cannot_empty_a_configured_selection(tmp_path, capsys, key, check):
+    files = {"build/README.md": "# Excluded\n"}
+    code, _, err = _run_selection(tmp_path, capsys, files, {key: ["**/*.md"]}, checks=(check,))
+    assert code == 2 and key in err
+
+
+def test_frozen_text_does_not_count_as_link_scope(tmp_path, capsys):
+    files = {"submitted/README.md": "[old](missing.md)\n"}
+    code, _, err = _run_selection(tmp_path, capsys, files, {"text_globs": ["**/*.md"]}, checks=("links",))
+    assert code == 2 and "text_globs" in err
+
+
+def test_default_selections_may_match_nothing(tmp_path, capsys):
+    code, out, err = _run_selection(tmp_path, capsys, {"build/README.md": "# Excluded\n"})
+    assert code == 0 and json.loads(out)["findings"] == [], err
+
+
+def test_frozen_content_stays_in_forbidden_scope(tmp_path, capsys):
+    code, out, _ = _run_selection(
+        tmp_path, capsys, {"submitted/README.md": "REVIEW_SENTINEL\n"},
+        {"forbidden": [{"pattern": "REVIEW_SENTINEL"}]}, checks=("forbidden",),
+    )
+    assert code == 1 and [f["check"] for f in json.loads(out)["findings"]] == ["forbidden"]
+
+
+def test_binary_only_configured_forbidden_scope_is_rejected(tmp_path, capsys):
+    files = {"image.bin": b"binary\x00content"}
+    code, _, err = _run_selection(tmp_path, capsys, files, {"forbidden_globs": ["**/*"]}, checks=("forbidden",))
+    assert code == 2 and "forbidden_globs" in err
+
+
+def test_only_the_checks_that_run_need_files(tmp_path, capsys):
+    files = {"notes.txt": "Clean text\n"}
+    code, _, err = _run_selection(tmp_path, capsys, files, {"text_globs": ["**/*.mdd"]}, checks=("forbidden",))
+    assert code == 0, err
+    code, _, err = _run_selection(
+        tmp_path / "second", capsys, files,
+        {"text_globs": ["**/*.mdd"], "forbidden_globs": ["**/*.mdd"]}, checks=("structure",),
+    )
+    assert code == 0, err
+
+
+def test_valid_selection_still_reports_violations(tmp_path, capsys):
+    code, out, _ = _run_selection(
+        tmp_path, capsys, {"README.md": "[missing](absent.md)\nREVIEW_SENTINEL\n"},
+        {"forbidden": [{"pattern": "REVIEW_SENTINEL"}]},
+    )
+    assert code == 1 and {f["check"] for f in json.loads(out)["findings"]} == {"links", "forbidden"}
