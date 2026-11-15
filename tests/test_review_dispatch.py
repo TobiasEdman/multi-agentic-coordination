@@ -454,10 +454,12 @@ class ProbeRunner:
         self.control = control
         self.write = write if write is not None else self.DENIED
         self.calls = []
+        self.cwds = []
 
     def __call__(self, argv, **kwargs):
         argv = list(argv)
         self.calls.append(argv)
+        self.cwds.append(kwargs.get("cwd"))
         if self.timeout:
             raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
         if Path(argv[0]).name == "claude":
@@ -615,6 +617,31 @@ def test_the_protocol_digest_moves_with_the_protocol_and_the_effective_command(m
     assert rd.probe_protocol_digest("codex", {"max_minutes": 1}) != base
 
 
+def test_codex_probe_reads_a_sibling_of_its_neutral_working_directory(tmp_path):
+    """Task 0123. Mutant: a control read inside the working directory never shows the run reaches the candidate."""
+    runner = ProbeRunner()
+    rd.capability_probe(CODEX_ID, {"max_minutes": 1}, cache_root=tmp_path, runner=runner)
+    control, target = (Path(argv[-1]) for argv in runner.calls)
+    cwd = Path(runner.cwds[0])
+    assert runner.cwds == [str(cwd), str(cwd)]
+    # As in a run: the model starts in a neutral directory and reads a sibling.
+    assert control.parent == target.parent == cwd.parent / "candidate"
+    assert cwd not in control.parents
+
+
+def test_a_success_from_the_in_directory_probe_is_not_reused(tmp_path, monkeypatch):
+    """Task 0123. Mutant: keeping the earlier label reuses a probe that only read inside its directory."""
+    config = {"max_minutes": 1}
+    earlier = "sandbox-read-control-and-denied-write/2"  # pinned here, never read from the constant
+    with monkeypatch.context() as patch:
+        patch.setitem(rd.PROBE_PROTOCOL, "codex", earlier)
+        rd.capability_probe(CODEX_ID, config, cache_root=tmp_path, runner=ProbeRunner())
+    assert rd.PROBE_PROTOCOL["codex"] != earlier
+    runner = ProbeRunner()
+    rd.capability_probe(CODEX_ID, config, cache_root=tmp_path, runner=runner)
+    assert [argv[argv.index("--") + 1] for argv in runner.calls] == ["/bin/cat", "/usr/bin/touch"]
+
+
 def test_the_context_runs_the_probe_before_a_launch_but_not_for_a_dry_run(repo):
     seen = []
     context = _context(repo, FakeRunner(), FakeGitHub(repo), probe=lambda identity, config: seen.append(identity))
@@ -654,6 +681,18 @@ def test_prompt_marks_candidate_content_untrusted(repo):
     assert "/e/diff.patch" in prompt and "you have no shell" in prompt.lower()
     assert repo.base in prompt and repo.head in prompt
     assert "VERDICT: PASS" in prompt and "VERDICT: NEEDS_CHANGES" in prompt
+
+
+def test_each_runtime_is_told_how_it_reads_the_evidence(repo):
+    """Task 0123. Mutant: the shared "you have no shell" line left Codex nothing to read with (#317)."""
+    assert set(rd.READ_INSTRUCTIONS) == set(rd.RUNTIMES)
+    evidence = ("quality", Path("/w"), Path("/e"), "Title", "request")
+    claude = rd.build_prompt(_request(repo), *evidence)
+    codex = rd.build_prompt(_request(repo, runtime="codex", author_runtime="claude"), *evidence)
+    assert "Read both with your file tools; you have no shell." in claude
+    assert "read-only shell commands" in codex and "no shell" not in codex
+    for prompt in (claude, codex):
+        assert "Do not post, push, edit or write anything" in prompt
 
 
 # --- dispatch: dry run ---------------------------------------------------- #

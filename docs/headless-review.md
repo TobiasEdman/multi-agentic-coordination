@@ -31,9 +31,12 @@ gets a posted verdict without anyone keeping a session open.
    tool call, so the run must stop at the turn cap, and when the model is an
    alias such as `opus` every model the run reports must contain it. For
    Codex no model is asked anything: `codex sandbox` runs our own read
-   control and write attempt under the same read-only policy, and the read
-   must succeed with the exact content while the write fails with the
-   sandbox's denial and leaves no file. A model asked to write can decline
+   control and write attempt under the same read-only policy, laid out as a
+   run is. From a neutral working directory, the read of a file in a sibling
+   directory must succeed with the exact content, while a write into that
+   sibling fails with the sandbox's denial and leaves no file. The sibling
+   stands for the candidate tree and the preserved diff, which a run reads
+   outside its working directory. A model asked to write can decline
    or answer without running anything, and a denied command does not appear
    in `codex exec --json` events, so a model run proves nothing about the
    sandbox. A dry run skips the probe, since it starts nothing.
@@ -119,7 +122,12 @@ deleting files:
 - Codex: `codex exec --sandbox read-only --ephemeral --ignore-rules
   --ignore-user-config --skip-git-repo-check --cd <neutral directory>`. The
   policy is the first part of the stdin prompt, since `codex exec` has no
-  system-prompt flag.
+  system-prompt flag. Codex has no file reader except its shell, so the
+  prompt tells it to read the candidate tree and the diff with read-only
+  shell commands. The read-only sandbox lets those commands read files
+  outside the working directory and refuses writes. `--add-dir` is not used: codex-cli documents it
+  as additional *writable* directories. Until task 0123 the prompt told
+  every runtime it had no shell, and the Codex review of #317 read nothing.
 - Environment: the child gets only what its CLI needs to find its own login
   (`HOME`, `PATH`, `TMPDIR`, locale, `USER`, `LOGNAME`, `SHELL` and the macOS
   security-session variable the keychain needs). The Coordinator App
