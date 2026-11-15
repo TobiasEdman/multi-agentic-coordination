@@ -14,6 +14,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -1144,6 +1145,36 @@ def test_cli_dry_run_reports_without_credentials(repo, monkeypatch):
         "dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--runtime", "mistral", "--dry-run",
     ])
     assert bad_runtime.exit_code == 2
+
+
+def test_cli_text_output_prints_each_row_and_what_a_dry_run_would_run(repo, monkeypatch):
+    """Task 0123. Mutant: printing row['lens'], a key no row carries, crashed every text run with KeyError."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    monkeypatch.setattr(queue_state, "read_queue", lambda owner, repository, repo_root: [_row(repo)])
+    monkeypatch.setattr(rd, "precheck", lambda runtime, config, runner=None, binary=None: rd.RuntimeIdentity(
+        runtime, "/x/" + runtime, "2.1.293"))
+    monkeypatch.delenv("AGENTIC_GITHUB_INSTALLATION_ID", raising=False)
+    monkeypatch.setenv("HOME", str(repo.home))
+    real = rd.dispatch
+
+    def with_a_skipped_row(context, **kwargs):
+        return [*real(context, **kwargs), rd._row(_request(repo, number=8), "skipped", "not allowed")]
+
+    monkeypatch.setattr(rd, "dispatch", with_a_skipped_row)
+    arguments = ["dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--dry-run"]
+    pending, skipped = json.loads(CliRunner().invoke(cli_module.app, [*arguments, "--json"]).output)
+    assert skipped["state"] == "skipped" and "commands" not in skipped
+    text = CliRunner().invoke(cli_module.app, arguments)
+    assert text.exit_code == 0, text.output
+    assert text.output.splitlines() == [
+        f"#7    claude/quality head={repo.head[:12]} pending: dry run: nothing started, nothing posted",
+        f"      journal  {pending['journal']}",
+        f"      worktree {pending['worktree']}",
+        f"      quality: {shlex.join(pending['commands']['quality'])}",
+        f"#8    claude/quality head={repo.head[:12]} skipped: not allowed",
+    ]
 
 
 def test_an_unreadable_repository_identity_is_a_refusal_not_a_crash(repo, monkeypatch):
