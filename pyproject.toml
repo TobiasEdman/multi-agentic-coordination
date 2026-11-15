@@ -14,7 +14,9 @@ authors = [
 # rollout W1.3 for the rationale.
 dependencies = [
     "click>=8.1,<9",
-    "typer>=0.12,<1",
+    # typer 0.29 requires pydantic, which the release lock's verified runtime
+    # closure does not contain. Raising this bound is a release decision.
+    "typer>=0.12,<0.29",
     "jsonschema>=4.0,<5",
     # The merge gate refuses a decision that renders back to the bound
     # payload, so it needs a CommonMark reader. Already present transitively
