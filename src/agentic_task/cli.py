@@ -21,6 +21,7 @@ import os
 import posixpath
 import re
 import secrets
+import shlex
 import stat
 import subprocess
 import sys
@@ -517,9 +518,15 @@ def dispatch_command(
         typer.echo("no request is waiting for a headless review")
     for row in results:
         typer.echo(
-            f"#{row['number']:<4} {row['runtime']}/{row['lens']} head={row['head_sha'][:12]}"
+            f"#{row['number']:<4} {row['runtime']}/{','.join(row['lenses'])} head={row['head_sha'][:12]}"
             f" {row['state']}: {row['reason'] or ''}"
         )
+        # A pending dry-run row carries what would run (docs/headless-review.md).
+        if "commands" in row:
+            typer.echo(f"      journal  {row['journal']}")
+            typer.echo(f"      worktree {row['worktree']}")
+            for lens, command in row["commands"].items():
+                typer.echo(f"      {lens}: {shlex.join(command)}")
 
 
 @app.command()
