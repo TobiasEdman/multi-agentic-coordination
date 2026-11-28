@@ -338,9 +338,10 @@ def _is_app_branch_update(repo: Path, sha: str, branch_commits: set[str]) -> boo
     this is hygiene, like the trailer check, not proof of who made it.
     """
     # GitHub signs the commit; log.showSignature would prepend gpg lines.
-    fields = _git(
-        repo, "log", "-1", "--no-show-signature", "--format=%P%n%ae%n%ce%n%T", sha,
-    ).stdout.split("\n")
+    read = _git(repo, "log", "-1", "--no-show-signature", "--format=%P%n%ae%n%ce%n%T", sha)
+    fields = read.stdout.split("\n")
+    if read.returncode != 0 or len(fields) < 4:
+        return False
     parents, (author, committer, tree) = tuple(fields[0].split()), fields[1:4]
     user = _NOREPLY_USER_ID.fullmatch(author)
     if user is None or committer != _GITHUB_COMMITTER:

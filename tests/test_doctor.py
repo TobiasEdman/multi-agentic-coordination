@@ -19,6 +19,7 @@ from typer.testing import CliRunner
 from agentic_task.cli import app
 from agentic_task.doctor import (
     _contains_placeholder_digest,
+    _is_app_branch_update,
     check_branch_and_trailers,
     check_review_profile,
     check_toolchain_provenance,
@@ -410,7 +411,7 @@ def test_bot_named_only_in_the_message_is_error(tmp_path: Path, merge: bool) -> 
     claim = (f"Merge branch 'main' into {BRANCH}\n\nAuthor: {BOT[0]} <{BOT[1]}>\n"
              f"Committer: {GITHUB[0]} <{GITHUB[1]}>")
     if merge:
-        _merge(repo, [head, base], author=AGENT, message=claim)
+        _merge(repo, [head, base], author=AGENT, committer=AGENT, message=claim)
     else:
         _agent_commit(repo, claim)
     assert _codes(check_branch_and_trailers(repo)) == MISSING
@@ -423,8 +424,10 @@ NOT_AN_UPDATE = {
         "other-app[bot]", "322525577+other-app[bot]@users.noreply.github.com")},
     "bot-name-agent-address": lambda repo, head, base: {
         "parents": [head, base], "author": (BOT[0], AGENT[1])},
-    "one-parent": lambda repo, head, base: {
+    "one-parent-on-the-branch": lambda repo, head, base: {
         "parents": [head], "tree": _rev(repo, f"{base}^{{tree}}")},
+    "one-parent-on-the-base": lambda repo, head, base: {
+        "parents": [base], "tree": _rev(repo, f"{base}^{{tree}}")},
     # The App's landing-commit shape: the predicate refuses the order.
     "base-then-head": lambda repo, head, base: {"parents": [base, head]},
     "no-parent-on-the-branch": lambda repo, head, base: {
@@ -453,6 +456,10 @@ def test_bot_authored_commit_that_is_not_the_update_is_error(tmp_path: Path, cas
     findings = check_branch_and_trailers(repo)
     assert _codes(findings) == MISSING
     assert all(f.message.startswith(sha[:9]) for f in findings)
+
+
+def test_unreadable_commit_is_not_the_update(tmp_path: Path) -> None:
+    assert _is_app_branch_update(_repo(tmp_path), "0" * 40, set()) is False
 
 
 def test_bot_authored_conflicted_merge_is_error(tmp_path: Path) -> None:

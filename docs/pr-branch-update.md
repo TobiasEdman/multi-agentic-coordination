@@ -155,6 +155,12 @@ before running doctor: against a stale local `origin/main`, an update's base
 parent counts as a branch commit, and doctor reports the trailer errors as
 before. Git older than 2.38 does the same.
 
+`git merge-tree --write-tree` writes the merged tree's objects to the
+repository's object store, so the check needs a writable store and the
+full history of both parents. A read-only checkout, or a shallow clone
+without the merge base, fails closed: the update gets the trailer errors as
+before. A partial clone may fetch missing blobs from its remote.
+
 ## Why this preserves reviewer independence
 
 `verdict_publication.commit_runtimes` reads each PR commit's author e-mail
