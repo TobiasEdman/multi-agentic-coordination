@@ -156,10 +156,11 @@ parent counts as a branch commit, and doctor reports the trailer errors as
 before. Git older than 2.38 does the same.
 
 `git merge-tree --write-tree` writes the merged tree's objects to the
-repository's object store, so the check needs a writable store and the
-full history of both parents. A read-only checkout, or a shallow clone
-without the merge base, fails closed: the update gets the trailer errors as
-before. A partial clone may fetch missing blobs from its remote.
+repository's object store, and it needs the parents' merge base. In a
+read-only checkout it may fail, and a shallow clone without the merge base
+does fail. Either way the check fails closed: the update gets the trailer
+errors as before, and nothing is wrongly exempt. A partial clone may fetch
+missing blobs from its remote.
 
 ## Why this preserves reviewer independence
 
