@@ -120,15 +120,47 @@ decision with `--expected-head` set to the head you have just inspected.
   carry a review forward. The update creates a new head. Any verdict or human
   approval bound to the old head no longer applies, and the review must bind
   the new head.
-- **The author and parent order are expected, not yet observed.** GitHub's
-  documentation states neither. The bot noreply author is how the App's
-  existing integration commits are recorded, and head-then-base is the order
-  of a branch update created through the web UI. This repository has not yet
-  observed an App-initiated update live. If GitHub records another author or
-  order, the command reports `uncertain` rather than success, and the checks
-  must be revisited against that first live receipt.
+- **The author and parent order are observed, not documented.** GitHub's
+  documentation states neither. All 68 App update commits in this
+  repository's history on 2026-11-16, from `a741d3b0` on #226 (2026-10-20) to
+  `5e7aa847` on #325, have the bot noreply author, the committer
+  `GitHub <noreply@github.com>`, head then base as parents, the message
+  `Merge branch 'main' into <head>` with no body, and the tree of the
+  conflict-free merge of their parents. If GitHub ever records another
+  author or order, the command reports `uncertain` rather than success.
 - No rebase, force-push, landing on the protected branch, or integration.
   Same-repository `agent/*` heads only.
+
+## Doctor
+
+`agentic-task doctor` requires `Verified-by:` and `Co-Authored-By:` trailers
+on every commit of an agent branch, and the update commit has neither. Doctor
+skips the trailer checks for a commit that passes the transport's own
+predicate, `github_app.branch_update_mismatch`. Doctor binds the head to the
+commit's one parent on the branch and the base to its one parent on the
+base, and the predicate then requires exactly those two parents, head first,
+and the bot's noreply address as author. The bot is the Coordinator login;
+the numeric id in its address is not checked, because doctor is offline and
+update-branch reads the id live. Doctor also requires that:
+
+- the committer is `noreply@github.com`, which keeps out merges made locally
+  under the bot's name, as four in this repository's history were;
+- the tree is the conflict-free merge of the two parents, from
+  `git merge-tree --write-tree` (git 2.38 or later), so the commit has no
+  change of its own.
+
+Author and committer are only text in a local commit, so none of this proves
+who made it. It is hygiene, like the trailer check itself. Fetch the base
+before running doctor: against a stale local `origin/main`, an update's base
+parent counts as a branch commit, and doctor reports the trailer errors as
+before. Git older than 2.38 does the same.
+
+`git merge-tree --write-tree` writes the merged tree's objects to the
+repository's object store, and it needs the parents' merge base. In a
+read-only checkout it may fail, and a shallow clone without the merge base
+does fail. Either way the check fails closed: the update gets the trailer
+errors as before, and nothing is wrongly exempt. A partial clone may fetch
+missing blobs from its remote.
 
 ## Why this preserves reviewer independence
 

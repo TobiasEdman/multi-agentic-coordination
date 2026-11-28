@@ -25,7 +25,9 @@ import subprocess
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from agentic_task import pull_integration as _integration
 from agentic_task.channels import inventory_problems, load_inventory
+from agentic_task.github_app import bot_noreply_email, branch_update_mismatch
 
 # Floating action refs are tolerated in general (warning) but not in a
 # workflow that can mint an app token: a moved tag then runs arbitrary
@@ -50,6 +52,10 @@ _VENDOR_DOMAINS: tuple[tuple[str, str], ...] = (
     ("mistral", "mistral.ai"),
 )
 _AGENT_RUNTIMES = {"claude", "codex", "mistral"}
+# Read only for the numeric user id; branch_update_mismatch checks the rest.
+_NOREPLY_USER_ID = re.compile(r"([1-9][0-9]{0,9})\+[^@\s]+@users\.noreply\.github\.com")
+# The committer GitHub records on a merge it makes server-side.
+_GITHUB_COMMITTER = "noreply@github.com"
 _ZERO_DIGEST = re.compile(r"^(?:0{40}|0{64})$")
 _MAX_TOOLCHAIN_LOCK_BYTES = 1024 * 1024
 _MAX_TOOLCHAIN_LOCK_DEPTH = 128
@@ -319,6 +325,41 @@ def _contains_placeholder_digest(value: object) -> bool:
     return False
 
 
+def _is_app_branch_update(repo: Path, sha: str, branch_commits: set[str]) -> bool:
+    """Whether ``sha`` is the merge ``agentic-task author update-branch`` makes.
+
+    ``branch_commits`` is base..HEAD. The commit is GitHub's, authored by the
+    Coordinator bot, and carries no trailers by design (task 0081). It must
+    pass the transport's own confirmation predicate, with the head bound to
+    its one parent on the branch and the base to its one parent on the base,
+    so the predicate decides the parent count and order. The committer check
+    keeps out merges made locally under the bot's name, and the tree check
+    means the commit carries no change of its own. Identity here is text:
+    this is hygiene, like the trailer check, not proof of who made it.
+    """
+    # GitHub signs the commit; log.showSignature would prepend gpg lines.
+    read = _git(repo, "log", "-1", "--no-show-signature", "--format=%P%n%ae%n%ce%n%T", sha)
+    fields = read.stdout.split("\n")
+    if read.returncode != 0 or len(fields) < 4:
+        return False
+    parents, (author, committer, tree) = tuple(fields[0].split()), fields[1:4]
+    user = _NOREPLY_USER_ID.fullmatch(author)
+    if user is None or committer != _GITHUB_COMMITTER:
+        return False
+    # A parent of a base..HEAD commit is either in base..HEAD or on the base.
+    heads = [parent for parent in parents if parent in branch_commits]
+    bases = [parent for parent in parents if parent not in branch_commits]
+    if len(heads) != 1 or len(bases) != 1:
+        return False
+    if branch_update_mismatch(
+        parents, author, head_sha=heads[0], base_sha=bases[0],
+        bot_email=bot_noreply_email(int(user.group(1)), _integration._BOT_LOGIN),
+    ):
+        return False
+    merged = _git(repo, "merge-tree", "--write-tree", *parents)
+    return merged.returncode == 0 and merged.stdout.split("\n", 1)[0] == tree
+
+
 def check_branch_and_trailers(repo: Path) -> list[Finding]:
     findings: list[Finding] = []
     branch = _git(repo, "branch", "--show-current").stdout.strip()
@@ -350,7 +391,10 @@ def check_branch_and_trailers(repo: Path) -> list[Finding]:
         )
         return findings
     revs = _git(repo, "rev-list", f"{base}..HEAD").stdout.split()
+    branch_commits = set(revs)
     for sha in revs:
+        if _is_app_branch_update(repo, sha, branch_commits):
+            continue
         body = _git(repo, "log", "-1", "--format=%B", sha).stdout
         short = sha[:9]
         if not _VERIFIED_TRAILER.search(body):

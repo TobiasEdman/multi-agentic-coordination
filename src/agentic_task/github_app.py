@@ -2245,7 +2245,27 @@ class PullBranchUpdateTarget(OperatorCommentTarget):
 
     @property
     def bot_email(self) -> str:
-        return f"{self.bot_id}+{self.bot_login}@users.noreply.github.com"
+        return bot_noreply_email(self.bot_id, self.bot_login)
+
+
+def bot_noreply_email(bot_id: int, bot_login: str) -> str:
+    """The author address GitHub records for a commit the App bot makes."""
+    return f"{bot_id}+{bot_login}@users.noreply.github.com"
+
+
+def branch_update_mismatch(parents: tuple[str, ...] | None, author_email: str | None, *,
+                           head_sha: str, base_sha: str, bot_email: str) -> str | None:
+    """Why a commit is not the App's update of ``head_sha`` with ``base_sha``.
+
+    ``None`` means it is: exactly the head then the base as parents, authored
+    by the bot. The transport applies this to GitHub's record of the new head,
+    and ``doctor`` to a merge on a local agent branch.
+    """
+    if parents != (head_sha, base_sha):
+        return "pull_branch_update_parents_unexpected"
+    if author_email != bot_email:
+        return "pull_branch_update_author_unexpected"
+    return None
 
 
 @dataclass(frozen=True)
@@ -2541,17 +2561,16 @@ class PullBranchUpdateTransport(GitHubAppTransport):
             return PullBranchUpdateResult(
                 "uncertain", new_head, observed, "pull_branch_update_commit_mismatch", email,
             )
-        if observed != (target.head_sha, target.base_sha):
-            # The head moved, but not to the bound head and base: someone else
-            # pushed, or the base advanced. Reconciliation, not a retry.
-            return PullBranchUpdateResult(
-                "uncertain", new_head, observed, "pull_branch_update_parents_unexpected", email,
-            )
-        if email != target.bot_email:
-            return PullBranchUpdateResult(
-                "uncertain", new_head, observed, "pull_branch_update_author_unexpected", email,
-            )
-        return PullBranchUpdateResult("confirmed", new_head, observed, None, email)
+        # Unexpected parents mean the head moved, but not to the bound head and
+        # base: someone else pushed, or the base advanced. Reconciliation, not
+        # a retry.
+        reason = branch_update_mismatch(
+            observed, email, head_sha=target.head_sha, base_sha=target.base_sha,
+            bot_email=target.bot_email,
+        )
+        return PullBranchUpdateResult(
+            "uncertain" if reason else "confirmed", new_head, observed, reason, email,
+        )
 
     def close_publisher(self) -> None:
         token, self._update_token = self._update_token, None
