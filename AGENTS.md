@@ -5,10 +5,12 @@
 
 ## Repo identity
 
-- **Name:** `multi-agentic`
+- **Name:** `multi-agentic-coordination` (the toolkit and its Python package are `multi-agentic`)
 - **Purpose:** Vendor-neutral toolkit for multi-agent collaborative coding — implementation home for the Tier 2 plan.
 - **Source spec:** [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md) (v2, multi-vendor). Translated from a planning document (commit `2563a7ec`) in a private lessons repository.
-- **Status:** alpha, private. No public release. No external consumers.
+- **Status:** alpha. Public repository (`multi-agentic-coordination`), published
+  with a curated history; releases up to 0.7.9 were cut from the private
+  predecessor repository and are not published here.
 - **Cooperation tier:** 3 — production. See [`docs/conventions-multi-agent.md` §11](docs/conventions-multi-agent.md#cooperation-tiers). Changing it is a reviewed change to this file.
 
 ## Who you are coordinating with

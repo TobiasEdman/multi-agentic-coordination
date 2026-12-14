@@ -1,5 +1,8 @@
 # Onboarding the second human: Colleague B
 
+> Historical record of one onboarding in the private repository (2026-09). It
+> predates publication and is kept as a worked example.
+
 ## Current route, 2026-09-16
 
 Tobias decided on 2026-09-15 to keep the repositories on his private GitHub

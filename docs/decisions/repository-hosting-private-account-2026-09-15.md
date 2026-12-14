@@ -1,5 +1,9 @@
 # Decision — the repository stays on the private account
 
+> Historical record. It predates publication: the toolkit is now the public
+> repository `multi-agentic-coordination`, still under the personal account, so
+> the organisation-only constraints below still apply.
+
 Decided by Tobias on 2026-09-15, in conversation, after the 0.7.1 release was
 published and verified. Recorded by Claude; the decision text is his, the
 consequences below are derived from documents already in this repository and

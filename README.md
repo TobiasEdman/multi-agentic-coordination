@@ -4,7 +4,9 @@ Vendor-neutral toolkit for multi-agent collaborative coding — writer/reviewer 
 
 ## Status
 
-**Alpha.** Scaffolded 2026-04-27. Public mirror as of 2026-06. Vendor-neutral spec + reference implementation for Claude Code; Codex and Mistral track adapters are placeholders pending runtime availability.
+**Alpha.** Scaffolded 2026-04-27 in a private repository and published here as
+`multi-agentic-coordination` with a curated history; releases up to 0.7.9 were
+cut from the private predecessor and are not published here. Vendor-neutral spec + reference implementation for Claude Code; Codex and Mistral track adapters are placeholders pending runtime availability.
 
 ## Background
 
