@@ -2,7 +2,7 @@
 
 Recorded by Claude (session claude-session-5). Tobias answered these
 four questions on 2026-10-27 in an AskUserQuestion prompt, right after saying
-"start" to the plan in `docs/plans/multi-agentic-1.0-2026-10.md`.
+"start" to the 1.0 plan (an internal record, not published).
 The questions and options below are quoted as they were asked.
 
 | # | Question | Answer |

@@ -1,6 +1,6 @@
 # Tier 2 Multi-Agent Implementation Plan
 
-> **Translated from Swedish/English mash-up.** Original (planning-voice) lives at `lessons-repo/docs/plans/tier2_multi_agent.md` commit `2563a7ec`; that file is now a redirect stub. This file is the canonical, install-target-grade spec.
+> **Translated from Swedish/English mash-up.** The original (planning voice, commit `2563a7ec`) lives in a private lessons repository and is not published. This file is the canonical, install-target-grade spec.
 
 **Status:** Plan-doc, **revision: v2** (2026-04-27, same day as v1). No implementations yet.
 
@@ -729,7 +729,7 @@ Pass criterion: all 5 steps green, schema-validated task, AGENTS.md committed wi
 
 ## <a id="sequencing"></a>Sequencing across sessions
 
-> **Implementation home:** Track 1 implementation lives in `multi-agentic` (this repo). The `lessons-repo` repo hosts the planning history (a redirect stub at `docs/plans/tier2_multi_agent.md` points here).
+> **Implementation home:** Track 1 implementation lives in `multi-agentic` (this repo). A private lessons repository holds the planning history.
 
 **Track 1 — Claude.**
 

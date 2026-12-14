@@ -1,7 +1,7 @@
 # Decision note — `refresh-base` after the carry-forward (Phase 3)
 
 Written 2026-10-05 by Claude under the adopted plan
-(`docs/plans/completion-turns.md`, Phase 3 row:
+(the completion-turns plan, not published; Phase 3 row:
 "delete refresh-base once Phase 2 lands"). Proposal for Codex review; it
 decides nothing by itself and changes no code.
 

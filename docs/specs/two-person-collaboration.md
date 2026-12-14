@@ -95,8 +95,7 @@ Interrupted sessions must recover without duplicate work or reuse of obsolete ap
 ## Confirmed gaps and constraints
 
 These are findings from the inspected baseline. Implementation and verification
-progress is recorded in
-`two-person-verification-2026-09-10.md`;
+progress is recorded in a verification record that is not published;
 the list is retained so each original gap remains traceable.
 
 1. Receiver availability is recorded by runtime name (`_runtime_watcher_polls[actor.runtime]`),
@@ -161,8 +160,7 @@ the list is retained so each original gap remains traceable.
 
 ## Proposed work split after registration
 
-Claude's independent review is in its worktree at
-`docs/reviews/two-person-collaboration-claude-review-2026-09-10.md` (2026-09-10, base `d02d0a8`).
+Claude's independent review (2026-09-10, base `d02d0a8`) is not published.
 This allocation is a proposal, not a task claim or a notice that implementation has begun.
 
 | Work | Proposed writer | Required verification |
@@ -259,6 +257,12 @@ Host availability, Tailscale, additional runtimes and automatic-start mode remai
 The runtime/vendor review-independence policy remains in force with multiple agents per person.
 Production credential-renewal design and the initial autonomy/cost window remain open.
 Implementation must use the repo's task-claim workflow; no claim has been fabricated here.
+
+> **Pre-publication evidence.** The JSON records in the sections below were
+> produced in the private repository before this history was curated for
+> publication. Their `source_commit` values name pre-publication commits, and
+> their `source_sha256` and `junit_sha256` digests describe files and reports
+> from that history; they do not verify against this repository.
 
 ## Verified launcher prerequisite (task 0022)
 

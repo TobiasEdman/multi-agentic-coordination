@@ -239,8 +239,6 @@ look -- the durable record, not a local branch. The cost of the claim is one
 append; the cost of skipping it was a discarded correction and a review round
 spent choosing between two.
 
-See `docs/lessons-2026-10.md` section 5.
-
 ## <a id="transported-decisions"></a>10. A transported decision carries its evidence
 
 A canonical verdict may be produced by one runtime and published by another --
@@ -283,8 +281,6 @@ say on the thread that it did.
 Transport is not authorship: the comment states which runtime decided and which
 transported, and the carrier authenticates neither.
 
-See `docs/lessons-2026-10.md` section 4.
-
 ## <a id="cooperation-tiers"></a>11. Cooperation tiers — what a repository class gets
 
 Not every repository needs the whole system. A **cooperation tier** is the
@@ -294,8 +290,8 @@ one tier at a time and declares it in the **Repo identity** section of its
 `AGENTS.md` as `**Cooperation tier:** <n> — <name>`. Changing the tier is a
 reviewed change to `AGENTS.md`, not an installer side effect. Higher tiers
 include the lower ones. The plan that introduced the tiers, with the
-co-development items and Tobias's open decisions, is
-`plans/tiers-2026-10-06.md`.
+co-development items and Tobias's open decisions, is an internal record and
+is not published.
 
 | Tier | Repository class | The two runtimes | Mechanisms from this spec | Withheld |
 |---|---|---|---|---|

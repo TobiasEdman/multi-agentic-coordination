@@ -4,7 +4,7 @@ Ports the owner's regression cases (~/.claude/hooks/tests/test_commit_hooks.py,
 written for v3 of 2026-10-07) to the repository copy, run exactly as the
 continuity installer registers it, for both runtimes. Claude honours ``ask``;
 Codex marks an ``ask`` hook run failed and continues (OpenAI Codex hooks
-documentation, see docs/reviews/hook-failure-matrix-codex-2026-10.md), so the
+documentation), so the
 same finding must be a ``deny`` there.
 """
 

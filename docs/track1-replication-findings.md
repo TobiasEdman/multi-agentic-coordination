@@ -1,6 +1,11 @@
 # Track 1 #6 replication findings — first pass against `rag-repo`
 
 > Status: **paused** after recon. Three friction points found before any file was written. Document first, fix the template, then replicate.
+>
+> Historical record. `docs/conventions.md` was later split into
+> [`conventions-base.md`](conventions-base.md) and
+> [`conventions-multi-agent.md`](conventions-multi-agent.md), and this
+> repository no longer ships a `hooks/` directory.
 
 Track 1 sequencing #6 says: *"replicate Track 1 #1–5 to a second codebase to validate the spec is portable."* The candidate was `~/Developer/rag-repo/` — a RAG/retrieval system, not a multi-agent toolkit. Working tree clean on `main`. None of the five Track 1 artefacts (`AGENTS.md`, `CLAUDE.md`, `hooks/worktree-*.sh`, `docs/conventions.md`, `.github/workflows/agent-review.yml`) existed there.
 

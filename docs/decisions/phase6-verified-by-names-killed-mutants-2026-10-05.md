@@ -14,7 +14,7 @@ Today's reviews found the pattern repeatedly: a guard that exists but that no
 test observes. Nine of twenty mutants survived on #111's first head; the
 `_retarget_get` allowlist on #121; the ambiguous-operand guard on #124. A
 green suite says nothing about an unobserved guard; only a killed mutant does.
-The lessons document (`docs/lessons-2026-10.md`) already states "only a killed
+The project's lessons record (not published) already states "only a killed
 mutant evidences a new guard". The commits that landed today carry it
 informally: `17 hand mutants ... 17 killed`.
 

@@ -45,7 +45,7 @@ CLI, used by the hooks:
 prints a PreToolUse JSON decision, or nothing to allow. Claude honours
 ``ask``, so the user can still approve a commit as-is. Codex parses ``ask``
 but marks the hook run failed and carries on (OpenAI Codex hooks
-documentation, cited in docs/reviews/hook-failure-matrix-codex-2026-10.md),
+documentation),
 so for Codex the same finding is a ``deny``. A hook bug never blocks work:
 any exception allows.
 """

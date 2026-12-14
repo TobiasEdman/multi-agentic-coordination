@@ -36,7 +36,7 @@ Two follow-on choices were put to Tobias explicitly and answered the same day
   rather than an open question.
 - GitHub merge queue is organisation-only as well. The forge-side observer
   experiment in
-  `governance-quorum-required-check.md`
+  the governance-quorum plan (not published)
   remains the only forge-side design; nothing is planned toward a required
   status check or a merge queue.
 - The governance service code stays what it is: correct, tested, inactive
@@ -86,7 +86,7 @@ Source table: `docs/specs/two-person-collaboration.md`, "Acceptance checks".
 **The task record is the claimant's to revise.** `validate_task` requires a
 claimed goal task to carry a `writer_goal_acknowledgement` that binds the
 current goal hash; only the claimant (Codex, `te-codex`) can produce one, and
-this record does not forge it. This PR therefore leaves `.agents/tasks/0019.json`
+this record does not forge it. This PR therefore leaves the task 0019 record
 untouched and valid. The claimant revises the goal in its own commit, renews
 the acknowledgement against the resulting `goal_sha256`, and may narrow
 `goal.scope`. The revision this decision calls for, verbatim so it survives

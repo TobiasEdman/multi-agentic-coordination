@@ -4,7 +4,7 @@ This directory is the **coordination substrate** for multi-agent work in the rep
 
 That sentence describes what the substrate *supports*, not who is actually on the other end of this repository. For that, read [`channels.json`](channels.json) — it declares each participant, whether its sessions are local or hosted, and which channels reach it. `agentic-task doctor <repo>` prints it and fails if it drifts from the task ledger. Do not infer the participants from this file, from runtime names in `AGENTS.md`, or from a local session store; two sessions in a row got that wrong and one published the mistake.
 
-Spec source: [`lessons-repo/docs/plans/tier2_multi_agent.md`](https://github.com/TobiasEdman/multi-agentic/blob/main/docs/specs/tier2_multi_agent.md) §A.
+Spec source: [`docs/specs/tier2_multi_agent.md`](../docs/specs/tier2_multi_agent.md) §A.
 
 ## Layout
 

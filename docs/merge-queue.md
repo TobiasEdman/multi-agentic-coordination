@@ -51,7 +51,7 @@ What actually happened, with the thread and the cost:
   same two findings on #110 — 55 lines and 391 lines, siblings of the same
   parent, conflicting in both shared files. Resolving it cost a full comparison
   round and #114 was closed in favour of #117. Recorded in
-  `docs/lessons-2026-10.md` §5. `[merge-queue-trigger]`
+  the project's lessons record (not published). `[merge-queue-trigger]`
 - **Contention is now the normal state**, not an event: seven open pull
   requests, two of them stacked on a third that is itself blocked.
 - **The remedy is unavailable.** Native merge queue requires GitHub Team or
@@ -68,7 +68,7 @@ other branch not-up-to-date. With no queue to automate the re-runs, each cycle
 is paid by hand.
 
 Measured on 2026-10-03: `main` gained exactly one path since the pending
-verdicts were issued (`.agents/tasks/0042.json`), and **no pending pull request
+verdicts were issued (the record of task 0042), and **no pending pull request
 touches it**. Overlap was zero for #113's 3 paths, #111's 6 and #110's 28. Every
 stale verdict would have survived a path-scoped staleness rule.
 

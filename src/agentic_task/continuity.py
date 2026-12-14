@@ -3327,7 +3327,7 @@ def _guard_decision(payload: Mapping[str, Any], runtime: str, reason: str) -> di
 
     Claude honours ``ask``. Codex parses ``ask`` but marks the hook run
     failed and carries on, so a Codex guard must ``deny`` (OpenAI Codex
-    hooks documentation, cited in docs/reviews/hook-failure-matrix-codex-2026-10.md).
+    hooks documentation).
     """
     if runtime == "codex":
         decision = "deny"
