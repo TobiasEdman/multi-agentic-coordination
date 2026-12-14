@@ -42,8 +42,17 @@ def _load(name: str) -> dict:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
+CORRECTIONS_UNPUBLISHED = (
+    "evals/fixtures/corrections.json is not published: it holds redacted excerpts of "
+    "private session transcripts. Place the private fixture at that path to run the "
+    "set-1 regression checks; the verdict and replay checks below run without it."
+)
+
+
 @pytest.fixture(scope="module")
 def corrections() -> dict:
+    if not (FIXTURES / "corrections.json").exists():
+        pytest.skip(CORRECTIONS_UNPUBLISHED)
     return _load("corrections.json")
 
 

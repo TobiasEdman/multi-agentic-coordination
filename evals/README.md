@@ -22,17 +22,24 @@ job (`pytest tests/`) runs them too.
 
 | Path | What |
 |---|---|
-| `fixtures/corrections.json` | 58 hand-labelled user-turn correction events (set 1) |
+| `fixtures/corrections.json` | 58 hand-labelled user-turn correction events (set 1); **not published** |
 | `fixtures/verdicts.json` | 268 structured PASS/BLOCK review verdicts on this repo's PRs (set 2) |
-| `fixtures/corrections-judge-split.json` | recorded dev/held-out split of set 1 for judge-prompt work |
+| `fixtures/corrections-judge-split.json` | recorded dev/held-out split of set 1 for judge-prompt work; **not published** |
 | `fixtures/replay_dry_run.json` | four synthetic replay cases for the §6 harness; no transcript text |
 | `schemas/*.schema.json` | JSON Schema for both sets |
 | `rule_detectors.py` | the regex correction detectors, vendored verbatim from the research scripts |
 | `replay.py` | the replay-eval interface from the design report §6: stub environment, paired metrics, thresholds |
 | `test_rule_regression.py` | the harness |
-| `tools/build_corrections.py` | hand-label table and builder for set 1 (needs the private research dir) |
+| `tools/build_corrections.py` | hand-label table and builder for set 1; **not published** |
 | `tools/tune_judge.py` | scores the miner's current judge prompt on one half of the split |
 | `tools/build_verdicts.py` | builder for set 2 (needs `gh` auth; reads GitHub, never stores bodies) |
+
+**Public repository.** Set 1, its judge split and its builder carry redacted
+excerpts of private session transcripts and are not part of the published
+repository. The set-1 tests in `test_rule_regression.py` skip with that reason
+when `fixtures/corrections.json` is absent; the set-2 verdict tests and the
+replay tests run everywhere. The sections below describe set 1 as it exists in
+the private working copy.
 
 ## Set 1: `corrections`
 
