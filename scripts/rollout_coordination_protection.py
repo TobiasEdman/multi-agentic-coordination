@@ -112,9 +112,32 @@ _AGENT_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}")
 # true-contributor ruling (task 0014). History, not policy: verification of
 # preserved rollouts must accept what was legitimately written at the time,
 # while commits created from now on are held to the bound agent identity.
-LEGACY_COMMIT_IDENTITY = ("Tobias Edman", "15126971+TobiasEdman@users.noreply.github.com")
+LEGACY_COMMIT_IDENTITY_ENV = "AGENTIC_ROLLOUT_LEGACY_COMMIT_IDENTITY"
+
+
+def legacy_commit_identity_from_env(
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, str] | None:
+    """Return the pre-ruling operator identity, configured as ``Name <email>``.
+
+    The identity is deployment configuration, not source: an operator who
+    verifies rollouts preserved from before the ruling sets
+    ``AGENTIC_ROLLOUT_LEGACY_COMMIT_IDENTITY``. Unset or empty means no
+    legacy human identity is accepted, so verification fails closed.
+    """
+    raw = (os.environ if environ is None else environ).get(LEGACY_COMMIT_IDENTITY_ENV, "")
+    raw = raw.strip()
+    if not raw:
+        return None
+    match = re.fullmatch(r"([^<>\n]*[^<>\s]) <([^<>\s@]+@[^<>\s@]+)>", raw)
+    if match is None:
+        raise ValueError(f"{LEGACY_COMMIT_IDENTITY_ENV} must have the form 'Name <email>'")
+    return match.group(1), match.group(2)
+
+
+LEGACY_COMMIT_IDENTITY: tuple[str, str] | None = legacy_commit_identity_from_env()
 KNOWN_COMMIT_IDENTITIES: tuple[tuple[str, str], ...] = (
-    LEGACY_COMMIT_IDENTITY,
+    *((LEGACY_COMMIT_IDENTITY,) if LEGACY_COMMIT_IDENTITY is not None else ()),
     *AGENT_IDENTITIES.values(),
 )
 _ROLLOUT_ATTRIBUTION: tuple[str, str, str] | None = None
@@ -202,7 +225,7 @@ def preserved_attribution_ok(
     legacy_render = template.format(
         model="Codex GPT-5", email="noreply@openai.com"
     ).encode("utf-8")
-    if (name, email) == LEGACY_COMMIT_IDENTITY:
+    if LEGACY_COMMIT_IDENTITY is not None and (name, email) == LEGACY_COMMIT_IDENTITY:
         return message == legacy_render
     for runtime, identity in AGENT_IDENTITIES.items():
         if (name, email) == identity:

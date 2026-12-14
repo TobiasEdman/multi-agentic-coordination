@@ -2058,7 +2058,39 @@ def _staged_change(tmp_path: Path) -> tuple[Path, str]:
     return repo, base
 
 
-def test_verify_commit_accepts_preserved_human_authored_history(tmp_path: Path) -> None:
+def _legacy_identity(monkeypatch: pytest.MonkeyPatch) -> tuple[str, str]:
+    """Configure a synthetic pre-ruling operator identity for one test."""
+    identity = ("Legacy Operator", "legacy-operator@example.invalid")
+    monkeypatch.setattr(rollout, "LEGACY_COMMIT_IDENTITY", identity)
+    return identity
+
+
+def test_legacy_identity_is_configuration_and_fails_closed_when_unset() -> None:
+    env = rollout.LEGACY_COMMIT_IDENTITY_ENV
+    assert rollout.legacy_commit_identity_from_env({}) is None
+    assert rollout.legacy_commit_identity_from_env({env: "  "}) is None
+    assert rollout.legacy_commit_identity_from_env(
+        {env: "Legacy Operator <legacy-operator@example.invalid>"}
+    ) == ("Legacy Operator", "legacy-operator@example.invalid")
+    for malformed in ("Legacy Operator", "<a@b>", "Name <not-an-email>", "Name <a@b> extra"):
+        with pytest.raises(ValueError):
+            rollout.legacy_commit_identity_from_env({env: malformed})
+
+
+def test_unset_legacy_identity_accepts_no_human_author(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(rollout, "LEGACY_COMMIT_IDENTITY", None)
+    legacy = rollout.COMMIT_MESSAGE_TEMPLATE.format(
+        model="Codex GPT-5", email="noreply@openai.com"
+    ).encode("utf-8")
+    assert not rollout.preserved_attribution_ok(
+        "Legacy Operator", "legacy-operator@example.invalid", legacy,
+        rollout.COMMIT_MESSAGE_TEMPLATE,
+    )
+
+
+def test_verify_commit_accepts_preserved_human_authored_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """A pre-ruling rollout commit — human identity, old hardcoded trailer —
     must keep verifying: the ruling is not retroactive, and imposing today's
     bound identity on preserved history would brick every existing rollout."""
@@ -2066,21 +2098,23 @@ def test_verify_commit_accepts_preserved_human_authored_history(tmp_path: Path) 
     legacy_message = rollout.COMMIT_MESSAGE_TEMPLATE.format(
         model="Codex GPT-5", email="noreply@openai.com"
     )
-    name, email = rollout.LEGACY_COMMIT_IDENTITY
+    name, email = _legacy_identity(monkeypatch)
     commit = _commit_as(repo, name, email, legacy_message)
     rollout.verify_commit(
         repo, base, commit, {"AGENTS.md"}, managed_content_sha256(repo)
     )
 
 
-def test_verify_commit_strict_rejects_preserved_human_identity(tmp_path: Path) -> None:
+def test_verify_commit_strict_rejects_preserved_human_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The same commit must FAIL when verified as created-this-run: strict
     mode exists so a freshly created commit cannot hide behind history."""
     repo, base = _staged_change(tmp_path)
     legacy_message = rollout.COMMIT_MESSAGE_TEMPLATE.format(
         model="Codex GPT-5", email="noreply@openai.com"
     )
-    name, email = rollout.LEGACY_COMMIT_IDENTITY
+    name, email = _legacy_identity(monkeypatch)
     commit = _commit_as(repo, name, email, legacy_message)
     with pytest.raises(rollout.RolloutError):
         rollout.verify_commit(
@@ -2153,11 +2187,13 @@ def test_preserved_attribution_pairs_identity_with_message(
     ), description
 
 
-def test_preserved_attribution_binds_legacy_identity_to_legacy_literal() -> None:
+def test_preserved_attribution_binds_legacy_identity_to_legacy_literal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     legacy = rollout.COMMIT_MESSAGE_TEMPLATE.format(
         model="Codex GPT-5", email="noreply@openai.com"
     ).encode("utf-8")
-    name, email = rollout.LEGACY_COMMIT_IDENTITY
+    name, email = _legacy_identity(monkeypatch)
     assert rollout.preserved_attribution_ok(
         name, email, legacy, rollout.COMMIT_MESSAGE_TEMPLATE
     )
