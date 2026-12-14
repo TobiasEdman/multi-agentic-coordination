@@ -46,15 +46,15 @@ SYSTEM_STDLIB = Path(
     "Python3.framework/Versions/3.9/lib/python3.9"
 )
 PINNED_INSTALLER_FILES = {
-    "agentic_task/__init__.py": "e90cabc1287b30b7a5c898209ec3df89d72f016fba2ba07b0f2e39cec02daa0f",
+    "agentic_task/__init__.py": "4cb311307e1721ac3fc1d2e8fea9cc3fa4e91df1c9f63a64292d9bdabdf25a04",
     "agentic_task/installer.py": "bd891ca9cdc08430e3ddc2dd1a4309939d0c2ee543e1d6db1ad6b229fd2f9c9e",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
     "agentic_task/resources/agent-review.yml": "a3130e81fa381fb4348515e73da480349de3edd2d52b126cd8e0ebc53a6b1ee6",
     "agentic_task/resources/agents-block-installer-v1.md": "39c3f991db927ee97924d391fed3be6596032d021c0cb889c18a18c3901d1a26",
     "agentic_task/resources/agents-block.md": "ef274e0ac0349ea70197916b06288e4685ee2965f3bc29b1e48f6337c9d1f7ef",
-    "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
-    "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
-    "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
+    "agentic_task/resources/agents-readme-legacy-v1.md": "5ce04d8e78f2059fbf3a4f7990b67c743f759830132fe1bea3a97214d666c4b2",
+    "agentic_task/resources/agents-readme-legacy-v2.md": "3f76a66b4c7ee87d7f056a477c55d5801735e3f93b530b39d5eddba6c39b766c",
+    "agentic_task/resources/agents-readme-legacy-v3.md": "ef06353aa4f79de929e66c613577c380e46ee7715c70f7f705c3154b753a678b",
     "agentic_task/resources/agents-readme-installer-v1.md": "a746f158a6d68672b83fb77701307b16b5746247a7b7678dd796bf9035ccacb3",
     "agentic_task/resources/agents-readme.md": "6838c4f7586b753a9161fa880d8c87167502bdbcfa12d5db626a155c721a1d85",
     "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",

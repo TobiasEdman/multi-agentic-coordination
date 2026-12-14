@@ -504,9 +504,12 @@ def test_failed_authorization_leaves_visible_blocked_tail_before_ack():
     assert result["delivery_resolution"]["reason"] == "blocked_authorization_unavailable"
     assert acknowledge(f, integration, delivery)["ok"]
     restore(f)
-    assert (
-        obligations(f, integration)[-1]["resolution_reason"] == "blocked_authorization_unavailable"
+    # Select the delivery's own obligation: obligations created in the same
+    # instant are ordered by their hash-derived id, not by creation.
+    obligation = next(
+        o for o in obligations(f, integration) if delivery["delivery_id"] in o["delivery_ids"]
     )
+    assert obligation["resolution_reason"] == "blocked_authorization_unavailable"
     assert f.gateway.merges == []
 
 

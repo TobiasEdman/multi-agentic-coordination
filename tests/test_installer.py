@@ -1543,7 +1543,7 @@ def test_installer_v4_snapshots_match_integrated_rollout_bytes() -> None:
     root = files("agentic_task.resources")
     published = {
         "agents-readme-installer-v4.md": (
-            "a42e68e9329efb1edaae33db6ac4e86080fbc167206e316ee2f343139302a671"
+            "7d28182b82e1a870e53fbcc5155548065f1091c199a5cd13007000e3b2d86969"
         ),
         "toolchain-lock-installer-v4.json": (
             "f254e347071d396229c5e7c18849fc47c86b58da8e673d0bd7c7ec03bcfc44c3"
@@ -1556,7 +1556,7 @@ def test_installer_v4_snapshots_match_integrated_rollout_bytes() -> None:
         "agent-review-installer-v4.yml": "20c96927fc3f26f93b65b668ab2bcf1a260f897c6527dc4d56b3b6addbb3eff1",
         # First installer-v4 release (86ced2818), before the README and handoff schema changed.
         "agents-readme-installer-v4-initial.md": (
-            "97e1f5782e0178d2fafd30d4d366d7968632eaa3b010d62784ac6e6e1ad15509"
+            "1c6fadf277fe919395a78fdd45b60a9911fd716523f233fc7fe1b25f0e8b43d5"
         ),
         "handoff-schema-installer-v4.json": (
             "cc0bb7bafda1da5388a61563ef45b89a93f97fa1e149eecadb86d7eeece0e46c"

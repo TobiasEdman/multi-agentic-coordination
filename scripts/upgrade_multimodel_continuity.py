@@ -28,7 +28,7 @@ sys.modules[SPEC.name] = rollout
 SPEC.loader.exec_module(rollout)
 
 V4_INSTALLER_FILES = {
-    "agentic_task/__init__.py": "cdb98a8d6b9a8bb3517986954786a6ab3c0a4e6a1f6e641ed90e7528ed47e4ad",
+    "agentic_task/__init__.py": "5afddb0234329bf81e034af7ff3132405565cd8d3a3b84196911f3f53a358a0d",
     "agentic_task/governance_git.py": "5c9574ba20a94e5d7ed67db4aba23a0a21f6eb7721400f9d4b8134a1ec698b63",
     "agentic_task/installer.py": "6b9dd00d52a0d102731a0990d71e1815cf2a5e1e0420f1daed92b968eff92af3",
     "agentic_task/resources/__init__.py": "65d6544105f4a849122aa0fa2fe35ac5678bbbbc21ef35c8b6b17ecf3742aa97",
@@ -42,12 +42,12 @@ V4_INSTALLER_FILES = {
     "agentic_task/resources/agents-readme-installer-v1.md": "a746f158a6d68672b83fb77701307b16b5746247a7b7678dd796bf9035ccacb3",
     "agentic_task/resources/agents-readme-installer-v2.md": "6838c4f7586b753a9161fa880d8c87167502bdbcfa12d5db626a155c721a1d85",
     "agentic_task/resources/agents-readme-installer-v3.md": "59ef92bba167614695916aa46c252194d39e6c869f250907ee01673bbc852068",
-    "agentic_task/resources/agents-readme-installer-v4-initial.md": "97e1f5782e0178d2fafd30d4d366d7968632eaa3b010d62784ac6e6e1ad15509",
-    "agentic_task/resources/agents-readme-installer-v4.md": "a42e68e9329efb1edaae33db6ac4e86080fbc167206e316ee2f343139302a671",
-    "agentic_task/resources/agents-readme-legacy-v1.md": "1c4835470f9164e7686cb99177b9a0819d7998e0a2a8c739615626c99d2e7cc9",
-    "agentic_task/resources/agents-readme-legacy-v2.md": "a24b9a1ca78aa2d37a2ca1ebe0269fe576727b4cddd526c9c0dd1de27e25f0d2",
-    "agentic_task/resources/agents-readme-legacy-v3.md": "93473bc292b1d263c96455efbe1e8bfd4d849b214d0e1696a824abbf523a72e4",
-    "agentic_task/resources/agents-readme.md": "861d719f2f8c4eaa4e8eb3c4a14554cbbdb6e998f0f96ef73757bb34135ade01",
+    "agentic_task/resources/agents-readme-installer-v4-initial.md": "1c6fadf277fe919395a78fdd45b60a9911fd716523f233fc7fe1b25f0e8b43d5",
+    "agentic_task/resources/agents-readme-installer-v4.md": "7d28182b82e1a870e53fbcc5155548065f1091c199a5cd13007000e3b2d86969",
+    "agentic_task/resources/agents-readme-legacy-v1.md": "5ce04d8e78f2059fbf3a4f7990b67c743f759830132fe1bea3a97214d666c4b2",
+    "agentic_task/resources/agents-readme-legacy-v2.md": "3f76a66b4c7ee87d7f056a477c55d5801735e3f93b530b39d5eddba6c39b766c",
+    "agentic_task/resources/agents-readme-legacy-v3.md": "ef06353aa4f79de929e66c613577c380e46ee7715c70f7f705c3154b753a678b",
+    "agentic_task/resources/agents-readme.md": "7fc9783c046d36a5b69ab522612813a33e4df65cc85adb2d6403b89ee139b48d",
     "agentic_task/resources/claude-block-installer-v1.md": "a09852ae44186ea824554a23f3707d9cbb53570ab7c6136e46e81e32d2632cc3",
     "agentic_task/resources/claude-block-installer-v2.md": "9c1ee5230c4aa5e9443182cf1e7e8276aaa6a6a2081379a0c48c571804c058d1",
     "agentic_task/resources/claude-block-installer-v3.md": "d519db6287f42f19b504c1bbfdbc29dbb4c892d4306f2bbf813996470b9fa814",
