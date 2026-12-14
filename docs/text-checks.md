@@ -6,7 +6,7 @@ have no tests to run. Their required check is this one: an offline,
 standard-library, read-only script that fails a pull request when the text
 itself is inconsistent or unsafe to keep. It is deliberately not a model
 review; a hosted reviewer is a separate optional addition
-([plan decision 2](plans/tiers-2026-10-06.md)).
+(plan decision 2).
 
 Source: [`templates/_github/scripts/text_checks.py`](../templates/_github/scripts/text_checks.py),
 materialised at `<repo>/.github/scripts/text_checks.py`, run by

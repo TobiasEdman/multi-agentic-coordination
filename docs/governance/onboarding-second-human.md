@@ -59,7 +59,7 @@ The next steps are:
    concrete instruction fixes. No time is booked here. Record the subsequent
    bounded two-host task, interruptions, fresh review and final merge outcome
    as described in the
-   [readiness record](../specs/two-host-readiness-2026-09-15.md).
+   readiness record.
 
 ## Parked service onboarding — reference only
 

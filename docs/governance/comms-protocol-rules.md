@@ -659,7 +659,7 @@ US-COMMS-07 (registrerade, adresserade förväntningar med återtändning
 vid åtgärdbarhets-flip) och US-COMMS-08 (INTENT/CLAIM före handling på
 delat tillstånd) är inte berättelser utan tillståndsmaskiner. Den
 normativa specifikationen står i
-[comms-fix-plan-v2](../specs/comms-fix-plan-v2.md); det körbara
+comms-fix-plan-v2; det körbara
 kontraktet är:
 
 - **Lagring:** append-only JSONL-ledger per repo-nyckel under

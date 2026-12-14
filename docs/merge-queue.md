@@ -51,7 +51,7 @@ What actually happened, with the thread and the cost:
   same two findings on #110 — 55 lines and 391 lines, siblings of the same
   parent, conflicting in both shared files. Resolving it cost a full comparison
   round and #114 was closed in favour of #117. Recorded in
-  [`docs/lessons-2026-10.md`](lessons-2026-10.md) §5. `[merge-queue-trigger]`
+  `docs/lessons-2026-10.md` §5. `[merge-queue-trigger]`
 - **Contention is now the normal state**, not an event: seven open pull
   requests, two of them stacked on a third that is itself blocked.
 - **The remedy is unavailable.** Native merge queue requires GitHub Team or

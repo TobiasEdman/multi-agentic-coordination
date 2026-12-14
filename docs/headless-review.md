@@ -1,6 +1,6 @@
 # Headless review: reviews as jobs on the exact head
 
-Task 0117, plan item P22 of [the 1.0 plan](plans/multi-agentic-1.0-2026-10.md).
+Task 0117, plan item P22 of the 1.0 plan.
 Admitted source contract; not yet in a released installation.
 
 ## What it removes

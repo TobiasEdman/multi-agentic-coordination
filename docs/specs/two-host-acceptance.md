@@ -5,7 +5,7 @@ Tobias's decision of 2026-09-15 to keep the private-account target and narrow
 task 0019. The decision and proposed ledger revision are recorded in
 [PR #91](https://github.com/TobiasEdman/multi-agentic/pull/91), under review.
 The retained GitHub/toolkit two-host run is described in
-[`two-host-readiness-2026-09-15.md`](two-host-readiness-2026-09-15.md);
+`two-host-readiness-2026-09-15.md`;
 it does not require this contract's service snapshots or `verify-online`.
 
 The rest of this document preserves the original service acceptance procedure
@@ -375,4 +375,4 @@ with its successful online verification report, must be retained and reviewed
 as immutable run evidence if this service contract is reopened. Those criteria
 complete the service contract only; they are not the narrowed task 0019's
 current operational gate. Its retained two-host evidence requirements are in
-the [readiness record](two-host-readiness-2026-09-15.md).
+the readiness record.

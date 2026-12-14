@@ -262,7 +262,7 @@ App authority, trusted deployment bindings, reviewed release/migration and
 positive/negative enforcement canaries. This document makes no current
 platform-plan or live-identity claim.
 
-Retained design context is the admitted [task 0062](../../.agents/tasks/0062.json),
+Retained design context is the admitted task 0062,
 [deployment-profile source](../../src/agentic_task/deployment_profile.py),
 [unchanged policy schema](../../src/agentic_task/governance_policy.py) and
 [classic producer](../../src/agentic_task/policy_verifier.py). The layered

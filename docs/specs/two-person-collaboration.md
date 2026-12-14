@@ -96,7 +96,7 @@ Interrupted sessions must recover without duplicate work or reuse of obsolete ap
 
 These are findings from the inspected baseline. Implementation and verification
 progress is recorded in
-[`two-person-verification-2026-09-10.md`](two-person-verification-2026-09-10.md);
+`two-person-verification-2026-09-10.md`;
 the list is retained so each original gap remains traceable.
 
 1. Receiver availability is recorded by runtime name (`_runtime_watcher_polls[actor.runtime]`),

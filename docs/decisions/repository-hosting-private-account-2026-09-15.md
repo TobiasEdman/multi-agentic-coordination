@@ -36,7 +36,7 @@ Two follow-on choices were put to Tobias explicitly and answered the same day
   rather than an open question.
 - GitHub merge queue is organisation-only as well. The forge-side observer
   experiment in
-  [`governance-quorum-required-check.md`](../plans/governance-quorum-required-check.md)
+  `governance-quorum-required-check.md`
   remains the only forge-side design; nothing is planned toward a required
   status check or a merge queue.
 - The governance service code stays what it is: correct, tested, inactive

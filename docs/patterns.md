@@ -1,6 +1,6 @@
 # Patterns underlying this toolkit
 
-> The *why* behind the conventions in [`docs/specs/tier2_multi_agent.md`](specs/tier2_multi_agent.md). Extracted from the four-lens research synthesis in [`lessons-repo/docs/lessons/multi_user_multi_agent.md`](https://github.com/TobiasEdman/lessons-repo/blob/main/docs/lessons/multi_user_multi_agent.md) §C1–C5 (Apr 2026), where four independent research lenses — Anthropic official, practitioners, academic, enterprise adoption — converged on the same patterns.
+> The *why* behind the conventions in [`docs/specs/tier2_multi_agent.md`](specs/tier2_multi_agent.md). Extracted from a four-lens research synthesis kept in a private lessons repository §C1–C5 (Apr 2026), where four independent research lenses — Anthropic official, practitioners, academic, enterprise adoption — converged on the same patterns.
 
 These are the load-bearing patterns. If you change the toolkit's design, change them in light of these.
 
@@ -123,7 +123,7 @@ Multi-user agentic coding in 2026 is snapshot-based, not streaming. This is the 
 
 ## Citations
 
-The full four-lens raw returns and the source synthesis are in [the lessons repo's `multi_user_multi_agent.md`](https://github.com/TobiasEdman/lessons-archive/blob/main/docs/lessons/multi_user_multi_agent.md). Primary sources:
+The full four-lens raw returns and the source synthesis are in a private lessons repository and are not published. Primary sources:
 
 Anthropic — [agent-teams](https://code.claude.com/docs/en/agent-teams) · [C-compiler](https://www.anthropic.com/engineering/building-c-compiler) · [multi-agent research system](https://www.anthropic.com/engineering/built-multi-agent-research-system)
 

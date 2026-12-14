@@ -6,9 +6,12 @@ Vendor-neutral toolkit for multi-agent collaborative coding — writer/reviewer 
 
 **Alpha.** Scaffolded 2026-04-27. Public mirror as of 2026-06. Vendor-neutral spec + reference implementation for Claude Code; Codex and Mistral track adapters are placeholders pending runtime availability.
 
-## Companion: lessons repo
+## Background
 
-The observation layer behind these conventions lives at [**`lessons-archive`**](https://github.com/TobiasEdman/lessons-archive) — a 2026 retrospective on long-running Claude Code sessions + post-rework follow-up + drop-in `~/.claude/` starter pack. If you arrived here cold, read the lessons-repo's [`docs/lessons/multi_user_multi_agent.md`](https://github.com/TobiasEdman/lessons-archive/blob/main/docs/lessons/multi_user_multi_agent.md) first — it's the four-lens research synthesis that the conventions here distill.
+The conventions distill a 2026 retrospective of long-running agent sessions and a
+four-lens research synthesis that live in a private lessons repository and are not
+published. [`docs/patterns.md`](docs/patterns.md) summarises the load-bearing
+patterns and cites the primary sources.
 
 ## Source spec
 
@@ -29,7 +32,7 @@ addenda; they do not carry separate policy.
 The default skill set is listed in
 [`docs/governance/skills.md`](docs/governance/skills.md) and implemented under
 [`skills/`](skills/). Governance is promoted one-way from session evidence in
-`lessons-repo`; this repo never consumes private session data at runtime.
+a private lessons repository; this repo never consumes private session data at runtime.
 
 ## Setup
 
