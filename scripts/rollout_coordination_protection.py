@@ -31,8 +31,11 @@ from typing import Iterator, Mapping
 from urllib.parse import urlsplit
 
 
-DEVELOPER_ROOT = Path("/Users/example/Developer")
-CODEX_STATE = Path("/Users/example/.Codex")
+# The operator works under the invoking account's home directory, taken from
+# the account database rather than from HOME, which the caller controls.
+ACCOUNT_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+DEVELOPER_ROOT = ACCOUNT_HOME / "Developer"
+CODEX_STATE = ACCOUNT_HOME / ".Codex"
 PRIVATE_TEMP_ROOT = Path("/private/tmp")
 INSTALLER_SOURCE_ROOT = (
     DEVELOPER_ROOT / ".agentic-task-runtime/lib/python3.11/site-packages/agentic_task"
