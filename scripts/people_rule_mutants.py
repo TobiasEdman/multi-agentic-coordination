@@ -149,8 +149,8 @@ MUTANTS = (
     (
         'review-block-bodies-unscanned',
         'src/agentic_task/comms_protocol.py',
-        '        _refuse_hidden_block(body, [], block)\n        if review.get("state") in',
-        '        if review.get("state") in',
+        '        _refuse_hidden_block(body, [], block)\n        state = review.get("state")\n',
+        '        state = review.get("state")\n',
     ),
     (
         'changes-requested-not-an-objection',
@@ -173,8 +173,8 @@ MUTANTS = (
     (
         'owner-gate-holds-dropped-by-roster',
         'src/agentic_task/comms_protocol.py',
-        '            principal_logins.append(tuple(dict.fromkeys(found + TRUSTED_PRINCIPALS)))\n',
-        '            principal_logins.append(tuple(dict.fromkeys(found)))\n',
+        '            principal_logins.append(Logins(dict.fromkeys(found + TRUSTED_PRINCIPALS)))\n',
+        '            principal_logins.append(Logins(dict.fromkeys(found)))\n',
     ),
     (
         'review-carrier-id-compared-with-comment-ids',
@@ -251,7 +251,7 @@ MUTANTS = (
     (
         'unscoped-grant-trusts-the-evidence-repository',
         'src/agentic_task/comms_protocol.py',
-        '    else:\n        principals = TRUSTED_PRINCIPALS\n',
+        '    else:\n        principals = Logins(TRUSTED_PRINCIPALS)\n',
         '    else:\n        principals = principals_for(match.group(1))\n',
     ),
     (
