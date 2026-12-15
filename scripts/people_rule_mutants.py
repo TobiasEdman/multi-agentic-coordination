@@ -7,8 +7,12 @@ or every test still passed (survived). The working tree is never modified:
 the copy is discarded after each run, which is the restore.
 
 usage: PYTHONPATH=.:src python scripts/people_rule_mutants.py [--json]
-Exit status: 0 when every mutant is killed, 1 when one survives, 2 when a
-mutant no longer applies (the code it patches has changed).
+A no-op baseline runs first in the same environment and must be green;
+otherwise nothing counts and the script exits 2.
+
+Exit status: 0 when every mutant is killed, 1 when one survives, 2 when the
+baseline is red, a mutant no longer applies (the code it patches has
+changed) or a mutant run errors before any test fails.
 """
 
 from __future__ import annotations
@@ -337,18 +341,26 @@ MUTANTS = (
 )
 
 
+def run_baseline() -> dict:
+    """The unmutated copy, in the same environment as every mutant. Kills
+    count only when this is green: a red baseline would make every mutant
+    look killed."""
+    return run_mutant("baseline (no mutation)", "", "", "")
+
+
 def run_mutant(name: str, rel: str, old: str, new: str) -> dict:
     with tempfile.TemporaryDirectory(prefix="people-mutant-") as scratch:
         copy = Path(scratch) / "tree"
         shutil.copytree(
             ROOT, copy, ignore=shutil.ignore_patterns(".venv", ".git", "__pycache__", ".pytest_cache"),
         )
-        target = copy / rel
-        text = target.read_text(encoding="utf-8")
-        if text.count(old) != 1:
-            return {"mutant": name, "file": rel, "result": "not-applied",
-                    "detail": f"pattern found {text.count(old)} times"}
-        target.write_text(text.replace(old, new), encoding="utf-8")
+        if rel:
+            target = copy / rel
+            text = target.read_text(encoding="utf-8")
+            if text.count(old) != 1:
+                return {"mutant": name, "file": rel, "result": "not-applied",
+                        "detail": f"pattern found {text.count(old)} times"}
+            target.write_text(text.replace(old, new), encoding="utf-8")
         completed = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *TESTS],
             cwd=copy, capture_output=True, text=True,
@@ -372,6 +384,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
+    baseline = run_baseline()
+    if baseline["result"] != "survived":
+        # "survived" for the unmutated copy means every test passed.
+        print(f"baseline is not green ({baseline['result']}): {baseline['detail']}")
+        print("no mutant result counts against a red baseline")
+        return 2
+    if not args.json:
+        print(f"{'green':<12} {baseline['mutant']:<38} {baseline['detail']}")
     results = [run_mutant(*mutant) for mutant in MUTANTS]
     if args.json:
         print(json.dumps(results, indent=2))
