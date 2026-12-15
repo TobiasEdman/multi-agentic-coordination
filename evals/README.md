@@ -111,7 +111,8 @@ fixture: 6 of the 13 (a) rows are `state-claim`, 2 are §6, and only 2 (`e05`,
 
 ## Set 2: `verdicts`
 
-**What it is.** Every issue comment on `TobiasEdman/multi-agentic` whose body
+**What it is.** Every issue comment on `TobiasEdman/multi-agentic` (the private predecessor
+of this repository) whose body
 carries a structured `VERDICT PASS|BLOCK` line (regex in the fixture's
 `source`), as of 2026-10-11: 164 PASS, 103 BLOCK, 1 NEEDS_CHANGES on 125 PRs.
 Each row has PR number, comment time, verdict, reviewed head and base SHA,

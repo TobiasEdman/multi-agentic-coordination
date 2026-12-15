@@ -1,5 +1,8 @@
 # Kommunikationsprotokoll — regler att lyfta in i AGENTS.md
 
+> Hänvisningar som `TobiasEdman/multi-agentic#46` avser pull requests i den privata
+> föregångaren till detta repository.
+
 **Status:** TIONDE VARVET av den adversariella korsgranskningen (varv 2:
 `TobiasEdman/multi-agentic#46`-BLOCK; varv 3-9: `TobiasEdman/multi-agentic#47`
 -BLOCK:arna — källautentisering, förtroendegränser, runtime-identitet,

@@ -2160,8 +2160,9 @@ _REMOTE_RES = (
 
 def normalize_remote(url: str) -> str:
     """Round-5 finding 2: parse the git remote to an exact owner/repo
-    identity. ``TobiasEdman/multi-agentic-evil`` must never satisfy a claim
-    of ``TobiasEdman/multi-agentic`` — substring matching is banned."""
+    identity. ``TobiasEdman/multi-agentic-coordination-evil`` must never
+    satisfy a claim of ``TobiasEdman/multi-agentic-coordination`` — substring
+    matching is banned."""
     candidate = str(url).strip()
     for pattern in _REMOTE_RES:
         match = pattern.match(candidate)

@@ -141,7 +141,7 @@ After the PR merges and the agent runs `agentic-task complete`:
   "claimed_at": "2026-04-27T13:01:00Z",
   "completed_at": "2026-04-27T15:42:00Z",
   "branch": "agent/te/claude/rag-bm25",
-  "pr": "https://github.com/TobiasEdman/multi-agentic/pull/12",
+  "pr": "https://github.com/TobiasEdman/multi-agentic-coordination/pull/12",
   "created_at": "2026-04-27T13:00:00Z",
   "updated_at": "2026-04-27T15:42:00Z"
 }

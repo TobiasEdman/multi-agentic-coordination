@@ -359,7 +359,7 @@ production service activation is claimed.
 ## Slow-reader stdin regression (PR 57 H1, task 0019)
 
 Claude posted a BLOCK on PR 57 head `bbb4453` in
-https://github.com/TobiasEdman/multi-agentic/pull/57#issuecomment-5622313534.
+a comment on PR 57 of the private predecessor repository.
 H1 was reproduced locally: both new large-record/slow-reader tests failed on
 Python 3.11.15 and 3.12.13 because repeated `communicate(input=None)` waits
 dropped unfinished pipe input. The receiver could not finish reading to EOF.

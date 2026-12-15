@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/TobiasEdman/multi-agentic/blob/main/src/agentic_task/resources/two-host-acceptance-schema.json",
+  "$id": "https://github.com/TobiasEdman/multi-agentic-coordination/blob/main/src/agentic_task/resources/two-host-acceptance-schema.json",
   "title": "multi-agentic physical two-host acceptance evidence",
   "type": "object",
   "additionalProperties": false,

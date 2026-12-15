@@ -3,7 +3,7 @@
 Status updated 2026-09-16: **this service-based contract is parked**, following
 Tobias's decision of 2026-09-15 to keep the private-account target and narrow
 task 0019. The decision and proposed ledger revision are recorded in
-[PR #91](https://github.com/TobiasEdman/multi-agentic/pull/91), under review.
+PR #91 of the private predecessor repository, under review.
 The retained GitHub/toolkit two-host run is described in a readiness record
 that is not published;
 it does not require this contract's service snapshots or `verify-online`.
@@ -11,7 +11,7 @@ it does not require this contract's service snapshots or `verify-online`.
 The rest of this document preserves the original service acceptance procedure
 as reference for a separately authorized future reopening. **Do not execute it
 as the current onboarding plan.** Authenticated provenance is included in the
-reviewed [0.7.1 release](https://github.com/TobiasEdman/multi-agentic/releases/tag/v0.7.1),
+reviewed 0.7.1 release (published from the private predecessor repository),
 but no physical service run has passed. That release still pins the non-routable
 origin described below. Publication neither activates the service nor proves
 successful non-service claims.

@@ -19,7 +19,7 @@ Do not describe or configure them as app-only security.
 |---|---|
 | Display name | `Multi-Agentic Coordinator` |
 | Slug (derived) | `multi-agentic-coordinator` |
-| Homepage URL | `https://github.com/TobiasEdman/multi-agentic` |
+| Homepage URL | `https://github.com/TobiasEdman/multi-agentic-coordination` |
 | Webhook | **Disabled** at creation. The v4 delivery layer polls with authenticated watchers; a webhook endpoint is added only when the governance service is deployed with a public HTTPS origin. |
 | Repository permissions | `contents: write`, `statuses: write`, `checks: write`, `metadata: read`, `pull_requests: read` — exactly the `INSTALLATION_PERMISSIONS` allowlist in `src/agentic_task/github_app.py`; the transport rejects tokens with any other permission set. |
 | Organization/account permissions | None |
@@ -40,7 +40,7 @@ blocker #5 and is created only together with the org-owned target.
 |---|---|
 | Display name | `Multi-Agentic Reviewer Claude` |
 | Slug (derived) | `multi-agentic-reviewer-claude` |
-| Homepage URL | `https://github.com/TobiasEdman/multi-agentic` |
+| Homepage URL | `https://github.com/TobiasEdman/multi-agentic-coordination` |
 | Webhook | Disabled |
 | Repository permissions | `pull_requests: write`, `contents: read`, `metadata: read` |
 | Organization/account permissions | None |
@@ -65,7 +65,7 @@ what makes a cross-vendor PASS formally attributable.
 
 Install each App on **selected repositories only** (never "all repositories"):
 
-1. `TobiasEdman/multi-agentic` — all three Apps.
+1. `TobiasEdman/multi-agentic-coordination` — all three Apps.
 2. `TobiasEdman/lessons-repo` — reviewer Apps (coordinator optional).
 3. Fleet repositories are added per repo when their cross-vendor review is
    activated; no bulk install.

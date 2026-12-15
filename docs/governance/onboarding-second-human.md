@@ -8,7 +8,7 @@
 Tobias decided on 2026-09-15 to keep the repositories on his private GitHub
 account, park the governance service (option A; option D declined), and narrow
 task 0019 to the verified toolkit and GitHub workflow. The decision is recorded
-in [PR #91](https://github.com/TobiasEdman/multi-agentic/pull/91), under review.
+in PR #91 of the private predecessor repository, under review.
 No organization transfer or service provisioning is part of Colleague B's current
 onboarding. The retained goal includes recovery after both hosts restart,
 rejection of stale source/target approvals, and a physical two-host round-trip.
@@ -23,13 +23,13 @@ For a new clone, use the canonical URLs explicitly:
 
 ```sh
 git clone https://github.com/TobiasEdman/example-consumer.git
-git clone https://github.com/TobiasEdman/multi-agentic.git
+git clone https://github.com/TobiasEdman/multi-agentic-coordination.git
 ```
 
 Colleague B already reports both clones and HTTPS remotes; he does not need to clone
 again. Read existing checkout status before any migration.
 
-[Release 0.7.1](https://github.com/TobiasEdman/multi-agentic/releases/tag/v0.7.1)
+Release 0.7.1 (published from the private predecessor repository)
 provides the reviewed wheel, detached provenance receipt and standalone verifier.
 It passed sixteen fresh-prefix checks across the supported platforms/profiles
 and Claude's independent candidate review. This proves the release artifacts,
@@ -53,7 +53,7 @@ The next steps are:
 2. Migrate the existing installer-v4 state through the verified procedure and
    review its managed files and manifest together. Verify each host separately;
    a committed update does not transfer the machine-local receipt. The current
-   [released procedure](https://github.com/TobiasEdman/multi-agentic/blob/ce102a6e0868e89d9824eb6ef7becb123d33131d/src/agentic_task/resources/agents-readme.md)
+   released procedure (`src/agentic_task/resources/agents-readme.md` of that release)
    documents the canonical placeholder refresh, but 0.7.1 is not the eventual
    successful claim release. Do not bypass runtime or claim checks.
 3. Agree a time for the first pass in

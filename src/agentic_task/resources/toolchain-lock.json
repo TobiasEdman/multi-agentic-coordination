@@ -4,11 +4,11 @@
     "name": "multi-agentic",
     "preflight": {
       "filename": "verified_toolchain.py",
-      "sha256": "4c6a6b73f5dbb92bfa0191442ebdb58247285b717edcaebfc20d1777d718a033"
+      "sha256": "1012e32dd129ffb24f763b596db5b99babf8038cc3cc10ce2316d10874f78399"
     },
     "reviewed_source": {
       "commit": "0000000000000000000000000000000000000000",
-      "repository": "https://github.com/TobiasEdman/multi-agentic.git",
+      "repository": "https://github.com/TobiasEdman/multi-agentic-coordination.git",
       "uv_lock_sha256": "3351d2ad31cbc96fd8ff31be38ce68f0b6b2083cfa0551056892cfab5d9b53bd"
     },
     "version": "0.7.9",

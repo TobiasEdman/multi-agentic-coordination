@@ -757,6 +757,16 @@ def _valid_distribution_specification(name: object, spec: object) -> bool:
     )
 
 
+CANONICAL_SOURCE_REPOSITORY = "https://github.com/TobiasEdman/multi-agentic-coordination.git"
+# Releases up to 0.7.9 were published from the private predecessor repository
+# under its earlier name, so their locks, and the lock of every installation
+# made from them, name it. It stays an admissible source repository.
+SOURCE_REPOSITORIES = (
+    CANONICAL_SOURCE_REPOSITORY,
+    "https://github.com/TobiasEdman/multi-agentic.git",
+)
+
+
 def _load_lock_provenance(content: bytes) -> dict[str, Any]:
     """Read the stable release envelope without interpreting runtime profiles."""
     try:
@@ -793,7 +803,7 @@ def _load_lock_provenance(content: bytes) -> dict[str, Any]:
     if (
         not isinstance(source, dict)
         or set(source) != {"commit", "repository", "uv_lock_sha256"}
-        or source.get("repository") != "https://github.com/TobiasEdman/multi-agentic.git"
+        or source.get("repository") not in SOURCE_REPOSITORIES
         or not isinstance(source.get("commit"), str)
         or re.fullmatch(r"[0-9a-f]{40}", source["commit"]) is None
         or not isinstance(source.get("uv_lock_sha256"), str)

@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/TobiasEdman/multi-agentic/.agents/review-dispatch.schema.json",
+  "$id": "https://github.com/TobiasEdman/multi-agentic-coordination/.agents/review-dispatch.schema.json",
   "title": "Headless review declaration",
   "description": "Which runtimes may review this repository headless, with which lenses and caps. Read by `agentic-task dispatch` from the protected base commit only; a copy on a pull-request branch has no effect. Absence of the file, or of a runtime in it, means no headless run for that runtime. This is the per-repository answer to plan decision 8 (cross-vendor review of private code) for the headless path.",
   "type": "object",

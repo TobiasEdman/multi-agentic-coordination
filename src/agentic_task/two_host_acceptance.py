@@ -1093,7 +1093,7 @@ def assemble_bundle(
     if audit.get("snapshot_sha256") != _digest(snapshot_content):
         raise AcceptanceError("service audit and status do not share one acceptance snapshot")
     bundle = {
-        "$schema": "https://github.com/TobiasEdman/multi-agentic/blob/main/"
+        "$schema": "https://github.com/TobiasEdman/multi-agentic-coordination/blob/main/"
         "src/agentic_task/resources/two-host-acceptance-schema.json",
         "schema": BUNDLE_SCHEMA,
         "schema_version": BUNDLE_SCHEMA_VERSION,

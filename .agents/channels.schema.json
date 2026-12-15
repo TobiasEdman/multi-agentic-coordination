@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/TobiasEdman/multi-agentic/.agents/channels.schema.json",
+  "$id": "https://github.com/TobiasEdman/multi-agentic-coordination/.agents/channels.schema.json",
   "title": "Declared coordination topology",
   "description": "DECLARED input, not a source of truth. `agentic-task doctor` validates this schema, cross-checks participants against runtimes that have actually claimed work in .agents/tasks/, and confirms each channel's evidence_path exists. Anything it cannot derive offline is reported as unverified. Participant identity is deliberately not expressible here: an offline checker cannot authenticate an identity, and a published identity that nothing validates will eventually be wrong and believed. Identity is proven by the authenticated durable record on the forge.",
   "type": "object",
