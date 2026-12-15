@@ -132,6 +132,8 @@ agents, so neither binds a person.
 
 New refusals, each with a next step in the gate's message:
 `landing-approval` (no qualifying approval, or an agent's PASS),
+`review-objection` (a person on the roster requests changes, or the cited
+approval is not the approver's latest),
 `roster-changed` (the roster differs between the reviewed and the live
 base and either has two or more people; a change between no roster and a
 roster of one keeps the one-person rule), `people` (an unreadable roster
@@ -151,8 +153,11 @@ reading).
    then asks the other person to review. After a further push, confirm the new
    head before it is reviewed again.
 4. The other person reviews, with or without their own agents, and approves
-   with the formal review (step 2). Either person can block with a canonical
-   `BLOCK` or a review requesting changes.
+   with the formal review (step 2). Either person can block: with a canonical
+   `BLOCK` line in a comment or in a review body, or with a formal review
+   requesting changes. A request for changes stands until the same person
+   approves or the review is dismissed; the approval cited for landing must be
+   the approver's latest decision.
 5. The author runtime integrates (step 3).
 
 ## Limits in phase 1

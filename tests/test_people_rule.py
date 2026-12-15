@@ -136,7 +136,8 @@ def _people(size: int, **extra) -> dict:
 
 
 HUMAN = _verdict(reviewer_runtime="human", author_runtime="codex")
-LANDED = {"approver": "highlunder", "approver_type": "User", "director": "TobiasEdman"}
+LANDED = {"approver": "highlunder", "approver_type": "User", "director": "TobiasEdman",
+          "objections": []}
 
 
 @pytest.mark.parametrize("size", [0, 1])

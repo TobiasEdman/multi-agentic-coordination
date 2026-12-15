@@ -3119,6 +3119,8 @@ def _people_failures(jit: dict, *, human_approval: bool) -> list[str]:
     if people.get("unchanged") is not True:
         failures.append("roster-changed")
     landing = people.get("landing")
+    if isinstance(landing, dict) and landing.get("objections") != []:
+        failures.append("review-objection")
     if not (
         human_approval
         and isinstance(landing, dict)
@@ -3529,6 +3531,51 @@ def _bound_director(
     return next(iter(confirmed.values())), "confirmed"
 
 
+def _review_objections(
+    verdict: dict, people: Roster, reviews: list, approval_id: int,
+) -> list[str]:
+    """Objections people on the roster made with formal reviews.
+
+    Under two or more people approvals are formal reviews, so objections
+    made the same way count: each roster person's latest decisive review
+    (APPROVED or CHANGES_REQUESTED; a dismissed or comment-only review
+    decides nothing) must not request changes, the approver's latest must
+    be the cited approval, and a canonical BLOCK for this tuple in any
+    roster person's review body refuses, as it does in a comment. This does
+    not rely on GitHub's reviewDecision, which is empty unless the branch
+    requires reviews.
+    """
+    block = _expected_verdict_key(verdict)
+    latest: dict[str, tuple[datetime, int, dict]] = {}
+    approver: str | None = None
+    for review in reviews:
+        _require(isinstance(review, dict), "unreadable review in review history")
+        user = review.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if review.get("id") == approval_id and isinstance(login, str):
+            approver = login.casefold()
+        if login not in people.logins:
+            continue
+        body = review.get("body") or ""
+        _require(isinstance(body, str), "unreadable review body")
+        # Any BLOCK for this tuple from a person on the roster refuses,
+        # including one hidden by formatting.
+        _refuse_hidden_block(body, [], block)
+        if review.get("state") in ("APPROVED", "CHANGES_REQUESTED"):
+            review_id = review.get("id")
+            _require(type(review_id) is int, "unreadable review id")
+            key = (parse_ts(review.get("submitted_at")), review_id, review)
+            if login.casefold() not in latest or key[:2] > latest[login.casefold()][:2]:
+                latest[login.casefold()] = key
+    objections = []
+    for login, (_, review_id, review) in sorted(latest.items()):
+        if review.get("state") == "CHANGES_REQUESTED":
+            objections.append(f"{login} requests changes")
+        elif login == approver and review_id != approval_id:
+            objections.append(f"{login} approved again after the cited approval")
+    return objections
+
+
 def _review_started(
     verdict: dict, people: Roster, reviews: list, comments: list, approved_at: datetime,
 ) -> datetime:
@@ -3602,6 +3649,7 @@ def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | No
         and review.get("commit_id") == verdict["head_sha"]
         and review.get("html_url") == verdict["durable_ref"]
     )
+    objections = _review_objections(verdict, people, all_reviews, review_id)
     director, director_evidence = _bound_director(
         verdict["work_object"], verdict["head_sha"], people, comments,
         _review_started(verdict, people, all_reviews, comments, parse_ts(review.get("submitted_at"))),
@@ -3617,6 +3665,7 @@ def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | No
         "director": director if attribution else None,
         "director_evidence": director_evidence,
         "attribution": attribution_evidence,
+        "objections": objections,
     }
 
 
@@ -6301,6 +6350,11 @@ _GATE_REMEDIES = {
     "roster-changed": (
         "Reviewer: the roster changed between the reviewed and the live base; "
         "review again against the current base before integration."
+    ),
+    "review-objection": (
+        "People on the roster: a person on the roster requests changes, or the approver "
+        "approved again after the cited approval. Resolve the request, or cite the latest "
+        "approval, before integration."
     ),
     "landing-approval": (
         "People on the roster: with two or more people an agent's review never lands "

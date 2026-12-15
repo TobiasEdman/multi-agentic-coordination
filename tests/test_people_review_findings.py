@@ -99,3 +99,82 @@ def test_no_roster_to_a_roster_of_one_keeps_todays_rule(monkeypatch, jit_sources
     allowed, failures, jit = _agent_route(monkeypatch)
     assert jit["people"]["unchanged"] is False and jit["people"]["size"] == 1
     assert (allowed, failures) == (True, [])
+
+
+# ------------------------------------------------------- Gate M1 / Adversarial M1
+
+from datetime import timedelta  # noqa: E402
+
+from tests import test_people_landing as tpl  # noqa: E402
+from tests.test_people_landing import github  # noqa: E402,F401 - fixture
+
+THIRD = {"login": "thirdperson", "role": "member", "binding": "confirm"}
+BLOCK_LINE = tpl.LINE.replace("VERDICT PASS", "VERDICT BLOCK")
+
+
+def _later_review(review_id: int, login: str, state: str, body: str, minutes_after: int = 1) -> dict:
+    return dict(tpl._review(login), id=review_id, state=state, body=body,
+                html_url=f"https://github.com/{REPO}/pull/47#pullrequestreview-{review_id}",
+                submitted_at=tpl._iso(tpl.NOW - timedelta(minutes=2) + timedelta(minutes=minutes_after)))
+
+
+def test_the_approver_withdrawing_with_request_changes_refuses(github):
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [github["review"],
+                         _later_review(9002, "highlunder", "CHANGES_REQUESTED", "Wait, this is wrong.")]
+    allowed, failures, snapshot = github["land"]()
+    assert not allowed and failures == ["review-objection"]
+    assert snapshot["people"]["landing"]["objections"] == ["highlunder requests changes"]
+
+
+def test_another_roster_person_requesting_changes_refuses(github):
+    github["base_roster"] = _roster(OWNER, SECOND, THIRD)
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [github["review"],
+                         _later_review(9003, "thirdperson", "CHANGES_REQUESTED", "Not yet.")]
+    allowed, failures, _ = github["land"]()
+    assert not allowed and failures == ["review-objection"]
+
+
+@pytest.mark.parametrize("state", ["CHANGES_REQUESTED", "COMMENTED"])
+def test_a_block_line_in_a_roster_persons_review_body_refuses(github, state):
+    github["base_roster"] = _roster(OWNER, SECOND, THIRD)
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [github["review"], _later_review(9003, "thirdperson", state, BLOCK_LINE)]
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        github["land"]()
+
+
+def test_the_directors_own_block_review_refuses(github):
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [github["review"],
+                         _later_review(9002, "TobiasEdman", "CHANGES_REQUESTED", BLOCK_LINE)]
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        github["land"]()
+
+
+def test_a_request_withdrawn_by_a_later_approval_no_longer_objects(github):
+    github["comments"](tpl._confirm("TobiasEdman"))
+    early = _later_review(9000, "highlunder", "CHANGES_REQUESTED", "First pass: fix X.", minutes_after=-5)
+    github["reviews"] = [early, github["review"]]
+    allowed, failures, _ = github["land"]()
+    assert (allowed, failures) == (True, [])
+
+
+def test_a_dismissed_request_or_an_outsiders_request_does_not_object(github):
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [github["review"],
+                         _later_review(9004, "TobiasEdman", "DISMISSED", "old request"),
+                         _later_review(9005, "outsider", "CHANGES_REQUESTED", BLOCK_LINE)]
+    allowed, failures, _ = github["land"]()
+    assert (allowed, failures) == (True, [])
+
+
+def test_the_cited_approval_must_be_the_approvers_latest_decision(github):
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [github["review"],
+                         _later_review(9006, "highlunder", "APPROVED", tpl.LINE)]
+    allowed, failures, snapshot = github["land"]()
+    assert not allowed and failures == ["review-objection"]
+    assert snapshot["people"]["landing"]["objections"] == [
+        "highlunder approved again after the cited approval"]

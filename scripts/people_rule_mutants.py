@@ -136,6 +136,30 @@ MUTANTS = (
         '        "size": max(reviewed_size, live_size),\n',
         '        "size": reviewed_size,\n',
     ),
+    (
+        'review-objections-ignored',
+        'src/agentic_task/comms_protocol.py',
+        '    if isinstance(landing, dict) and landing.get("objections") != []:\n        failures.append("review-objection")\n',
+        '',
+    ),
+    (
+        'review-block-bodies-unscanned',
+        'src/agentic_task/comms_protocol.py',
+        '        _refuse_hidden_block(body, [], block)\n        if review.get("state") in',
+        '        if review.get("state") in',
+    ),
+    (
+        'changes-requested-not-an-objection',
+        'src/agentic_task/comms_protocol.py',
+        '        if review.get("state") == "CHANGES_REQUESTED":\n            objections.append',
+        '        if False:\n            objections.append',
+    ),
+    (
+        'approver-latest-not-required',
+        'src/agentic_task/comms_protocol.py',
+        '        elif login == approver and review_id != approval_id:\n',
+        '        elif False:\n',
+    ),
 )
 
 
