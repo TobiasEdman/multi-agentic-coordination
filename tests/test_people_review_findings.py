@@ -606,3 +606,19 @@ def test_t2_relief_never_lands_instructions_or_code_on_an_agent_pass(monkeypatch
     allowed, failures, jit = _agent_route(monkeypatch)
     assert jit["people"]["docs_only"] is False
     assert not allowed and failures == ["landing-approval"]
+
+
+
+@pytest.mark.parametrize("reviewed, live", [(1, 2), (2, 1), (0, 2), (2, 0), (2, 3), (3, 2), (2, 2)])
+def test_the_relief_needs_both_bases_to_declare_t2(monkeypatch, jit_sources, reviewed, live):
+    """Both reviews of 30143ec, L1: "the higher tier counts" granted the
+    relief when one base declared T0 or T1 beside T2."""
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND), LIVE: _roster(OWNER, SECOND)},
+                       agents_md={BASE: _tier(reviewed), LIVE: _tier(live)})
+    _moved_sources(jit_sources)
+    jit_sources["pull_files"] = DOCS
+    allowed, failures, jit = _agent_route(monkeypatch)
+    if (reviewed, live) == (2, 2):
+        assert (allowed, failures, jit["people"]["tier"]) == (True, [], 2)
+    else:
+        assert jit["people"]["tier"] == 3 and failures == ["landing-approval"]

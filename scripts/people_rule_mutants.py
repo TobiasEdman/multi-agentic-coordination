@@ -217,7 +217,7 @@ MUTANTS = (
     (
         'tier-lowest-of-the-bases',
         'src/agentic_task/comms_protocol.py',
-        '        people["tier"] = max(tiers)\n',
+        '        people["tier"] = next(iter(tiers)) if len(tiers) == 1 else 3\n',
         '        people["tier"] = min(tiers)\n',
     ),
     (
@@ -309,6 +309,12 @@ MUTANTS = (
         'src/agentic_task/comms_protocol.py',
         '    if name in _INSTRUCTION_OR_OWNERSHIP_FILES or name.endswith(".local.md"):\n',
         '    if False:\n',
+    ),
+    (
+        'tier-highest-of-the-bases',
+        'src/agentic_task/comms_protocol.py',
+        '        people["tier"] = next(iter(tiers)) if len(tiers) == 1 else 3\n',
+        '        people["tier"] = max(tiers)\n',
     ),
 )
 

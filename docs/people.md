@@ -93,7 +93,7 @@ cool-off period.
 - **Tiers.** The tier is the one the repository declares in `AGENTS.md`
   (`**Cooperation tier:** <n>`) on the protected base, both the reviewed and
   the live base, never the pull request's copy; an undeclared or ambiguous
-  tier counts as T3. At T3 with one person the most independent review the
+  tier counts as T3, and so do two bases that declare different tiers. At T3 with one person the most independent review the
   setup allows is the row itself; at T3 with two or more people another
   person's approval is needed for every change, docs-only changes included.
   At T2 with two or more people a change that touches documentation only

@@ -4301,7 +4301,9 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
             cooperation_tier(read_base_file(repo, sha, TIER_PATH))
             for sha in dict.fromkeys((verdict["base_sha"], base_object["sha"]))
         }
-        people["tier"] = max(tiers)
+        # The relief needs both bases to declare exactly the same tier: a
+        # base at T0, T1 or T3 beside one at T2 gives no relief (scored 3).
+        people["tier"] = next(iter(tiers)) if len(tiers) == 1 else 3
         people["docs_only"] = documentation_only(_paths_of(
             _gh_json_all(f"repos/{repo}/pulls/{number}/files"), cap=_PULL_FILES_CAP,
         ))
