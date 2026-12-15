@@ -60,7 +60,7 @@ MUTANTS = (
         "roster-change-ignored",
         CP,
         '    if people.get("unchanged") is not True:\n        failures.append("roster-changed")\n',
-        "",
+        '    if False:\n        failures.append("roster-changed")\n',
     ),
     (
         "roster-read-from-head-not-base",
@@ -139,8 +139,8 @@ MUTANTS = (
     (
         'review-objections-ignored',
         'src/agentic_task/comms_protocol.py',
-        '    if isinstance(landing, dict) and landing.get("objections") != []:\n        failures.append("review-objection")\n',
-        '',
+        '    elif people.get("objections") != []:\n        failures.append("review-objection")\n',
+        '    elif False:\n        failures.append("review-objection")\n',
     ),
     (
         'review-block-bodies-unscanned',
@@ -169,8 +169,8 @@ MUTANTS = (
     (
         'owner-gate-holds-dropped-by-roster',
         'src/agentic_task/comms_protocol.py',
-        '                principals_for(repo, base_sha, reader=reader) + TRUSTED_PRINCIPALS\n',
-        '                principals_for(repo, base_sha, reader=reader)\n',
+        '            principal_logins.append(tuple(dict.fromkeys(found + TRUSTED_PRINCIPALS)))\n',
+        '            principal_logins.append(tuple(dict.fromkeys(found)))\n',
     ),
     (
         'review-carrier-id-compared-with-comment-ids',
@@ -297,10 +297,13 @@ def run_mutant(name: str, rel: str, old: str, new: str) -> dict:
         )
         lines = completed.stdout.strip().splitlines()
         failed = [line for line in lines if line.startswith("FAILED ")]
+        # Only a failing test is a kill; a run that errors before any test
+        # fails (a mutant that no longer compiles) proves nothing.
+        result = "killed" if failed else ("survived" if completed.returncode == 0 else "error")
         return {
             "mutant": name,
             "file": rel,
-            "result": "killed" if completed.returncode != 0 else "survived",
+            "result": result,
             "detail": (failed[0].removeprefix("FAILED ") if failed else (lines[-1] if lines else "")),
         }
 
@@ -317,7 +320,7 @@ def main() -> int:
             print(f"{result['result']:<12} {result['mutant']:<38} {result['detail']}")
         killed = sum(result["result"] == "killed" for result in results)
         print(f"{killed} killed, {len(results) - killed} not killed, of {len(results)}")
-    if any(result["result"] == "not-applied" for result in results):
+    if any(result["result"] in ("not-applied", "error") for result in results):
         return 2
     return 0 if all(result["result"] == "killed" for result in results) else 1
 
