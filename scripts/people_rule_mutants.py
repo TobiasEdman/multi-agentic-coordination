@@ -172,6 +172,24 @@ MUTANTS = (
         '                principals_for(repo, base_sha, reader=reader) + TRUSTED_PRINCIPALS\n',
         '                principals_for(repo, base_sha, reader=reader)\n',
     ),
+    (
+        'review-carrier-id-compared-with-comment-ids',
+        'src/agentic_task/comms_protocol.py',
+        '        0 if _review_ref(repo, number, verdict["durable_ref"]) is not None\n        else int(',
+        '        int(',
+    ),
+    (
+        'snapshot-objectors-without-the-roster',
+        'src/agentic_task/comms_protocol.py',
+        '        "objectors": list(dict.fromkeys(trusted_principals(roster) + trusted_principals(live))),',
+        '        "objectors": list(TRUSTED_PRINCIPALS),',
+    ),
+    (
+        'history-scan-objectors-without-the-roster',
+        'src/agentic_task/comms_protocol.py',
+        '            tuple(jit.get("people", {}).get("objectors", ())),',
+        '            (),',
+    ),
 )
 
 

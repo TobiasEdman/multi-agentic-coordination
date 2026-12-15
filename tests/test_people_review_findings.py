@@ -222,3 +222,84 @@ def test_with_one_person_a_hold_is_set_and_cleared_as_before(monkeypatch):
                 _gate_comment(2, "TobiasEdman", f"GATE cleared hold-3 {WO} by human")]
     monkeypatch.setattr(cp, "_gh_json_all", lambda path: comments)
     assert cp.authenticated_gates(WO) == []
+
+
+# ------------------------------------------------------------ Gate M3 and M4
+
+
+def test_snapshot_without_a_roster_records_the_owner_only(monkeypatch, jit_sources):
+    """Moved here from test_people_rule.py, where the autouse stand-in made it
+    say nothing about the read: this runs the real base reader."""
+    git_backed_rosters(monkeypatch, {BASE: None})
+    reads: list[str] = []
+    inner = cp._gh_json
+    monkeypatch.setattr(cp, "_gh_json", lambda args: reads.append(args[-1]) or inner(args))
+    people = cp.gh_jit_snapshot(_verdict(), "codex", [])["people"]
+    assert (people["size"], people["logins"], people["unchanged"]) == (0, ["TobiasEdman"], True)
+    assert f"repos/{REPO}/git/commits/{BASE}" in reads  # the absence was read, not assumed
+
+
+@pytest.mark.parametrize("roster", [None, _roster(OWNER)], ids=["no-roster", "roster-of-one"])
+def test_the_agent_route_lands_as_before_through_the_real_reader(monkeypatch, jit_sources, roster):
+    reads: list[str] = []
+    git_backed_rosters(monkeypatch, {BASE: roster})
+    inner = cp._gh_json
+    monkeypatch.setattr(cp, "_gh_json", lambda args: reads.append(args[-1]) or inner(args))
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert (allowed, failures) == (True, [])
+    assert jit["people"]["size"] == (0 if roster is None else 1)
+    assert f"repos/{REPO}/git/commits/{BASE}" in reads  # the roster was really read
+
+
+def test_the_agent_route_refuses_through_the_real_reader_with_two_people(monkeypatch, jit_sources):
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)})
+    allowed, failures, _ = _agent_route(monkeypatch)
+    assert not allowed and failures == ["landing-approval"]
+
+
+def test_a_second_persons_block_before_the_approval_still_refuses(github):
+    """Gate M4: the BLOCK comment's id is far below the approval review's id.
+    Review and comment ids are different sequences, so neither scan may skip
+    it by id."""
+    github["comments"](
+        tpl._confirm("TobiasEdman", 501, minutes_before=10),
+        tpl._comment(100, "highlunder", BLOCK_LINE, at=tpl.NOW - timedelta(minutes=5)),
+    )
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        github["land"]()
+
+
+def test_a_coordinator_block_before_a_review_carrier_counts_in_the_snapshot(github):
+    """The JIT scan itself counts a canonical BLOCK whose comment id is below
+    the review carrier's id (it compared the two sequences before)."""
+    block = dict(tpl._comment(100, "multi-agentic-coordinator[bot]",
+                              BLOCK_LINE.replace("reviewer=human", "reviewer=claude"),
+                              at=tpl.NOW - timedelta(minutes=5)),
+                 user={"login": "multi-agentic-coordinator[bot]", "type": "Bot"})
+    github["comments"](tpl._confirm("TobiasEdman"), block)
+    verdict = cp.human_approval_verdict(WO, tpl.REVIEW_URL)
+    assert int(tpl.REVIEW_URL.rsplit("-", 1)[1]) > 100
+    assert cp.gh_jit_snapshot(verdict, "codex", [])["later_blocks"] == 1
+
+
+def test_a_second_persons_block_seen_only_by_the_history_read_still_refuses(github, monkeypatch):
+    """The human route reads the comment history again after the snapshot; a
+    BLOCK only that read sees (posted between the reads) must still refuse,
+    which needs the roster's objectors in that scan too (gate mutant OM2)."""
+    confirm = tpl._confirm("TobiasEdman", 501, minutes_before=10)
+    block = tpl._comment(100, "highlunder", BLOCK_LINE, at=tpl.NOW - timedelta(minutes=5))
+    github["comments"](confirm)
+    reads = {"comments": 0}
+    inner = cp._gh_json
+
+    def gh(args):
+        if args and args[0] == "api" and args[-1].startswith(f"repos/{REPO}/issues/47/comments"):
+            reads["comments"] += 1
+            if reads["comments"] >= 3:  # gates, snapshot, then the history scan
+                github["sources"]["comments"] = [[confirm, block]]
+        return inner(args)
+
+    monkeypatch.setattr(cp, "_gh_json", gh)
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        github["land"]()
+    assert reads["comments"] == 3

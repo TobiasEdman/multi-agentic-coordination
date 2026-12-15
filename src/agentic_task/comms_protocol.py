@@ -4085,7 +4085,13 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # posted in the same second as the PASS carrier is invisible to a
     # created_at comparison. Order by the immutable comment id instead, and
     # exclude the carrier itself rather than everything sharing its second.
-    carrier_id = int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
+    # A formal review carrier (two or more people) has an id from another
+    # sequence than issue comments, so it orders nothing among them: every
+    # comment is "later" and scanned.
+    carrier_id = (
+        0 if _review_ref(repo, number, verdict["durable_ref"]) is not None
+        else int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
+    )
     # A timestamp API filter can discard same-second records before id ordering
     # ever sees them. Fetch all pages and filter solely by immutable comment id.
     later = (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments"))

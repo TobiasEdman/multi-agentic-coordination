@@ -282,11 +282,6 @@ def test_snapshot_reads_the_people_on_the_reviewed_and_the_live_base(
     assert not ok and failures == ["roster-changed", "landing-approval"]
 
 
-def test_snapshot_without_a_roster_records_the_owner_only(jit_sources) -> None:  # noqa: F811
-    people = cp.gh_jit_snapshot(_verdict(), "codex", [])["people"]
-    assert (people["size"], people["logins"], people["unchanged"]) == (0, ["TobiasEdman"], True)
-
-
 def test_people_rule_is_loaded_from_the_base(tmp_path) -> None:
     import json
     import subprocess
