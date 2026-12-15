@@ -14,13 +14,14 @@ documented shape and the enforced shape cannot drift apart silently.
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Callable, Optional
 
 from jsonschema import Draft202012Validator, ValidationError
 
 from agentic_task import comms_protocol as cp
-from agentic_task.review_dispatch import git_show, load_declaration
+from agentic_task.review_dispatch import git_show, load_declaration, vendor_probe
 
 ROSTER_PATH = cp.PEOPLE_PATH
 ROSTER_SCHEMA_PATH = ".agents/people.schema.json"
@@ -64,24 +65,40 @@ def load_roster(repo_root: Path, base_sha: str, *, reader: Reader = git_show) ->
     return validate_roster(raw, schema)
 
 
-def load_vendor_count(repo_root: Path, base_sha: str, *, reader: Reader = git_show) -> int:
-    """V: the distinct available vendors declared on the protected base.
-
-    Read from ``.agents/review-dispatch.json`` at ``base_sha``; 0 when the
-    base declares none. A malformed declaration raises rather than reading
-    as zero vendors.
+def load_vendor_count(
+    repo_root: Path,
+    base_sha: str,
+    *,
+    reader: Reader = git_show,
+    path: Optional[str] = None,
+    which: Callable[..., Optional[str]] = shutil.which,
+) -> int:
+    """V for this session: the vendors declared in ``.agents/review-dispatch.json``
+    at ``base_sha`` whose command is on the session's PATH, minus those
+    declared unavailable. 0 when the base declares none. A malformed
+    declaration raises rather than reading as zero vendors. Nothing is run;
+    presence is ``shutil.which`` only.
     """
     declaration = load_declaration(repo_root, base_sha, reader=reader)
-    return 0 if declaration is None else len(declaration.available_vendors())
+    return vendor_probe(declaration, path=path, which=which)["V"]
 
 
-def load_people_rule(repo_root: Path, base_sha: str, *, reader: Reader = git_show) -> cp.PeopleRule:
-    """P and V on the protected base, for a service that decides independence
-    (``approval.ApprovalEngine(people_rule=...)``)."""
+def load_people_rule(
+    repo_root: Path,
+    base_sha: str,
+    *,
+    reader: Reader = git_show,
+    path: Optional[str] = None,
+    which: Callable[..., Optional[str]] = shutil.which,
+) -> cp.PeopleRule:
+    """P, V and the tier on the protected base, for a service that decides
+    independence (``approval.ApprovalEngine(people_rule=...)``). V is this
+    session's probe."""
     roster = load_roster(repo_root, base_sha, reader=reader)
     return cp.PeopleRule(
         people=0 if roster is None else roster.size,
-        vendors=load_vendor_count(repo_root, base_sha, reader=reader),
+        vendors=load_vendor_count(repo_root, base_sha, reader=reader, path=path, which=which),
+        tier=cp.cooperation_tier(reader(repo_root, base_sha, cp.TIER_PATH)),
     )
 
 

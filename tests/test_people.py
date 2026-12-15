@@ -356,6 +356,17 @@ def _dispatch(runtimes: dict) -> bytes:
     return json.dumps({"schema_version": "1", "runtimes": runtimes}).encode()
 
 
+def stub_path(directory: Path, *commands: str) -> str:
+    """A PATH holding only ``commands``, each a script that records being
+    run in ``<directory>/RAN``: the probe must never run any of them."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for command in commands:
+        script = directory / command
+        script.write_text(f"#!/bin/sh\necho {command} >> '{directory}/RAN'\n")
+        script.chmod(0o755)
+    return str(directory)
+
+
 def _commit_dispatch(repo: Path, raw: bytes, message: str) -> str:
     (repo / ".agents").mkdir(exist_ok=True)
     (repo / ".agents/review-dispatch.json").write_bytes(raw)
@@ -365,12 +376,15 @@ def _commit_dispatch(repo: Path, raw: bytes, message: str) -> str:
     return _git(repo, "rev-parse", "HEAD")
 
 
-def test_the_repository_declaration_stays_valid_and_counts_two_vendors(repo: Path) -> None:
+def test_the_repository_declaration_stays_valid_and_counts_two_vendors(repo: Path, tmp_path) -> None:
     base = _commit_dispatch(repo, (ROOT / ".agents/review-dispatch.json").read_bytes(), "ours")
-    assert people.load_vendor_count(repo, base) == 2
+    both = stub_path(tmp_path / "both", "claude", "codex")
+    assert people.load_vendor_count(repo, base, path=both) == 2
+    assert people.load_vendor_count(repo, base, path=stub_path(tmp_path / "one", "claude")) == 1
+    assert not (tmp_path / "both" / "RAN").exists() and not (tmp_path / "one" / "RAN").exists()
 
 
-def test_any_vendor_may_be_declared_and_unavailable_ones_do_not_count(repo: Path) -> None:
+def test_any_vendor_may_be_declared_and_unavailable_ones_do_not_count(repo: Path, tmp_path) -> None:
     from agentic_task import review_dispatch as rd
 
     base = _commit_dispatch(repo, _dispatch({
@@ -382,14 +396,15 @@ def test_any_vendor_may_be_declared_and_unavailable_ones_do_not_count(repo: Path
     declaration = rd.load_declaration(repo, base)
     assert declaration.available_vendors() == ("anthropic", "mistral")
     assert declaration.runtime("codex") is None and declaration.runtime("claude") is not None
-    assert people.load_vendor_count(repo, base) == 2
+    every = stub_path(tmp_path / "bin", "claude", "codex", "mistral", "gemini")
+    assert people.load_vendor_count(repo, base, path=every) == 2
 
 
-def test_two_runtimes_of_one_vendor_count_once(repo: Path) -> None:
+def test_two_runtimes_of_one_vendor_count_once(repo: Path, tmp_path) -> None:
     base = _commit_dispatch(repo, _dispatch({
         "claude": HEADLESS, "claude-fast": dict(HEADLESS, vendor="anthropic"),
     }), "one vendor")
-    assert people.load_vendor_count(repo, base) == 1
+    assert people.load_vendor_count(repo, base, path=stub_path(tmp_path, "claude", "claude-fast")) == 1
 
 
 def test_no_declaration_is_no_vendor_and_a_malformed_one_is_an_error(repo: Path) -> None:
@@ -401,9 +416,71 @@ def test_no_declaration_is_no_vendor_and_a_malformed_one_is_an_error(repo: Path)
         people.load_vendor_count(repo, bad)
 
 
-def test_vendors_are_counted_on_the_base_not_the_head(repo: Path) -> None:
+def test_vendors_are_counted_on_the_base_not_the_head(repo: Path, tmp_path) -> None:
     base = _commit_dispatch(repo, _dispatch({"claude": HEADLESS, "codex": {"available": False}}), "one")
     head = _commit_dispatch(repo, _dispatch({"claude": HEADLESS, "codex": HEADLESS}), "head adds one")
     (repo / ".agents/review-dispatch.json").write_bytes(_dispatch({"x": HEADLESS, "y": HEADLESS, "z": HEADLESS}))
-    assert people.load_vendor_count(repo, base) == 1
-    assert people.load_vendor_count(repo, head) == 2
+    every = stub_path(tmp_path, "claude", "codex", "x", "y", "z")
+    assert people.load_vendor_count(repo, base, path=every) == 1
+    assert people.load_vendor_count(repo, head, path=every) == 2
+
+
+
+# --------------------------------------------- V is probed for each session
+
+
+def _declaration(runtimes: dict):
+    from agentic_task import review_dispatch as rd
+
+    return rd.Declaration(raw={"schema_version": "1", "runtimes": runtimes}, sha256="x")
+
+
+def test_v_counts_the_declared_vendors_whose_command_is_on_the_path(tmp_path) -> None:
+    from agentic_task import review_dispatch as rd
+
+    declaration = _declaration({
+        "claude": HEADLESS, "codex": HEADLESS, "mistral": {"available": False},
+        "gemini": dict(HEADLESS, command="gemini-cli"),
+    })
+    path = stub_path(tmp_path, "claude", "mistral", "gemini-cli")
+    probe = rd.vendor_probe(declaration, path=path)
+    assert probe == {
+        "runtimes": {"claude": "on-path", "codex": "not-on-path",
+                     "mistral": "declared-unavailable", "gemini": "on-path"},
+        "vendors": ["anthropic", "gemini"], "V": 2,
+    }
+    assert not (tmp_path / "RAN").exists()  # nothing was run
+
+
+def test_the_probe_reads_the_process_path_by_default(tmp_path, monkeypatch) -> None:
+    from agentic_task import review_dispatch as rd
+
+    monkeypatch.setenv("PATH", stub_path(tmp_path, "codex"))
+    assert rd.vendor_probe(_declaration({"claude": HEADLESS, "codex": HEADLESS}))["V"] == 1
+    assert rd.vendor_probe(None) == {"runtimes": {}, "vendors": [], "V": 0}
+    assert not (tmp_path / "RAN").exists()
+
+
+def test_the_probe_never_follows_a_command_path(tmp_path) -> None:
+    from agentic_task import review_dispatch as rd
+
+    stub_path(tmp_path / "elsewhere", "agent")
+    probe = rd.vendor_probe(
+        _declaration({"x": dict(HEADLESS, command=str(tmp_path / "elsewhere" / "agent"))}),
+        path=stub_path(tmp_path / "empty"),
+    )
+    assert probe["runtimes"] == {"x": "invalid-command"} and probe["V"] == 0
+
+
+def test_the_probe_runs_nothing_even_when_every_command_is_present(tmp_path, monkeypatch) -> None:
+    import subprocess as sp
+
+    from agentic_task import review_dispatch as rd
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("the vendor probe started a process")
+
+    monkeypatch.setattr(sp, "run", refuse)
+    monkeypatch.setattr(sp, "Popen", refuse)
+    path = stub_path(tmp_path, "claude", "codex")
+    assert rd.vendor_probe(_declaration({"claude": HEADLESS, "codex": HEADLESS}), path=path)["V"] == 2

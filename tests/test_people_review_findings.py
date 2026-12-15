@@ -19,6 +19,7 @@ from tests.test_comms_protocol import (  # noqa: F401 - jit_sources is a fixture
     jit_sources,
 )
 from tests.test_people import OWNER, SECOND, FakeGitStore, _roster
+from tests.test_review_dispatch import repo  # noqa: E402,F401 - fixture
 
 pytestmark = pytest.mark.real_base_roster
 REPO = WO.split("#")[0]
@@ -381,3 +382,31 @@ def test_t2_relief_is_not_a_route_for_the_directing_persons_own_approval(github)
     allowed, failures, snapshot = github["land"]()
     assert snapshot["people"]["tier"] == 2 and snapshot["people"]["docs_only"] is True
     assert not allowed and failures == ["landing-approval"]
+
+
+# ------------------------------- Owner's answer: V is probed for each session
+
+
+def test_the_dispatch_record_shows_the_vendor_probe_it_used(tmp_path, request):
+    """A headless run records which declared vendors' commands its session's
+    PATH holds, and the V that gives; none of them is run by the probe."""
+    import json
+    from pathlib import Path
+
+    from agentic_task import review_dispatch as rd
+    from tests.test_people import stub_path
+    from tests.test_review_dispatch import PASS_TEXT, FakeGitHub, FakeRunner, _context, _row
+
+    repo = request.getfixturevalue("repo")
+    path = stub_path(tmp_path / "session-bin", "claude")
+    github = FakeGitHub(repo)
+    context = _context(repo, FakeRunner(PASS_TEXT), github,
+                       environment={"HOME": str(repo.home), "PATH": path})
+    rows = rd.dispatch(context, rows=[_row(repo)])
+    assert rows[0]["state"] == "posted", rows
+    attempt = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]
+    assert attempt["vendor_probe"] == {
+        "runtimes": {"claude": "on-path", "codex": "not-on-path"},
+        "vendors": ["anthropic"], "V": 1,
+    }
+    assert not (tmp_path / "session-bin" / "RAN").exists()

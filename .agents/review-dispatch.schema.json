@@ -27,6 +27,10 @@
           "type": "boolean", "default": true,
           "description": "false: the vendor is declared but cannot review now. It runs nothing headless and does not count towards V. An unavailable entry needs no lenses or caps."
         },
+        "command": {
+          "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+          "description": "The command whose presence on the reviewing session's PATH makes this vendor count towards V; defaults to the runtime id. Checked with shutil.which only, never run."
+        },
         "vendor": {
           "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$",
           "description": "The vendor behind this runtime, when two runtimes share one: V counts distinct vendors. Defaults to anthropic for claude, openai for codex, mistral for mistral, and to the runtime id otherwise."

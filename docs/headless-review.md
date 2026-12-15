@@ -102,8 +102,11 @@ the newest Opus release, unless the declaration names another `model`.
 The declaration may name any runtime, so it also records which agent
 vendors the repository works with. An entry with `"available": false` runs
 nothing headless and needs no lenses or caps; an optional `vendor` groups two
-runtimes of one vendor. The number of distinct available vendors is V in the
-review rule ([`people.md`](people.md)). Only `claude` and `codex` are
+runtimes of one vendor, and an optional `command` names the command looked
+for on the PATH. V in the review rule ([`people.md`](people.md)) is the
+number of distinct declared vendors whose command the reviewing session's
+PATH holds (`shutil.which`, never run); each run records it as
+`vendor_probe` in its journal attempt. Only `claude` and `codex` are
 launched headless; caps of any other entry are never enforced, because it
 never runs here.
 

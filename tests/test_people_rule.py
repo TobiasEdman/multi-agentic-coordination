@@ -306,8 +306,11 @@ def test_people_rule_is_loaded_from_the_base(tmp_path) -> None:
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     base = commit(_roster(OWNER), {"claude": HEADLESS})
     head = commit(_roster(OWNER, SECOND), {"claude": HEADLESS, "codex": HEADLESS})
-    assert people.load_people_rule(repo, base) == cp.PeopleRule(people=1, vendors=1)
-    assert people.load_people_rule(repo, head) == cp.PeopleRule(people=2, vendors=2)
+    from tests.test_people import stub_path
+
+    every = stub_path(tmp_path / "bin", "claude", "codex")
+    assert people.load_people_rule(repo, base, path=every) == cp.PeopleRule(people=1, vendors=1)
+    assert people.load_people_rule(repo, head, path=every) == cp.PeopleRule(people=2, vendors=2)
 
 
 # ------------------------------------------------------- the tier input

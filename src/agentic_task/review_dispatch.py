@@ -58,6 +58,9 @@ RUNTIMES = ("claude", "codex")
 # The vendor behind each runtime the toolkit knows. A declared runtime may
 # name its own vendor; an unknown runtime is its own vendor.
 RUNTIME_VENDORS = {"claude": "anthropic", "codex": "openai", "mistral": "mistral"}
+# A bare command name: a path would let a declaration point the probe at an
+# arbitrary file instead of asking what the session's PATH provides.
+_COMMAND_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 # Headless Claude reviews run on Opus unless the declaration names another
 # model (decided 2026-10-27). The alias follows the newest Opus release.
 CLAUDE_DEFAULT_MODEL = "opus"
@@ -167,12 +170,10 @@ class Declaration:
         return value
 
     def available_vendors(self) -> tuple[str, ...]:
-        """The distinct vendors of the available entries, in declaration order.
-
-        Their number is V in the review and landing rule. Every available
-        entry counts, whether or not this dispatcher can launch it, because
-        a vendor can review through live sessions too.
-        """
+        """The distinct vendors of the entries not declared unavailable, in
+        declaration order: the most V can be. V itself is
+        :func:`vendor_probe`, which also asks whether each command is present
+        in the reviewing session."""
         vendors: list[str] = []
         for name, config in self.raw.get("runtimes", {}).items():
             if not isinstance(config, Mapping) or config.get("available", True) is False:
@@ -181,6 +182,44 @@ class Declaration:
             if vendor not in vendors:
                 vendors.append(vendor)
         return tuple(vendors)
+
+
+def vendor_probe(
+    declaration: Optional[Declaration],
+    *,
+    path: Optional[str] = None,
+    which: Callable[..., Optional[str]] = shutil.which,
+) -> dict[str, Any]:
+    """V for this session: the distinct vendors of the declared entries whose
+    command is present on the session's PATH, minus entries declared
+    unavailable (owner's answer, 2026-12-15).
+
+    Presence is checked with ``shutil.which`` only. Nothing is executed: no
+    vendor CLI, no version query. ``path`` is the session's PATH (the
+    process's own when None). The result records what was seen per runtime
+    so the V used is visible in the dispatch record.
+    """
+    seen: dict[str, str] = {}
+    vendors: list[str] = []
+    runtimes = declaration.raw.get("runtimes", {}) if declaration is not None else {}
+    for name, config in runtimes.items():
+        if not isinstance(config, Mapping):
+            continue
+        if config.get("available", True) is False:
+            seen[name] = "declared-unavailable"
+            continue
+        command = config.get("command") or name
+        if not isinstance(command, str) or not _COMMAND_RE.match(command):
+            seen[name] = "invalid-command"
+            continue
+        if which(command, path=path) is None:
+            seen[name] = "not-on-path"
+            continue
+        seen[name] = "on-path"
+        vendor = config.get("vendor") or RUNTIME_VENDORS.get(name, name)
+        if vendor not in vendors:
+            vendors.append(vendor)
+    return {"runtimes": seen, "vendors": vendors, "V": len(vendors)}
 
 
 def _now() -> str:
@@ -1360,6 +1399,12 @@ def _execute(
             attempt: dict[str, Any] = {"n": len(entry["attempts"]) + 1, "started_at": _now(),
                                        "run_dir": str(run_dir), "posted": [], "state": "running",
                                        "reason": None}
+            # The V this session saw: which declared vendors' commands are on
+            # its PATH (shutil.which only; nothing is run).
+            attempt["vendor_probe"] = vendor_probe(
+                declaration,
+                path=(context.environment or {}).get("PATH") if context.environment else None,
+            )
             try:
                 identity = context.identity(request.runtime, config)
             except DispatchError as exc:

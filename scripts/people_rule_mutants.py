@@ -220,6 +220,24 @@ MUTANTS = (
         '        people["tier"] = max(tiers)\n',
         '        people["tier"] = min(tiers)\n',
     ),
+    (
+        'probe-counts-an-unavailable-vendor',
+        'src/agentic_task/review_dispatch.py',
+        '        if config.get("available", True) is False:\n            seen[name] = "declared-unavailable"\n            continue\n',
+        '',
+    ),
+    (
+        'probe-ignores-the-path',
+        'src/agentic_task/review_dispatch.py',
+        '        if which(command, path=path) is None:\n',
+        '        if False:\n',
+    ),
+    (
+        'v-from-the-static-declaration',
+        'src/agentic_task/people.py',
+        '    return vendor_probe(declaration, path=path, which=which)["V"]',
+        '    return 0 if declaration is None else len(declaration.available_vendors())',
+    ),
 )
 
 

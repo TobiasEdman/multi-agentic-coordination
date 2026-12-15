@@ -49,13 +49,20 @@ if a roster leaves the owner out.
 
 ## Vendors: V
 
-V is the number of distinct agent vendors available to review, declared in
-`.agents/review-dispatch.json` on the protected base. The declaration accepts
-any runtime id. An entry may say `"available": false` (it then needs no
-lenses or caps, runs nothing headless and is not counted) and may name its
+V is the number of distinct agent vendors available to review in the
+reviewing session. The vendors are declared in `.agents/review-dispatch.json`
+on the protected base, which accepts any runtime id. Availability is checked
+for each session rather than set once: a declared vendor counts when its
+command (the entry's `command`, or the runtime id) is present on the
+session's PATH, checked with `shutil.which` only; no vendor CLI is ever run
+for this. An entry that says `"available": false` never counts (it then
+needs no lenses or caps and runs nothing headless). An entry may name its
 `vendor` when two runtimes share one; claude, codex and mistral default to
-anthropic, openai and mistral. Only claude and codex are launched headless;
-any other entry declares a vendor that reviews through live sessions.
+anthropic, openai and mistral. Each headless dispatch run records what it
+saw in its journal (`vendor_probe`: per runtime `on-path`, `not-on-path`,
+`declared-unavailable` or `invalid-command`, the vendors and V). Only claude
+and codex are launched headless; any other entry declares a vendor that
+reviews through live sessions.
 
 ## The rule
 
