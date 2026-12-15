@@ -13,6 +13,8 @@ with the same expectation: T2 is never weaker than T3.
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 import pytest
 
 from agentic_task import comms_protocol as cp
@@ -180,7 +182,7 @@ def test_a_roster_change_between_review_and_landing_refuses() -> None:
     assert not ok and failures == ["roster-changed"]
 
 
-@pytest.mark.parametrize("reading", [None, [], {"size": "2"}, {"size": -1}, {"size": 2, "vendors": None}])
+@pytest.mark.parametrize("reading", [None, [], {"size": "2"}, {"size": -1}, {"size": True}])
 def test_a_malformed_people_reading_fails_closed(reading) -> None:
     ok, failures = cp.evaluate_gate_readings(_verdict(), _jit(people=reading), NOW)
     assert not ok and "people" in failures
@@ -272,8 +274,11 @@ def test_snapshot_reads_the_people_on_the_reviewed_and_the_live_base(
     _moved_sources(jit_sources)
     jit = cp.gh_jit_snapshot(_verdict(), "codex", [])
     assert seen == [BASE, LIVE]
-    assert jit["people"]["size"] == 1 and jit["people"]["unchanged"] is False
+    # P is the larger roster: the live base's two people are in force.
+    assert jit["people"]["size"] == 2 and jit["people"]["unchanged"] is False
     assert jit["people"]["objectors"] == ["TobiasEdman", "highlunder"]
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, datetime.now(timezone.utc))
+    assert not ok and failures == ["roster-changed", "landing-approval"]
 
 
 def test_snapshot_without_a_roster_records_the_owner_only(jit_sources) -> None:  # noqa: F811

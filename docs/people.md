@@ -63,8 +63,12 @@ any other entry declares a vendor that reviews through live sessions.
 | P≥2, V=1 | another person's agent, or a fresh session with another model | a person other than the one who directed the writing agent |
 | P≥2, V≥2 | another person or another vendor | a person other than the one who directed the writing agent |
 
-P is the number of people on the protected base roster (no roster counts as
-one person for the rule). There is no cool-off period.
+P is the number of people on the protected base roster: the larger of the
+roster on the base the verdict was reviewed against and the roster on the
+live base the change would land on (no roster counts as one person for the
+rule). So a verdict reviewed while the roster had one person does not land
+under the one-person rule once a second person is on the roster. There is no
+cool-off period.
 
 - **One person.** Exactly the rule from before the roster: a canonical PASS
   from another runtime, integrated by that reviewer runtime, or the owner's
@@ -129,13 +133,17 @@ agents, so neither binds a person.
 New refusals, each with a next step in the gate's message:
 `landing-approval` (no qualifying approval, or an agent's PASS),
 `roster-changed` (the roster differs between the reviewed and the live
-base), `people` (an unreadable roster reading).
+base and either has two or more people; a change between no roster and a
+roster of one keeps the one-person rule), `people` (an unreadable roster
+reading).
 
 ## Working with a second person
 
 1. The owner adds the person to `.agents/people.json` in a pull request of
    its own. It lands under the rule of the roster it starts from (the owner
-   alone); from then on the rule for two people applies.
+   alone); from then on the rule for two people applies, including to
+   pull requests reviewed before it landed: an agent's PASS on them no longer
+   lands, and they need the second person's approval.
 2. The second person needs write access to the repository and its pull
    requests; nothing else is installed for them. Their agents work as before.
 3. Whoever directs an agent on a change confirms the pull request's head

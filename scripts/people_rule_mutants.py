@@ -26,6 +26,7 @@ TESTS = (
     "tests/test_people.py",
     "tests/test_people_rule.py",
     "tests/test_people_landing.py",
+    "tests/test_people_review_findings.py",
 )
 CP = "src/agentic_task/comms_protocol.py"
 
@@ -128,6 +129,12 @@ MUTANTS = (
         'src/agentic_task/comms_protocol.py',
         '        _review_started(verdict, people, all_reviews, comments, parse_ts(review.get("submitted_at"))),',
         '        parse_ts(review.get("submitted_at")),',
+    ),
+    (
+        'p-from-the-reviewed-base-only',
+        'src/agentic_task/comms_protocol.py',
+        '        "size": max(reviewed_size, live_size),\n',
+        '        "size": reviewed_size,\n',
     ),
 )
 

@@ -3099,18 +3099,20 @@ def _people_failures(jit: dict, *, human_approval: bool) -> list[str]:
     ``people`` is absent only from snapshots shaped before the roster
     existed, which read as a base without one. When present it must be the
     reading ``gh_jit_snapshot`` makes. With one person nothing is added.
-    With two or more, the roster must not have changed between the reviewed
-    and the live base, an agent's PASS never lands, and the human route needs
-    an approval from a roster person other than the bound directing person.
+    P is the larger of the reviewed and the live roster. With two or more,
+    a roster change between the reviewed and the live base refuses (whatever
+    was reviewed was reviewed under another roster), an agent's PASS never
+    lands, and the human route needs an approval from a roster person other
+    than the bound directing person. A change between no roster and one
+    person keeps the one-person rule.
     """
     if "people" not in jit:
         return []
     people = jit["people"]
     size = people.get("size") if isinstance(people, dict) else None
-    vendors = people.get("vendors", 0) if isinstance(people, dict) else None
-    if type(size) is not int or size < 0 or type(vendors) is not int or vendors < 0:
+    if type(size) is not int or size < 0:
         return ["people"]
-    rule = PeopleRule(people=size, vendors=vendors)
+    rule = PeopleRule(people=size, vendors=0)
     if rule.single_person:
         return []
     failures: list[str] = []
@@ -3956,29 +3958,44 @@ def _later_block_count(
     return count
 
 
-def _people_reading(
+def _base_rosters(
     repo: str, reviewed_base: str, live_base: str, *, reader: GateReader | None = None,
-) -> dict:
-    """The roster readings the gate scores, from the protected base only.
-
-    ``size`` is P on the reviewed base (0 without a roster). The live base is
-    read too when it moved; a roster that differs between the two is
-    recorded, and the evaluator refuses to land across a roster change.
-    """
+) -> tuple[Roster | None, Roster | None]:
+    """The rosters on the reviewed and on the live protected base (read once
+    when the base did not move). Never the head's copy."""
     roster = protected_base_roster(repo, reviewed_base, reader=reader)
     live = roster if live_base == reviewed_base else protected_base_roster(
         repo, live_base, reader=reader,
     )
+    return roster, live
+
+
+def _people_summary(roster: Roster | None, live: Roster | None) -> dict:
+    """What the evaluator scores. ``size`` is P: the larger of the people on
+    the reviewed base's roster and on the live base's roster (0 without
+    one). A change in force when the landing happens therefore applies the
+    two-person rule even to a verdict reviewed under one person."""
+    reviewed_size = 0 if roster is None else roster.size
+    live_size = 0 if live is None else live.size
     digest = None if roster is None else roster.sha256
     live_digest = None if live is None else live.sha256
     return {
-        "size": 0 if roster is None else roster.size,
+        "size": max(reviewed_size, live_size),
+        "reviewed_size": reviewed_size,
+        "live_size": live_size,
         "logins": list(trusted_principals(roster)),
         "roster_sha256": digest,
         "live_roster_sha256": live_digest,
         "unchanged": digest == live_digest,
         "objectors": list(dict.fromkeys(trusted_principals(roster) + trusted_principals(live))),
     }
+
+
+def _people_reading(
+    repo: str, reviewed_base: str, live_base: str, *, reader: GateReader | None = None,
+) -> dict:
+    """The roster readings the gate scores, from the protected base only."""
+    return _people_summary(*_base_rosters(repo, reviewed_base, live_base, reader=reader))
 
 
 def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str], *, reader: GateReader | None = None) -> dict:
@@ -4074,11 +4091,14 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
                 spanned.append(sha)
     # The people on the protected base: the roster the verdict's base carries
     # and, when the base moved, the live one too. Never the head's copy.
-    people = _people_reading(repo, verdict["base_sha"], base_object["sha"], reader=reader)
-    if people["size"] >= 2 and reader is None:
-        people["landing"] = _landing_reading(
-            verdict, protected_base_roster(repo, verdict["base_sha"]), later,
-        )
+    reviewed_roster, live_roster = _base_rosters(
+        repo, verdict["base_sha"], base_object["sha"], reader=reader,
+    )
+    people = _people_summary(reviewed_roster, live_roster)
+    if people["size"] >= 2 and people["unchanged"] and reader is None:
+        # Unchanged and two or more people: the reviewed roster is the one in
+        # force. Across a change the evaluator refuses without this reading.
+        people["landing"] = _landing_reading(verdict, reviewed_roster, later)
     later_blocks = sum(
         _later_block_count(
             dict(verdict, base_sha=sha), later, carrier_id, tuple(people["objectors"]),

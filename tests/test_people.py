@@ -325,7 +325,8 @@ def test_people_reading_scores_both_bases_and_records_a_roster_change(git_store)
     same = cp._people_reading(REPO, reviewed, reviewed)
     assert (same["size"], same["unchanged"], same["objectors"]) == (1, True, ["TobiasEdman"])
     moved = cp._people_reading(REPO, reviewed, live)
-    assert moved["size"] == 1 and moved["unchanged"] is False
+    assert (moved["size"], moved["reviewed_size"], moved["live_size"]) == (2, 1, 2)
+    assert moved["unchanged"] is False
     assert moved["objectors"] == ["TobiasEdman", "highlunder"]
     bare = git_store.commit({"README.md": b"x"})
     none = cp._people_reading(REPO, bare, bare)
