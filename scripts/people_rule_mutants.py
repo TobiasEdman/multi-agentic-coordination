@@ -328,6 +328,12 @@ MUTANTS = (
         '        comparison = _gh_json(\n            ["api", f"repos/{repo}/compare/{verdict[\'base_sha\']}...{verdict[\'head_sha\']}"]\n        )\n',
         '        comparison = {"files": _gh_json_all(f"repos/{repo}/pulls/{number}/files")}\n',
     ),
+    (
+        'pending-review-starts-review',
+        'src/agentic_task/comms_protocol.py',
+        '        if review.get("state") == "PENDING":\n            # GitHub lists',
+        '        if False:\n            # GitHub lists',
+    ),
 )
 
 

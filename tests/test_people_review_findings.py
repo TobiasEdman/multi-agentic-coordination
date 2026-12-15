@@ -696,3 +696,14 @@ def test_a_truncated_reviewed_diff_is_not_documentation_only(monkeypatch, jit_so
                        head_files=[{"filename": f"docs/{n}.md"} for n in range(300)])
     allowed, failures, jit = _agent_route(monkeypatch)
     assert jit["people"]["docs_only"] is False and failures == ["landing-approval"]
+
+
+
+def test_a_pending_review_by_the_person_running_the_gate_is_ignored(github):
+    """Gate round 2, L5: GitHub lists the reading user's own PENDING review
+    without submitted_at, which refused with "timestamp missing"."""
+    pending = dict(tpl._review("TobiasEdman"), id=999, state="PENDING", body="draft")
+    pending.pop("submitted_at")
+    github["reviews"] = [github["review"], pending]
+    github["comments"](tpl._confirm("TobiasEdman"))
+    assert github["land"]()[:2] == (True, [])

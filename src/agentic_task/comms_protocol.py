@@ -3742,6 +3742,10 @@ def _review_started(
     for review in reviews:
         if not isinstance(review, dict) or review.get("commit_id") != head:
             continue
+        if review.get("state") == "PENDING":
+            # GitHub lists the reading user's own unsubmitted review, without
+            # submitted_at. It is not a review anyone else can see yet.
+            continue
         user = review.get("user")
         login = user.get("login") if isinstance(user, dict) else None
         if login in people.logins or login in reviewers:
