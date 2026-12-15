@@ -33,7 +33,20 @@ from urllib.parse import urlsplit
 
 # The operator works under the invoking account's home directory, taken from
 # the account database rather than from HOME, which the caller controls.
-ACCOUNT_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
+def _account_home() -> Path:
+    try:
+        home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        home = Path()
+    if not home.is_absolute():
+        # No passwd entry (for example an arbitrary container uid), or an empty
+        # or relative home field: use a path that cannot exist, so the
+        # trusted-directory checks fail closed later.
+        return Path("/nonexistent-account-home")
+    return home
+
+
+ACCOUNT_HOME = _account_home()
 DEVELOPER_ROOT = ACCOUNT_HOME / "Developer"
 CODEX_STATE = ACCOUNT_HOME / ".Codex"
 PRIVATE_TEMP_ROOT = Path("/private/tmp")
@@ -607,7 +620,10 @@ def pinned_installer() -> Iterator[InstallerBinding]:
 
 
 def command_environment(*, attribute_source: str | None = None) -> dict[str, str]:
-    account = pwd.getpwuid(os.getuid())
+    try:
+        account = pwd.getpwuid(os.getuid())
+    except KeyError as exc:
+        raise RolloutError("the invoking account has no passwd entry") from exc
     environment = {
         "HOME": account.pw_dir,
         "USER": account.pw_name,
@@ -875,9 +891,16 @@ def require_real_owned_directory(path: Path, *, create: bool = False) -> None:
         raise RolloutError(f"trusted directory has unsafe ownership or permissions: {path}")
 
 
+def resolved_developer_root() -> Path:
+    try:
+        return DEVELOPER_ROOT.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise RolloutError(f"developer root is missing: {DEVELOPER_ROOT}") from exc
+
+
 def require_primary_repository(repo: Path) -> tuple[Path, Path]:
     root = repo.resolve(strict=True)
-    developer_root = DEVELOPER_ROOT.resolve(strict=True)
+    developer_root = resolved_developer_root()
     try:
         root.relative_to(developer_root)
     except ValueError as exc:
@@ -2089,7 +2112,7 @@ def phase_at_least(state: Mapping[str, object], expected: str) -> bool:
 
 
 def worktree_path(repo: Path, common: Path) -> Path:
-    relative = repo.relative_to(DEVELOPER_ROOT.resolve(strict=True)).as_posix()
+    relative = repo.relative_to(resolved_developer_root()).as_posix()
     safe_name = relative.replace("/", "-")
     identity = hashlib.sha256(f"{repo}\0{common}".encode()).hexdigest()[:12]
     return DEVELOPER_ROOT / f"{safe_name}-wt-coordination-protection-{identity}"

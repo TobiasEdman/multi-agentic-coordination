@@ -2239,3 +2239,47 @@ def test_verify_commit_rejects_mixed_author_and_committer(tmp_path: Path) -> Non
     )
     with pytest.raises(rollout.RolloutError, match="identity changed"):
         rollout.verify_commit(repo, base, commit, set(), expected_content)
+
+
+def test_account_without_passwd_entry_gets_a_home_that_cannot_exist(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a passwd entry the operator still imports; its checks fail later."""
+
+    def missing(uid: int) -> object:
+        raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+    monkeypatch.setattr(rollout.pwd, "getpwuid", missing)
+    home = rollout._account_home()
+    assert home == Path("/nonexistent-account-home")
+    assert not home.exists()
+
+
+@pytest.mark.parametrize("pw_dir", ["", "relative/home"])
+def test_empty_or_relative_passwd_home_counts_as_missing(
+    monkeypatch: pytest.MonkeyPatch, pw_dir: str
+) -> None:
+    class Account:
+        def __init__(self) -> None:
+            self.pw_name = "someone"
+            self.pw_dir = pw_dir
+
+    monkeypatch.setattr(rollout.pwd, "getpwuid", lambda uid: Account())
+    assert rollout._account_home() == Path("/nonexistent-account-home")
+
+
+def test_passwd_failures_raise_the_operators_own_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def missing(uid: int) -> object:
+        raise KeyError(f"getpwuid(): uid not found: {uid}")
+
+    monkeypatch.setattr(rollout.pwd, "getpwuid", missing)
+    with pytest.raises(rollout.RolloutError, match="no passwd entry"):
+        rollout.command_environment()
+    absent = Path("/nonexistent-account-home") / "Developer"
+    monkeypatch.setattr(rollout, "DEVELOPER_ROOT", absent)
+    with pytest.raises(rollout.RolloutError, match="developer root is missing"):
+        rollout.require_primary_repository(tmp_path)
+    with pytest.raises(rollout.RolloutError, match="developer root is missing"):
+        rollout.worktree_path(tmp_path, tmp_path)
