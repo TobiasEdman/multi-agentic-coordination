@@ -596,13 +596,15 @@ class HumanApprovalGateReader(VerifiedGateReader):
         self._selected = dict(verdict)
 
 
-def verify_human_approval_carrier(verdict: dict, comment: Any) -> None:
+def verify_human_approval_carrier(verdict: dict, comment: Any, *, reader: Any = None) -> None:
     """``verify_durable_verdict(verdict, human_approval=True)`` over a comment
     already read through the bounded reader.
 
     The canonical function reads its carrier with gh and refuses a reader for
     human approval; this restates its checks without either. A parity test
     holds the two to the same decision for every accepted and refused carrier.
+    The trusted people are those of the roster on the verdict's base, read
+    through ``reader`` when one is given, as the canonical function reads it.
     """
     check = canonical._require
     canonical.validate_verdict(verdict)
@@ -620,7 +622,8 @@ def verify_human_approval_carrier(verdict: dict, comment: Any) -> None:
     check(isinstance(user, dict) and isinstance(user.get("login"), str),
           "unreadable verdict carrier author identity")
     check(verdict["reviewer_runtime"] == "human" and verdict["author_runtime"] != "human"
-          and user["login"] in canonical.TRUSTED_PRINCIPALS and user.get("type") == "User"
+          and user["login"] in canonical.principals_for(repo, verdict["base_sha"], reader=reader)
+          and user.get("type") == "User"
           and comment.get("performed_via_github_app") is None,
           "human approval must be authored directly by a trusted principal")
     check(canonical.parse_ts(comment.get("updated_at")) == canonical.parse_ts(comment.get("created_at")),
@@ -677,16 +680,18 @@ def human_approval_gate_reading(
             reader.remember_carrier(verdict, history)
             reader.bind_verdict(verdict)
             carrier = reader.carrier(int(verdict["durable_ref"].rsplit("-", 1)[1]))
-            verify_human_approval_carrier(verdict, carrier)
-            declared = canonical.authenticated_gates(verdict["work_object"], reader=reader)
+            verify_human_approval_carrier(verdict, carrier, reader=reader)
+            declared = canonical.authenticated_gates(verdict["work_object"], reader=reader,
+                                                     base_sha=verdict["base_sha"])
             jit = canonical.gh_jit_snapshot(verdict, reader.runtime, declared, reader=reader)
             observed = jit.get("later_blocks")
             canonical._require(type(observed) is int and observed >= 0,
                                "unreadable previously observed BLOCK count")
             # Scan from the first comment, in both reads: a comment that
             # disappears between them cannot erase an observed veto.
-            blocks = max(canonical._later_block_count(verdict, history, 0),
-                         canonical._later_block_count(verdict, reader.comments(), 0))
+            objectors = tuple(jit.get("people", {}).get("objectors", ()))
+            blocks = max(canonical._later_block_count(verdict, history, 0, objectors),
+                         canonical._later_block_count(verdict, reader.comments(), 0, objectors))
             jit["later_blocks"] = max(observed, blocks)
             allowed, failures = canonical.evaluate_gate_readings(
                 verdict, jit, now or datetime.now(timezone.utc), human_approval=True,

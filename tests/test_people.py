@@ -136,3 +136,208 @@ def test_doctor_validates_the_checkout_roster(repo: Path) -> None:
     (repo / ".agents/people.schema.json").unlink()
     [finding] = check_people(repo)
     assert finding.code == "people-schema-missing"
+
+
+# --------------------------------------------------------------------------
+# The gate's own base reader and the trusted people (step 3)
+# --------------------------------------------------------------------------
+
+REPO = "TobiasEdman/multi-agentic"
+
+
+def _fake_sha(*parts: object) -> str:
+    import hashlib
+
+    return hashlib.sha1(repr(parts).encode()).hexdigest()
+
+
+class FakeGitStore:
+    """GitHub's git database API over in-memory commits, for the gate's reader."""
+
+    def __init__(self, repo: str = REPO) -> None:
+        self.repo = repo
+        self.objects: dict[tuple[str, str], dict] = {}
+        self.tip: str | None = None
+        self.calls: list[list[str]] = []
+
+    def _blob(self, data: bytes, mode: str) -> dict:
+        import base64
+        import hashlib
+
+        sha = hashlib.sha1(b"blob %d\x00" % len(data) + data).hexdigest()
+        self.objects[("blobs", sha)] = {
+            "sha": sha, "encoding": "base64", "content": base64.encodebytes(data).decode(),
+        }
+        return {"type": "blob", "mode": mode, "sha": sha, "size": len(data)}
+
+    def _tree(self, files: dict, truncated: bool) -> str:
+        nested: dict[str, dict] = {}
+        entries = []
+        for path, value in files.items():
+            head, _, rest = path.partition("/")
+            if rest:
+                nested.setdefault(head, {})[rest] = value
+            elif isinstance(value, dict):
+                entries.append(dict(value, path=head))
+            else:
+                entries.append(dict(self._blob(value, "100644"), path=head))
+        for name, children in nested.items():
+            entries.append({"path": name, "type": "tree", "mode": "040000",
+                            "sha": self._tree(children, False)})
+        sha = _fake_sha("tree", sorted((e["path"], e["sha"]) for e in entries), truncated)
+        self.objects[("trees", sha)] = {"sha": sha, "tree": entries, "truncated": truncated}
+        return sha
+
+    def commit(self, files: dict, *, truncated: bool = False, tip: bool = False) -> str:
+        tree = self._tree(files, truncated)
+        sha = _fake_sha("commit", tree, len(self.objects))
+        self.objects[("commits", sha)] = {"sha": sha, "tree": {"sha": tree}}
+        if tip:
+            self.tip = sha
+        return sha
+
+    def symlink(self, target: bytes) -> dict:
+        return self._blob(target, "120000")
+
+    def gh_json(self, args: list[str]) -> dict:
+        self.calls.append(args)
+        assert args[0] == "api", args
+        path = args[1]
+        if path == f"repos/{self.repo}":
+            return {"default_branch": "main"}
+        if path == f"repos/{self.repo}/git/ref/heads/main":
+            return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.tip}}
+        prefix = f"repos/{self.repo}/git/"
+        assert path.startswith(prefix), path
+        kind, sha = path[len(prefix):].split("/")
+        return self.objects[(kind, sha)]
+
+
+@pytest.fixture
+def git_store(monkeypatch: pytest.MonkeyPatch) -> FakeGitStore:
+    store = FakeGitStore()
+    monkeypatch.setattr(cp, "_gh_json", store.gh_json)
+    return store
+
+
+TWO = _roster(OWNER, SECOND)
+
+
+@pytest.mark.real_base_roster
+def test_base_file_is_the_committed_bytes_and_absence_is_a_complete_listing(git_store) -> None:
+    with_roster = git_store.commit({".agents/people.json": TWO, "README.md": b"x"})
+    without_file = git_store.commit({".agents/other.json": b"{}"})
+    without_dir = git_store.commit({"README.md": b"x"})
+    assert cp.read_base_file(REPO, with_roster, cp.PEOPLE_PATH) == TWO
+    assert cp.read_base_file(REPO, without_file, cp.PEOPLE_PATH) is None
+    assert cp.read_base_file(REPO, without_dir, cp.PEOPLE_PATH) is None
+
+
+@pytest.mark.real_base_roster
+def test_truncated_listing_is_not_absence(git_store) -> None:
+    base = git_store.commit({"README.md": b"x"}, truncated=True)
+    with pytest.raises(cp.ProtocolError, match="truncated"):
+        cp.read_base_file(REPO, base, cp.PEOPLE_PATH)
+
+
+@pytest.mark.real_base_roster
+def test_blob_bytes_must_match_their_object_id(git_store) -> None:
+    import base64
+
+    base = git_store.commit({".agents/people.json": TWO})
+    [blob_key] = [key for key in git_store.objects if key[0] == "blobs"]
+    forged = _roster(OWNER, SECOND, dict(SECOND, login="attacker"))
+    git_store.objects[blob_key]["content"] = base64.encodebytes(forged).decode()
+    with pytest.raises(cp.ProtocolError, match="object id"):
+        cp.read_base_file(REPO, base, cp.PEOPLE_PATH)
+
+
+@pytest.mark.real_base_roster
+def test_a_roster_that_is_not_a_regular_file_is_refused(git_store) -> None:
+    base = git_store.commit({".agents/people.json": git_store.symlink(b"../evil.json")})
+    with pytest.raises(cp.ProtocolError, match="regular file"):
+        cp.read_base_file(REPO, base, cp.PEOPLE_PATH)
+
+
+@pytest.mark.real_base_roster
+def test_trusted_people_are_the_owner_without_a_roster_and_the_roster_with_one(git_store) -> None:
+    bare = git_store.commit({"README.md": b"x"})
+    one = git_store.commit({".agents/people.json": _roster(OWNER)})
+    two = git_store.commit({".agents/people.json": TWO})
+    assert cp.principals_for(REPO, bare) == ("TobiasEdman",) == cp.TRUSTED_PRINCIPALS
+    assert cp.principals_for(REPO, one) == ("TobiasEdman",)
+    assert cp.principals_for(REPO, two) == ("TobiasEdman", "highlunder")
+
+
+@pytest.mark.real_base_roster
+def test_a_roster_edited_on_the_head_does_not_change_the_trusted_people(git_store) -> None:
+    base = git_store.commit({".agents/people.json": _roster(OWNER)}, tip=True)
+    head = git_store.commit({".agents/people.json": _roster(OWNER, dict(SECOND, login="attacker"))})
+    assert cp.principals_for(REPO, base) == ("TobiasEdman",)
+    assert cp.principals_for(REPO) == ("TobiasEdman",)  # the protected tip, not the head
+    assert "attacker" in cp.principals_for(REPO, head)  # only ever read when named as a base
+
+
+@pytest.mark.real_base_roster
+def test_a_malformed_base_roster_fails_closed(git_store) -> None:
+    base = git_store.commit({".agents/people.json": b'{"schema_version": "1", "people": []}'})
+    with pytest.raises(cp.ProtocolError):
+        cp.principals_for(REPO, base)
+
+
+@pytest.mark.real_base_roster
+def test_a_reader_bound_roster_read_names_its_base() -> None:
+    with pytest.raises(cp.ProtocolError, match="explicit base"):
+        cp.protected_base_roster(REPO, None, reader=object())
+
+
+def _carrier(comment_id: int, login: str, body: str) -> dict:
+    wo = f"{REPO}#47"
+    return {
+        "id": comment_id, "body": body, "user": {"login": login, "type": "User"},
+        "html_url": f"https://github.com/{REPO}/pull/47#issuecomment-{comment_id}",
+        "issue_url": f"https://api.github.com/repos/{REPO}/issues/47",
+        "created_at": "2026-12-15T10:00:00Z", "updated_at": "2026-12-15T10:00:00Z",
+        "work_object": wo,
+    }
+
+
+@pytest.mark.real_base_roster
+def test_a_roster_person_can_object_but_a_roster_never_removes_an_objector(git_store) -> None:
+    head, base = "e3f30c8faaa52e5dd2707ad011502060b3aef7ab", "1ce961d57776533cb329459380847b49b9374a58"
+    wo = f"{REPO}#47"
+    verdict = {"work_object": wo, "head_sha": head, "base_ref_name": "main", "base_sha": base,
+               "decision": "PASS", "reviewer_runtime": "codex", "author_runtime": "claude"}
+    line = f"VERDICT BLOCK {wo} head={head} baseRefName=main base={base} reviewer=human author=claude"
+    by_colleague = _carrier(101, "highlunder", line)
+    by_owner = _carrier(102, "TobiasEdman", line)
+    assert cp._later_block_count(verdict, [by_colleague], 1) == 0  # today: not an objector
+    with pytest.raises(cp.ProtocolError):
+        cp._later_block_count(verdict, [by_colleague], 1, ("highlunder",))
+    with pytest.raises(cp.ProtocolError):
+        cp._later_block_count(verdict, [by_owner], 1, ())
+
+
+@pytest.mark.real_base_roster
+def test_people_reading_scores_both_bases_and_records_a_roster_change(git_store) -> None:
+    reviewed = git_store.commit({".agents/people.json": _roster(OWNER)})
+    live = git_store.commit({".agents/people.json": TWO})
+    same = cp._people_reading(REPO, reviewed, reviewed)
+    assert (same["size"], same["unchanged"], same["objectors"]) == (1, True, ["TobiasEdman"])
+    moved = cp._people_reading(REPO, reviewed, live)
+    assert moved["size"] == 1 and moved["unchanged"] is False
+    assert moved["objectors"] == ["TobiasEdman", "highlunder"]
+    bare = git_store.commit({"README.md": b"x"})
+    none = cp._people_reading(REPO, bare, bare)
+    assert (none["size"], none["roster_sha256"], none["logins"]) == (0, None, ["TobiasEdman"])
+
+
+@pytest.mark.real_base_roster
+def test_a_human_gate_line_is_authenticated_against_the_base_roster(git_store, monkeypatch) -> None:
+    wo = f"{REPO}#47"
+    git_store.tip = git_store.commit({".agents/people.json": TWO})
+    gate = _carrier(201, "highlunder", f"GATE declared hold-1 {wo} by human")
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [gate])
+    assert cp.authenticated_gates(wo) == ["hold-1"]
+    git_store.tip = git_store.commit({".agents/people.json": _roster(OWNER)})
+    assert cp.authenticated_gates(wo) == []  # not a person on this base: a spoof, ignored

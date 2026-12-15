@@ -90,6 +90,7 @@ class GateReader(Protocol):
     def check_runs(self, sha: str) -> list: ...
     def pull_view(self) -> dict: ...
     def rollup(self) -> list: ...
+    def git_object(self, kind: str, sha: str) -> dict: ...
     def live_base(self) -> dict: ...
     def compare(self, reviewed: str, live: str) -> dict: ...
     def files(self) -> list: ...
@@ -423,7 +424,9 @@ def _replay_gate_transitions(
     return [gate_id for gate_id, is_open in state.items() if is_open]
 
 
-def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -> list[str]:
+def authenticated_gates(
+    work_object: str, *, reader: GateReader | None = None, base_sha: str | None = None,
+) -> list[str]:
     """Open gates for one work object, derived from the PRIMARY SOURCE.
 
     Gate declarations are published as canonical GATE lines on the work
@@ -461,6 +464,15 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
     """
     repo, number = _split_work_object(work_object)
     transitions: list[tuple[int, str, str, str]] = []
+    # "by human" is authenticated against the people on the protected base
+    # roster (the single owner without one); read only once a carrier needs it.
+    principal_logins: list[tuple[str, ...]] = []
+
+    def principals() -> tuple[str, ...]:
+        if not principal_logins:
+            principal_logins.append(principals_for(repo, base_sha, reader=reader))
+        return principal_logins[0]
+
     for comment in (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments")):
         body = str(comment.get("body", ""))
         # Broad candidates only identify which authenticated history may be
@@ -506,7 +518,7 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
             (event, gate_id, runtime)
             for event, gate_id, line_object, runtime in matching
             if author
-            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
+            in (principals() if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
         ]
         if not authenticated:
             # Every matching line claims an identity this author does not hold.
@@ -530,7 +542,7 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
             for event, gate_id, line_object, runtime in visible
             if line_object == work_object
             and author
-            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
+            in (principals() if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
         ]
         for view, read_field, pattern in views:
             # A canonical declaration is accounted for under ANY reading of its
@@ -550,7 +562,7 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
                 and line_object in read_field(work_object)
                 and author
                 in (
-                    TRUSTED_PRINCIPALS
+                    principals()
                     if runtime == "human"
                     else (RUNTIME_ACK_AUTHORS.get(runtime),)
                 )
@@ -566,7 +578,7 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
                 if event == "declared"
                 and author
                 in (
-                    TRUSTED_PRINCIPALS
+                    principals()
                     if runtime == "human"
                     else (RUNTIME_ACK_AUTHORS.get(runtime),)
                 )
@@ -1193,6 +1205,124 @@ def parse_roster(data: bytes) -> Roster:
             )
     _require(any(person.role == "owner" for person in people), "roster names no owner")
     return Roster(people=tuple(people), sha256=hashlib.sha256(data).hexdigest())
+
+
+_GIT_OBJECT_KINDS = ("commits", "trees", "blobs")
+_BASE_FILE_MAX_BYTES = 256 * 1024
+
+
+def _git_object(repo: str, kind: str, sha: str, reader: GateReader | None) -> dict:
+    """One authenticated git object read, bound to the SHA it was asked for."""
+    _require(kind in _GIT_OBJECT_KINDS, f"unsupported git object kind {kind!r}")
+    _require(isinstance(sha, str) and COMMIT_SHA_RE.match(sha) is not None,
+             f"git object id {sha!r} is not a full SHA")
+    data = (reader.git_object(kind, sha) if reader is not None
+            else _gh_json(["api", f"repos/{repo}/git/{kind}/{sha}"]))
+    _require(isinstance(data, dict) and data.get("sha") == sha,
+             f"git {kind} read does not identify {sha}")
+    return data
+
+
+def _tree_entry(tree: dict, name: str) -> dict | None:
+    """The named entry of a complete tree listing, or None when provably absent."""
+    entries = tree.get("tree")
+    _require(tree.get("truncated") is False and isinstance(entries, list),
+             "base tree listing is unreadable or truncated; absence is unprovable")
+    matches = [entry for entry in entries if isinstance(entry, dict) and entry.get("path") == name]
+    _require(len(matches) <= 1, f"base tree lists {name!r} more than once")
+    return matches[0] if matches else None
+
+
+def read_base_file(repo: str, base_sha: str, path: str, *, reader: GateReader | None = None) -> bytes | None:
+    """Bytes of ``path`` in commit ``base_sha``, or None when provably absent.
+
+    Walks the commit's trees through the git database API, so absence is a
+    complete listing that lacks the name, never a swallowed 404. The blob is
+    checked against its own git object id, so the bytes are the committed
+    bytes. Anything else unreadable raises: an unknown roster is not "no
+    roster".
+    """
+    validate_work_object(f"{repo}#1")
+    parts = path.split("/")
+    _require(all(part not in ("", ".", "..") for part in parts), f"unsafe base path {path!r}")
+    commit = _git_object(repo, "commits", base_sha, reader)
+    tree_ref = commit.get("tree")
+    _require(isinstance(tree_ref, dict), "base commit names no tree")
+    tree = _git_object(repo, "trees", str(tree_ref.get("sha")), reader)
+    for part in parts[:-1]:
+        entry = _tree_entry(tree, part)
+        if entry is None:
+            return None
+        _require(entry.get("type") == "tree" and entry.get("mode") == "040000",
+                 f"{part!r} in the base is not a directory")
+        tree = _git_object(repo, "trees", str(entry.get("sha")), reader)
+    entry = _tree_entry(tree, parts[-1])
+    if entry is None:
+        return None
+    _require(entry.get("type") == "blob" and entry.get("mode") in ("100644", "100755"),
+             f"{path} in the base is not a regular file")
+    size = entry.get("size")
+    _require(type(size) is int and 0 <= size <= _BASE_FILE_MAX_BYTES,
+             f"{path} in the base exceeds its size limit")
+    blob = _git_object(repo, "blobs", str(entry.get("sha")), reader)
+    _require(blob.get("encoding") == "base64" and isinstance(blob.get("content"), str),
+             f"{path} blob is not base64 content")
+    import base64
+    import binascii
+
+    try:
+        data = base64.b64decode("".join(blob["content"].split()), validate=True)
+    except (binascii.Error, ValueError):
+        raise ProtocolError(f"{path} blob content is not valid base64") from None
+    object_id = hashlib.sha1(b"blob %d\x00" % len(data) + data, usedforsecurity=False).hexdigest()
+    _require(object_id == entry.get("sha") and len(data) == size,
+             f"{path} blob bytes do not match their git object id")
+    return data
+
+
+def _protected_branch_tip(repo: str) -> str:
+    """The protected (default) branch tip of ``repo``, read from GitHub."""
+    info = _gh_json(["api", f"repos/{repo}"])
+    branch = info.get("default_branch") if isinstance(info, dict) else None
+    _require(isinstance(branch, str) and bool(branch), "repository default branch is unreadable")
+    ref = _gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(branch, safe='')}"])
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    _require(
+        isinstance(ref, dict) and ref.get("ref") == f"refs/heads/{branch}"
+        and isinstance(obj, dict) and obj.get("type") == "commit"
+        and isinstance(obj.get("sha"), str) and COMMIT_SHA_RE.match(obj["sha"]) is not None,
+        "protected branch tip is unreadable",
+    )
+    return obj["sha"]
+
+
+def protected_base_roster(
+    repo: str, base_sha: str | None = None, *, reader: GateReader | None = None,
+) -> Roster | None:
+    """The roster on the protected base, or None when that base has none.
+
+    ``base_sha`` is the base the decision is about (a verdict's reviewed base,
+    the live base the gate read). Without one, the protected branch tip is
+    read. A pull request's head is never consulted, so a pull request that
+    edits the roster is judged by the roster it started from.
+    """
+    if base_sha is None:
+        _require(reader is None, "a reader-bound roster read needs an explicit base")
+        base_sha = _protected_branch_tip(repo)
+    data = read_base_file(repo, base_sha, PEOPLE_PATH, reader=reader)
+    return None if data is None else parse_roster(data)
+
+
+def trusted_principals(roster: Roster | None) -> tuple[str, ...]:
+    """The logins whose own comments carry a person's authority: the roster's
+    people, or the single owner when the base has no roster."""
+    return roster.logins if roster is not None else TRUSTED_PRINCIPALS
+
+
+def principals_for(
+    repo: str, base_sha: str | None = None, *, reader: GateReader | None = None,
+) -> tuple[str, ...]:
+    return trusted_principals(protected_base_roster(repo, base_sha, reader=reader))
 # Round 7: each runtime has its own authenticated GitHub identity — the
 # task-0007 reviewer Apps. Possession of the App's private key IS the
 # runtime identity; the bot login IS the only author whose "by <runtime>"
@@ -2433,8 +2563,9 @@ def _verify_principal_grant(record: dict) -> None:
     _require(
         comment.get("html_url") == ref, "principal evidence html_url does not exact-match the ref"
     )
+    principals = principals_for(match.group(1))
     _require(
-        comment.get("user", {}).get("login") in TRUSTED_PRINCIPALS,
+        comment.get("user", {}).get("login") in principals,
         f"principal evidence authored by {comment.get('user', {}).get('login')!r}, "
         f"not a trusted principal",
     )
@@ -2487,7 +2618,7 @@ def _verify_principal_grant(record: dict) -> None:
     thread = _gh_json_all(f"{issue_match.group(1)}/comments")
     carrier_id = int(match.group(2))
     for later in thread:
-        if later.get("user", {}).get("login") not in TRUSTED_PRINCIPALS:
+        if later.get("user", {}).get("login") not in principals:
             continue
         later_id = later.get("id")
         _require(type(later_id) is int and later_id > 0, "unreadable principal history comment id")
@@ -3185,7 +3316,7 @@ def verify_durable_verdict(verdict: dict, *, human_approval: bool = False, reade
         _require(
             verdict["reviewer_runtime"] == "human"
             and verdict["author_runtime"] != "human"
-            and author in TRUSTED_PRINCIPALS
+            and author in principals_for(repo, verdict["base_sha"])
             and user.get("type") == "User"
             and comment.get("performed_via_github_app") is None,
             "human approval must be authored directly by a trusted principal",
@@ -3275,7 +3406,7 @@ def _authenticated_comment(ref: str, actor: str, work_object: str, stamp: str) -
     )
     author = comment.get("user", {}).get("login")
     if actor == "human":
-        _require(author in TRUSTED_PRINCIPALS, f"evidence authored by {author!r}, not a principal")
+        _require(author in principals_for(obj_repo), f"evidence authored by {author!r}, not a principal")
     else:
         expected = RUNTIME_ACK_AUTHORS.get(actor)
         _require(
@@ -3368,7 +3499,7 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
     # the task-0007 reviewer App bot (or the principal, for human acks).
     if line_runtime == "human":
         _require(
-            author in TRUSTED_PRINCIPALS,
+            author in principals_for(obj_repo),
             f"human ack authored by {author!r}, not a trusted principal",
         )
     else:
@@ -3384,7 +3515,9 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
     )
 
 
-def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
+def _later_block_count(
+    verdict: dict, comments: list, carrier_id: int, extra_objectors: tuple[str, ...] = (),
+) -> int:
     """Count source-bound canonical BLOCKs on the approved tuple.
 
     Counting uses the same carrier contract as verify_durable_verdict.
@@ -3396,7 +3529,11 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
     repo, number = _split_work_object(verdict["work_object"])
     expected = _expected_verdict_key(verdict)
     count = 0
-    objection_authors = set(RUNTIME_ACK_AUTHORS.values()) | set(TRUSTED_PRINCIPALS)
+    # People on a protected-base roster are objectors too. They are only ever
+    # added to the fixed set, so a roster can add vetoes but never remove one.
+    objection_authors = (
+        set(RUNTIME_ACK_AUTHORS.values()) | set(TRUSTED_PRINCIPALS) | set(extra_objectors)
+    )
     for comment in comments:
         _require(isinstance(comment, dict), "unreadable comment in later-verdict history")
         comment_id = comment.get("id")
@@ -3453,6 +3590,31 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
         )
         count += 1
     return count
+
+
+def _people_reading(
+    repo: str, reviewed_base: str, live_base: str, *, reader: GateReader | None = None,
+) -> dict:
+    """The roster readings the gate scores, from the protected base only.
+
+    ``size`` is P on the reviewed base (0 without a roster). The live base is
+    read too when it moved; a roster that differs between the two is
+    recorded, and the evaluator refuses to land across a roster change.
+    """
+    roster = protected_base_roster(repo, reviewed_base, reader=reader)
+    live = roster if live_base == reviewed_base else protected_base_roster(
+        repo, live_base, reader=reader,
+    )
+    digest = None if roster is None else roster.sha256
+    live_digest = None if live is None else live.sha256
+    return {
+        "size": 0 if roster is None else roster.size,
+        "logins": list(trusted_principals(roster)),
+        "roster_sha256": digest,
+        "live_roster_sha256": live_digest,
+        "unchanged": digest == live_digest,
+        "objectors": list(dict.fromkeys(trusted_principals(roster) + trusted_principals(live))),
+    }
 
 
 def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str], *, reader: GateReader | None = None) -> dict:
@@ -3546,8 +3708,14 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         for sha in list(base_carry_forward.get("bases") or []) + [base_object["sha"]]:
             if sha not in spanned:
                 spanned.append(sha)
+    # The people on the protected base: the roster the verdict's base carries
+    # and, when the base moved, the live one too. Never the head's copy.
+    people = _people_reading(repo, verdict["base_sha"], base_object["sha"], reader=reader)
     later_blocks = sum(
-        _later_block_count(dict(verdict, base_sha=sha), later, carrier_id) for sha in spanned
+        _later_block_count(
+            dict(verdict, base_sha=sha), later, carrier_id, tuple(people["objectors"]),
+        )
+        for sha in spanned
     )
     if reader is not None:
         # Score the final authenticated observation as well as checking its
@@ -3568,6 +3736,7 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         "open_declared_gates": list(open_declared_gates),
         "checks": checks,
         "merger_runtime": merger_runtime,
+        "people": people,
         "read_at": read_at,
     }
 
@@ -3904,7 +4073,10 @@ def _merge_gate_reading(
             None,
         )
     merger_runtime = runtime_credential["runtime"]
-    declared = (authenticated_gates(verdict["work_object"], reader=reader) if reader is not None
+    # A reader-bound read names the reviewed base; the plain path reads the
+    # protected branch tip, which is the base this merge would land on.
+    declared = (authenticated_gates(verdict["work_object"], reader=reader,
+                                    base_sha=verdict["base_sha"]) if reader is not None
                 else authenticated_gates(verdict["work_object"]))
     jit = (gh_jit_snapshot(verdict, merger_runtime, declared, reader=reader) if reader is not None
            else gh_jit_snapshot(verdict, merger_runtime, declared))
@@ -3917,6 +4089,7 @@ def _merge_gate_reading(
                  "unreadable previously observed BLOCK count")
         history_blocks = _later_block_count(
             verdict, _gh_json_all(f"repos/{repo}/issues/{number}/comments"), 0,
+            tuple(jit.get("people", {}).get("objectors", ())),
         )
         # A comment disappearing between reads cannot erase an observed veto.
         jit["later_blocks"] = max(observed_blocks, history_blocks)
