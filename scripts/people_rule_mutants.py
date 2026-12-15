@@ -316,6 +316,12 @@ MUTANTS = (
         '        people["tier"] = next(iter(tiers)) if len(tiers) == 1 else 3\n',
         '        people["tier"] = max(tiers)\n',
     ),
+    (
+        'logins-compared-with-case',
+        'src/agentic_task/comms_protocol.py',
+        '        return any(isinstance(known, str) and known.casefold() == key for known in self)\n',
+        '        return any(known == login for known in self)\n',
+    ),
 )
 
 

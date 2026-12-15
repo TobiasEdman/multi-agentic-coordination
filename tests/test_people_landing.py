@@ -244,7 +244,6 @@ def test_a_long_commit_list_is_not_read_as_complete(github) -> None:
     ({"commit_id": "d" * 40}, "reviewed head"),
     ({"user": {"login": "highlunder", "type": "Bot"}}, "person on the roster"),
     ({"user": {"login": "outsider", "type": "User"}}, "person on the roster"),
-    ({"user": {"login": "HIGHLUNDER", "type": "User"}}, "person on the roster"),
     ({"html_url": REVIEW_URL + "0"}, "html_url"),
     ({"pull_request_url": f"https://api.github.com/repos/{REPO}/pulls/48"}, "work object"),
     ({"body": LINE + "\nLooks good"}, "VERDICT"),

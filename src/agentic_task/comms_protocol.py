@@ -474,7 +474,7 @@ def authenticated_gates(
             # this pull request (not the default branch).
             found = (principals_for(repo, base_sha, reader=reader) if base_sha is not None
                      or reader is not None else principals_for(repo, pull=number))
-            principal_logins.append(tuple(dict.fromkeys(found + TRUSTED_PRINCIPALS)))
+            principal_logins.append(Logins(dict.fromkeys(found + TRUSTED_PRINCIPALS)))
         return principal_logins[0]
 
     for comment in (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments")):
@@ -1114,6 +1114,18 @@ _ROSTER_MAX_BYTES = 64 * 1024
 _ROSTER_MAX_PEOPLE = 64
 
 
+class Logins(tuple):
+    """GitHub logins. Membership ignores case, as GitHub resolves logins, so
+    a roster spelling that differs from GitHub's canonical case neither
+    drops that person's objections nor makes them a different person."""
+
+    def __contains__(self, login: object) -> bool:
+        if not isinstance(login, str):
+            return False
+        key = login.casefold()
+        return any(isinstance(known, str) and known.casefold() == key for known in self)
+
+
 @dataclass(frozen=True)
 class Person:
     login: str
@@ -1136,8 +1148,8 @@ class Roster:
         return len(self.people)
 
     @property
-    def logins(self) -> tuple[str, ...]:
-        return tuple(person.login for person in self.people)
+    def logins(self) -> Logins:
+        return Logins(person.login for person in self.people)
 
     def person(self, login: object) -> Person | None:
         if not isinstance(login, str) or not login:
@@ -1348,7 +1360,7 @@ def protected_base_roster(
 def trusted_principals(roster: Roster | None) -> tuple[str, ...]:
     """The logins whose own comments carry a person's authority: the roster's
     people, or the single owner when the base has no roster."""
-    return roster.logins if roster is not None else TRUSTED_PRINCIPALS
+    return roster.logins if roster is not None else Logins(TRUSTED_PRINCIPALS)
 
 
 def principals_for(
@@ -2771,7 +2783,7 @@ def _verify_principal_grant(record: dict) -> None:
     if record.get("work_object") is not None:
         principals = principals_for(_split_work_object(record["work_object"])[0])
     else:
-        principals = TRUSTED_PRINCIPALS
+        principals = Logins(TRUSTED_PRINCIPALS)
     _require(
         comment.get("user", {}).get("login") in principals,
         f"principal evidence authored by {comment.get('user', {}).get('login')!r}, "
@@ -4103,7 +4115,8 @@ def _later_block_count(
             isinstance(user, dict) and isinstance(user.get("login"), str) and bool(user["login"]),
             "later BLOCK carrier has unreadable author identity",
         )
-        if user["login"] not in set(TRUSTED_COMMENT_AUTHORS) | objection_authors:
+        if (user["login"] not in TRUSTED_COMMENT_AUTHORS
+                and user["login"] not in Logins(objection_authors)):
             continue
         # A trusted later comment may have held a BLOCK before an edit
         # removed the machine line. Check BEFORE parsing or tuple filtering.

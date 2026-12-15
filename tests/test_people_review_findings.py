@@ -622,3 +622,47 @@ def test_the_relief_needs_both_bases_to_declare_t2(monkeypatch, jit_sources, rev
         assert (allowed, failures, jit["people"]["tier"]) == (True, [], 2)
     else:
         assert jit["people"]["tier"] == 3 and failures == ["landing-approval"]
+
+
+
+# -------------------------------- Round 2, low (b): logins ignore case
+
+
+CASED = dict(SECOND, login="HighLunder")  # the roster's spelling; GitHub says "highlunder"
+
+
+def test_a_case_variant_roster_login_keeps_that_persons_request_for_changes(monkeypatch, jit_sources):
+    """Gate round 2, L4 / adversarial L3: the request was silently dropped."""
+    request = dict(tpl._review("highlunder"), state="CHANGES_REQUESTED", body="No.")
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, CASED)}, agents_md=_tier(2), reviews=[request])
+    jit_sources["pull_files"] = DOCS
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert jit["people"]["objections"] == ["highlunder requests changes"]
+    assert not allowed and failures == ["review-objection"]
+
+
+def test_a_case_variant_roster_login_keeps_that_persons_block(monkeypatch, jit_sources):
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, CASED)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = DOCS
+    jit_sources["comments"] = [[tpl._comment(100, "highlunder", PERSON_BLOCK,
+                                             at=tpl.NOW - timedelta(minutes=10))]]
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        _agent_route_with_carrier(monkeypatch, 500)
+
+
+def test_a_case_variant_roster_login_approves_as_that_person(github):
+    github["base_roster"] = _roster(OWNER, CASED)
+    github["comments"](tpl._confirm("TobiasEdman"))
+    assert github["land"]()[:2] == (True, [])
+
+
+def test_one_account_under_two_spellings_is_one_person(github):
+    github["review"] = tpl._review(login="tobiasedman")  # approves under another case
+    github["comments"](tpl._confirm("TobiasEdman"))
+    allowed, failures, _ = github["land"]()
+    assert not allowed and failures == ["landing-approval"]
+
+
+def test_login_membership_ignores_case():
+    assert "HIGHLUNDER" in cp.Logins(("highlunder",)) and None not in cp.Logins(("x",))
+    assert cp.Logins(("a",)) == ("a",)
