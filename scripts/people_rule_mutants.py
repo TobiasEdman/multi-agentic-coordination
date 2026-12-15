@@ -209,8 +209,8 @@ MUTANTS = (
     (
         'documentation-exclusions-dropped',
         'src/agentic_task/comms_protocol.py',
-        '    if folded.startswith(_NOT_DOCUMENTATION_PREFIXES):\n        return False\n',
-        '',
+        '    if any(directory in _NOT_DOCUMENTATION_DIRS for directory in directories) or any(\n',
+        '    if False or any(\n',
     ),
     (
         'tier-read-from-the-head',
@@ -311,7 +311,7 @@ MUTANTS = (
     (
         'documentation-admits-instruction-files',
         'src/agentic_task/comms_protocol.py',
-        '    if name in _INSTRUCTION_OR_OWNERSHIP_FILES or name.endswith(".local.md"):\n',
+        '    if name in _INSTRUCTION_OR_OWNERSHIP_FILES or name.endswith(_INSTRUCTION_SUFFIXES):\n',
         '    if False:\n',
     ),
     (
@@ -367,6 +367,18 @@ MUTANTS = (
         'src/agentic_task/comms_protocol.py',
         '        persons = {login.casefold() for login in (*people["objectors"], *TRUSTED_PRINCIPALS)}\n',
         '        persons = {login.casefold() for login in people["objectors"]}\n',
+    ),
+    (
+        'documentation-excluded-dirs-only-at-the-root',
+        'src/agentic_task/comms_protocol.py',
+        '    if any(directory in _NOT_DOCUMENTATION_DIRS for directory in directories) or any(\n',
+        '    if any(directory in _NOT_DOCUMENTATION_DIRS for directory in directories[:1]) or any(\n',
+    ),
+    (
+        'other-runtimes-instruction-names-admitted',
+        'src/agentic_task/comms_protocol.py',
+        '"gemini.md", "mistral.md", "qwen.md", "warp.md", "crush.md", "conventions.md", "jules.md",',
+        '"gemini.md", "mistral.md",',
     ),
 )
 

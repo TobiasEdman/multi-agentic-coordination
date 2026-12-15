@@ -105,12 +105,16 @@ cool-off period.
   file counts anywhere: `requirements.txt` and `constraints.txt` are what
   docs builds install from. No path segment may start with a dot, so nothing under `.claude/`,
   `.github/`, `.agents/`, `.cursor/` or any other dot-directory counts; no
-  agent instruction or ownership file counts (`AGENTS.md`,
+  agent instruction or ownership file counts, at any depth (`AGENTS.md`,
   `AGENTS.override.md`, `AGENT.md`, `CLAUDE.md`, `CLAUDE.local.md`,
-  `CODEX.md`, `GEMINI.md`, `MISTRAL.md`, `SKILL.md`, `CODEOWNERS`, any
-  `*.local.md`, at any depth); nothing under `src/`, `tests/`, `templates/`,
-  `skills/`, `scripts/`, `tools/`, `hooks/`, `deploy/`, `deployment/`,
-  `schemas/`, `migrations/`, `evals/` or `docs/governance/` counts; and no
+  `CODEX.md`, `GEMINI.md`, `MISTRAL.md`, `QWEN.md`, `WARP.md`, `CRUSH.md`,
+  `CONVENTIONS.md`, `JULES.md`, `OPENCODE.md`, `copilot-instructions.md`,
+  `SKILL.md`, `CODEOWNERS`, and any `*.local.md`, `*.instructions.md`,
+  `*.prompt.md`, `*.chatmode.md` or `*.agent.md`); nothing in a directory
+  named `src`, `test`, `tests`, `templates`, `skills`, `scripts`, `tools`,
+  `hooks`, `deploy`, `deployment`, `schemas`, `migrations`, `evals`,
+  `commands`, `agents`, `prompts`, `rules`, `instructions` or `plugins`, at
+  any depth, counts, nor anything under `docs/governance/` at any depth; and no
   executable or configuration file counts, under `docs/` included
   (`docs/conf.py`, `docs/_config.yml`, `docs/index.html`). Other tiers get
   no relief.

@@ -1453,14 +1453,26 @@ def landing_needs_other_person(rule: PeopleRule, *, docs_only: bool) -> bool:
 # .github/, .agents/, .cursor/, .clinerules, ...), never an agent
 # instruction or ownership file, never under code, test, template, skill,
 # script or governance trees. Anything not allowed is not documentation.
-_NOT_DOCUMENTATION_PREFIXES = (
-    "src/", "tests/", "templates/", "skills/", "scripts/", "tools/", "hooks/", "deploy/",
-    "deployment/", "schemas/", "migrations/", "evals/", "docs/governance/",
-)
+# Directories that are never documentation, at any depth (a plugin's
+# commands/ and agents/, a package's src/ or templates/), and docs/governance
+# anywhere.
+_NOT_DOCUMENTATION_DIRS = frozenset({
+    "src", "test", "tests", "templates", "skills", "scripts", "tools", "hooks", "deploy",
+    "deployment", "schemas", "migrations", "evals", "commands", "agents", "prompts", "rules",
+    "instructions", "plugins",
+})
+# Files agent runtimes read as instructions, and ownership files, by name at
+# any depth: AGENTS.md (Codex and others), AGENT.md (Amp), CLAUDE.md,
+# GEMINI.md, QWEN.md (Qwen Code), WARP.md (Warp), CRUSH.md (Crush),
+# CONVENTIONS.md (aider), JULES.md, OPENCODE.md, copilot-instructions.md.
 _INSTRUCTION_OR_OWNERSHIP_FILES = (
     "agents.md", "agents.override.md", "agent.md", "claude.md", "claude.local.md", "codex.md",
-    "gemini.md", "mistral.md", "skill.md", "codeowners",
+    "gemini.md", "mistral.md", "qwen.md", "warp.md", "crush.md", "conventions.md", "jules.md",
+    "opencode.md", "copilot-instructions.md", "skill.md", "codeowners",
 )
+# Name patterns with the same role (*.local.md; VS Code Copilot's
+# *.instructions.md, *.prompt.md, *.chatmode.md and *.agent.md).
+_INSTRUCTION_SUFFIXES = (".local.md", ".instructions.md", ".prompt.md", ".chatmode.md", ".agent.md")
 # Prose types anywhere outside the excluded trees; images only under docs/.
 # No .txt anywhere: requirements.txt and constraints.txt are configuration a
 # build installs from, at the top level and under docs/ alike.
@@ -1479,9 +1491,12 @@ def is_documentation_path(path: object) -> bool:
         return False
     folded = path.casefold()
     name = parts[-1].casefold()
-    if name in _INSTRUCTION_OR_OWNERSHIP_FILES or name.endswith(".local.md"):
+    if name in _INSTRUCTION_OR_OWNERSHIP_FILES or name.endswith(_INSTRUCTION_SUFFIXES):
         return False
-    if folded.startswith(_NOT_DOCUMENTATION_PREFIXES):
+    directories = [part.casefold() for part in parts[:-1]]
+    if any(directory in _NOT_DOCUMENTATION_DIRS for directory in directories) or any(
+        pair == ("docs", "governance") for pair in zip(directories, directories[1:])
+    ):
         return False
     if name.endswith(_PROSE_SUFFIXES):
         return True

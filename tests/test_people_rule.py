@@ -385,6 +385,17 @@ def test_a_malformed_tier_fails_closed(tier) -> None:
     ("docs/data.json", False), ("docs/pyproject.toml", False), ("docs/app.js", False),
     ("docs/flow.svg", False), ("requirements.txt", False), ("build-constraints.txt", False),
     ("notes/shot.png", False),
+    # Round 3 (gate L1, adversarial L3): other runtimes' names and nested trees.
+    ("WARP.md", False), ("QWEN.md", False), ("CRUSH.md", False), ("CONVENTIONS.md", False),
+    ("docs/JULES.md", False), ("OPENCODE.md", False), ("docs/copilot-instructions.md", False),
+    ("docs/x.instructions.md", False), ("docs/ship.prompt.md", False),
+    ("docs/plan.chatmode.md", False), ("docs/reviewer.agent.md", False),
+    ("packages/app/src/prompt.md", False), ("lib/templates/page.md", False),
+    ("plugins/p/skills/x/reference.md", False), ("plugins/p/commands/land.md", False),
+    ("plugins/p/agents/reviewer.md", False), ("agents/reviewer.md", False),
+    ("commands/land.md", False), ("prompts/system.md", False), ("pkg/tests/notes.md", False),
+    ("packages/x/docs/governance/policy.md", False), ("docs/rules/style.md", False),
+    ("docs/guide/agents-and-people.md", True), ("docs/governance-history.md", True),
 ])
 def test_what_counts_as_documentation(path, documentation) -> None:
     assert cp.is_documentation_path(path) is documentation
