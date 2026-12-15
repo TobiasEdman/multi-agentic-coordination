@@ -380,6 +380,18 @@ MUTANTS = (
         '"gemini.md", "mistral.md", "qwen.md", "warp.md", "crush.md", "conventions.md", "jules.md",',
         '"gemini.md", "mistral.md",',
     ),
+    (
+        'dismissed-approver-compared-with-case',
+        'src/agentic_task/comms_protocol.py',
+        '            state == "DISMISSED" and approver is not None and login.casefold() == approver\n',
+        '            state == "DISMISSED" and approver is not None and login == approver\n',
+    ),
+    (
+        'persons-scan-case-sensitive',
+        'src/agentic_task/comms_protocol.py',
+        '            and comment["user"]["login"].casefold() in persons\n',
+        '            and comment["user"]["login"] in persons\n',
+    ),
 )
 
 

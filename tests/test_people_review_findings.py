@@ -789,3 +789,26 @@ def test_the_fixed_owners_block_counts_even_if_the_roster_omits_the_owner(monkey
                                              at=tpl.NOW - timedelta(minutes=10))]]
     with pytest.raises(cp.ProtocolError, match="BLOCK"):
         _agent_route_with_carrier(monkeypatch, 500)
+
+
+# ------------------- Gate review of 91582ab, L5: mixed-case GitHub logins
+
+
+def test_a_mixed_case_approvers_dismissed_withdrawal_still_refuses(github):
+    """TobiasEdman (mixed case, as GitHub spells it) approves highlunder's
+    directed change, then withdraws; the withdrawal is dismissed."""
+    github["review"] = tpl._review(login="TobiasEdman")
+    github["comments"](tpl._confirm("highlunder"))
+    assert github["land"]()[:2] == (True, [])  # control: lands without the withdrawal
+    github["reviews"] = [github["review"], _later_review(9002, "TobiasEdman", "DISMISSED", "wait")]
+    allowed, failures, _ = github["land"]()
+    assert not allowed and failures == ["review-objection"]
+
+
+def test_a_mixed_case_persons_earlier_block_refuses_the_relief(monkeypatch, jit_sources):
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = DOCS
+    jit_sources["comments"] = [[tpl._comment(100, "TobiasEdman", PERSON_BLOCK,
+                                             at=tpl.NOW - timedelta(minutes=10))]]
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        _agent_route_with_carrier(monkeypatch, 500)
