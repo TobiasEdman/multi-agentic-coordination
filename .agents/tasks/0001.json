@@ -7,25 +7,28 @@
     "schema_version": "1",
     "objective": "A second person can review and approve changes in this repository, and the rule for what counts as an independent review and as the landing approval adapts to the number of people (P) on the repository's roster and the number of available agent vendors (V) it declares. With no roster, or a roster of one person, behaviour stays exactly as before.",
     "scope": [
-      ".agents/tasks/0001.json",
+      ".agents/README.md",
       ".agents/people.json",
       ".agents/people.schema.json",
-      ".agents/review-dispatch.json",
       ".agents/review-dispatch.schema.json",
-      "src/agentic_task/people.py",
-      "src/agentic_task/comms_protocol.py",
+      ".agents/tasks/0001.json",
+      "docs/conventions-multi-agent.md",
+      "docs/headless-review.md",
+      "docs/people.md",
+      "scripts/people_rule_mutants.py",
       "src/agentic_task/approval.py",
-      "src/agentic_task/review_dispatch.py",
+      "src/agentic_task/cli.py",
+      "src/agentic_task/comms_protocol.py",
       "src/agentic_task/doctor.py",
+      "src/agentic_task/people.py",
+      "src/agentic_task/review_dispatch.py",
       "src/agentic_task/review_gate_reader.py",
       "src/agentic_task/review_workflow_reads.py",
       "tests/conftest.py",
       "tests/test_people.py",
-      "tests/test_people_rule.py",
       "tests/test_people_landing.py",
-      "tests/mutants_people_rule.py",
-      "docs/conventions-multi-agent.md",
-      "docs/people.md"
+      "tests/test_people_rule.py",
+      "tests/test_review_gate_reader.py"
     ],
     "acceptance_criteria": [
       "A roster .agents/people.json with a schema lists each person's GitHub login, role and binding method (confirm or claim) and an optional fallback person; it is read from the protected base only and doctor validates it.",
@@ -49,7 +52,7 @@
       "comms_protocol.py stays a standalone payload: standard library and markdown_it only."
     ]
   },
-  "goal_sha256": "sha256:6a5c77b7bd775eadeadf3aea9aaf92b7535054a0ff0fa066fd1d2337c8e61bf9",
+  "goal_sha256": "sha256:fac6165ef5fabcdfcf8d00067f96fd21d1619735d038aa93daa3e466a9cfa266",
   "claimed_by": null,
   "runtime": null,
   "claimed_at": null,
@@ -57,5 +60,5 @@
   "branch": "agent/te/claude/hc-phase1-roster-rule",
   "pr": null,
   "created_at": "2026-12-15T18:53:19Z",
-  "updated_at": "2026-12-15T18:53:19Z"
+  "updated_at": "2026-12-15T19:48:58Z"
 }
