@@ -93,8 +93,9 @@ cool-off period.
 - **Tiers.** The tier is the one the repository declares in `AGENTS.md`
   (`**Cooperation tier:** <n>`) on the protected base, both the reviewed and
   the live base, never the pull request's copy; an undeclared or ambiguous
-  tier counts as T3, and so do two bases that declare different tiers. At T3 with one person the most independent review the
-  setup allows is the row itself; at T3 with two or more people another
+  tier counts as T3, and so do two bases that declare different tiers. At
+  T3 with one person the most independent review the setup allows is the
+  row itself; at T3 with two or more people another
   person's approval is needed for every change, docs-only changes included.
   At T2 with two or more people a change that touches documentation only
   lands on an independent review, a cross-runtime agent PASS, without
@@ -205,9 +206,12 @@ Before the second person is added, two things the gate cannot do itself:
    whatever base it names (a re-review on a newer base does not lift it), but
    not for a later push. A request for changes stands, across later pushes,
    until the same person approves or the review is dismissed; the approval
-   cited for landing must be the approver's latest review of any kind, so
-   dismissing the approver's later withdrawal does not bring the earlier
-   approval back.
+   cited for landing must be the approver's latest approval, request for
+   changes or dismissed review (a later comment-only review does not count),
+   so dismissing the approver's later withdrawal does not bring the earlier
+   approval back. A person lifts their own BLOCK only by deleting the
+   comment: with two or more people, an edited comment by a person on the
+   roster refuses every landing until it is deleted or the head changes.
 5. The author runtime integrates (step 3).
 
 ## Limits in phase 1
@@ -222,6 +226,14 @@ Before the second person is added, two things the gate cannot do itself:
 - Anyone with write access can delete a comment or dismiss a review. A
   deleted BLOCK comment, or another person's dismissed request for changes,
   no longer refuses; both stay visible in the pull request's timeline.
+- The gate does not check who dismissed a review. It relies on the
+  repository's ruleset for who may dismiss reviews; only the approver's own
+  dismissed review is scored (it keeps a withdrawal standing).
+- Edits to a review body leave no trace the gate can read: GitHub's REST API
+  shows no edit time for a review, unlike a comment. Removing a BLOCK line
+  from a review, or adding the canonical PASS line to a plain approval,
+  cannot be detected; a BLOCK or approval in a review body is only as
+  durable as the account permissions around it.
 - An account is not a person. "An agent's review never lands a change" holds
   for App and bot identities; an agent session that holds a person's own
   GitHub token can post that person's confirmation or approval. Keeping agent
