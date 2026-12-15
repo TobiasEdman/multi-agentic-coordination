@@ -100,9 +100,10 @@ cool-off period.
   lands on an independent review, a cross-runtime agent PASS, without
   another person's approval; a person's request for changes still blocks it.
   Documentation is an allow-list, applied to every changed path (both
-  sides of a rename): a `.md`, `.markdown`, `.rst` or `.adoc` file, or a
-  `.txt` file or image (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) under
-  `docs/`. No path segment may start with a dot, so nothing under `.claude/`,
+  sides of a rename): a `.md`, `.markdown`, `.rst` or `.adoc` file, or an
+  image (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) under `docs/`. No `.txt`
+  file counts anywhere: `requirements.txt` and `constraints.txt` are what
+  docs builds install from. No path segment may start with a dot, so nothing under `.claude/`,
   `.github/`, `.agents/`, `.cursor/` or any other dot-directory counts; no
   agent instruction or ownership file counts (`AGENTS.md`,
   `AGENTS.override.md`, `AGENT.md`, `CLAUDE.md`, `CLAUDE.local.md`,

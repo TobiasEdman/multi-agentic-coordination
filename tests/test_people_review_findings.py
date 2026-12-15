@@ -707,3 +707,17 @@ def test_a_pending_review_by_the_person_running_the_gate_is_ignored(github):
     github["reviews"] = [github["review"], pending]
     github["comments"](tpl._confirm("TobiasEdman"))
     assert github["land"]()[:2] == (True, [])
+
+
+
+# ------------------------------------------------------------- Fix round 3
+
+
+def test_t2_relief_never_lands_a_docs_dependency_manifest(monkeypatch, jit_sources):
+    """Both reviews of 91582ab, M1: docs/requirements.txt counted as
+    documentation and landed beside a prose edit on an agent PASS alone."""
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = [[{"filename": "docs/people.md"},
+                                  {"filename": "docs/requirements.txt"}]]
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert jit["people"]["docs_only"] is False and failures == ["landing-approval"]

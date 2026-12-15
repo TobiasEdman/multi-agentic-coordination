@@ -369,7 +369,9 @@ def test_a_malformed_tier_fails_closed(tier) -> None:
     ("src/agentic_task/people.py", False), ("pyproject.toml", False), ("../x.md", False),
     ("/x.md", False), ("docs\\x.md", False), ("", False), (None, False),
     # Round 2 (both reviews): the allow-list.
-    ("CHANGELOG.rst", True), ("guide.adoc", True), ("docs/notes.txt", True),
+    ("CHANGELOG.rst", True), ("guide.adoc", True), ("docs/notes.txt", False),
+    ("docs/requirements.txt", False), ("docs/requirements-docs.txt", False),
+    ("docs/constraints.txt", False), ("docs/runtime.txt", False),
     ("docs/shot.jpeg", True), ("docs/x.markdown", True),
     (".claude/agents/security-reviewer.md", False), (".claude/rules/always.md", False),
     (".claude/rules/README.md", False), (".claude/commands/ship.md", False),

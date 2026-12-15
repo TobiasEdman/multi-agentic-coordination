@@ -338,6 +338,12 @@ MUTANTS = (
         '        if review.get("state") == "PENDING":\n            # GitHub lists',
         '        if False:\n            # GitHub lists',
     ),
+    (
+        'documentation-admits-txt-under-docs',
+        'src/agentic_task/comms_protocol.py',
+        '_DOCS_ONLY_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")',
+        '_DOCS_ONLY_SUFFIXES = (".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp")',
+    ),
 )
 
 

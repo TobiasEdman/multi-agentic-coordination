@@ -1461,10 +1461,11 @@ _INSTRUCTION_OR_OWNERSHIP_FILES = (
     "agents.md", "agents.override.md", "agent.md", "claude.md", "claude.local.md", "codex.md",
     "gemini.md", "mistral.md", "skill.md", "codeowners",
 )
-# Prose types anywhere outside the excluded trees; plain text and images only
-# under docs/ (a top-level *.txt is often configuration: requirements.txt).
+# Prose types anywhere outside the excluded trees; images only under docs/.
+# No .txt anywhere: requirements.txt and constraints.txt are configuration a
+# build installs from, at the top level and under docs/ alike.
 _PROSE_SUFFIXES = (".md", ".markdown", ".rst", ".adoc")
-_DOCS_ONLY_SUFFIXES = (".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp")
+_DOCS_ONLY_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
 def is_documentation_path(path: object) -> bool:
