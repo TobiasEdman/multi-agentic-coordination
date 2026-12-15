@@ -1075,6 +1075,124 @@ def claim_status(records: list[dict], work_object: str) -> dict:
 # single canonical machine-readable line — never by substring prose.
 TRUSTED_COMMENT_AUTHORS = ("multi-agentic-coordinator[bot]",)
 TRUSTED_PRINCIPALS = ("TobiasEdman",)
+
+
+# Human collaboration, phase 1 (HC-F7): the people roster. A repository may
+# list the people who work in it in ``.agents/people.json``. Only the copy on
+# the protected base is ever authority; a copy on a pull-request branch is
+# data. This parser is the gate's own: strict, dependency-free (this module
+# is also installed as a standalone payload), and independent of the JSON
+# schema shipped beside the file, which documents the same shape for doctor.
+PEOPLE_PATH = ".agents/people.json"
+PERSON_ROLES = ("owner", "member")
+# HC-D15: how a person is bound as the one who directed a pull request.
+# ``confirm``: an authenticated comment or review from the person's own login
+# before review. ``claim``: an authenticated claim route (phase 2).
+PERSON_BINDINGS = ("confirm", "claim")
+_GITHUB_LOGIN_RE = re.compile(r"(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
+_ROSTER_MAX_BYTES = 64 * 1024
+_ROSTER_MAX_PEOPLE = 64
+
+
+@dataclass(frozen=True)
+class Person:
+    login: str
+    role: str
+    binding: str
+    fallback: str | None = None
+
+
+@dataclass(frozen=True)
+class Roster:
+    """A parsed roster. People are distinct GitHub accounts: logins compare
+    case-insensitively, as GitHub resolves them, so one account can never be
+    counted as two people."""
+
+    people: tuple[Person, ...]
+    sha256: str
+
+    @property
+    def size(self) -> int:
+        return len(self.people)
+
+    @property
+    def logins(self) -> tuple[str, ...]:
+        return tuple(person.login for person in self.people)
+
+    def person(self, login: object) -> Person | None:
+        if not isinstance(login, str) or not login:
+            return None
+        key = login.casefold()
+        for person in self.people:
+            if person.login.casefold() == key:
+                return person
+        return None
+
+
+def _reject_duplicate_keys(pairs: list) -> dict:
+    keys = [key for key, _ in pairs]
+    _require(len(keys) == len(set(keys)), "roster repeats a JSON key; refusing an ambiguous roster")
+    return dict(pairs)
+
+
+def parse_roster(data: bytes) -> Roster:
+    """Parse ``.agents/people.json`` bytes strictly, or raise ProtocolError."""
+    _require(isinstance(data, bytes), "roster must be bytes")
+    _require(len(data) <= _ROSTER_MAX_BYTES, "roster exceeds its size limit")
+    try:
+        raw = json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except (UnicodeDecodeError, ValueError) as error:
+        if isinstance(error, ProtocolError):
+            raise
+        raise ProtocolError(f"roster is not valid JSON: {error}") from None
+    _require(isinstance(raw, dict), "roster must be a JSON object")
+    _require(
+        set(raw) <= {"schema_version", "_note", "people"} and {"schema_version", "people"} <= set(raw),
+        "roster has missing or unknown top-level keys",
+    )
+    _require(raw["schema_version"] == "1", "roster schema_version must be '1'")
+    _require(raw.get("_note") is None or isinstance(raw["_note"], str), "roster _note must be text")
+    entries = raw["people"]
+    _require(
+        isinstance(entries, list) and 1 <= len(entries) <= _ROSTER_MAX_PEOPLE,
+        f"roster people must be a list of 1 to {_ROSTER_MAX_PEOPLE} entries",
+    )
+    people: list[Person] = []
+    for index, entry in enumerate(entries):
+        _require(isinstance(entry, dict), f"roster person {index} must be an object")
+        _require(
+            set(entry) <= {"login", "role", "binding", "fallback"}
+            and {"login", "role", "binding"} <= set(entry),
+            f"roster person {index} has missing or unknown keys",
+        )
+        login, role, binding = entry["login"], entry["role"], entry["binding"]
+        fallback = entry.get("fallback")
+        _require(
+            isinstance(login, str) and _GITHUB_LOGIN_RE.match(login) is not None,
+            f"roster person {index} login is not a GitHub login",
+        )
+        _require(role in PERSON_ROLES, f"roster person {index} role must be one of {PERSON_ROLES}")
+        _require(
+            binding in PERSON_BINDINGS,
+            f"roster person {index} binding must be one of {PERSON_BINDINGS}",
+        )
+        _require(
+            fallback is None
+            or (isinstance(fallback, str) and _GITHUB_LOGIN_RE.match(fallback) is not None),
+            f"roster person {index} fallback is not a GitHub login",
+        )
+        people.append(Person(login=login, role=role, binding=binding, fallback=fallback))
+    folded = [person.login.casefold() for person in people]
+    _require(len(folded) == len(set(folded)), "roster lists one GitHub login more than once")
+    for person in people:
+        if person.fallback is not None:
+            _require(
+                person.fallback.casefold() in folded
+                and person.fallback.casefold() != person.login.casefold(),
+                f"roster fallback for {person.login} must be another person on the roster",
+            )
+    _require(any(person.role == "owner" for person in people), "roster names no owner")
+    return Roster(people=tuple(people), sha256=hashlib.sha256(data).hexdigest())
 # Round 7: each runtime has its own authenticated GitHub identity — the
 # task-0007 reviewer Apps. Possession of the App's private key IS the
 # runtime identity; the bot login IS the only author whose "by <runtime>"

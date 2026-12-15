@@ -1,0 +1,11 @@
+{
+  "schema_version": "1",
+  "_note": "The people who review and approve in this repository (human collaboration plan, HC-F7). Read from the protected base only; a copy on a pull-request branch has no effect. With one person the review and landing rule is the single-person rule; adding a second person is a reviewed change to this file.",
+  "people": [
+    {
+      "login": "TobiasEdman",
+      "role": "owner",
+      "binding": "confirm"
+    }
+  ]
+}
