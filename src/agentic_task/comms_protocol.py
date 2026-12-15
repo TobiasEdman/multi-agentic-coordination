@@ -1344,20 +1344,22 @@ def principals_for(
 #   P>=2, V>=2 review: another person or another vendor      landing: as above
 #
 # With one person (or no roster) the rule is exactly the rule this module
-# enforced before the roster existed, at every tier. The T3 modifiers add
-# nothing the table does not already say: with one person, the most
-# independent review the setup allows is the row itself; with two or more,
-# another person's approval is required for every change, docs-only
-# included. No relaxation for T2 is defined, so none is implemented: T2
-# lands under the same rule. An agent's review never counts as the landing
-# approval, because the landing approval comes from a person (HC-D4).
+# enforced before the roster existed, at every tier. With two or more, T3
+# needs another person's approval for every change, docs-only included; at
+# T2 a change that touches documentation only (documentation_only below)
+# lands on an independent review, the cross-runtime agent PASS, without
+# another person's approval (the owner's answer, 2026-12-15). Otherwise an
+# agent's review never counts as the landing approval, because the landing
+# approval comes from a person (HC-D4). The tier is the repository's own
+# declaration in AGENTS.md on the protected base, never the pull request's.
 @dataclass(frozen=True)
 class PeopleRule:
-    """P people on the protected base roster (0 without one) and V available
-    vendors declared on the protected base."""
+    """P people on the protected base roster (0 without one), V available
+    vendors, and the repository's cooperation tier (3 when undeclared)."""
 
     people: int
     vendors: int
+    tier: int = 3
 
     def __post_init__(self) -> None:
         _require(
@@ -1365,6 +1367,8 @@ class PeopleRule:
             and type(self.vendors) is int and self.vendors >= 0,
             "people rule counts must be non-negative integers",
         )
+        _require(type(self.tier) is int and 0 <= self.tier <= 3,
+                 "people rule tier must be 0 to 3")
 
     @property
     def single_person(self) -> bool:
@@ -1393,6 +1397,65 @@ def review_counts(
     if rule.vendors >= 2:
         return other_vendor
     return other_model
+
+
+def landing_needs_other_person(rule: PeopleRule, *, docs_only: bool) -> bool:
+    """Whether landing needs a person other than the directing one.
+
+    Never with one person (the one-person routes apply). With two or more,
+    always, except a documentation-only change at tier 2, which lands on an
+    independent review. Tiers 0, 1 and 3 and an undeclared tier get no
+    relief."""
+    if rule.single_person:
+        return False
+    return not (rule.tier == 2 and docs_only is True)
+
+
+# Documentation for the T2 relief, conservatively: Markdown files, or any
+# file under docs/, but never agent instructions, governance policy, code,
+# tests, templates, skills, schemas, workflows or the coordination files.
+_NOT_DOCUMENTATION_PREFIXES = (
+    ".agents/", ".github/", "src/", "tests/", "templates/", "skills/", "scripts/", "tools/",
+    "hooks/", "deploy/", "deployment/", "schemas/", "migrations/", "evals/", "docs/governance/",
+)
+_AGENT_INSTRUCTION_FILES = ("agents.md", "claude.md", "codex.md", "mistral.md")
+
+
+def is_documentation_path(path: object) -> bool:
+    """A changed path the T2 relief may treat as documentation."""
+    if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path:
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    folded = path.casefold()
+    if parts[-1].casefold() in _AGENT_INSTRUCTION_FILES:
+        return False
+    if folded.startswith(_NOT_DOCUMENTATION_PREFIXES):
+        return False
+    return folded.startswith("docs/") or folded.endswith(".md")
+
+
+def documentation_only(paths: object) -> bool:
+    """Every changed path is documentation; an empty or unreadable set is not."""
+    return isinstance(paths, list) and bool(paths) and all(map(is_documentation_path, paths))
+
+
+TIER_PATH = "AGENTS.md"
+_COOPERATION_TIER_RE = re.compile(r"^- \*\*Cooperation tier:\*\* ([0-3])\b", re.MULTILINE)
+
+
+def cooperation_tier(agents_md: bytes | None) -> int:
+    """The tier ``AGENTS.md`` declares, or 3 when it declares none or is
+    ambiguous: an undeclared tier gets no relief."""
+    if agents_md is None:
+        return 3
+    try:
+        text = agents_md.decode("utf-8")
+    except UnicodeDecodeError:
+        return 3
+    declared = _COOPERATION_TIER_RE.findall(text)
+    return int(declared[0]) if len(declared) == 1 else 3
 
 
 def landing_approval_counts(
@@ -3125,9 +3188,19 @@ def _people_failures(jit: dict, *, human_approval: bool) -> list[str]:
     failures: list[str] = []
     if people.get("unchanged") is not True:
         failures.append("roster-changed")
-    landing = people.get("landing")
-    if isinstance(landing, dict) and landing.get("objections") != []:
+    elif people.get("objections") != []:
         failures.append("review-objection")
+    tier = people.get("tier", 3)
+    if type(tier) is not int or not 0 <= tier <= 3:
+        return failures + ["people"]
+    rule = PeopleRule(people=size, vendors=0, tier=tier)
+    if not human_approval and not landing_needs_other_person(
+        rule, docs_only=people.get("docs_only") is True,
+    ):
+        # T2, documentation only: the independent review (this cross-runtime
+        # PASS, already held to the independence check) lands the change.
+        return failures
+    landing = people.get("landing")
     if not (
         human_approval
         and isinstance(landing, dict)
@@ -3539,7 +3612,7 @@ def _bound_director(
 
 
 def _review_objections(
-    verdict: dict, people: Roster, reviews: list, approval_id: int,
+    verdict: dict, people: Roster, reviews: list, approval_id: int | None,
 ) -> list[str]:
     """Objections people on the roster made with formal reviews.
 
@@ -3559,7 +3632,7 @@ def _review_objections(
         _require(isinstance(review, dict), "unreadable review in review history")
         user = review.get("user")
         login = user.get("login") if isinstance(user, dict) else None
-        if review.get("id") == approval_id and isinstance(login, str):
+        if approval_id is not None and review.get("id") == approval_id and isinstance(login, str):
             approver = login.casefold()
         if login not in people.logins:
             continue
@@ -3631,7 +3704,9 @@ def _attribution_agrees(director: str, people: Roster, commits: list) -> tuple[b
     return True, "agrees"
 
 
-def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | None:
+def _landing_reading(
+    verdict: dict, people: Roster, comments: list, all_reviews: list,
+) -> dict | None:
     """What the gate scores for a landing under two or more people.
 
     Read with the plain authenticated GitHub reads only; the bounded reader
@@ -3642,8 +3717,6 @@ def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | No
     review_id = _review_ref(repo, number, verdict.get("durable_ref"))
     if verdict.get("reviewer_runtime") != "human" or review_id is None:
         return None
-    all_reviews = _gh_json_all(f"repos/{repo}/pulls/{number}/reviews")
-    _require(isinstance(all_reviews, list), "unreadable pull request reviews")
     reviews = [
         review for review in all_reviews
         if isinstance(review, dict) and review.get("id") == review_id
@@ -3656,7 +3729,6 @@ def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | No
         and review.get("commit_id") == verdict["head_sha"]
         and review.get("html_url") == verdict["durable_ref"]
     )
-    objections = _review_objections(verdict, people, all_reviews, review_id)
     director, director_evidence = _bound_director(
         verdict["work_object"], verdict["head_sha"], people, comments,
         _review_started(verdict, people, all_reviews, comments, parse_ts(review.get("submitted_at"))),
@@ -3672,7 +3744,6 @@ def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | No
         "director": director if attribution else None,
         "director_evidence": director_evidence,
         "attribution": attribution_evidence,
-        "objections": objections,
     }
 
 
@@ -4160,7 +4231,21 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     if people["size"] >= 2 and people["unchanged"] and reader is None:
         # Unchanged and two or more people: the reviewed roster is the one in
         # force. Across a change the evaluator refuses without this reading.
-        people["landing"] = _landing_reading(verdict, reviewed_roster, later)
+        # The bounded reader records none of it, so it never lands here.
+        reviews = _gh_json_all(f"repos/{repo}/pulls/{number}/reviews")
+        _require(isinstance(reviews, list), "unreadable pull request reviews")
+        people["objections"] = _review_objections(
+            verdict, reviewed_roster, reviews, _review_ref(repo, number, verdict["durable_ref"]),
+        )
+        tiers = {
+            cooperation_tier(read_base_file(repo, sha, TIER_PATH))
+            for sha in dict.fromkeys((verdict["base_sha"], base_object["sha"]))
+        }
+        people["tier"] = max(tiers)
+        people["docs_only"] = documentation_only(_paths_of(
+            _gh_json_all(f"repos/{repo}/pulls/{number}/files"), cap=_PULL_FILES_CAP,
+        ))
+        people["landing"] = _landing_reading(verdict, reviewed_roster, later, reviews)
     later_blocks = sum(
         _later_block_count(
             dict(verdict, base_sha=sha), later, carrier_id, tuple(people["objectors"]),

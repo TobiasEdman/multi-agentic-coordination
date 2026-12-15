@@ -310,7 +310,8 @@ agent, or from another vendor (a fresh session with another model when only
 one vendor is available), and only a person other than the one who directed
 the writing agent can approve the landing, with a formal review on the head;
 an agent's review never lands a change. At Tier 3 this holds for every
-change, docs-only included, and no Tier 2 relaxation is defined. **A report
+change, docs-only included; at Tier 2 a change that touches documentation
+only lands on an independent review without another person's approval. **A report
 is not an observation**: the reviewer checks claims against the primary
 source, whether that is a cited paper, a data file, a test log or a live
 GitHub run.

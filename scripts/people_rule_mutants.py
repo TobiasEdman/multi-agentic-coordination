@@ -190,6 +190,36 @@ MUTANTS = (
         '            tuple(jit.get("people", {}).get("objectors", ())),',
         '            (),',
     ),
+    (
+        't2-relief-ignores-the-tier',
+        'src/agentic_task/comms_protocol.py',
+        '    return not (rule.tier == 2 and docs_only is True)\n',
+        '    return not (docs_only is True)\n',
+    ),
+    (
+        't2-relief-on-the-human-route',
+        'src/agentic_task/comms_protocol.py',
+        '    if not human_approval and not landing_needs_other_person(',
+        '    if not landing_needs_other_person(',
+    ),
+    (
+        'documentation-exclusions-dropped',
+        'src/agentic_task/comms_protocol.py',
+        '    if folded.startswith(_NOT_DOCUMENTATION_PREFIXES):\n        return False\n',
+        '',
+    ),
+    (
+        'tier-read-from-the-head',
+        'src/agentic_task/comms_protocol.py',
+        '            for sha in dict.fromkeys((verdict["base_sha"], base_object["sha"]))\n',
+        '            for sha in (verdict["head_sha"],)\n',
+    ),
+    (
+        'tier-lowest-of-the-bases',
+        'src/agentic_task/comms_protocol.py',
+        '        people["tier"] = max(tiers)\n',
+        '        people["tier"] = min(tiers)\n',
+    ),
 )
 
 

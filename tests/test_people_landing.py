@@ -85,6 +85,8 @@ def github(monkeypatch, jit_sources):  # noqa: F811
 
     def base_commit() -> dict:
         files = {"README.md": b"x"}
+        if state.get("agents_md") is not None:
+            files["AGENTS.md"] = state["agents_md"]
         if state["base_roster"] is not None:
             files[".agents/people.json"] = state["base_roster"]
         sha = store.commit(files)

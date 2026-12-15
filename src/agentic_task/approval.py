@@ -787,10 +787,15 @@ def _independent(
 def _decode_people_rule(value: object) -> PeopleRule | None:
     if value is None:
         return None
-    if not isinstance(value, Mapping) or set(value) != {"people", "vendors"}:
+    if not isinstance(value, Mapping) or set(value) not in (
+        {"people", "vendors"}, {"people", "vendors", "tier"},
+    ):
         raise ApprovalError("invalid_state", "people rule is malformed")
     try:
-        return PeopleRule(people=value["people"], vendors=value["vendors"])  # type: ignore[arg-type]
+        return PeopleRule(
+            people=value["people"], vendors=value["vendors"],  # type: ignore[arg-type]
+            tier=value.get("tier", 3),  # type: ignore[arg-type]
+        )
     except ValueError as exc:
         raise ApprovalError("invalid_state", "people rule is malformed") from exc
 
@@ -930,6 +935,7 @@ class ApprovalEngine:
                     "people_rule": {
                         "people": self._people_rule.people,
                         "vendors": self._people_rule.vendors,
+                        "tier": self._people_rule.tier,
                     },
                     "people_of": dict(sorted(self._people_of.items())),
                 }

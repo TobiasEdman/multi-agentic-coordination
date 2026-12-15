@@ -25,12 +25,17 @@ REPO = WO.split("#")[0]
 _REAL_PROTECTED_BASE_ROSTER = cp.protected_base_roster
 
 
-def git_backed_rosters(monkeypatch, rosters: dict) -> FakeGitStore:
+def git_backed_rosters(monkeypatch, rosters: dict, *, agents_md: bytes | dict | None = None,
+                       reviews: list | None = None) -> FakeGitStore:
     """Serve each base SHA's roster (or none) as git objects to the gate's
-    real base reader; everything else goes to the surrounding fake."""
+    real base reader, an optional AGENTS.md (the tier) and the pull
+    request's reviews; everything else goes to the surrounding fake."""
     store = FakeGitStore(REPO)
     for sha, roster in rosters.items():
         files = {"README.md": b"x"}
+        tier_file = agents_md.get(sha) if isinstance(agents_md, dict) else agents_md
+        if tier_file is not None:
+            files["AGENTS.md"] = tier_file
         if roster is not None:
             files[".agents/people.json"] = roster
         made = store.commit(files)
@@ -45,6 +50,8 @@ def git_backed_rosters(monkeypatch, rosters: dict) -> FakeGitStore:
                 kind, _, sha = path[len(git):].partition("/")
                 if (kind, sha) in store.objects:
                     return store.objects[(kind, sha)]
+            if path.startswith(f"repos/{REPO}/pulls/47/reviews?"):
+                return [list(reviews or [])]
         return inner(args)
 
     monkeypatch.setattr(cp, "_gh_json", gh)
@@ -124,7 +131,7 @@ def test_the_approver_withdrawing_with_request_changes_refuses(github):
                          _later_review(9002, "highlunder", "CHANGES_REQUESTED", "Wait, this is wrong.")]
     allowed, failures, snapshot = github["land"]()
     assert not allowed and failures == ["review-objection"]
-    assert snapshot["people"]["landing"]["objections"] == ["highlunder requests changes"]
+    assert snapshot["people"]["objections"] == ["highlunder requests changes"]
 
 
 def test_another_roster_person_requesting_changes_refuses(github):
@@ -176,7 +183,7 @@ def test_the_cited_approval_must_be_the_approvers_latest_decision(github):
                          _later_review(9006, "highlunder", "APPROVED", tpl.LINE)]
     allowed, failures, snapshot = github["land"]()
     assert not allowed and failures == ["review-objection"]
-    assert snapshot["people"]["landing"]["objections"] == [
+    assert snapshot["people"]["objections"] == [
         "highlunder approved again after the cited approval"]
 
 
@@ -303,3 +310,74 @@ def test_a_second_persons_block_seen_only_by_the_history_read_still_refuses(gith
     with pytest.raises(cp.ProtocolError, match="BLOCK"):
         github["land"]()
     assert reads["comments"] == 3
+
+
+# --------------------------------------------- Owner's answer: T2 relief
+
+
+def _tier(n: int) -> bytes:
+    return f"# AGENTS.md\n\n- **Cooperation tier:** {n} — name\n".encode()
+
+
+DOCS = [[{"filename": "docs/people.md"}, {"filename": "README.md", "previous_filename": "OLD.md"}]]
+CODE = [[{"filename": "docs/people.md"}, {"filename": "src/agentic_task/people.py"}]]
+
+
+@pytest.mark.parametrize("tier, files, expected", [
+    (2, DOCS, (True, [])),
+    (3, DOCS, (False, ["landing-approval"])),
+    (2, CODE, (False, ["landing-approval"])),
+    (1, DOCS, (False, ["landing-approval"])),
+    (None, DOCS, (False, ["landing-approval"])),  # an undeclared tier gets no relief
+], ids=["t2-docs", "t3-docs", "t2-code", "t1-docs", "undeclared-docs"])
+def test_t2_documentation_lands_on_an_independent_review(monkeypatch, jit_sources, tier, files, expected):
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)},
+                       agents_md=None if tier is None else _tier(tier))
+    jit_sources["pull_files"] = files
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert (allowed, failures) == expected
+    assert jit["people"]["tier"] == (3 if tier is None else tier)
+
+
+def test_t2_relief_still_honours_a_persons_request_for_changes(monkeypatch, jit_sources):
+    request = dict(tpl._review("highlunder"), state="CHANGES_REQUESTED", body="No.")
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2),
+                       reviews=[request])
+    jit_sources["pull_files"] = DOCS
+    allowed, failures, _ = _agent_route(monkeypatch)
+    assert not allowed and failures == ["review-objection"]
+
+
+def test_the_tier_comes_from_the_protected_base_not_the_pull_request(monkeypatch, jit_sources):
+    """The pull request's own AGENTS.md says tier 2; the base and live base
+    say 3. A tier read anywhere but the bases would grant the relief."""
+    from tests.test_comms_protocol import HEAD
+
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND), LIVE: _roster(OWNER, SECOND),
+                                     HEAD: _roster(OWNER, SECOND)},
+                       agents_md={BASE: _tier(3), LIVE: _tier(3), HEAD: _tier(2)})
+    jit_sources["pull_files"] = [[{"filename": "AGENTS.md"}, {"filename": "docs/x.md"}]]
+    allowed, failures, _ = _agent_route(monkeypatch)
+    assert not allowed and failures == ["landing-approval"]
+    jit_sources["pull_files"] = DOCS
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert jit["people"]["tier"] == 3 and not allowed and failures == ["landing-approval"]
+
+
+def test_a_tier_lowered_on_one_base_only_gives_no_relief(monkeypatch, jit_sources):
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND), LIVE: _roster(OWNER, SECOND)},
+                       agents_md={BASE: _tier(2), LIVE: _tier(3)})
+    _moved_sources(jit_sources)
+    jit_sources["pull_files"] = DOCS
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert jit["people"]["tier"] == 3 and failures == ["landing-approval"]
+
+
+def test_t2_relief_is_not_a_route_for_the_directing_persons_own_approval(github):
+    github["agents_md"] = _tier(2)
+    github["sources"]["pull_files"] = DOCS
+    github["review"] = tpl._review(login="TobiasEdman")
+    github["comments"](tpl._confirm("TobiasEdman"))
+    allowed, failures, snapshot = github["land"]()
+    assert snapshot["people"]["tier"] == 2 and snapshot["people"]["docs_only"] is True
+    assert not allowed and failures == ["landing-approval"]

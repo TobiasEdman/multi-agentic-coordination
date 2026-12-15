@@ -77,15 +77,28 @@ cool-off period.
   from another runtime, integrated by that reviewer runtime, or the owner's
   comment approval integrated by the author runtime. The "fresh session with
   another model" row stays a working convention, as before.
-- **Two or more people.** An agent's review never lands a change. The
+- **Two or more people.** An agent's review never lands a change (except
+  the T2 documentation relief below). The
   landing approval is a formal GitHub review from a person on the roster
   other than the one who directed the writing agent. That person's review is
   also the independent review the table asks for. Agent reviews still count
   as reviews and may still block, but they do not land anything.
-- **Tiers.** At T3 with one person the most independent review the setup
-  allows is the row itself; at T3 with two or more people another person's
-  approval is needed for every change, docs-only changes included. No
-  relaxation for T2 is defined, so T2 follows the same rule.
+- **Tiers.** The tier is the one the repository declares in `AGENTS.md`
+  (`**Cooperation tier:** <n>`) on the protected base, both the reviewed and
+  the live base, never the pull request's copy; an undeclared or ambiguous
+  tier counts as T3. At T3 with one person the most independent review the
+  setup allows is the row itself; at T3 with two or more people another
+  person's approval is needed for every change, docs-only changes included.
+  At T2 with two or more people a change that touches documentation only
+  lands on an independent review, a cross-runtime agent PASS, without
+  another person's approval; a person's request for changes still blocks it.
+  Documentation means every changed path (both sides of a rename) is a
+  Markdown file or lies under `docs/`, and none is under `.agents/`,
+  `.github/`, `src/`, `tests/`, `templates/`, `skills/`, `scripts/`,
+  `tools/`, `hooks/`, `deploy/`, `deployment/`, `schemas/`, `migrations/`,
+  `evals/` or `docs/governance/`, or is an agent instruction file
+  (`AGENTS.md`, `CLAUDE.md`, `CODEX.md`, `MISTRAL.md`, at any depth). Other
+  tiers get no relief.
 
 The service-side engine (`approval.ApprovalEngine`) applies the review
 column on top of its structural checks when it is given the rule

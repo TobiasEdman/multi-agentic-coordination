@@ -129,7 +129,7 @@ def _people(size: int, **extra) -> dict:
         "size": size, "vendors": 0, "logins": ROSTER[:max(size, 1)],
         "roster_sha256": None if size == 0 else "a" * 64,
         "live_roster_sha256": None if size == 0 else "a" * 64,
-        "unchanged": True, "objectors": ROSTER[:max(size, 1)],
+        "unchanged": True, "objectors": ROSTER[:max(size, 1)], "objections": [],
     }
     reading.update(extra)
     return reading
@@ -248,7 +248,7 @@ def test_engine_state_carries_the_rule_and_stays_identical_without_one() -> None
     rule = cp.PeopleRule(people=2, vendors=1)
     engine = ApprovalEngine(workers, selection_secret=secret, people_rule=rule, people_of={"w": ALICE})
     state = engine.export_state()
-    assert state["people_rule"] == {"people": 2, "vendors": 1}
+    assert state["people_rule"] == {"people": 2, "vendors": 1, "tier": 3}
     restored = ApprovalEngine.from_state(state, selection_secret=secret)
     assert restored.export_state() == state
     broken = {key: value for key, value in state.items() if key != "people_of"}
@@ -308,3 +308,81 @@ def test_people_rule_is_loaded_from_the_base(tmp_path) -> None:
     head = commit(_roster(OWNER, SECOND), {"claude": HEADLESS, "codex": HEADLESS})
     assert people.load_people_rule(repo, base) == cp.PeopleRule(people=1, vendors=1)
     assert people.load_people_rule(repo, head) == cp.PeopleRule(people=2, vendors=2)
+
+
+# ------------------------------------------------------- the tier input
+
+
+@pytest.mark.parametrize("people", [0, 1, 2, 3])
+@pytest.mark.parametrize("tier", [0, 1, 2, 3])
+@pytest.mark.parametrize("docs_only", [False, True])
+def test_landing_needs_another_person_by_people_tier_and_change(people, tier, docs_only) -> None:
+    rule = cp.PeopleRule(people=people, vendors=1, tier=tier)
+    expected = people >= 2 and not (tier == 2 and docs_only)
+    assert cp.landing_needs_other_person(rule, docs_only=docs_only) is expected
+
+
+@pytest.mark.parametrize("tier", TIERS)
+def test_one_person_scores_as_before_at_every_tier_and_change(tier) -> None:
+    for docs_only in (False, True):
+        jit = _jit(merger_runtime="codex", people=dict(_people(1), tier=tier, docs_only=docs_only))
+        assert cp.evaluate_gate_readings(_verdict(), jit, NOW) == (True, [])
+
+
+@pytest.mark.parametrize("tier, docs_only, expected", [
+    (2, True, (True, [])),
+    (2, False, (False, ["landing-approval"])),
+    (3, True, (False, ["landing-approval"])),
+    (3, False, (False, ["landing-approval"])),
+])
+def test_the_agent_route_with_two_people_by_tier(tier, docs_only, expected) -> None:
+    jit = _jit(merger_runtime="codex", people=dict(_people(2), tier=tier, docs_only=docs_only))
+    assert cp.evaluate_gate_readings(_verdict(), jit, NOW) == expected
+
+
+@pytest.mark.parametrize("tier", TIERS)
+def test_the_human_route_needs_another_person_at_every_tier(tier) -> None:
+    own = dict(LANDED, approver="TobiasEdman")
+    jit = _jit(merger_runtime="codex",
+               people=dict(_people(2, landing=own), tier=tier, docs_only=True))
+    assert cp.evaluate_gate_readings(HUMAN, jit, NOW, human_approval=True) == (
+        False, ["landing-approval"])
+
+
+@pytest.mark.parametrize("tier", [-1, 4, "2", None, True])
+def test_a_malformed_tier_fails_closed(tier) -> None:
+    jit = _jit(merger_runtime="codex", people=dict(_people(2), tier=tier, docs_only=True))
+    ok, failures = cp.evaluate_gate_readings(_verdict(), jit, NOW)
+    assert not ok and "people" in failures
+
+
+@pytest.mark.parametrize("path, documentation", [
+    ("docs/people.md", True), ("docs/images/flow.png", True), ("README.md", True),
+    ("notes/plan.md", True), ("Docs/x.md", True),
+    ("AGENTS.md", False), ("CLAUDE.md", False), ("CODEX.md", False), ("sub/agents.md", False),
+    (".agents/README.md", False), ("templates/AGENTS.md.tmpl", False), ("templates/x.md", False),
+    ("skills/x/SKILL.md", False), ("src/agentic_task/x.md", False), ("SRC/x.md", False),
+    ("tests/x.md", False), (".github/x.md", False), ("docs/governance/session-governance.md", False),
+    ("src/agentic_task/people.py", False), ("pyproject.toml", False), ("../x.md", False),
+    ("/x.md", False), ("docs\\x.md", False), ("", False), (None, False),
+])
+def test_what_counts_as_documentation(path, documentation) -> None:
+    assert cp.is_documentation_path(path) is documentation
+
+
+def test_documentation_only_needs_a_complete_non_empty_list() -> None:
+    assert cp.documentation_only(["docs/a.md", "README.md"])
+    assert not cp.documentation_only(["docs/a.md", "src/x.py"])
+    assert not cp.documentation_only([]) and not cp.documentation_only(None)
+
+
+def test_the_declared_tier_is_read_from_agents_md() -> None:
+    from pathlib import Path
+
+    ours = (Path(__file__).resolve().parents[1] / "AGENTS.md").read_bytes()
+    assert cp.cooperation_tier(ours) == 3
+    assert cp.cooperation_tier(b"- **Cooperation tier:** 2 \xe2\x80\x94 experiment\n") == 2
+    assert cp.cooperation_tier(None) == 3
+    assert cp.cooperation_tier(b"no declaration") == 3
+    assert cp.cooperation_tier(b"- **Cooperation tier:** 2\n- **Cooperation tier:** 3\n") == 3
+    assert cp.cooperation_tier(b"\xff\xfe") == 3
