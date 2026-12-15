@@ -18,6 +18,9 @@ Spec source: [`docs/specs/tier2_multi_agent.md`](../docs/specs/tier2_multi_agent
 │                 # synced to ~/.claude/agents/ + ~/.codex/agent-personas.md by
 │                 # scripts/sync_agent_personas.py
 ├── prompts/      # repo-scoped PR-review prompts used by the governed review flow
+├── people.json   # the people who review and approve; read from the protected base
+├── people.schema.json # its schema (see docs/people.md)
+├── review-dispatch.json # headless review and the available vendors (V)
 └── tasks/
     ├── 0001.json   # one task = one file (zero-padded 4-digit id)
     ├── 0002.json

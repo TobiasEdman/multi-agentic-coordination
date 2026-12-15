@@ -300,11 +300,20 @@ is not published.
 | **2 — experiment** | code without operating duty; results matter, uptime does not | full code writer/reviewer with tests and classify; pragmatic and security lenses as the risk classifier selects; experiments handed off as hypothesis, data, method, result, verdict | §§1–6, 9–10; the proposed `experiment` installer profile; tests and classify as required checks; the merge gate; the repository's installer manifest and trusted receipt | merge-ref reporter, recheck, carry-forward, release profiles, deployment and release acceptance records |
 | **3 — production** | code with operating duty: deploys, installs, consumers | everything in Tier 2 plus mutation evidence for guards, the merge-ref reporter, recheck, carry-forward when enabled, release profiles with receipts, installation and native acceptance | the whole spec | nothing |
 
-Two rules hold in every tier. **Independence is runtime-level**: author and
-reviewer are different runtimes, recorded in the handoff in Tier 0 and bound
-by the canonical verdict line in Tiers 1–3. **A report is not an
-observation**: the reviewer checks claims against the primary source, whether
-that is a cited paper, a data file, a test log or a live GitHub run.
+Two rules hold in every tier. **Independence follows the people and
+vendors of the repository** ([`people.md`](people.md)): with one person on
+the protected base roster (or no roster), author and reviewer are different
+runtimes, recorded in the handoff in Tier 0 and bound by the canonical
+verdict line in Tiers 1–3, exactly as before the roster existed. With two or
+more people, a review counts when it comes from another person or their
+agent, or from another vendor (a fresh session with another model when only
+one vendor is available), and only a person other than the one who directed
+the writing agent can approve the landing, with a formal review on the head;
+an agent's review never lands a change. At Tier 3 this holds for every
+change, docs-only included, and no Tier 2 relaxation is defined. **A report
+is not an observation**: the reviewer checks claims against the primary
+source, whether that is a cited paper, a data file, a test log or a live
+GitHub run.
 
 For remote PRs, the existing authenticated human-approval route is an explicit
 alternative when a reviewer model is unavailable. Follow
@@ -312,7 +321,9 @@ alternative when a reviewer model is unavailable. Follow
 keep acceptance requirements, provide a decision brief and interactive support,
 and preserve exact-tuple approval and all other merge checks. This is human
 approval, not a claim of cross-runtime independence. It does not change Tier 0
-review validation or grant ownership of another runtime's tasks.
+review validation or grant ownership of another runtime's tasks. With two or
+more people on the roster it is the only landing route, and its record is the
+second person's formal review ([`people.md`](people.md#the-approval-record-and-the-directing-person)).
 
 Work graduates between tiers by a handoff with citations, never by copying:
 a study's synthesis is cited by the article section built on it; a hypothesis

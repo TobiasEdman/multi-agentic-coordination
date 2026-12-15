@@ -1,0 +1,153 @@
+# People: the roster and the review rule
+
+A repository can be worked on by more than one person, each with their own
+agents. Who counts as an independent reviewer, and whose approval lands a
+change, then depends on how many people and agent vendors the repository
+has. This page describes the roster that records the people, the rule that
+uses it, and how two people work together under it. It implements phase 1
+of the human collaboration plan (plan section 3, decisions HC-D4, HC-D10,
+HC-D13 and HC-D15).
+
+## The roster: `.agents/people.json`
+
+```json
+{
+  "schema_version": "1",
+  "people": [
+    { "login": "TobiasEdman", "role": "owner", "binding": "confirm" },
+    { "login": "highlunder", "role": "member", "binding": "confirm", "fallback": "TobiasEdman" }
+  ]
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `login` | The person's GitHub login. Logins compare ignoring case, as GitHub resolves them, so one account can never count as two people. |
+| `role` | `owner` answers for the repository and its roster; `member` reviews and approves like anyone on the roster. At least one owner. |
+| `binding` | How the person is bound as the one who directed a pull request (HC-D15). `confirm` is supported; `claim` is reserved for phase 2 and binds no one yet. |
+| `fallback` | Optional: another person on the roster who stands in when this one is away. Informational; it grants no approval. |
+
+The gate reads the roster **from the protected base only**: the base the
+verdict was reviewed against, and the live base when that moved. A pull
+request that edits the roster is judged by the roster it started from, so
+it cannot add its own approver. Adding or removing a person is an ordinary
+reviewed change to this file.
+
+The gate parses the file with its own strict parser (in `comms_protocol.py`,
+which also runs as a standalone hook payload). `.agents/people.schema.json`
+documents the same shape and `agentic-task doctor` checks the checkout's copy
+against both. Without the file, the repository has the single owner it had
+before (`TobiasEdman`), and nothing changes.
+
+The people on the roster are the trusted people: their own logins carry a
+person's authority for human approvals, grants and their revocations, human
+acknowledgements and human `GATE` lines. Each of them may also object with a
+`BLOCK`; a roster can add objectors but never removes one.
+
+## Vendors: V
+
+V is the number of distinct agent vendors available to review, declared in
+`.agents/review-dispatch.json` on the protected base. The declaration accepts
+any runtime id. An entry may say `"available": false` (it then needs no
+lenses or caps, runs nothing headless and is not counted) and may name its
+`vendor` when two runtimes share one; claude, codex and mistral default to
+anthropic, openai and mistral. Only claude and codex are launched headless;
+any other entry declares a vendor that reviews through live sessions.
+
+## The rule
+
+| Setup | A review counts when it comes from | The approval that lands a change |
+|---|---|---|
+| P=1, V=1 | a fresh session with another model | the one person (today's route) |
+| P=1, V≥2 | another vendor's agent | the one person |
+| P≥2, V=1 | another person's agent, or a fresh session with another model | a person other than the one who directed the writing agent |
+| P≥2, V≥2 | another person or another vendor | a person other than the one who directed the writing agent |
+
+P is the number of people on the protected base roster (no roster counts as
+one person for the rule). There is no cool-off period.
+
+- **One person.** Exactly the rule from before the roster: a canonical PASS
+  from another runtime, integrated by that reviewer runtime, or the owner's
+  comment approval integrated by the author runtime. The "fresh session with
+  another model" row stays a working convention, as before.
+- **Two or more people.** An agent's review never lands a change. The
+  landing approval is a formal GitHub review from a person on the roster
+  other than the one who directed the writing agent. That person's review is
+  also the independent review the table asks for. Agent reviews still count
+  as reviews and may still block, but they do not land anything.
+- **Tiers.** At T3 with one person the most independent review the setup
+  allows is the row itself; at T3 with two or more people another person's
+  approval is needed for every change, docs-only changes included. No
+  relaxation for T2 is defined, so T2 follows the same rule.
+
+The service-side engine (`approval.ApprovalEngine`) applies the review
+column on top of its structural checks when it is given the rule
+(`people_rule`, read with `people.load_people_rule`) and the person behind
+each agent principal (`people_of`).
+
+## The approval record and the directing person
+
+With two or more people:
+
+1. **The directing person confirms** the pull request as theirs, from their
+   own login, as a pull-request comment whose only line is
+
+   ```
+   CONFIRM <owner>/<repo>#<number> directed-by=<their login>
+   ```
+
+   It must come before the approval and must not be edited. A review cannot
+   carry the confirmation: GitHub's REST API shows no edit time for a review
+   body, so a confirmation added to an old review could not be told from one
+   made in time. A confirmation that names another person or another pull
+   request refuses the landing. If two people confirm, or none does, no one
+   is bound and nothing lands.
+2. **Another person approves** with a formal review on the exact head:
+   state *Approve*, submitted from their own account (not an App), whose
+   body is only the canonical line
+
+   ```
+   VERDICT PASS <owner>/<repo>#<number> head=<sha> baseRefName=<branch> base=<sha> reviewer=human author=<runtime>
+   ```
+
+3. **The author runtime integrates** with
+   `agentic-task integrate --human-approval <review URL>`. The gate checks
+   the review, the confirmation, the roster on the base and every other
+   merge check as before.
+
+A `Requested-by:` trailer never binds anyone. When a commit in the pull
+request carries one, it must name the directing person's login and no other
+roster person; a trailer that names someone else, or no one on the roster,
+refuses the landing. Branch prefixes are initials and claim records name
+agents, so neither binds a person.
+
+New refusals, each with a next step in the gate's message:
+`landing-approval` (no qualifying approval, or an agent's PASS),
+`roster-changed` (the roster differs between the reviewed and the live
+base), `people` (an unreadable roster reading).
+
+## Working with a second person
+
+1. The owner adds the person to `.agents/people.json` in a pull request of
+   its own. It lands under the rule of the roster it starts from (the owner
+   alone); from then on the rule for two people applies.
+2. The second person needs write access to the repository and its pull
+   requests; nothing else is installed for them. Their agents work as before.
+3. Whoever directs an agent on a change confirms the pull request once it is
+   open (step 1 above), then asks the other person to review.
+4. The other person reviews, with or without their own agents, and approves
+   with the formal review (step 2). Either person can block with a canonical
+   `BLOCK` or a review requesting changes.
+5. The author runtime integrates (step 3).
+
+## Limits in phase 1
+
+- The landing route for two or more people is the `agentic-task integrate`
+  command. The verified review workflow's bounded reader and the merge hook
+  refuse a landing under two or more people, because they cannot yet read
+  reviews, confirmations or commits.
+- People are GitHub logins (HC-D3). A login that is renamed and re-registered
+  by someone else would inherit the place on the roster until the roster is
+  changed.
+- The `claim` binding, requests, reminders and the board follow in later
+  phases.
