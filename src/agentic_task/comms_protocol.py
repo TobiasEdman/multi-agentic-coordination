@@ -1436,14 +1436,23 @@ def landing_needs_other_person(rule: PeopleRule, *, docs_only: bool) -> bool:
     return not (rule.tier == 2 and docs_only is True)
 
 
-# Documentation for the T2 relief, conservatively: Markdown files, or any
-# file under docs/, but never agent instructions, governance policy, code,
-# tests, templates, skills, schemas, workflows or the coordination files.
+# Documentation for the T2 relief is an allow-list: prose file types (and
+# images under docs/), never in a dot-directory or dot-file (.claude/,
+# .github/, .agents/, .cursor/, .clinerules, ...), never an agent
+# instruction or ownership file, never under code, test, template, skill,
+# script or governance trees. Anything not allowed is not documentation.
 _NOT_DOCUMENTATION_PREFIXES = (
-    ".agents/", ".github/", "src/", "tests/", "templates/", "skills/", "scripts/", "tools/",
-    "hooks/", "deploy/", "deployment/", "schemas/", "migrations/", "evals/", "docs/governance/",
+    "src/", "tests/", "templates/", "skills/", "scripts/", "tools/", "hooks/", "deploy/",
+    "deployment/", "schemas/", "migrations/", "evals/", "docs/governance/",
 )
-_AGENT_INSTRUCTION_FILES = ("agents.md", "claude.md", "codex.md", "mistral.md")
+_INSTRUCTION_OR_OWNERSHIP_FILES = (
+    "agents.md", "agents.override.md", "agent.md", "claude.md", "claude.local.md", "codex.md",
+    "gemini.md", "mistral.md", "skill.md", "codeowners",
+)
+# Prose types anywhere outside the excluded trees; plain text and images only
+# under docs/ (a top-level *.txt is often configuration: requirements.txt).
+_PROSE_SUFFIXES = (".md", ".markdown", ".rst", ".adoc")
+_DOCS_ONLY_SUFFIXES = (".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp")
 
 
 def is_documentation_path(path: object) -> bool:
@@ -1453,12 +1462,17 @@ def is_documentation_path(path: object) -> bool:
     parts = path.split("/")
     if any(part in ("", ".", "..") for part in parts):
         return False
+    if any(part.startswith(".") for part in parts):
+        return False
     folded = path.casefold()
-    if parts[-1].casefold() in _AGENT_INSTRUCTION_FILES:
+    name = parts[-1].casefold()
+    if name in _INSTRUCTION_OR_OWNERSHIP_FILES or name.endswith(".local.md"):
         return False
     if folded.startswith(_NOT_DOCUMENTATION_PREFIXES):
         return False
-    return folded.startswith("docs/") or folded.endswith(".md")
+    if name.endswith(_PROSE_SUFFIXES):
+        return True
+    return folded.startswith("docs/") and name.endswith(_DOCS_ONLY_SUFFIXES)
 
 
 def documentation_only(paths: object) -> bool:

@@ -368,6 +368,21 @@ def test_a_malformed_tier_fails_closed(tier) -> None:
     ("tests/x.md", False), (".github/x.md", False), ("docs/governance/session-governance.md", False),
     ("src/agentic_task/people.py", False), ("pyproject.toml", False), ("../x.md", False),
     ("/x.md", False), ("docs\\x.md", False), ("", False), (None, False),
+    # Round 2 (both reviews): the allow-list.
+    ("CHANGELOG.rst", True), ("guide.adoc", True), ("docs/notes.txt", True),
+    ("docs/shot.jpeg", True), ("docs/x.markdown", True),
+    (".claude/agents/security-reviewer.md", False), (".claude/rules/always.md", False),
+    (".claude/rules/README.md", False), (".claude/commands/ship.md", False),
+    (".claude/skills/x/SKILL.md", False), (".codex/instructions.md", False),
+    (".cursor/rules/x.md", False), (".windsurf/rules/x.md", False), (".clinerules", False),
+    ("docs/.hidden/x.md", False), ("GEMINI.md", False), ("CLAUDE.local.md", False),
+    ("AGENTS.override.md", False), ("AGENT.md", False), ("docs/team.local.md", False),
+    ("x/SKILL.md", False), ("CODEOWNERS", False), ("docs/CODEOWNERS", False),
+    ("docs/conf.py", False), ("docs/hooks.py", False), ("docs/build.sh", False),
+    ("docs/index.html", False), ("docs/_config.yml", False), ("docs/mkdocs.yaml", False),
+    ("docs/data.json", False), ("docs/pyproject.toml", False), ("docs/app.js", False),
+    ("docs/flow.svg", False), ("requirements.txt", False), ("build-constraints.txt", False),
+    ("notes/shot.png", False),
 ])
 def test_what_counts_as_documentation(path, documentation) -> None:
     assert cp.is_documentation_path(path) is documentation

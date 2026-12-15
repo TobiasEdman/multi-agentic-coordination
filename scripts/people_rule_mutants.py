@@ -292,6 +292,24 @@ MUTANTS = (
         '    if people["size"] >= 2:\n        # With two or more people a person\'s BLOCK refuses whenever it was\n',
         "    if False:\n        # With two or more people a person's BLOCK refuses whenever it was\n",
     ),
+    (
+        'documentation-admits-dot-directories',
+        'src/agentic_task/comms_protocol.py',
+        '    if any(part.startswith(".") for part in parts):\n        return False\n',
+        '',
+    ),
+    (
+        'documentation-admits-any-file-under-docs',
+        'src/agentic_task/comms_protocol.py',
+        '    return folded.startswith("docs/") and name.endswith(_DOCS_ONLY_SUFFIXES)',
+        '    return folded.startswith("docs/")',
+    ),
+    (
+        'documentation-admits-instruction-files',
+        'src/agentic_task/comms_protocol.py',
+        '    if name in _INSTRUCTION_OR_OWNERSHIP_FILES or name.endswith(".local.md"):\n',
+        '    if False:\n',
+    ),
 )
 
 

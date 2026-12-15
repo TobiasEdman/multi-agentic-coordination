@@ -99,13 +99,20 @@ cool-off period.
   At T2 with two or more people a change that touches documentation only
   lands on an independent review, a cross-runtime agent PASS, without
   another person's approval; a person's request for changes still blocks it.
-  Documentation means every changed path (both sides of a rename) is a
-  Markdown file or lies under `docs/`, and none is under `.agents/`,
-  `.github/`, `src/`, `tests/`, `templates/`, `skills/`, `scripts/`,
-  `tools/`, `hooks/`, `deploy/`, `deployment/`, `schemas/`, `migrations/`,
-  `evals/` or `docs/governance/`, or is an agent instruction file
-  (`AGENTS.md`, `CLAUDE.md`, `CODEX.md`, `MISTRAL.md`, at any depth). Other
-  tiers get no relief.
+  Documentation is an allow-list, applied to every changed path (both
+  sides of a rename): a `.md`, `.markdown`, `.rst` or `.adoc` file, or a
+  `.txt` file or image (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`) under
+  `docs/`. No path segment may start with a dot, so nothing under `.claude/`,
+  `.github/`, `.agents/`, `.cursor/` or any other dot-directory counts; no
+  agent instruction or ownership file counts (`AGENTS.md`,
+  `AGENTS.override.md`, `AGENT.md`, `CLAUDE.md`, `CLAUDE.local.md`,
+  `CODEX.md`, `GEMINI.md`, `MISTRAL.md`, `SKILL.md`, `CODEOWNERS`, any
+  `*.local.md`, at any depth); nothing under `src/`, `tests/`, `templates/`,
+  `skills/`, `scripts/`, `tools/`, `hooks/`, `deploy/`, `deployment/`,
+  `schemas/`, `migrations/`, `evals/` or `docs/governance/` counts; and no
+  executable or configuration file counts, under `docs/` included
+  (`docs/conf.py`, `docs/_config.yml`, `docs/index.html`). Other tiers get
+  no relief.
 
 The service-side engine (`approval.ApprovalEngine`) applies the review
 column on top of its structural checks when it is given the rule

@@ -588,3 +588,21 @@ def test_an_older_coordinator_block_keeps_its_ordering_on_the_relief_route(monke
                        user={"login": "multi-agentic-coordinator[bot]", "type": "Bot"})
     jit_sources["comments"] = [[coordinator]]
     assert _agent_route_with_carrier(monkeypatch, 500)[:2] == (True, [])
+
+
+
+@pytest.mark.parametrize("files", [
+    [[{"filename": ".claude/agents/security-reviewer.md"}, {"filename": "docs/conf.py"}]],
+    [[{"filename": ".claude/commands/land.md"}, {"filename": ".claude/rules/everywhere.md"}]],
+    [[{"filename": "docs/x.py", "previous_filename": "src/x.py"}]],
+    [[{"filename": "docs/guide.md", "previous_filename": ".github/guide.md"}]],
+], ids=["persona-and-sphinx-conf", "claude-commands-and-rules", "code-renamed-into-docs",
+        "renamed-out-of-a-dot-directory"])
+def test_t2_relief_never_lands_instructions_or_code_on_an_agent_pass(monkeypatch, jit_sources, files):
+    """Both reviews of 30143ec, M2: these counted as documentation and landed
+    at T2 with two people on the agent PASS alone."""
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = files
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert jit["people"]["docs_only"] is False
+    assert not allowed and failures == ["landing-approval"]
