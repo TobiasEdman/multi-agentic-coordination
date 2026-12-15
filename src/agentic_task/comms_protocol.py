@@ -468,12 +468,15 @@ def authenticated_gates(
     repo, number = _split_work_object(work_object)
     transitions: list[tuple[int, str, str, str]] = []
     # "by human" is authenticated against the people on the protected base
-    # roster (the single owner without one); read only once a carrier needs it.
+    # roster and the fixed owner, whose holds a roster never drops; read only
+    # once a carrier needs it.
     principal_logins: list[tuple[str, ...]] = []
 
     def principals() -> tuple[str, ...]:
         if not principal_logins:
-            principal_logins.append(principals_for(repo, base_sha, reader=reader))
+            principal_logins.append(tuple(dict.fromkeys(
+                principals_for(repo, base_sha, reader=reader) + TRUSTED_PRINCIPALS
+            )))
         return principal_logins[0]
 
     for comment in (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments")):
@@ -605,7 +608,11 @@ def authenticated_gates(
                 "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
             )
         for event, gate_id, runtime in visible_authenticated:
-            transitions.append((comment_id, event, gate_id, runtime))
+            # A human hold belongs to the person who set it, not to the label
+            # "human": with two or more people only that person can clear it.
+            # No one else stands in for them, the owner included.
+            owner = f"human:{author.casefold()}" if runtime == "human" else runtime
+            transitions.append((comment_id, event, gate_id, owner))
     return _replay_gate_transitions(transitions, work_object)
 
 

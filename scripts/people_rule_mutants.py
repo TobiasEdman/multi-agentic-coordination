@@ -160,6 +160,18 @@ MUTANTS = (
         '        elif login == approver and review_id != approval_id:\n',
         '        elif False:\n',
     ),
+    (
+        'human-gate-owned-by-the-label',
+        'src/agentic_task/comms_protocol.py',
+        '            owner = f"human:{author.casefold()}" if runtime == "human" else runtime\n',
+        '            owner = runtime\n',
+    ),
+    (
+        'owner-gate-holds-dropped-by-roster',
+        'src/agentic_task/comms_protocol.py',
+        '                principals_for(repo, base_sha, reader=reader) + TRUSTED_PRINCIPALS\n',
+        '                principals_for(repo, base_sha, reader=reader)\n',
+    ),
 )
 
 

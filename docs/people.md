@@ -42,7 +42,10 @@ before (`TobiasEdman`), and nothing changes.
 The people on the roster are the trusted people: their own logins carry a
 person's authority for human approvals, grants and their revocations, human
 acknowledgements and human `GATE` lines. Each of them may also object with a
-`BLOCK`; a roster can add objectors but never removes one.
+`BLOCK`; a roster can add objectors but never removes one. A human `GATE`
+hold belongs to the person who set it: only that person can clear it, and
+nobody stands in for them, the owner included. The owner's holds count even
+if a roster leaves the owner out.
 
 ## Vendors: V
 

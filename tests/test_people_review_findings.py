@@ -178,3 +178,47 @@ def test_the_cited_approval_must_be_the_approvers_latest_decision(github):
     assert not allowed and failures == ["review-objection"]
     assert snapshot["people"]["landing"]["objections"] == [
         "highlunder approved again after the cited approval"]
+
+
+# -------------------------------------------------- Adversarial M2 / gate L2
+
+
+def _gate_comment(comment_id: int, login: str, body: str) -> dict:
+    at = tpl._iso(tpl.NOW - timedelta(minutes=30 - comment_id))
+    return {"id": comment_id, "user": {"login": login, "type": "User"}, "body": body,
+            "created_at": at, "updated_at": at, "performed_via_github_app": None}
+
+
+@pytest.fixture
+def two_people(monkeypatch):
+    monkeypatch.setattr(cp, "principals_for",
+                        lambda repo, base_sha=None, *, reader=None: ("TobiasEdman", "highlunder"))
+
+
+def test_only_the_person_who_set_a_hold_can_clear_it(monkeypatch, two_people):
+    comments = [_gate_comment(1, "highlunder", f"GATE declared hold-1 {WO} by human"),
+                _gate_comment(2, "TobiasEdman", f"GATE cleared hold-1 {WO} by human")]
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: comments)
+    with pytest.raises(cp.ProtocolError, match="only its declarer"):
+        cp.authenticated_gates(WO)  # the other person's clear does not count; it refuses
+    comments[1] = _gate_comment(2, "highlunder", f"GATE cleared hold-1 {WO} by human")
+    assert cp.authenticated_gates(WO) == []
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: comments[:1])
+    assert cp.authenticated_gates(WO) == ["hold-1"]
+
+
+def test_the_owners_hold_counts_even_if_a_roster_omits_the_owner(monkeypatch):
+    monkeypatch.setattr(cp, "principals_for",
+                        lambda repo, base_sha=None, *, reader=None: ("highlunder", "thirdperson"))
+    comments = [_gate_comment(1, "TobiasEdman", f"GATE declared hold-2 {WO} by human")]
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: comments)
+    assert cp.authenticated_gates(WO) == ["hold-2"]
+
+
+def test_with_one_person_a_hold_is_set_and_cleared_as_before(monkeypatch):
+    monkeypatch.setattr(cp, "principals_for",
+                        lambda repo, base_sha=None, *, reader=None: ("TobiasEdman",))
+    comments = [_gate_comment(1, "TobiasEdman", f"GATE declared hold-3 {WO} by human"),
+                _gate_comment(2, "TobiasEdman", f"GATE cleared hold-3 {WO} by human")]
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: comments)
+    assert cp.authenticated_gates(WO) == []
