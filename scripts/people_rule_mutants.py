@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Mutants of the people rule (human collaboration phase 1).
+
+Each mutant patches one guard in a scratch copy of the repository, runs the
+people tests against the copy, and records whether a test failed (killed)
+or every test still passed (survived). The working tree is never modified:
+the copy is discarded after each run, which is the restore.
+
+usage: PYTHONPATH=.:src python scripts/people_rule_mutants.py [--json]
+Exit status: 0 when every mutant is killed, 1 when one survives, 2 when a
+mutant no longer applies (the code it patches has changed).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+TESTS = (
+    "tests/test_people.py",
+    "tests/test_people_rule.py",
+    "tests/test_people_landing.py",
+)
+CP = "src/agentic_task/comms_protocol.py"
+
+# (name, file, original text, mutated text)
+MUTANTS = (
+    (
+        "drop-other-person-check",
+        CP,
+        "        and approver.casefold() != director.casefold()\n",
+        "",
+    ),
+    (
+        "other-person-compared-with-case",
+        CP,
+        "        and approver.casefold() != director.casefold()\n",
+        "        and approver != director\n",
+    ),
+    (
+        "agent-pass-lands-with-two-people",
+        CP,
+        "        human_approval\n        and isinstance(landing, dict)",
+        "        isinstance(landing, dict)",
+    ),
+    (
+        "two-people-read-as-one",
+        CP,
+        "        return self.people <= 1\n",
+        "        return self.people <= 2\n",
+    ),
+    (
+        "roster-change-ignored",
+        CP,
+        '    if people.get("unchanged") is not True:\n        failures.append("roster-changed")\n',
+        "",
+    ),
+    (
+        "roster-read-from-head-not-base",
+        "src/agentic_task/people.py",
+        "    raw = reader(repo_root, base_sha, ROSTER_PATH)\n",
+        '    raw = reader(repo_root, "HEAD", ROSTER_PATH)\n',
+    ),
+    (
+        "vendors-counted-from-head-not-base",
+        "src/agentic_task/people.py",
+        "    declaration = load_declaration(repo_root, base_sha, reader=reader)\n",
+        '    declaration = load_declaration(repo_root, "HEAD", reader=reader)\n',
+    ),
+    (
+        "unavailable-vendor-counted",
+        "src/agentic_task/review_dispatch.py",
+        '            if not isinstance(config, Mapping) or config.get("available", True) is False:\n'
+        "                continue\n            vendor",
+        "            if not isinstance(config, Mapping):\n                continue\n            vendor",
+    ),
+    (
+        "confirmation-after-approval-binds",
+        CP,
+        '        if parse_ts(comment.get("created_at")) >= approved_at:\n            continue\n',
+        "",
+    ),
+    (
+        "two-confirmers-pick-one",
+        CP,
+        "    if len(confirmed) != 1:\n",
+        "    if not confirmed:\n",
+    ),
+    (
+        "trailer-attribution-ignored",
+        CP,
+        '                return False, "a Requested-by trailer names someone other than the directing person"\n',
+        "                pass\n",
+    ),
+    (
+        "approval-on-another-head",
+        CP,
+        '    _require(review.get("commit_id") == verdict["head_sha"],\n'
+        '             "the approval review is not on the reviewed head")\n',
+        "",
+    ),
+    (
+        "base-roster-objectors-dropped",
+        CP,
+        "| set(TRUSTED_PRINCIPALS) | set(extra_objectors)",
+        "| set(TRUSTED_PRINCIPALS)",
+    ),
+    (
+        "engine-people-rule-dropped",
+        "src/agentic_task/approval.py",
+        "    if not _people_independent(a, b, people_rule, people_of or {}):\n        return False\n",
+        "",
+    ),
+)
+
+
+def run_mutant(name: str, rel: str, old: str, new: str) -> dict:
+    with tempfile.TemporaryDirectory(prefix="people-mutant-") as scratch:
+        copy = Path(scratch) / "tree"
+        shutil.copytree(
+            ROOT, copy, ignore=shutil.ignore_patterns(".venv", ".git", "__pycache__", ".pytest_cache"),
+        )
+        target = copy / rel
+        text = target.read_text(encoding="utf-8")
+        if text.count(old) != 1:
+            return {"mutant": name, "file": rel, "result": "not-applied",
+                    "detail": f"pattern found {text.count(old)} times"}
+        target.write_text(text.replace(old, new), encoding="utf-8")
+        completed = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *TESTS],
+            cwd=copy, capture_output=True, text=True,
+            env={"PYTHONPATH": f"{copy}:{copy}/src", "PATH": "/usr/bin:/bin:/usr/local/bin",
+                 "HOME": scratch},
+        )
+        lines = completed.stdout.strip().splitlines()
+        failed = [line for line in lines if line.startswith("FAILED ")]
+        return {
+            "mutant": name,
+            "file": rel,
+            "result": "killed" if completed.returncode != 0 else "survived",
+            "detail": (failed[0].removeprefix("FAILED ") if failed else (lines[-1] if lines else "")),
+        }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    results = [run_mutant(*mutant) for mutant in MUTANTS]
+    if args.json:
+        print(json.dumps(results, indent=2))
+    else:
+        for result in results:
+            print(f"{result['result']:<12} {result['mutant']:<38} {result['detail']}")
+        killed = sum(result["result"] == "killed" for result in results)
+        print(f"{killed} killed, {len(results) - killed} not killed, of {len(results)}")
+    if any(result["result"] == "not-applied" for result in results):
+        return 2
+    return 0 if all(result["result"] == "killed" for result in results) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3406,6 +3406,178 @@ def _split_work_object(work_object: str) -> tuple[str, int]:
     return repo, int(number)
 
 
+def _review_ref(repo: str, number: int, ref: object) -> int | None:
+    """The review id when ``ref`` is a formal review URL on this exact PR."""
+    match = re.fullmatch(
+        rf"https://github\.com/{re.escape(repo)}/pull/{number}#pullrequestreview-([1-9][0-9]*)",
+        str(ref),
+    )
+    return None if match is None else int(match.group(1))
+
+
+def _verify_review_approval(verdict: dict, people: Roster) -> None:
+    """HC-D10: with two or more people the landing approval is a formal
+    GitHub review, APPROVED, on the exact reviewed head, submitted directly
+    by a person on the base roster, whose body is the canonical VERDICT line
+    naming ``reviewer=human``. Who directed the agent is checked separately
+    (``_landing_reading``): this proves only what the approver said."""
+    repo, number = _split_work_object(verdict["work_object"])
+    review_id = _review_ref(repo, number, verdict["durable_ref"])
+    _require(
+        review_id is not None,
+        "with two or more people on the roster the landing approval must be a formal "
+        "review URL on this exact PR",
+    )
+    review = _gh_json(["api", f"repos/{repo}/pulls/{number}/reviews/{review_id}"])
+    _require(isinstance(review, dict) and review.get("id") == review_id, "unreadable approval review")
+    _require(review.get("html_url") == str(verdict["durable_ref"]),
+             "approval review html_url does not exact-match durable_ref")
+    _require(review.get("pull_request_url") == f"https://api.github.com/repos/{repo}/pulls/{number}",
+             "approval review is not on the work object")
+    user = review.get("user")
+    _require(isinstance(user, dict) and isinstance(user.get("login"), str),
+             "unreadable approval review author identity")
+    _require(
+        verdict["reviewer_runtime"] == "human"
+        and verdict["author_runtime"] != "human"
+        and user["login"] in people.logins
+        and user.get("type") == "User",
+        "the landing approval must be submitted directly by a person on the roster",
+    )
+    _require(review.get("state") == "APPROVED", "the approval review is not an approval")
+    _require(review.get("commit_id") == verdict["head_sha"],
+             "the approval review is not on the reviewed head")
+    body = review.get("body") or ""
+    lines = _verdict_lines(body)
+    _refuse_hidden_block(body, lines, _expected_verdict_key(verdict))
+    _require(len(lines) == 1, "approval review must carry exactly one canonical VERDICT line")
+    decision, work_object, head, base_ref, base, reviewer, author = lines[0]
+    _require(
+        decision == verdict["decision"] and work_object == verdict["work_object"]
+        and head == verdict["head_sha"] and base_ref == verdict["base_ref_name"]
+        and base == verdict["base_sha"],
+        "canonical VERDICT line does not exact-match the claimed verdict",
+    )
+    _require(reviewer == verdict["reviewer_runtime"] and author == verdict["author_runtime"],
+             "canonical VERDICT line binds different reviewer/author roles than claimed")
+    _require(parse_ts(review.get("submitted_at")) == parse_ts(verdict["durable_ts"]),
+             "durable_ts does not match the review's server-side submitted_at")
+
+
+# HC-D15, the ``confirm`` method: the person who directed the writing agent
+# says so from their own login, on the pull request, before it is approved.
+CONFIRM_LINE_RE = re.compile(r"^CONFIRM (\S+) directed-by=(\S+)$", re.MULTILINE)
+_REQUESTED_BY_RE = re.compile(r"^[ \t]*requested-by[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+_LOGIN_TOKEN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+_PULL_COMMITS_CAP = 250
+
+
+def _bound_director(
+    work_object: str, people: Roster, comments: list, approved_at: datetime,
+) -> tuple[str | None, str]:
+    """The one person bound as having directed the writing agent, or None.
+
+    Bound only by an unedited issue comment from a roster person whose
+    binding is ``confirm``, posted directly (not through an App) strictly
+    before the approval, whose single line is ``CONFIRM <work_object>
+    directed-by=<their own login>``. A review cannot carry it: the REST API
+    shows no edit time for a review body, so a confirmation added to an
+    old review could not be told from one made in time. Two people
+    confirming is ambiguous and binds no one. Names in trailers, branch
+    prefixes or claim records never bind anyone.
+    """
+    confirmed: dict[str, str] = {}
+    for comment in comments:
+        _require(isinstance(comment, dict), "unreadable comment in confirmation history")
+        user = comment.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        person = people.person(login)
+        if person is None or login not in people.logins:
+            continue
+        body = comment.get("body")
+        _require(isinstance(body, str), "unreadable confirmation body")
+        lines = _decision_lines(body, CONFIRM_LINE_RE, "CONFIRM")
+        if not lines:
+            continue
+        line_object, directed_by = lines[0]
+        _require(
+            line_object == work_object and directed_by.casefold() == login.casefold(),
+            "a confirmation names another pull request or another person than its author",
+        )
+        _require(
+            parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+            "a confirmation has been edited; who directed the agent is unprovable",
+        )
+        if (user.get("type") != "User" or comment.get("performed_via_github_app") is not None
+                or person.binding != "confirm"):
+            continue
+        if parse_ts(comment.get("created_at")) >= approved_at:
+            continue
+        confirmed[login.casefold()] = person.login
+    if len(confirmed) != 1:
+        return None, "no confirmation" if not confirmed else "more than one person confirmed"
+    return next(iter(confirmed.values())), "confirmed"
+
+
+def _attribution_agrees(director: str, people: Roster, commits: list) -> tuple[bool, str]:
+    """Every ``Requested-by:`` trailer in the pull request names the bound
+    directing person, by login, and no other roster person. A trailer is
+    never a binding by itself; it can only contradict one."""
+    _require(isinstance(commits, list), "unreadable pull request commits")
+    if len(commits) >= _PULL_COMMITS_CAP:
+        return False, "commit list may be truncated"
+    roster = {login.casefold() for login in people.logins}
+    for item in commits:
+        commit = item.get("commit") if isinstance(item, dict) else None
+        message = commit.get("message") if isinstance(commit, dict) else None
+        _require(isinstance(message, str), "unreadable pull request commit message")
+        for value in _REQUESTED_BY_RE.findall(message):
+            named = {token.casefold() for token in _LOGIN_TOKEN_RE.findall(value)} & roster
+            if named != {director.casefold()}:
+                return False, "a Requested-by trailer names someone other than the directing person"
+    return True, "agrees"
+
+
+def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | None:
+    """What the gate scores for a landing under two or more people.
+
+    Read with the plain authenticated GitHub reads only; the bounded reader
+    has no review, confirmation or commit reads yet, so a reader-bound gate
+    records nothing here and refuses the landing.
+    """
+    repo, number = _split_work_object(verdict["work_object"])
+    review_id = _review_ref(repo, number, verdict.get("durable_ref"))
+    if verdict.get("reviewer_runtime") != "human" or review_id is None:
+        return None
+    reviews = [
+        review for review in _gh_json_all(f"repos/{repo}/pulls/{number}/reviews")
+        if isinstance(review, dict) and review.get("id") == review_id
+    ]
+    _require(len(reviews) == 1, "the approval review is absent or ambiguous in the review list")
+    review = reviews[0]
+    user = review.get("user") if isinstance(review.get("user"), dict) else {}
+    current = (
+        review.get("state") == "APPROVED"
+        and review.get("commit_id") == verdict["head_sha"]
+        and review.get("html_url") == verdict["durable_ref"]
+    )
+    director, director_evidence = _bound_director(
+        verdict["work_object"], people, comments, parse_ts(review.get("submitted_at")),
+    )
+    attribution, attribution_evidence = (False, "no directing person")
+    if director is not None:
+        attribution, attribution_evidence = _attribution_agrees(
+            director, people, _gh_json_all(f"repos/{repo}/pulls/{number}/commits"),
+        )
+    return {
+        "approver": user.get("login") if current else None,
+        "approver_type": user.get("type"),
+        "director": director if attribution else None,
+        "director_evidence": director_evidence,
+        "attribution": attribution_evidence,
+    }
+
+
 def verify_durable_verdict(verdict: dict, *, human_approval: bool = False, reader: GateReader | None = None) -> None:
     """Round 4 criterion 2: the durable carrier is fetched from GitHub and
     must be a comment on the verdict's own PR whose body carries the exact
@@ -3415,6 +3587,12 @@ def verify_durable_verdict(verdict: dict, *, human_approval: bool = False, reade
     _require(not (reader is not None and human_approval), "reader does not support human approval")
     validate_verdict(verdict)
     repo, number = _split_work_object(verdict["work_object"])
+    # The people who may approve are those on the reviewed base's roster.
+    # With two or more of them the approval record is a formal review (HC-D10).
+    people = protected_base_roster(repo, verdict["base_sha"]) if human_approval else None
+    if people is not None and people.size >= 2:
+        _verify_review_approval(verdict, people)
+        return
     match = re.match(
         rf"https://github\.com/{re.escape(repo)}/pull/{number}#issuecomment-(\d+)$",
         str(verdict["durable_ref"]),
@@ -3448,7 +3626,7 @@ def verify_durable_verdict(verdict: dict, *, human_approval: bool = False, reade
         _require(
             verdict["reviewer_runtime"] == "human"
             and verdict["author_runtime"] != "human"
-            and author in principals_for(repo, verdict["base_sha"])
+            and author in trusted_principals(people)
             and user.get("type") == "User"
             and comment.get("performed_via_github_app") is None,
             "human approval must be authored directly by a trusted principal",
@@ -3501,6 +3679,20 @@ def human_approval_verdict(work_object: str, durable_ref: str) -> dict:
     This opt-in path needs an unedited principal comment on this exact PR.
     """
     repo, number = _split_work_object(work_object)
+    review = _review_ref(repo, number, durable_ref)
+    if review is not None:
+        # Two or more people: a formal review carries the approval. With one
+        # person verify_durable_verdict refuses it, as the comment URL rule did.
+        data = _gh_json(["api", f"repos/{repo}/pulls/{number}/reviews/{review}"])
+        _require(isinstance(data, dict), "unreadable human approval review")
+        lines = _verdict_lines(data.get("body") or "")
+        _require(len(lines) == 1, "human approval needs exactly one canonical VERDICT line")
+        verdict = _verdict_fields(lines[0])
+        _require(verdict["work_object"] == work_object and verdict["decision"] == "PASS",
+                 "human approval must PASS this exact work object")
+        verdict.update(durable_ref=durable_ref, durable_ts=data.get("submitted_at"))
+        verify_durable_verdict(verdict, human_approval=True)
+        return verdict
     match = re.fullmatch(
         rf"https://github\.com/{re.escape(repo)}/pull/{number}#issuecomment-([1-9][0-9]*)",
         durable_ref,
@@ -3843,6 +4035,10 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # The people on the protected base: the roster the verdict's base carries
     # and, when the base moved, the live one too. Never the head's copy.
     people = _people_reading(repo, verdict["base_sha"], base_object["sha"], reader=reader)
+    if people["size"] >= 2 and reader is None:
+        people["landing"] = _landing_reading(
+            verdict, protected_base_roster(repo, verdict["base_sha"]), later,
+        )
     later_blocks = sum(
         _later_block_count(
             dict(verdict, base_sha=sha), later, carrier_id, tuple(people["objectors"]),

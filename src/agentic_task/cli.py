@@ -366,7 +366,7 @@ def integrate_pull(
     ),
     human_approval: str | None = typer.Option(
         None, "--human-approval",
-        help="Exact PR comment URL with a principal's SHA-bound approval. --reviewer names the executing author runtime in this mode.",
+        help="Exact PR comment URL with a principal's SHA-bound approval; with two or more people on the base roster, the URL of a formal review approving the head from a person other than the one who directed the agent. --reviewer names the executing author runtime in this mode.",
     ),
     receipt: Path = typer.Option(
         ..., "--receipt", dir_okay=False, resolve_path=True,
