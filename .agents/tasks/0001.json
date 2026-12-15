@@ -27,6 +27,7 @@
       "tests/conftest.py",
       "tests/test_people.py",
       "tests/test_people_landing.py",
+      "tests/test_people_review_findings.py",
       "tests/test_people_rule.py",
       "tests/test_review_gate_reader.py"
     ],
@@ -52,7 +53,7 @@
       "comms_protocol.py stays a standalone payload: standard library and markdown_it only."
     ]
   },
-  "goal_sha256": "sha256:fac6165ef5fabcdfcf8d00067f96fd21d1619735d038aa93daa3e466a9cfa266",
+  "goal_sha256": "sha256:e428b9a1100f8cd58b8b7e74d63dcfcc0969bcd32e69f9a22c90594728b4ca08",
   "claimed_by": null,
   "runtime": null,
   "claimed_at": null,
@@ -60,5 +61,5 @@
   "branch": "agent/te/claude/hc-phase1-roster-rule",
   "pr": null,
   "created_at": "2026-12-15T18:53:19Z",
-  "updated_at": "2026-12-15T19:48:58Z"
+  "updated_at": "2026-12-15T20:55:36Z"
 }
