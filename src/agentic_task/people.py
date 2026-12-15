@@ -75,6 +75,16 @@ def load_vendor_count(repo_root: Path, base_sha: str, *, reader: Reader = git_sh
     return 0 if declaration is None else len(declaration.available_vendors())
 
 
+def load_people_rule(repo_root: Path, base_sha: str, *, reader: Reader = git_show) -> cp.PeopleRule:
+    """P and V on the protected base, for a service that decides independence
+    (``approval.ApprovalEngine(people_rule=...)``)."""
+    roster = load_roster(repo_root, base_sha, reader=reader)
+    return cp.PeopleRule(
+        people=0 if roster is None else roster.size,
+        vendors=load_vendor_count(repo_root, base_sha, reader=reader),
+    )
+
+
 def roster_problems(repo: Path) -> list[tuple[str, str, str]]:
     """Doctor findings for the roster in a checkout: (severity, code, message).
 

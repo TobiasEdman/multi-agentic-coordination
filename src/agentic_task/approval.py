@@ -23,6 +23,7 @@ from enum import Enum
 from itertools import product
 from typing import Callable, Iterable, Mapping, Sequence
 
+from agentic_task.comms_protocol import PeopleRule, review_counts
 from agentic_task.goal_contract import (
     ESCALATION_REASONS,
     GoalContractError,
@@ -721,17 +722,51 @@ def _related(a: AgentIdentity, b: AgentIdentity) -> bool:
     )
 
 
+def _people_independent(
+    a: AgentIdentity,
+    b: AgentIdentity,
+    rule: PeopleRule | None,
+    people_of: Mapping[str, str],
+) -> bool:
+    """The roster's additive part of independence (plan section 3).
+
+    With no rule or one person it adds nothing. With two or more people a
+    pair that is already structurally independent must also be directed by
+    different people, or, from one person, come from another vendor (V>=2)
+    or another model family (V=1). An agent principal with no person in
+    ``people_of`` is never "another person".
+    """
+    if rule is None or rule.single_person:
+        return True
+    person_a, person_b = people_of.get(a.principal_id), people_of.get(b.principal_id)
+    return review_counts(
+        rule,
+        other_runtime=True,
+        other_person=(
+            isinstance(person_a, str) and isinstance(person_b, str)
+            and bool(person_a) and bool(person_b)
+            and person_a.casefold() != person_b.casefold()
+        ),
+        other_vendor=bool(a.vendor) and bool(b.vendor) and a.vendor != b.vendor,
+        other_model=a.model_family != b.model_family,
+    )
+
+
 def _independent(
     a: AgentIdentity,
     b: AgentIdentity,
     *,
     require_model_diversity: bool = False,
+    people_rule: PeopleRule | None = None,
+    people_of: Mapping[str, str] | None = None,
 ) -> bool:
-    """Structural independence; vendor labels never enter this decision.
+    """Structural independence; vendor labels never create it.
 
-    Vendor is deliberately absent: a vendor relabel of an otherwise shared
-    identity must never manufacture independence.  Cross-vendor review is a
-    separate additive gate layered on top of this check.
+    Vendor is deliberately absent from the structural part: a vendor relabel
+    of an otherwise shared identity must never manufacture independence.
+    The people rule is layered on top and can only refuse more: with two or
+    more people on the roster a vendor difference is one of the ways a
+    same-person pair may still count, never a way around the checks below.
     """
 
     if _related(a, b):
@@ -744,7 +779,20 @@ def _independent(
         return False
     if require_model_diversity and a.model_family == b.model_family:
         return False
+    if not _people_independent(a, b, people_rule, people_of or {}):
+        return False
     return True
+
+
+def _decode_people_rule(value: object) -> PeopleRule | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping) or set(value) != {"people", "vendors"}:
+        raise ApprovalError("invalid_state", "people rule is malformed")
+    try:
+        return PeopleRule(people=value["people"], vendors=value["vendors"])  # type: ignore[arg-type]
+    except ValueError as exc:
+        raise ApprovalError("invalid_state", "people rule is malformed") from exc
 
 
 @dataclass
@@ -806,6 +854,8 @@ class ApprovalEngine:
         attestation_ttl: timedelta = timedelta(hours=1),
         merge_authorization_ttl: timedelta = timedelta(minutes=5),
         high_risk_patterns: Sequence[str] = DEFAULT_HIGH_RISK_PATTERNS,
+        people_rule: PeopleRule | None = None,
+        people_of: Mapping[str, str] | None = None,
     ) -> None:
         registrations = tuple(workers)
         if len({worker.worker_id for worker in registrations}) != len(registrations):
@@ -819,9 +869,24 @@ class ApprovalEngine:
         self._attestation_ttl = attestation_ttl
         self._merge_authorization_ttl = merge_authorization_ttl
         self._high_risk_patterns = tuple(high_risk_patterns)
+        # The repository's people (P) and vendors (V) from its protected base,
+        # and the person behind each agent principal. None: the rule as it was
+        # before the roster, unchanged.
+        if people_rule is not None and not isinstance(people_rule, PeopleRule):
+            raise ApprovalError("invalid_people_rule", "people rule is malformed")
+        self._people_rule = people_rule
+        self._people_of = {str(key): str(value) for key, value in dict(people_of or {}).items()}
         self._records: dict[str, _SubmissionRecord] = {}
         self._ids: dict[str, int] = {}
         self._merge_to_submission: dict[str, str] = {}
+
+    def _independent_of(
+        self, a: AgentIdentity, b: AgentIdentity, *, require_model_diversity: bool = False,
+    ) -> bool:
+        return _independent(
+            a, b, require_model_diversity=require_model_diversity,
+            people_rule=self._people_rule, people_of=self._people_of,
+        )
 
     def _next_id(self, prefix: str) -> str:
         self._ids[prefix] = self._ids.get(prefix, 0) + 1
@@ -858,6 +923,19 @@ class ApprovalEngine:
             "records": _encode_state(self._records),
             "ids": dict(self._ids),
             "merge_to_submission": dict(self._merge_to_submission),
+            # Exported only when set, so a state without a roster is
+            # byte-identical to the state this engine wrote before one existed.
+            **(
+                {
+                    "people_rule": {
+                        "people": self._people_rule.people,
+                        "vendors": self._people_rule.vendors,
+                    },
+                    "people_of": dict(sorted(self._people_of.items())),
+                }
+                if self._people_rule is not None
+                else {}
+            ),
         }
 
     @classmethod
@@ -889,7 +967,11 @@ class ApprovalEngine:
                 seconds=float(state["merge_authorization_ttl_seconds"])
             ),
             high_risk_patterns=state["high_risk_patterns"],  # type: ignore[arg-type]
+            people_rule=_decode_people_rule(state.get("people_rule")),
+            people_of=state.get("people_of") or {},  # type: ignore[arg-type]
         )
+        if ("people_rule" in state) != ("people_of" in state):
+            raise ApprovalError("invalid_state", "people rule and people map travel together")
         records = _decode_state(state["records"])
         if not isinstance(records, dict) or not all(
             isinstance(record, _SubmissionRecord) for record in records.values()
@@ -1484,7 +1566,7 @@ class ApprovalEngine:
         identities = [worker.identity for worker in workers]
         require_models = record.submission.risk_tier is RiskTier.SECURITY_GOVERNANCE
         return all(
-            _independent(a, b, require_model_diversity=require_models)
+            self._independent_of(a, b, require_model_diversity=require_models)
             for index, a in enumerate(identities)
             for b in identities[index + 1 :]
         )
@@ -2138,7 +2220,7 @@ class ApprovalEngine:
             raise ApprovalError("stale_approval", "quorum contains an approval for another SHA")
         require_models = record.submission.risk_tier is RiskTier.SECURITY_GOVERNANCE
         if not all(
-            _independent(a.reviewer, b.reviewer, require_model_diversity=require_models)
+            self._independent_of(a.reviewer, b.reviewer, require_model_diversity=require_models)
             for index, a in enumerate(reviews)
             for b in reviews[index + 1 :]
         ):
@@ -2192,7 +2274,7 @@ class ApprovalEngine:
         candidates = [
             worker
             for worker in self._eligible(record, Role.ADJUDICATOR)
-            if all(_independent(worker.identity, identity) for identity in excluded)
+            if all(self._independent_of(worker.identity, identity) for identity in excluded)
         ]
         if not candidates:
             record.state = SubmissionState.BLOCKED_CAPACITY
@@ -2308,7 +2390,7 @@ class ApprovalEngine:
             candidate_sets[role] = [
                 worker
                 for worker in self._eligible(record, role)
-                if all(_independent(worker.identity, identity) for identity in excluded)
+                if all(self._independent_of(worker.identity, identity) for identity in excluded)
             ]
             if not candidate_sets[role]:
                 record.state = SubmissionState.BLOCKED_QUORUM
@@ -2320,7 +2402,7 @@ class ApprovalEngine:
                 worker.identity for worker in combo
             ]
             if all(
-                _independent(a, b, require_model_diversity=require_models)
+                self._independent_of(a, b, require_model_diversity=require_models)
                 for index, a in enumerate(identities)
                 for b in identities[index + 1 :]
             ):
@@ -2402,7 +2484,7 @@ class ApprovalEngine:
             for worker in self._eligible(record, assignment.role)
             if worker.worker_id not in excluded_ids
             and all(
-                _independent(
+                self._independent_of(
                     worker.identity,
                     identity,
                     require_model_diversity=(
@@ -2510,7 +2592,7 @@ class ApprovalEngine:
         candidates = [
             worker
             for worker in self._eligible(record, role)
-            if all(_independent(worker.identity, identity) for identity in excluded)
+            if all(self._independent_of(worker.identity, identity) for identity in excluded)
         ]
         if not candidates:
             return None

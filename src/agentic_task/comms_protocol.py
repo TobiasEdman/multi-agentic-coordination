@@ -157,6 +157,9 @@ MERGE_GATE_CHECKS = (
     "verdict-provenance",
     "jit-freshness",
 )
+# Added by the people roster, and only when the protected base lists two or
+# more people (plan section 3); a snapshot without a roster reading has none.
+PEOPLE_GATE_CHECKS = ("people", "roster-changed", "landing-approval")
 
 # A JIT snapshot older than this is not "just in time"; the merging agent
 # re-reads the primary source instead of trusting a stale reading.
@@ -1323,6 +1326,95 @@ def principals_for(
     repo: str, base_sha: str | None = None, *, reader: GateReader | None = None,
 ) -> tuple[str, ...]:
     return trusted_principals(protected_base_roster(repo, base_sha, reader=reader))
+
+
+# The review and landing rule (plan section 3, HC-D13, no cool-off):
+#
+#   P=1, V=1   review: a fresh session with another model   landing: the one person
+#   P=1, V>=2  review: another vendor's agent                landing: the one person
+#   P>=2, V=1  review: another person's agent, or a fresh    landing: a person other than
+#              session with another model                    the one who directed the agent
+#   P>=2, V>=2 review: another person or another vendor      landing: as above
+#
+# With one person (or no roster) the rule is exactly the rule this module
+# enforced before the roster existed, at every tier. The T3 modifiers add
+# nothing the table does not already say: with one person, the most
+# independent review the setup allows is the row itself; with two or more,
+# another person's approval is required for every change, docs-only
+# included. No relaxation for T2 is defined, so none is implemented: T2
+# lands under the same rule. An agent's review never counts as the landing
+# approval, because the landing approval comes from a person (HC-D4).
+@dataclass(frozen=True)
+class PeopleRule:
+    """P people on the protected base roster (0 without one) and V available
+    vendors declared on the protected base."""
+
+    people: int
+    vendors: int
+
+    def __post_init__(self) -> None:
+        _require(
+            type(self.people) is int and self.people >= 0
+            and type(self.vendors) is int and self.vendors >= 0,
+            "people rule counts must be non-negative integers",
+        )
+
+    @property
+    def single_person(self) -> bool:
+        return self.people <= 1
+
+
+def review_counts(
+    rule: PeopleRule,
+    *,
+    other_runtime: bool,
+    other_person: bool,
+    other_vendor: bool,
+    other_model: bool,
+) -> bool:
+    """Whether a review counts as independent of the writing agent.
+
+    ``other_runtime`` is the check that held before the roster: with one
+    person it is the whole rule. ``other_person`` is true only when both
+    sides are bound to distinct people on the roster; an unknown person is
+    never another person.
+    """
+    if rule.single_person:
+        return other_runtime
+    if other_person:
+        return True
+    if rule.vendors >= 2:
+        return other_vendor
+    return other_model
+
+
+def landing_approval_counts(
+    rule: PeopleRule,
+    *,
+    roster_logins: object,
+    approver: object,
+    approver_type: object,
+    director: object,
+) -> bool:
+    """Whether a person's approval lands a change under two or more people.
+
+    The approver must be a GitHub user (never an App or bot: an agent's
+    review is never the landing approval) on the roster, the directing
+    person must be bound and on the roster, and they must be different
+    people, ignoring case as GitHub does. With one person this route does
+    not apply and is never satisfied; the single-person route applies.
+    """
+    if rule.single_person or not isinstance(roster_logins, (list, tuple)):
+        return False
+    folded = {login.casefold() for login in roster_logins if isinstance(login, str)}
+    return (
+        approver_type == "User"
+        and isinstance(approver, str)
+        and isinstance(director, str)
+        and approver.casefold() in folded
+        and director.casefold() in folded
+        and approver.casefold() != director.casefold()
+    )
 # Round 7: each runtime has its own authenticated GitHub identity — the
 # task-0007 reviewer Apps. Possession of the App's private key IS the
 # runtime identity; the bot login IS the only author whose "by <runtime>"
@@ -2997,7 +3089,47 @@ def evaluate_gate_readings(
         )
     if not independent:
         failures.append("independence")
+    failures.extend(_people_failures(jit, human_approval=human_approval))
     return (not failures, failures)
+
+
+def _people_failures(jit: dict, *, human_approval: bool) -> list[str]:
+    """The roster's part of the gate (plan section 3).
+
+    ``people`` is absent only from snapshots shaped before the roster
+    existed, which read as a base without one. When present it must be the
+    reading ``gh_jit_snapshot`` makes. With one person nothing is added.
+    With two or more, the roster must not have changed between the reviewed
+    and the live base, an agent's PASS never lands, and the human route needs
+    an approval from a roster person other than the bound directing person.
+    """
+    if "people" not in jit:
+        return []
+    people = jit["people"]
+    size = people.get("size") if isinstance(people, dict) else None
+    vendors = people.get("vendors", 0) if isinstance(people, dict) else None
+    if type(size) is not int or size < 0 or type(vendors) is not int or vendors < 0:
+        return ["people"]
+    rule = PeopleRule(people=size, vendors=vendors)
+    if rule.single_person:
+        return []
+    failures: list[str] = []
+    if people.get("unchanged") is not True:
+        failures.append("roster-changed")
+    landing = people.get("landing")
+    if not (
+        human_approval
+        and isinstance(landing, dict)
+        and landing_approval_counts(
+            rule,
+            roster_logins=people.get("logins"),
+            approver=landing.get("approver"),
+            approver_type=landing.get("approver_type"),
+            director=landing.get("director"),
+        )
+    ):
+        failures.append("landing-approval")
+    return failures
 
 
 def _gh_json(args: list[str]):
@@ -5905,6 +6037,20 @@ _GATE_REMEDIES = {
     "independence": (
         "Reviewer: route integration to the authenticated reviewer runtime "
         "different from the author."
+    ),
+    "people": (
+        "Maintainer: the roster reading is malformed; read the protected base's "
+        ".agents/people.json again and fix it there through a reviewed change."
+    ),
+    "roster-changed": (
+        "Reviewer: the roster changed between the reviewed and the live base; "
+        "review again against the current base before integration."
+    ),
+    "landing-approval": (
+        "People on the roster: with two or more people an agent's review never lands "
+        "a change. The directing person confirms the pull request first; then a person "
+        "other than them approves the exact head with a formal review carrying the "
+        "VERDICT line, and the author runtime integrates with --human-approval."
     ),
     "verdict-provenance": (
         "Reviewer: verify the durable verdict timestamp and read GitHub again "
