@@ -880,7 +880,12 @@ class ApprovalEngine:
         if people_rule is not None and not isinstance(people_rule, PeopleRule):
             raise ApprovalError("invalid_people_rule", "people rule is malformed")
         self._people_rule = people_rule
-        self._people_of = {str(key): str(value) for key, value in dict(people_of or {}).items()}
+        # Only real person names map: a principal mapped to None or "" has no
+        # person, rather than a pseudo-person "None" that differs from everyone.
+        self._people_of = {
+            str(key): value for key, value in dict(people_of or {}).items()
+            if isinstance(value, str) and value.strip()
+        }
         self._records: dict[str, _SubmissionRecord] = {}
         self._ids: dict[str, int] = {}
         self._merge_to_submission: dict[str, str] = {}

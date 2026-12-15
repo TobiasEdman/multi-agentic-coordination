@@ -207,6 +207,8 @@ class FakeGitStore:
             return {"default_branch": "main"}
         if path == f"repos/{self.repo}/git/ref/heads/main":
             return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.tip}}
+        if path == f"repos/{self.repo}/pulls/47":
+            return {"base": {"ref": "main", "repo": {"full_name": self.repo}}}
         prefix = f"repos/{self.repo}/git/"
         assert path.startswith(prefix), path
         kind, sha = path[len(prefix):].split("/")

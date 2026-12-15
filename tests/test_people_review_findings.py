@@ -200,7 +200,7 @@ def _gate_comment(comment_id: int, login: str, body: str) -> dict:
 @pytest.fixture
 def two_people(monkeypatch):
     monkeypatch.setattr(cp, "principals_for",
-                        lambda repo, base_sha=None, *, reader=None: ("TobiasEdman", "highlunder"))
+                        lambda repo, base_sha=None, **kw: ("TobiasEdman", "highlunder"))
 
 
 def test_only_the_person_who_set_a_hold_can_clear_it(monkeypatch, two_people):
@@ -217,7 +217,7 @@ def test_only_the_person_who_set_a_hold_can_clear_it(monkeypatch, two_people):
 
 def test_the_owners_hold_counts_even_if_a_roster_omits_the_owner(monkeypatch):
     monkeypatch.setattr(cp, "principals_for",
-                        lambda repo, base_sha=None, *, reader=None: ("highlunder", "thirdperson"))
+                        lambda repo, base_sha=None, **kw: ("highlunder", "thirdperson"))
     comments = [_gate_comment(1, "TobiasEdman", f"GATE declared hold-2 {WO} by human")]
     monkeypatch.setattr(cp, "_gh_json_all", lambda path: comments)
     assert cp.authenticated_gates(WO) == ["hold-2"]
@@ -225,7 +225,7 @@ def test_the_owners_hold_counts_even_if_a_roster_omits_the_owner(monkeypatch):
 
 def test_with_one_person_a_hold_is_set_and_cleared_as_before(monkeypatch):
     monkeypatch.setattr(cp, "principals_for",
-                        lambda repo, base_sha=None, *, reader=None: ("TobiasEdman",))
+                        lambda repo, base_sha=None, **kw: ("TobiasEdman",))
     comments = [_gate_comment(1, "TobiasEdman", f"GATE declared hold-3 {WO} by human"),
                 _gate_comment(2, "TobiasEdman", f"GATE cleared hold-3 {WO} by human")]
     monkeypatch.setattr(cp, "_gh_json_all", lambda path: comments)
@@ -410,3 +410,107 @@ def test_the_dispatch_record_shows_the_vendor_probe_it_used(tmp_path, request):
         "vendors": ["anthropic"], "V": 1,
     }
     assert not (tmp_path / "session-bin" / "RAN").exists()
+
+
+# ------------------------------------------------------------- Lows (fix 8)
+
+
+def test_the_plain_gate_reads_the_people_of_the_pull_requests_base_branch(monkeypatch):
+    """Gate L3: a pull request to a release branch is judged by that branch's
+    roster, not the default branch's."""
+    store = FakeGitStore(REPO)
+    release_tip = store.commit({".agents/people.json": _roster(OWNER, SECOND)})
+    store.tip = store.commit({".agents/people.json": _roster(OWNER)})  # main
+    reads: list[str] = []
+
+    def gh(args):
+        path = args[1]
+        reads.append(path)
+        if path == f"repos/{REPO}/pulls/47":
+            return {"base": {"ref": "release/1", "repo": {"full_name": REPO}}}
+        if path == f"repos/{REPO}/git/ref/heads/release%2F1":
+            return {"ref": "refs/heads/release/1", "object": {"type": "commit", "sha": release_tip}}
+        return store.gh_json(args)
+
+    monkeypatch.setattr(cp, "_gh_json", gh)
+    monkeypatch.setattr(cp, "protected_base_roster", _REAL_PROTECTED_BASE_ROSTER)
+    hold = _gate_comment(1, "highlunder", f"GATE declared hold-4 {WO} by human")
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [hold])
+    assert cp.authenticated_gates(WO) == ["hold-4"]  # highlunder is on release/1's roster
+    assert f"repos/{REPO}" not in reads  # the default branch was never consulted
+
+
+def test_an_unscoped_grant_trusts_only_the_fixed_owner(monkeypatch):
+    """Gate L1 / adversarial L2: an unscoped grant whose evidence lives in a
+    repository the grantor controls no longer verifies against that
+    repository's roster."""
+    from tests.test_comms_protocol import NOW as CP_NOW
+    from tests.test_comms_protocol import _authority
+
+    store = FakeGitStore("evil/x")
+    store.tip = store.commit({".agents/people.json": _roster(
+        {"login": "evil", "role": "owner", "binding": "confirm"})})
+    evidence = "https://github.com/evil/x/issues/1#issuecomment-5"
+    grant = _authority("principal-direct")
+    grant["channel_evidence"] = {"channel": "github", "ref": evidence, "principal": "evil"}
+    comment = {"id": 5, "body": "GRANT allow merge to claude", "html_url": evidence,
+               "issue_url": "https://api.github.com/repos/evil/x/issues/1",
+               "user": {"login": "evil"}, "created_at": grant["granted_at"],
+               "updated_at": grant["granted_at"]}
+    monkeypatch.setattr(cp, "_gh_json", lambda args: comment if args[1].endswith(
+        "/issues/comments/5") else store.gh_json(args))
+    monkeypatch.setattr(cp, "_gh_json_all", lambda path: [])
+    monkeypatch.setattr(cp, "protected_base_roster", _REAL_PROTECTED_BASE_ROSTER)
+    with pytest.raises(cp.ProtocolError, match="not a trusted principal"):
+        cp._verify_principal_grant(grant)
+    allowed, _ = cp.evaluate_authority([grant], "merge", "claude", CP_NOW)
+    assert not allowed
+
+
+@pytest.mark.parametrize("trailer", [
+    "Requested‐by: highlunder",   # U+2010 hyphen
+    "Requested by: highlunder",
+    "Requested-by： highlunder",   # fullwidth colon
+    "requested_by: highlunder",
+    "Requested-by: highlunder",
+])
+def test_a_trailer_naming_the_approver_refuses_however_it_is_spelled(github, trailer):
+    """Adversarial L1: the contradiction could be dodged by spelling."""
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["commits"] = [tpl._commit(f"Do a thing\n\n{trailer}\n")]
+    allowed, failures, _ = github["land"]()
+    assert not allowed and failures == ["landing-approval"]
+
+
+def test_a_principal_mapped_to_no_person_is_not_another_person():
+    """Gate L9: people_of None used to become the pseudo-person 'None'."""
+    from agentic_task.approval import ApprovalEngine, Role
+    from tests.test_approval import identity, worker
+
+    engine = ApprovalEngine((worker("w", Role.CORRECTNESS),), selection_secret=b"s" * 32,
+                            people_rule=cp.PeopleRule(people=2, vendors=1),
+                            people_of={"writer": "alice", "reviewer": None, "other": " "})
+    assert engine._people_of == {"writer": "alice"}
+    a, b = identity("writer"), identity("reviewer")
+    assert not engine._independent_of(a, b)
+
+
+def test_a_tree_listing_a_name_twice_refuses(monkeypatch):
+    store = FakeGitStore(REPO)
+    base = store.commit({".agents/people.json": _roster(OWNER)})
+    tree = store.objects[("trees", store.objects[("commits", base)]["tree"]["sha"])]
+    tree["tree"].append(dict(tree["tree"][0]))
+    monkeypatch.setattr(cp, "_gh_json", store.gh_json)
+    with pytest.raises(cp.ProtocolError, match="more than once"):
+        cp.read_base_file(REPO, base, cp.PEOPLE_PATH)
+
+
+def test_a_directory_entry_with_a_file_mode_refuses(monkeypatch):
+    store = FakeGitStore(REPO)
+    base = store.commit({".agents/people.json": _roster(OWNER)})
+    tree = store.objects[("trees", store.objects[("commits", base)]["tree"]["sha"])]
+    [agents] = [entry for entry in tree["tree"] if entry["path"] == ".agents"]
+    agents["mode"] = "100644"
+    monkeypatch.setattr(cp, "_gh_json", store.gh_json)
+    with pytest.raises(cp.ProtocolError, match="not a directory"):
+        cp.read_base_file(REPO, base, cp.PEOPLE_PATH)

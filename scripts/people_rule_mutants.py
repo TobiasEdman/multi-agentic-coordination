@@ -238,6 +238,42 @@ MUTANTS = (
         '    return vendor_probe(declaration, path=path, which=which)["V"]',
         '    return 0 if declaration is None else len(declaration.available_vendors())',
     ),
+    (
+        'plain-gate-reads-the-default-branch',
+        'src/agentic_task/comms_protocol.py',
+        '                     or reader is not None else principals_for(repo, pull=number))',
+        '                     or reader is not None else principals_for(repo))',
+    ),
+    (
+        'unscoped-grant-trusts-the-evidence-repository',
+        'src/agentic_task/comms_protocol.py',
+        '    else:\n        principals = TRUSTED_PRINCIPALS\n',
+        '    else:\n        principals = principals_for(match.group(1))\n',
+    ),
+    (
+        'trailer-matched-by-one-spelling',
+        'src/agentic_task/comms_protocol.py',
+        'r"^\\W*requested[\\W_]{0,3}by\\s*:(.*)$"',
+        'r"^[ \\t]*requested-by[ \\t]*:(.*)$"',
+    ),
+    (
+        'principal-without-a-person-becomes-one',
+        'src/agentic_task/approval.py',
+        '            if isinstance(value, str) and value.strip()\n',
+        '',
+    ),
+    (
+        'duplicate-tree-entry-accepted',
+        'src/agentic_task/comms_protocol.py',
+        '    _require(len(matches) <= 1, f"base tree lists {name!r} more than once")\n',
+        '',
+    ),
+    (
+        'directory-mode-unchecked',
+        'src/agentic_task/comms_protocol.py',
+        '        _require(entry.get("type") == "tree" and entry.get("mode") == "040000",',
+        '        _require(entry.get("type") == "tree",',
+    ),
 )
 
 

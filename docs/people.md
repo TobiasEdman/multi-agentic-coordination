@@ -164,6 +164,17 @@ reading).
 
 ## Working with a second person
 
+Before the second person is added, two things the gate cannot do itself:
+
+- **Protect the base branch.** The roster is only as protected as the branch
+  it is read from. A ruleset on the base branch must block direct pushes,
+  force pushes and deletion, so that only gate-landed changes reach it;
+  otherwise anyone with write access can edit the roster directly.
+- **Run this version everywhere that integrates.** Installed environments
+  from before the roster ignore `.agents/people.json` and land an agent PASS
+  under two people. Release and activate this version for every runtime that
+  integrates in the repository first.
+
 1. The owner adds the person to `.agents/people.json` in a pull request of
    its own. It lands under the rule of the roster it starts from (the owner
    alone); from then on the rule for two people applies, including to
@@ -192,5 +203,12 @@ reading).
 - People are GitHub logins (HC-D3). A login that is renamed and re-registered
   by someone else would inherit the place on the roster until the roster is
   changed.
+- An account is not a person. "An agent's review never lands a change" holds
+  for App and bot identities; an agent session that holds a person's own
+  GitHub token can post that person's confirmation or approval. Keeping agent
+  sessions off people's tokens is credential isolation, a later phase.
+- Human principal grants that are not scoped to a work object trust the fixed
+  owner only, as before the roster; scoped grants use the roster of the work
+  object's repository.
 - The `claim` binding, requests, reminders and the board follow in later
   phases.

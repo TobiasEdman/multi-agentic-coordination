@@ -147,7 +147,7 @@ def test_the_directing_person_cannot_approve_their_own_change(github) -> None:
     assert not allowed and failures == ["landing-approval"]
 
 
-def test_the_directing_person_under_another_case_is_still_the_same_person(github) -> None:
+def test_the_person_who_confirmed_cannot_also_approve(github) -> None:
     github["base_roster"] = _roster(OWNER, SECOND)
     github["comments"](_confirm("highlunder"))  # highlunder directed; highlunder approves
     allowed, failures, _ = github["land"]()

@@ -157,10 +157,6 @@ MERGE_GATE_CHECKS = (
     "verdict-provenance",
     "jit-freshness",
 )
-# Added by the people roster, and only when the protected base lists two or
-# more people (plan section 3); a snapshot without a roster reading has none.
-PEOPLE_GATE_CHECKS = ("people", "roster-changed", "landing-approval")
-
 # A JIT snapshot older than this is not "just in time"; the merging agent
 # re-reads the primary source instead of trusting a stale reading.
 MAX_JIT_AGE_SECONDS = 300
@@ -474,9 +470,11 @@ def authenticated_gates(
 
     def principals() -> tuple[str, ...]:
         if not principal_logins:
-            principal_logins.append(tuple(dict.fromkeys(
-                principals_for(repo, base_sha, reader=reader) + TRUSTED_PRINCIPALS
-            )))
+            # Without a named base, the plain path reads the base branch of
+            # this pull request (not the default branch).
+            found = (principals_for(repo, base_sha, reader=reader) if base_sha is not None
+                     or reader is not None else principals_for(repo, pull=number))
+            principal_logins.append(tuple(dict.fromkeys(found + TRUSTED_PRINCIPALS)))
         return principal_logins[0]
 
     for comment in (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments")):
@@ -1306,19 +1304,43 @@ def _protected_branch_tip(repo: str) -> str:
     return obj["sha"]
 
 
+def _pull_base_tip(repo: str, pull: int) -> str:
+    """The tip of the branch pull request ``pull`` targets, read from GitHub."""
+    data = _gh_json(["api", f"repos/{repo}/pulls/{pull}"])
+    base = data.get("base") if isinstance(data, dict) else None
+    branch = base.get("ref") if isinstance(base, dict) else None
+    target = base.get("repo") if isinstance(base, dict) else None
+    _require(
+        isinstance(branch, str) and bool(branch)
+        and isinstance(target, dict) and target.get("full_name") == repo,
+        "pull request base branch is unreadable",
+    )
+    ref = _gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(branch, safe='')}"])
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    _require(
+        isinstance(ref, dict) and ref.get("ref") == f"refs/heads/{branch}"
+        and isinstance(obj, dict) and obj.get("type") == "commit"
+        and isinstance(obj.get("sha"), str) and COMMIT_SHA_RE.match(obj["sha"]) is not None,
+        "pull request base branch tip is unreadable",
+    )
+    return obj["sha"]
+
+
 def protected_base_roster(
     repo: str, base_sha: str | None = None, *, reader: GateReader | None = None,
+    pull: int | None = None,
 ) -> Roster | None:
     """The roster on the protected base, or None when that base has none.
 
     ``base_sha`` is the base the decision is about (a verdict's reviewed base,
-    the live base the gate read). Without one, the protected branch tip is
-    read. A pull request's head is never consulted, so a pull request that
-    edits the roster is judged by the roster it started from.
+    the live base the gate read). Without one, the tip of the branch pull
+    request ``pull`` targets is read, or the default branch's when no pull
+    request is named. A pull request's head is never consulted, so a pull
+    request that edits the roster is judged by the roster it started from.
     """
     if base_sha is None:
         _require(reader is None, "a reader-bound roster read needs an explicit base")
-        base_sha = _protected_branch_tip(repo)
+        base_sha = _protected_branch_tip(repo) if pull is None else _pull_base_tip(repo, pull)
     data = read_base_file(repo, base_sha, PEOPLE_PATH, reader=reader)
     return None if data is None else parse_roster(data)
 
@@ -1331,8 +1353,11 @@ def trusted_principals(roster: Roster | None) -> tuple[str, ...]:
 
 def principals_for(
     repo: str, base_sha: str | None = None, *, reader: GateReader | None = None,
+    pull: int | None = None,
 ) -> tuple[str, ...]:
-    return trusted_principals(protected_base_roster(repo, base_sha, reader=reader))
+    if pull is None:
+        return trusted_principals(protected_base_roster(repo, base_sha, reader=reader))
+    return trusted_principals(protected_base_roster(repo, base_sha, reader=reader, pull=pull))
 
 
 # The review and landing rule (plan section 3, HC-D13, no cool-off):
@@ -2725,7 +2750,14 @@ def _verify_principal_grant(record: dict) -> None:
     _require(
         comment.get("html_url") == ref, "principal evidence html_url does not exact-match the ref"
     )
-    principals = principals_for(match.group(1))
+    # A grant scoped to a work object is judged by that repository's roster
+    # (its evidence must live on that object, checked below). An unscoped
+    # grant could live in any repository, whose roster its author may
+    # control, so it keeps the fixed owner, as before the roster.
+    if record.get("work_object") is not None:
+        principals = principals_for(_split_work_object(record["work_object"])[0])
+    else:
+        principals = TRUSTED_PRINCIPALS
     _require(
         comment.get("user", {}).get("login") in principals,
         f"principal evidence authored by {comment.get('user', {}).get('login')!r}, "
@@ -3554,7 +3586,10 @@ def _verify_review_approval(verdict: dict, people: Roster) -> None:
 CONFIRM_LINE_RE = re.compile(
     r"^CONFIRM (\S+) head=([0-9a-f]{40}) directed-by=(\S+)$", re.MULTILINE
 )
-_REQUESTED_BY_RE = re.compile(r"^[ \t]*requested-by[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
+# Any spelling of the trailer counts (after NFKC): "Requested by",
+# "Requested‐by" (U+2010), a fullwidth colon. A contradiction cannot be
+# avoided by spelling it differently.
+_REQUESTED_BY_RE = re.compile(r"^\W*requested[\W_]{0,3}by\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
 _LOGIN_TOKEN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 _PULL_COMMITS_CAP = 250
 
@@ -3697,7 +3732,7 @@ def _attribution_agrees(director: str, people: Roster, commits: list) -> tuple[b
         commit = item.get("commit") if isinstance(item, dict) else None
         message = commit.get("message") if isinstance(commit, dict) else None
         _require(isinstance(message, str), "unreadable pull request commit message")
-        for value in _REQUESTED_BY_RE.findall(message):
+        for value in _REQUESTED_BY_RE.findall(unicodedata.normalize("NFKC", message)):
             named = {token.casefold() for token in _LOGIN_TOKEN_RE.findall(value)} & roster
             if named != {director.casefold()}:
                 return False, "a Requested-by trailer names someone other than the directing person"
@@ -4609,7 +4644,7 @@ def _merge_gate_reading(
         )
     merger_runtime = runtime_credential["runtime"]
     # A reader-bound read names the reviewed base; the plain path reads the
-    # protected branch tip, which is the base this merge would land on.
+    # tip of this pull request's base branch.
     declared = (authenticated_gates(verdict["work_object"], reader=reader,
                                     base_sha=verdict["base_sha"]) if reader is not None
                 else authenticated_gates(verdict["work_object"]))

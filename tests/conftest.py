@@ -36,7 +36,8 @@ def _no_roster_on_the_protected_base(
     from agentic_task import comms_protocol
 
     monkeypatch.setattr(
-        comms_protocol, "protected_base_roster", lambda repo, base_sha=None, *, reader=None: None,
+        comms_protocol, "protected_base_roster",
+        lambda repo, base_sha=None, *, reader=None, pull=None: None,
     )
 
 
