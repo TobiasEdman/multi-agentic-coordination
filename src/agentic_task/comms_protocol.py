@@ -4298,6 +4298,20 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         )
         for sha in spanned
     )
+    if people["size"] >= 2:
+        # With two or more people a person's BLOCK refuses whenever it was
+        # posted, on every route: an agent PASS published after it (the T2
+        # relief route) must not outrank it. Only people's comments are
+        # scanned from the first one; a Coordinator BLOCK keeps its ordering.
+        persons = {login.casefold() for login in people["objectors"]}
+        theirs = [
+            comment for comment in later
+            if isinstance(comment, dict) and isinstance(comment.get("user"), dict)
+            and isinstance(comment["user"].get("login"), str)
+            and comment["user"]["login"].casefold() in persons
+        ]
+        for sha in spanned:
+            _later_block_count(dict(verdict, base_sha=sha), theirs, 0, tuple(people["objectors"]))
     if reader is not None:
         # Score the final authenticated observation as well as checking its
         # tuple. Discarding Q01 here could hide a new conflict/change request.

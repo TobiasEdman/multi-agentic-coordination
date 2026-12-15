@@ -549,3 +549,42 @@ def test_a_request_for_changes_on_an_earlier_head_still_blocks(github):
     github["reviews"] = [earlier, github["review"]]
     allowed, failures, _ = github["land"]()
     assert not allowed and failures == ["review-objection"]
+
+
+PERSON_BLOCK = BLOCK_LINE.replace("author=codex", "author=claude")
+
+
+def _agent_route_with_carrier(monkeypatch, carrier_id: int):
+    monkeypatch.setattr(cp, "authenticate_runtime", lambda *a, **k: None)
+    monkeypatch.setattr(cp, "verify_durable_verdict", lambda verdict: None)
+    monkeypatch.setattr(cp, "authenticated_gates", lambda work_object: [])
+    verdict = _verdict(durable_ref=f"https://github.com/{REPO}/pull/47#issuecomment-{carrier_id}")
+    return cp.merge_gate_reading(verdict, CRED, None)
+
+
+@pytest.mark.parametrize("block_id", [100, 600], ids=["before-the-pass", "after-the-pass"])
+def test_a_persons_block_refuses_the_t2_relief_whenever_it_was_posted(monkeypatch, jit_sources,
+                                                                       block_id):
+    """Gate round 2, M1: under the T2 relief an agent PASS stands in for the
+    second person; a BLOCK that person posted before the PASS (id 100 below
+    the carrier's 500) was skipped by id."""
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = DOCS
+    jit_sources["comments"] = [[tpl._comment(block_id, "highlunder", PERSON_BLOCK,
+                                             at=tpl.NOW - timedelta(minutes=10))]]
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        _agent_route_with_carrier(monkeypatch, 500)
+
+
+def test_an_older_coordinator_block_keeps_its_ordering_on_the_relief_route(monkeypatch, jit_sources):
+    """Only people's BLOCKs are scanned from the first comment: an earlier
+    Coordinator BLOCK on the tuple is outranked by the later PASS, as before."""
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = DOCS
+    coordinator = dict(tpl._comment(100, "multi-agentic-coordinator[bot]",
+                                    BLOCK_LINE.replace("reviewer=human", "reviewer=codex")
+                                    .replace("author=codex", "author=claude"),
+                                    at=tpl.NOW - timedelta(minutes=10)),
+                       user={"login": "multi-agentic-coordinator[bot]", "type": "Bot"})
+    jit_sources["comments"] = [[coordinator]]
+    assert _agent_route_with_carrier(monkeypatch, 500)[:2] == (True, [])

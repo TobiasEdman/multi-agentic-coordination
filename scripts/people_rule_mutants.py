@@ -286,6 +286,12 @@ MUTANTS = (
         '        state = review.get("state")\n        if state in ("APPROVED", "CHANGES_REQUESTED") or (',
         '        if review.get("commit_id") != verdict["head_sha"]:\n            continue\n        state = review.get("state")\n        if state in ("APPROVED", "CHANGES_REQUESTED") or (',
     ),
+    (
+        'persons-blocks-only-after-the-carrier',
+        'src/agentic_task/comms_protocol.py',
+        '    if people["size"] >= 2:\n        # With two or more people a person\'s BLOCK refuses whenever it was\n',
+        "    if False:\n        # With two or more people a person's BLOCK refuses whenever it was\n",
+    ),
 )
 
 
