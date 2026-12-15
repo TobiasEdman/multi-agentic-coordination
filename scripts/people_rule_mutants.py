@@ -322,6 +322,12 @@ MUTANTS = (
         '        return any(isinstance(known, str) and known.casefold() == key for known in self)\n',
         '        return any(known == login for known in self)\n',
     ),
+    (
+        'documentation-from-the-live-file-list',
+        'src/agentic_task/comms_protocol.py',
+        '        comparison = _gh_json(\n            ["api", f"repos/{repo}/compare/{verdict[\'base_sha\']}...{verdict[\'head_sha\']}"]\n        )\n',
+        '        comparison = {"files": _gh_json_all(f"repos/{repo}/pulls/{number}/files")}\n',
+    ),
 )
 
 

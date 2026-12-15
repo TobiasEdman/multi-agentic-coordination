@@ -4317,8 +4317,15 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         # The relief needs both bases to declare exactly the same tier: a
         # base at T0, T1 or T3 beside one at T2 gives no relief (scored 3).
         people["tier"] = next(iter(tiers)) if len(tiers) == 1 else 3
+        # The reviewed head's own diff against the reviewed base, read by
+        # SHA: the pull request's live file list follows whatever head is
+        # pushed between reads, so it could vouch for a head never reviewed.
+        comparison = _gh_json(
+            ["api", f"repos/{repo}/compare/{verdict['base_sha']}...{verdict['head_sha']}"]
+        )
         people["docs_only"] = documentation_only(_paths_of(
-            _gh_json_all(f"repos/{repo}/pulls/{number}/files"), cap=_PULL_FILES_CAP,
+            comparison.get("files") if isinstance(comparison, dict) else None,
+            cap=_COMPARE_FILE_CAP,
         ))
         people["landing"] = _landing_reading(verdict, reviewed_roster, later, reviews)
     later_blocks = sum(

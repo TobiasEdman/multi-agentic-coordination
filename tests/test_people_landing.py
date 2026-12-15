@@ -108,6 +108,9 @@ def github(monkeypatch, jit_sources):  # noqa: F811
                 wanted = int(path.rsplit("/", 1)[1])
                 found = [c for page in jit_sources["comments"] for c in page if c["id"] == wanted]
                 return found[0] if found else {"message": "Not Found"}
+            if path == f"repos/{REPO}/compare/{BASE}...{HEAD}":
+                pages = jit_sources["pull_files"]
+                return {"files": [entry for page in pages for entry in page]}
             if path == f"repos/{REPO}/pulls/47/reviews/{REVIEW_ID}":
                 return state["review"]
             if path.startswith(f"repos/{REPO}/pulls/47/reviews?"):

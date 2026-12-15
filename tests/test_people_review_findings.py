@@ -12,6 +12,7 @@ from agentic_task import comms_protocol as cp
 from tests.test_comms_protocol import (  # noqa: F401 - jit_sources is a fixture
     BASE,
     CRED,
+    HEAD,
     LIVE,
     WO,
     _moved_sources,
@@ -27,7 +28,7 @@ _REAL_PROTECTED_BASE_ROSTER = cp.protected_base_roster
 
 
 def git_backed_rosters(monkeypatch, rosters: dict, *, agents_md: bytes | dict | None = None,
-                       reviews: list | None = None) -> FakeGitStore:
+                       reviews: list | None = None, head_files: list | None = None) -> FakeGitStore:
     """Serve each base SHA's roster (or none) as git objects to the gate's
     real base reader, an optional AGENTS.md (the tier) and the pull
     request's reviews; everything else goes to the surrounding fake."""
@@ -53,6 +54,14 @@ def git_backed_rosters(monkeypatch, rosters: dict, *, agents_md: bytes | dict | 
                     return store.objects[(kind, sha)]
             if path.startswith(f"repos/{REPO}/pulls/47/reviews?"):
                 return [list(reviews or [])]
+            if path == f"repos/{REPO}/compare/{BASE}...{HEAD}":
+                # The reviewed head's diff; by default the same files the
+                # pull request lists.
+                if head_files is not None:
+                    return {"files": list(head_files)}
+                pages = inner(["api", "--paginate", "--slurp",
+                               f"repos/{REPO}/pulls/47/files?per_page=100"])
+                return {"files": [entry for page in pages for entry in page]}
         return inner(args)
 
     monkeypatch.setattr(cp, "_gh_json", gh)
@@ -666,3 +675,24 @@ def test_one_account_under_two_spellings_is_one_person(github):
 def test_login_membership_ignores_case():
     assert "HIGHLUNDER" in cp.Logins(("highlunder",)) and None not in cp.Logins(("x",))
     assert cp.Logins(("a",)) == ("a",)
+
+
+
+# ------------------------- Round 2, low (d): the reviewed head's file list
+
+
+def test_documentation_only_is_decided_on_the_reviewed_heads_diff(monkeypatch, jit_sources):
+    """Gate round 2, L6: the pull request's live list can show a docs-only head
+    pushed between reads; the reviewed head's diff, read by SHA, decides."""
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2),
+                       head_files=[{"filename": "docs/a.md"}, {"filename": "src/agentic_task/x.py"}])
+    jit_sources["pull_files"] = DOCS  # what the live listing says
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert jit["people"]["docs_only"] is False and failures == ["landing-approval"]
+
+
+def test_a_truncated_reviewed_diff_is_not_documentation_only(monkeypatch, jit_sources):
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2),
+                       head_files=[{"filename": f"docs/{n}.md"} for n in range(300)])
+    allowed, failures, jit = _agent_route(monkeypatch)
+    assert jit["people"]["docs_only"] is False and failures == ["landing-approval"]
