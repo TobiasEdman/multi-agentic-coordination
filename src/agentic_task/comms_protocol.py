@@ -3465,26 +3465,32 @@ def _verify_review_approval(verdict: dict, people: Roster) -> None:
 
 
 # HC-D15, the ``confirm`` method: the person who directed the writing agent
-# says so from their own login, on the pull request, before it is approved.
-CONFIRM_LINE_RE = re.compile(r"^CONFIRM (\S+) directed-by=(\S+)$", re.MULTILINE)
+# says so from their own login, on the pull request, for one exact head,
+# before review of that head starts. A new push needs a new confirmation.
+CONFIRM_LINE_RE = re.compile(
+    r"^CONFIRM (\S+) head=([0-9a-f]{40}) directed-by=(\S+)$", re.MULTILINE
+)
 _REQUESTED_BY_RE = re.compile(r"^[ \t]*requested-by[ \t]*:(.*)$", re.IGNORECASE | re.MULTILINE)
 _LOGIN_TOKEN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 _PULL_COMMITS_CAP = 250
 
 
 def _bound_director(
-    work_object: str, people: Roster, comments: list, approved_at: datetime,
+    work_object: str, head_sha: str, people: Roster, comments: list, review_started: datetime,
 ) -> tuple[str | None, str]:
     """The one person bound as having directed the writing agent, or None.
 
     Bound only by an unedited issue comment from a roster person whose
     binding is ``confirm``, posted directly (not through an App) strictly
-    before the approval, whose single line is ``CONFIRM <work_object>
-    directed-by=<their own login>``. A review cannot carry it: the REST API
-    shows no edit time for a review body, so a confirmation added to an
-    old review could not be told from one made in time. Two people
-    confirming is ambiguous and binds no one. Names in trailers, branch
-    prefixes or claim records never bind anyone.
+    before review of ``head_sha`` started, whose single line is
+    ``CONFIRM <work_object> head=<head_sha> directed-by=<their own login>``.
+    The head binds the confirmation to the content it vouches for: commits
+    pushed after it need a new confirmation, so nobody can approve their
+    own push under someone else's confirmation. A review cannot carry it:
+    the REST API shows no edit time for a review body, so a confirmation
+    added to an old review could not be told from one made in time. Two
+    people confirming is ambiguous and binds no one. Names in trailers,
+    branch prefixes or claim records never bind anyone.
     """
     confirmed: dict[str, str] = {}
     for comment in comments:
@@ -3499,7 +3505,7 @@ def _bound_director(
         lines = _decision_lines(body, CONFIRM_LINE_RE, "CONFIRM")
         if not lines:
             continue
-        line_object, directed_by = lines[0]
+        line_object, line_head, directed_by = lines[0]
         _require(
             line_object == work_object and directed_by.casefold() == login.casefold(),
             "a confirmation names another pull request or another person than its author",
@@ -3511,12 +3517,43 @@ def _bound_director(
         if (user.get("type") != "User" or comment.get("performed_via_github_app") is not None
                 or person.binding != "confirm"):
             continue
-        if parse_ts(comment.get("created_at")) >= approved_at:
+        if line_head != head_sha:
+            continue  # it vouches for another head: not this one
+        if parse_ts(comment.get("created_at")) >= review_started:
             continue
         confirmed[login.casefold()] = person.login
     if len(confirmed) != 1:
         return None, "no confirmation" if not confirmed else "more than one person confirmed"
     return next(iter(confirmed.values())), "confirmed"
+
+
+def _review_started(
+    verdict: dict, people: Roster, reviews: list, comments: list, approved_at: datetime,
+) -> datetime:
+    """When review of the verdict's head started: the earliest of the
+    approval, every formal review of that head by a roster person or a
+    reviewer identity, and every VERDICT carrier for that head from a
+    trusted carrier, a reviewer runtime or a roster person. Reviews and
+    comments by anyone else are ignored, so an outsider cannot move it."""
+    head = verdict["head_sha"]
+    reviewers = set(TRUSTED_COMMENT_AUTHORS) | set(RUNTIME_ACK_AUTHORS.values())
+    started = approved_at
+    for review in reviews:
+        if not isinstance(review, dict) or review.get("commit_id") != head:
+            continue
+        user = review.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if login in people.logins or login in reviewers:
+            started = min(started, parse_ts(review.get("submitted_at")))
+    for comment in comments:
+        user = comment.get("user") if isinstance(comment, dict) else None
+        login = user.get("login") if isinstance(user, dict) else None
+        if not (login in people.logins or login in reviewers):
+            continue
+        lines = _verdict_lines(str(comment.get("body") or ""), refuse_malformed=False)
+        if any(_verdict_fields(line)["head_sha"] == head for line in lines):
+            started = min(started, parse_ts(comment.get("created_at")))
+    return started
 
 
 def _attribution_agrees(director: str, people: Roster, commits: list) -> tuple[bool, str]:
@@ -3549,8 +3586,10 @@ def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | No
     review_id = _review_ref(repo, number, verdict.get("durable_ref"))
     if verdict.get("reviewer_runtime") != "human" or review_id is None:
         return None
+    all_reviews = _gh_json_all(f"repos/{repo}/pulls/{number}/reviews")
+    _require(isinstance(all_reviews, list), "unreadable pull request reviews")
     reviews = [
-        review for review in _gh_json_all(f"repos/{repo}/pulls/{number}/reviews")
+        review for review in all_reviews
         if isinstance(review, dict) and review.get("id") == review_id
     ]
     _require(len(reviews) == 1, "the approval review is absent or ambiguous in the review list")
@@ -3562,7 +3601,8 @@ def _landing_reading(verdict: dict, people: Roster, comments: list) -> dict | No
         and review.get("html_url") == verdict["durable_ref"]
     )
     director, director_evidence = _bound_director(
-        verdict["work_object"], people, comments, parse_ts(review.get("submitted_at")),
+        verdict["work_object"], verdict["head_sha"], people, comments,
+        _review_started(verdict, people, all_reviews, comments, parse_ts(review.get("submitted_at"))),
     )
     attribution, attribution_evidence = (False, "no directing person")
     if director is not None:

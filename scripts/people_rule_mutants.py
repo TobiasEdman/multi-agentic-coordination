@@ -83,7 +83,7 @@ MUTANTS = (
     (
         "confirmation-after-approval-binds",
         CP,
-        '        if parse_ts(comment.get("created_at")) >= approved_at:\n            continue\n',
+        '        if parse_ts(comment.get("created_at")) >= review_started:\n            continue\n',
         "",
     ),
     (
@@ -116,6 +116,18 @@ MUTANTS = (
         "src/agentic_task/approval.py",
         "    if not _people_independent(a, b, people_rule, people_of or {}):\n        return False\n",
         "",
+    ),
+    (
+        'confirmation-not-bound-to-head',
+        'src/agentic_task/comms_protocol.py',
+        '        if line_head != head_sha:\n            continue  # it vouches for another head: not this one\n',
+        '',
+    ),
+    (
+        'confirmation-only-before-approval',
+        'src/agentic_task/comms_protocol.py',
+        '        _review_started(verdict, people, all_reviews, comments, parse_ts(review.get("submitted_at"))),',
+        '        parse_ts(review.get("submitted_at")),',
     ),
 )
 

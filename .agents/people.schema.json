@@ -34,7 +34,7 @@
         },
         "binding": {
           "enum": ["confirm", "claim"],
-          "description": "How this person is bound as the one who directed a pull request (HC-D15). confirm: a canonical CONFIRM line in a comment or review from the person's own login on the pull request, before review. claim: an authenticated claim route; not yet supported by the gate, so a pull request directed by such a person cannot land while two or more people are on the roster."
+          "description": "How this person is bound as the one who directed a pull request (HC-D15). confirm: a pull-request comment from the person's own login whose only line is CONFIRM <owner/repo#number> head=<full head SHA> directed-by=<login>, posted before review of that head starts; a review cannot carry it. claim: an authenticated claim route; not yet supported by the gate, so a pull request directed by such a person cannot land while two or more people are on the roster."
         },
         "fallback": {
           "$ref": "#/$defs/login",

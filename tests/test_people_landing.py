@@ -49,8 +49,9 @@ def _comment(comment_id: int, login: str, body: str, *, at: datetime, **extra) -
     return comment
 
 
-def _confirm(login: str, comment_id: int = 501, *, minutes_before: int = 10, **extra) -> dict:
-    return _comment(comment_id, login, f"CONFIRM {WO} directed-by={login}",
+def _confirm(login: str, comment_id: int = 501, *, minutes_before: int = 10, head: str = HEAD,
+             **extra) -> dict:
+    return _comment(comment_id, login, f"CONFIRM {WO} head={head} directed-by={login}",
                     at=NOW - timedelta(minutes=minutes_before), **extra)
 
 
@@ -175,9 +176,10 @@ def test_a_claim_bound_person_is_not_bound_by_a_confirmation(github) -> None:
 
 
 @pytest.mark.parametrize("body", [
-    f"CONFIRM {WO} directed-by=highlunder",  # names someone else than its author
-    f"CONFIRM {REPO}#48 directed-by=TobiasEdman",  # another pull request
-    f"CONFIRM {WO} directed-by=TobiasEdman extra",  # malformed announcement
+    f"CONFIRM {WO} head={HEAD} directed-by=highlunder",  # names someone else than its author
+    f"CONFIRM {REPO}#48 head={HEAD} directed-by=TobiasEdman",  # another pull request
+    f"CONFIRM {WO} head={HEAD} directed-by=TobiasEdman extra",  # malformed announcement
+    f"CONFIRM {WO} directed-by=TobiasEdman",  # the pre-head form is malformed now
 ])
 def test_a_confirmation_that_names_another_person_or_object_fails_closed(github, body) -> None:
     github["comments"](_comment(501, "TobiasEdman", body, at=NOW - timedelta(minutes=10)))
@@ -186,9 +188,9 @@ def test_a_confirmation_that_names_another_person_or_object_fails_closed(github,
 
 
 @pytest.mark.parametrize("body", [
-    f"CONFIRM {WO}  directed-by=TobiasEdman",  # not the canonical spelling
-    f"Mine.\nCONFIRM {WO} directed-by=TobiasEdman",  # not a single-line carrier
-    f"`CONFIRM {WO} directed-by=TobiasEdman`",
+    f"CONFIRM {WO}  head={HEAD} directed-by=TobiasEdman",  # not the canonical spelling
+    f"Mine.\nCONFIRM {WO} head={HEAD} directed-by=TobiasEdman",  # not a single-line carrier
+    f"`CONFIRM {WO} head={HEAD} directed-by=TobiasEdman`",
 ])
 def test_a_non_canonical_confirmation_binds_no_one(github, body) -> None:
     github["comments"](_comment(501, "TobiasEdman", body, at=NOW - timedelta(minutes=10)))
@@ -307,3 +309,77 @@ def test_without_a_roster_the_owners_comment_approval_lands_as_before(github) ->
     allowed, failures, snapshot = github["land"](approval["html_url"])
     assert (allowed, failures) == (True, [])
     assert snapshot["people"]["size"] == 0
+
+
+# ------------------------------------- the confirmation is bound to the head
+
+
+def test_a_confirmation_of_an_earlier_head_does_not_cover_a_later_push(github) -> None:
+    """Gate review H1: TobiasEdman confirmed an earlier head; highlunder then
+    pushes a commit (no trailer) and approves the new head. Without the head
+    binding this landed with director TobiasEdman and approver highlunder."""
+    github["comments"](_confirm("TobiasEdman", minutes_before=60, head="9" * 40))
+    github["commits"] = [
+        _commit("Original work\n\nRequested-by: TobiasEdman"),
+        {"sha": "d" * 40, "commit": {
+            "message": "Rewrite it\n\nCo-Authored-By: Claude <noreply@anthropic.com>",
+            "author": {"name": "highlunder", "date": _iso(NOW - timedelta(minutes=5))},
+            "committer": {"name": "highlunder", "date": _iso(NOW - timedelta(minutes=5))}}},
+    ]
+    allowed, failures, snapshot = github["land"]()
+    assert not allowed and failures == ["landing-approval"]
+    assert snapshot["people"]["landing"]["director"] is None
+
+
+def test_a_fresh_confirmation_of_the_new_head_lands(github) -> None:
+    github["comments"](_confirm("TobiasEdman", 501, minutes_before=60, head="9" * 40),
+                       _confirm("TobiasEdman", 502, minutes_before=5))
+    allowed, failures, snapshot = github["land"]()
+    assert (allowed, failures) == (True, [])
+    assert snapshot["people"]["landing"]["director"] == "TobiasEdman"
+
+
+def _verdict_comment(comment_id: int, login: str, *, minutes_before: int, head: str = HEAD) -> dict:
+    line = (f"VERDICT PASS {WO} head={head} baseRefName=main base={BASE} "
+            "reviewer=claude author=codex")
+    return _comment(comment_id, login, line, at=NOW - timedelta(minutes=minutes_before))
+
+
+@pytest.mark.parametrize("started_by", ["agent-verdict", "roster-review"])
+def test_a_confirmation_after_review_of_the_head_started_binds_no_one(github, started_by) -> None:
+    """The brief: the directing person confirms before review, not merely
+    before the approval."""
+    if started_by == "agent-verdict":
+        github["comments"](_verdict_comment(400, "multi-agentic-coordinator[bot]", minutes_before=20),
+                           _confirm("TobiasEdman", minutes_before=10))
+    else:
+        early = _review(login="TobiasEdman", id=REVIEW_ID - 1, state="COMMENTED", body="Looking",
+                        html_url=REVIEW_URL.replace(str(REVIEW_ID), str(REVIEW_ID - 1)),
+                        submitted_at=_iso(NOW - timedelta(minutes=20)))
+        github["reviews"] = [early, github["review"]]
+        github["comments"](_confirm("TobiasEdman", minutes_before=10))
+    allowed, failures, snapshot = github["land"]()
+    assert not allowed and failures == ["landing-approval"]
+    assert snapshot["people"]["landing"]["director"] is None
+
+
+def test_review_of_another_head_or_by_an_outsider_does_not_start_review(github) -> None:
+    outsider = _review(login="outsider", id=REVIEW_ID - 1, state="COMMENTED", body="drive-by",
+                       html_url=REVIEW_URL.replace(str(REVIEW_ID), str(REVIEW_ID - 1)),
+                       submitted_at=_iso(NOW - timedelta(minutes=30)))
+    github["reviews"] = [outsider, github["review"]]
+    github["comments"](_verdict_comment(400, "multi-agentic-coordinator[bot]", minutes_before=20,
+                                        head="9" * 40),
+                       _verdict_comment(401, "outsider", minutes_before=20),
+                       _confirm("TobiasEdman", minutes_before=10))
+    allowed, failures, _ = github["land"]()
+    assert (allowed, failures) == (True, [])
+
+
+def test_a_confirmation_in_the_approvals_second_binds_no_one(github) -> None:
+    same_second = _comment(501, "TobiasEdman", f"CONFIRM {WO} head={HEAD} directed-by=TobiasEdman",
+                           at=NOW - timedelta(minutes=2))
+    assert same_second["created_at"] == github["review"]["submitted_at"]
+    github["comments"](same_second)
+    allowed, failures, _ = github["land"]()
+    assert not allowed and failures == ["landing-approval"]

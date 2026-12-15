@@ -89,14 +89,19 @@ each agent principal (`people_of`).
 
 With two or more people:
 
-1. **The directing person confirms** the pull request as theirs, from their
-   own login, as a pull-request comment whose only line is
+1. **The directing person confirms** the pull request's current head as
+   theirs, from their own login, as a pull-request comment whose only line is
 
    ```
-   CONFIRM <owner>/<repo>#<number> directed-by=<their login>
+   CONFIRM <owner>/<repo>#<number> head=<full head SHA> directed-by=<their login>
    ```
 
-   It must come before the approval and must not be edited. A review cannot
+   The confirmation covers that head only: after a new push the directing
+   person confirms again, so nobody can approve commits they pushed under
+   someone else's confirmation. It must come before review of that head
+   starts (before the first formal review of the head by a person on the
+   roster, and before any VERDICT for the head from a reviewer runtime, the
+   Coordinator App or a person on the roster) and must not be edited. A review cannot
    carry the confirmation: GitHub's REST API shows no edit time for a review
    body, so a confirmation added to an old review could not be told from one
    made in time. A confirmation that names another person or another pull
@@ -133,8 +138,10 @@ base), `people` (an unreadable roster reading).
    alone); from then on the rule for two people applies.
 2. The second person needs write access to the repository and its pull
    requests; nothing else is installed for them. Their agents work as before.
-3. Whoever directs an agent on a change confirms the pull request once it is
-   open (step 1 above), then asks the other person to review.
+3. Whoever directs an agent on a change confirms the pull request's head
+   once it is ready for review (step 1 above), before any review of that head,
+   then asks the other person to review. After a further push, confirm the new
+   head before it is reviewed again.
 4. The other person reviews, with or without their own agents, and approves
    with the formal review (step 2). Either person can block with a canonical
    `BLOCK` or a review requesting changes.
