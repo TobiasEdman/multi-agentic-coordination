@@ -721,3 +721,54 @@ def test_t2_relief_never_lands_a_docs_dependency_manifest(monkeypatch, jit_sourc
                                   {"filename": "docs/requirements.txt"}]]
     allowed, failures, jit = _agent_route(monkeypatch)
     assert jit["people"]["docs_only"] is False and failures == ["landing-approval"]
+
+
+OLD_BASE = "a" * 40
+
+
+def test_a_persons_block_on_this_head_stands_whatever_base_it_names(monkeypatch, jit_sources):
+    """Adversarial review of 91582ab, L1 (attack A): highlunder BLOCKed head H
+    while main was at an older base; H was re-reviewed on the current base
+    and the T2 relief landed it over that BLOCK."""
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = DOCS
+    jit_sources["comments"] = [[tpl._comment(
+        100, "highlunder", PERSON_BLOCK.replace(f"base={BASE}", f"base={OLD_BASE}"),
+        at=tpl.NOW - timedelta(minutes=10))]]
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        _agent_route_with_carrier(monkeypatch, 500)
+
+
+@pytest.mark.parametrize("named_base", [BASE, OLD_BASE], ids=["current-base", "older-base"])
+def test_a_third_persons_block_on_this_head_refuses_the_human_route(github, named_base):
+    """Adversarial review of 91582ab, L1 at P=3: the BLOCK names an older base."""
+    github["base_roster"] = _roster(OWNER, SECOND, THIRD)
+    block = tpl._comment(100, "thirdperson", BLOCK_LINE.replace(f"base={BASE}", f"base={named_base}"),
+                         at=tpl.NOW - timedelta(minutes=5))
+    github["comments"](tpl._confirm("TobiasEdman"), block)
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        github["land"]()
+
+
+def test_a_review_body_block_naming_the_live_base_refuses_a_carry_forward(monkeypatch, jit_sources):
+    """Adversarial L2 of 30143ec, still open at 91582ab: on a T2 carry-forward
+    a COMMENTED review whose body BLOCKs the live base was not seen."""
+    review = dict(tpl._review("highlunder"), id=9100, state="COMMENTED",
+                  body=(f"VERDICT BLOCK {WO} head={HEAD} baseRefName=main base={LIVE} "
+                        "reviewer=human author=claude"),
+                  html_url=f"https://github.com/{REPO}/pull/47#pullrequestreview-9100")
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND), LIVE: _roster(OWNER, SECOND)},
+                       agents_md=_tier(2), reviews=[review])
+    _moved_sources(jit_sources)
+    jit_sources["pull_files"] = DOCS
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        _agent_route(monkeypatch)
+
+
+def test_a_persons_block_on_an_earlier_head_does_not_match_this_head(monkeypatch, jit_sources):
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER, SECOND)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = DOCS
+    jit_sources["comments"] = [[tpl._comment(
+        100, "highlunder", PERSON_BLOCK.replace(f"head={HEAD}", f"head={'9' * 40}"),
+        at=tpl.NOW - timedelta(minutes=10))]]
+    assert _agent_route_with_carrier(monkeypatch, 500)[:2] == (True, [])

@@ -3709,6 +3709,7 @@ def _review_objections(
         # Any BLOCK for this tuple from a person on the roster refuses,
         # including one hidden by formatting.
         _refuse_hidden_block(body, [], block)
+        _refuse_person_block_on_head(body, verdict)
         state = review.get("state")
         if state in ("APPROVED", "CHANGES_REQUESTED") or (
             state == "DISMISSED" and approver is not None and login.casefold() == approver
@@ -3727,6 +3728,22 @@ def _review_objections(
         elif login == approver and review_id != approval_id:
             objections.append(f"{login} approved again after the cited approval")
     return objections
+
+
+def _refuse_person_block_on_head(body: str, verdict: dict) -> None:
+    """A roster person's BLOCK naming this work object and this head refuses,
+    whatever base or branch it names: the head's content is what they object
+    to, and a re-review on a newer base, or a carry-forward, must not let it
+    expire. A BLOCK on another head does not match, as verdict lines bind a
+    head; only a request for changes survives a push. Scans the same views
+    as the hidden-BLOCK check, with the base fields left open."""
+    for text, read_field, pattern in _refusal_views(body, _VERDICT_PAYLOAD_RE):
+        work_object, head = read_field(verdict["work_object"]), read_field(verdict["head_sha"])
+        for line in pattern.findall(text):
+            _require(
+                not (line[0] == "BLOCK" and line[1] in work_object and line[2] in head),
+                "a person's BLOCK names this head (on any base); refusing",
+            )
 
 
 def _review_started(
@@ -4353,6 +4370,8 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         ]
         for sha in spanned:
             _later_block_count(dict(verdict, base_sha=sha), theirs, 0, tuple(people["objectors"]))
+        for comment in theirs:
+            _refuse_person_block_on_head(str(comment.get("body") or ""), verdict)
     if reader is not None:
         # Score the final authenticated observation as well as checking its
         # tuple. Discarding Q01 here could hide a new conflict/change request.

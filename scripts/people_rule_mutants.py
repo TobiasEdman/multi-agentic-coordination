@@ -344,6 +344,24 @@ MUTANTS = (
         '_DOCS_ONLY_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")',
         '_DOCS_ONLY_SUFFIXES = (".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp")',
     ),
+    (
+        'person-comment-block-binds-the-base-again',
+        'src/agentic_task/comms_protocol.py',
+        '        for comment in theirs:\n            _refuse_person_block_on_head(str(comment.get("body") or ""), verdict)\n',
+        '',
+    ),
+    (
+        'review-body-block-on-head-unscanned',
+        'src/agentic_task/comms_protocol.py',
+        '        _refuse_person_block_on_head(body, verdict)\n',
+        '',
+    ),
+    (
+        'person-block-matches-any-head',
+        'src/agentic_task/comms_protocol.py',
+        '                not (line[0] == "BLOCK" and line[1] in work_object and line[2] in head),',
+        '                not (line[0] == "BLOCK" and line[1] in work_object),',
+    ),
 )
 
 

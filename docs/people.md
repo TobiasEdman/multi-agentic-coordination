@@ -197,7 +197,9 @@ Before the second person is added, two things the gate cannot do itself:
 4. The other person reviews, with or without their own agents, and approves
    with the formal review (step 2). Either person can block: with a canonical
    `BLOCK` line in a comment or in a review body, or with a formal review
-   requesting changes. A request for changes stands, across later pushes,
+   requesting changes. A BLOCK line binds one head: it stands for that head
+   whatever base it names (a re-review on a newer base does not lift it), but
+   not for a later push. A request for changes stands, across later pushes,
    until the same person approves or the review is dismissed; the approval
    cited for landing must be the approver's latest review of any kind, so
    dismissing the approver's later withdrawal does not bring the earlier
