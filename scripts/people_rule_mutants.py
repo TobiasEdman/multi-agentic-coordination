@@ -149,8 +149,8 @@ MUTANTS = (
     (
         'review-block-bodies-unscanned',
         'src/agentic_task/comms_protocol.py',
-        '        _refuse_hidden_block(body, [], block)\n        state = review.get("state")\n',
-        '        state = review.get("state")\n',
+        '        _refuse_hidden_block(body, [], block)\n        _refuse_person_block_on_head(body, verdict)\n',
+        '',
     ),
     (
         'changes-requested-not-an-objection',
