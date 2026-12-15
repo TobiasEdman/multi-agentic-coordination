@@ -341,3 +341,68 @@ def test_a_human_gate_line_is_authenticated_against_the_base_roster(git_store, m
     assert cp.authenticated_gates(wo) == ["hold-1"]
     git_store.tip = git_store.commit({".agents/people.json": _roster(OWNER)})
     assert cp.authenticated_gates(wo) == []  # not a person on this base: a spoof, ignored
+
+
+# --------------------------------------------------------------------------
+# Vendors declared on the protected base (step 4)
+# --------------------------------------------------------------------------
+
+DISPATCH_SCHEMA = (ROOT / ".agents/review-dispatch.schema.json").read_bytes()
+HEADLESS = {"lenses": ["quality"], "max_minutes": 30}
+
+
+def _dispatch(runtimes: dict) -> bytes:
+    return json.dumps({"schema_version": "1", "runtimes": runtimes}).encode()
+
+
+def _commit_dispatch(repo: Path, raw: bytes, message: str) -> str:
+    (repo / ".agents").mkdir(exist_ok=True)
+    (repo / ".agents/review-dispatch.json").write_bytes(raw)
+    (repo / ".agents/review-dispatch.schema.json").write_bytes(DISPATCH_SCHEMA)
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def test_the_repository_declaration_stays_valid_and_counts_two_vendors(repo: Path) -> None:
+    base = _commit_dispatch(repo, (ROOT / ".agents/review-dispatch.json").read_bytes(), "ours")
+    assert people.load_vendor_count(repo, base) == 2
+
+
+def test_any_vendor_may_be_declared_and_unavailable_ones_do_not_count(repo: Path) -> None:
+    from agentic_task import review_dispatch as rd
+
+    base = _commit_dispatch(repo, _dispatch({
+        "claude": HEADLESS,
+        "codex": {"available": False, "max_turns": 5},  # caps of an unavailable entry are inert
+        "mistral": HEADLESS,
+        "gemini": {"available": False},
+    }), "range of vendors")
+    declaration = rd.load_declaration(repo, base)
+    assert declaration.available_vendors() == ("anthropic", "mistral")
+    assert declaration.runtime("codex") is None and declaration.runtime("claude") is not None
+    assert people.load_vendor_count(repo, base) == 2
+
+
+def test_two_runtimes_of_one_vendor_count_once(repo: Path) -> None:
+    base = _commit_dispatch(repo, _dispatch({
+        "claude": HEADLESS, "claude-fast": dict(HEADLESS, vendor="anthropic"),
+    }), "one vendor")
+    assert people.load_vendor_count(repo, base) == 1
+
+
+def test_no_declaration_is_no_vendor_and_a_malformed_one_is_an_error(repo: Path) -> None:
+    from agentic_task import review_dispatch as rd
+
+    assert people.load_vendor_count(repo, _git(repo, "rev-parse", "HEAD")) == 0
+    bad = _commit_dispatch(repo, _dispatch({"mistral": {}}), "no lenses")
+    with pytest.raises(rd.DispatchError, match="schema"):
+        people.load_vendor_count(repo, bad)
+
+
+def test_vendors_are_counted_on_the_base_not_the_head(repo: Path) -> None:
+    base = _commit_dispatch(repo, _dispatch({"claude": HEADLESS, "codex": {"available": False}}), "one")
+    head = _commit_dispatch(repo, _dispatch({"claude": HEADLESS, "codex": HEADLESS}), "head adds one")
+    (repo / ".agents/review-dispatch.json").write_bytes(_dispatch({"x": HEADLESS, "y": HEADLESS, "z": HEADLESS}))
+    assert people.load_vendor_count(repo, base) == 1
+    assert people.load_vendor_count(repo, head) == 2

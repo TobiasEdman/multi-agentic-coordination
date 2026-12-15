@@ -55,6 +55,9 @@ LENS_PROMPTS = {
     "docs": ".agents/prompts/docs-reviewer.md",
 }
 RUNTIMES = ("claude", "codex")
+# The vendor behind each runtime the toolkit knows. A declared runtime may
+# name its own vendor; an unknown runtime is its own vendor.
+RUNTIME_VENDORS = {"claude": "anthropic", "codex": "openai", "mistral": "mistral"}
 # Headless Claude reviews run on Opus unless the declaration names another
 # model (decided 2026-10-27). The alias follows the newest Opus release.
 CLAUDE_DEFAULT_MODEL = "opus"
@@ -156,8 +159,28 @@ class Declaration:
     sha256: str
 
     def runtime(self, name: str) -> Optional[Mapping[str, Any]]:
+        """The headless configuration for ``name``, or None: absent and
+        unavailable entries both mean no headless run for that runtime."""
         value = self.raw.get("runtimes", {}).get(name)
-        return value if isinstance(value, Mapping) else None
+        if not isinstance(value, Mapping) or value.get("available", True) is False:
+            return None
+        return value
+
+    def available_vendors(self) -> tuple[str, ...]:
+        """The distinct vendors of the available entries, in declaration order.
+
+        Their number is V in the review and landing rule. Every available
+        entry counts, whether or not this dispatcher can launch it, because
+        a vendor can review through live sessions too.
+        """
+        vendors: list[str] = []
+        for name, config in self.raw.get("runtimes", {}).items():
+            if not isinstance(config, Mapping) or config.get("available", True) is False:
+                continue
+            vendor = config.get("vendor") or RUNTIME_VENDORS.get(name, name)
+            if vendor not in vendors:
+                vendors.append(vendor)
+        return tuple(vendors)
 
 
 def _now() -> str:
@@ -217,6 +240,10 @@ def load_declaration(
     except ValidationError as exc:
         raise DispatchError(f"declaration fails its schema: {exc.message}") from None
     for runtime, config in raw.get("runtimes", {}).items():
+        if runtime not in RUNTIMES or config.get("available", True) is False:
+            # Never launched headless here, so no cap of it is ever enforced
+            # or silently passed through.
+            continue
         unsupported = sorted(
             cap for cap in ("max_turns", "max_usd", "max_minutes")
             if cap in config and cap not in CAP_SUPPORT.get(runtime, frozenset())

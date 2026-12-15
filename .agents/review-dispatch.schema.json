@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/TobiasEdman/multi-agentic-coordination/.agents/review-dispatch.schema.json",
   "title": "Headless review declaration",
-  "description": "Which runtimes may review this repository headless, with which lenses and caps. Read by `agentic-task dispatch` from the protected base commit only; a copy on a pull-request branch has no effect. Absence of the file, or of a runtime in it, means no headless run for that runtime. This is the per-repository answer to plan decision 8 (cross-vendor review of private code) for the headless path.",
+  "description": "Which runtimes may review this repository headless, with which lenses and caps. Read by `agentic-task dispatch` from the protected base commit only; a copy on a pull-request branch has no effect. Absence of the file, or of a runtime in it, means no headless run for that runtime. This is the per-repository answer to plan decision 8 (cross-vendor review of private code) for the headless path. Any runtime may be declared, so a repository can name every agent vendor it works with; an entry marked available: false runs nothing and is not counted. V, the number of available vendors declared on the protected base, is an input to the review and landing rule (human collaboration plan, section 3).",
   "type": "object",
   "required": ["schema_version", "runtimes"],
   "additionalProperties": false,
@@ -11,19 +11,26 @@
     "_note": { "type": "string" },
     "runtimes": {
       "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "claude": { "$ref": "#/$defs/runtime" },
-        "codex": { "$ref": "#/$defs/runtime" }
-      }
+      "description": "Keyed by runtime id. Only runtimes the dispatcher can launch (claude, codex) run headless; any other id declares a vendor that reviews through live sessions.",
+      "propertyNames": { "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+      "additionalProperties": { "$ref": "#/$defs/runtime" }
     }
   },
   "$defs": {
     "runtime": {
       "type": "object",
-      "required": ["lenses", "max_minutes"],
       "additionalProperties": false,
+      "if": { "properties": { "available": { "const": false } }, "required": ["available"] },
+      "else": { "required": ["lenses", "max_minutes"] },
       "properties": {
+        "available": {
+          "type": "boolean", "default": true,
+          "description": "false: the vendor is declared but cannot review now. It runs nothing headless and does not count towards V. An unavailable entry needs no lenses or caps."
+        },
+        "vendor": {
+          "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$",
+          "description": "The vendor behind this runtime, when two runtimes share one: V counts distinct vendors. Defaults to anthropic for claude, openai for codex, mistral for mistral, and to the runtime id otherwise."
+        },
         "lenses": {
           "type": "array",
           "minItems": 1,

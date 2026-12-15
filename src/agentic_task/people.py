@@ -20,7 +20,7 @@ from typing import Callable, Optional
 from jsonschema import Draft202012Validator, ValidationError
 
 from agentic_task import comms_protocol as cp
-from agentic_task.review_dispatch import git_show
+from agentic_task.review_dispatch import git_show, load_declaration
 
 ROSTER_PATH = cp.PEOPLE_PATH
 ROSTER_SCHEMA_PATH = ".agents/people.schema.json"
@@ -62,6 +62,17 @@ def load_roster(repo_root: Path, base_sha: str, *, reader: Reader = git_show) ->
     if schema is None:
         raise RosterError(f"{ROSTER_PATH} is present on the base but {ROSTER_SCHEMA_PATH} is not")
     return validate_roster(raw, schema)
+
+
+def load_vendor_count(repo_root: Path, base_sha: str, *, reader: Reader = git_show) -> int:
+    """V: the distinct available vendors declared on the protected base.
+
+    Read from ``.agents/review-dispatch.json`` at ``base_sha``; 0 when the
+    base declares none. A malformed declaration raises rather than reading
+    as zero vendors.
+    """
+    declaration = load_declaration(repo_root, base_sha, reader=reader)
+    return 0 if declaration is None else len(declaration.available_vendors())
 
 
 def roster_problems(repo: Path) -> list[tuple[str, str, str]]:
