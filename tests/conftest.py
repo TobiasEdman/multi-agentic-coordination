@@ -29,19 +29,17 @@ def portable_rollout_runtime(
     monkeypatch.setattr(rollout, "CODEX_STATE", codex_state)
     monkeypatch.setattr(rollout, "PRIVATE_TEMP_ROOT", private_temp)
 
-    production_runtime_available = all(
-        path.exists()
-        for path in (
-            rollout.SYSTEM_PYTHON,
-            rollout.SYSTEM_STDLIB,
-            rollout.INSTALLER_SOURCE_ROOT,
-        )
+    system_runtime_available = all(
+        path.exists() for path in (rollout.SYSTEM_PYTHON, rollout.SYSTEM_STDLIB)
+    )
+    production_runtime_available = (
+        system_runtime_available and rollout.INSTALLER_SOURCE_ROOT.exists()
     )
     portable_v2 = rollout.PINNED_INSTALLER_VERSION == "2"
     if production_runtime_available and not portable_v2:
         return
 
-    if not production_runtime_available:
+    if not system_runtime_available:
         system_python = next(
             candidate.resolve(strict=True)
             for candidate in (Path("/usr/bin/python3"), Path(sys.executable))
@@ -101,7 +99,7 @@ def portable_rollout_runtime(
         archive_name: hashlib.sha256((source_parent / archive_name).read_bytes()).hexdigest()
         for archive_name in pinned_names
     }
-    if not production_runtime_available:
+    if not system_runtime_available:
         monkeypatch.setattr(rollout, "SYSTEM_PYTHON", system_python)
         monkeypatch.setattr(rollout, "SYSTEM_STDLIB", system_stdlib)
     monkeypatch.setattr(rollout, "INSTALLER_SOURCE_ROOT", source_root)
