@@ -514,3 +514,38 @@ def test_a_directory_entry_with_a_file_mode_refuses(monkeypatch):
     monkeypatch.setattr(cp, "_gh_json", store.gh_json)
     with pytest.raises(cp.ProtocolError, match="not a directory"):
         cp.read_base_file(REPO, base, cp.PEOPLE_PATH)
+
+
+
+# ------------------------------------------------------------- Fix round 2
+
+
+def test_dismissing_the_approvers_withdrawal_does_not_revive_the_approval(github):
+    """Adversarial round 2, M1: the approver withdraws with Request changes,
+    the directing person dismisses that review, and the earlier approval
+    landed again."""
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [github["review"],
+                         _later_review(9002, "highlunder", "DISMISSED", "Wait, this is wrong.")]
+    allowed, failures, snapshot = github["land"]()
+    assert not allowed and failures == ["review-objection"]
+    assert snapshot["people"]["objections"] == [
+        "highlunder withdrew after the cited approval (dismissed)"]
+
+
+def test_another_persons_dismissed_request_still_decides_nothing(github):
+    github["base_roster"] = _roster(OWNER, SECOND, THIRD)
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [github["review"],
+                         _later_review(9003, "thirdperson", "DISMISSED", "stale request")]
+    assert github["land"]()[:2] == (True, [])
+
+
+def test_a_request_for_changes_on_an_earlier_head_still_blocks(github):
+    """Gate round 2, L3: a request for changes stands across pushes."""
+    earlier = dict(_later_review(9000, "TobiasEdman", "CHANGES_REQUESTED", "Fix X first.",
+                                 minutes_after=-10), commit_id="9" * 40)
+    github["comments"](tpl._confirm("TobiasEdman"))
+    github["reviews"] = [earlier, github["review"]]
+    allowed, failures, _ = github["land"]()
+    assert not allowed and failures == ["review-objection"]

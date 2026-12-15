@@ -274,6 +274,18 @@ MUTANTS = (
         '        _require(entry.get("type") == "tree" and entry.get("mode") == "040000",',
         '        _require(entry.get("type") == "tree",',
     ),
+    (
+        'approver-dismissed-review-ignored',
+        'src/agentic_task/comms_protocol.py',
+        '            state == "DISMISSED" and approver is not None and login.casefold() == approver\n',
+        '            False\n',
+    ),
+    (
+        'objections-only-on-the-head',
+        'src/agentic_task/comms_protocol.py',
+        '        state = review.get("state")\n        if state in ("APPROVED", "CHANGES_REQUESTED") or (',
+        '        if review.get("commit_id") != verdict["head_sha"]:\n            continue\n        state = review.get("state")\n        if state in ("APPROVED", "CHANGES_REQUESTED") or (',
+    ),
 )
 
 

@@ -189,9 +189,11 @@ Before the second person is added, two things the gate cannot do itself:
 4. The other person reviews, with or without their own agents, and approves
    with the formal review (step 2). Either person can block: with a canonical
    `BLOCK` line in a comment or in a review body, or with a formal review
-   requesting changes. A request for changes stands until the same person
-   approves or the review is dismissed; the approval cited for landing must be
-   the approver's latest decision.
+   requesting changes. A request for changes stands, across later pushes,
+   until the same person approves or the review is dismissed; the approval
+   cited for landing must be the approver's latest review of any kind, so
+   dismissing the approver's later withdrawal does not bring the earlier
+   approval back.
 5. The author runtime integrates (step 3).
 
 ## Limits in phase 1
@@ -203,6 +205,9 @@ Before the second person is added, two things the gate cannot do itself:
 - People are GitHub logins (HC-D3). A login that is renamed and re-registered
   by someone else would inherit the place on the roster until the roster is
   changed.
+- Anyone with write access can delete a comment or dismiss a review. A
+  deleted BLOCK comment, or another person's dismissed request for changes,
+  no longer refuses; both stay visible in the pull request's timeline.
 - An account is not a person. "An agent's review never lands a change" holds
   for App and bot identities; an agent session that holds a person's own
   GitHub token can post that person's confirmation or approval. Keeping agent

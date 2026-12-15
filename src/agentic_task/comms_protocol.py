@@ -3653,10 +3653,13 @@ def _review_objections(
 
     Under two or more people approvals are formal reviews, so objections
     made the same way count: each roster person's latest decisive review
-    (APPROVED or CHANGES_REQUESTED; a dismissed or comment-only review
-    decides nothing) must not request changes, the approver's latest must
-    be the cited approval, and a canonical BLOCK for this tuple in any
-    roster person's review body refuses, as it does in a comment. This does
+    (APPROVED or CHANGES_REQUESTED, on any head; a comment-only review
+    decides nothing) must not request changes, and a canonical BLOCK for
+    this tuple in any roster person's review body refuses, as it does in a
+    comment. A dismissed review of someone else decides nothing, so a stale
+    request can be dismissed; but the approver's own latest review, of any
+    state including dismissed, must be the cited approval, so dismissing the
+    approver's withdrawal cannot revive the approval it withdrew. This does
     not rely on GitHub's reviewDecision, which is empty unless the branch
     requires reviews.
     """
@@ -3669,6 +3672,9 @@ def _review_objections(
         login = user.get("login") if isinstance(user, dict) else None
         if approval_id is not None and review.get("id") == approval_id and isinstance(login, str):
             approver = login.casefold()
+    for review in reviews:
+        user = review.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
         if login not in people.logins:
             continue
         body = review.get("body") or ""
@@ -3676,7 +3682,10 @@ def _review_objections(
         # Any BLOCK for this tuple from a person on the roster refuses,
         # including one hidden by formatting.
         _refuse_hidden_block(body, [], block)
-        if review.get("state") in ("APPROVED", "CHANGES_REQUESTED"):
+        state = review.get("state")
+        if state in ("APPROVED", "CHANGES_REQUESTED") or (
+            state == "DISMISSED" and approver is not None and login.casefold() == approver
+        ):
             review_id = review.get("id")
             _require(type(review_id) is int, "unreadable review id")
             key = (parse_ts(review.get("submitted_at")), review_id, review)
@@ -3686,6 +3695,8 @@ def _review_objections(
     for login, (_, review_id, review) in sorted(latest.items()):
         if review.get("state") == "CHANGES_REQUESTED":
             objections.append(f"{login} requests changes")
+        elif login == approver and review_id != approval_id and review.get("state") == "DISMISSED":
+            objections.append(f"{login} withdrew after the cited approval (dismissed)")
         elif login == approver and review_id != approval_id:
             objections.append(f"{login} approved again after the cited approval")
     return objections
