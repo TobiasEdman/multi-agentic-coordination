@@ -4361,7 +4361,9 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         # posted, on every route: an agent PASS published after it (the T2
         # relief route) must not outrank it. Only people's comments are
         # scanned from the first one; a Coordinator BLOCK keeps its ordering.
-        persons = {login.casefold() for login in people["objectors"]}
+        # The fixed owner always objects too, as everywhere else: a roster
+        # can add objectors but never removes one.
+        persons = {login.casefold() for login in (*people["objectors"], *TRUSTED_PRINCIPALS)}
         theirs = [
             comment for comment in later
             if isinstance(comment, dict) and isinstance(comment.get("user"), dict)

@@ -772,3 +772,20 @@ def test_a_persons_block_on_an_earlier_head_does_not_match_this_head(monkeypatch
         100, "highlunder", PERSON_BLOCK.replace(f"head={HEAD}", f"head={'9' * 40}"),
         at=tpl.NOW - timedelta(minutes=10))]]
     assert _agent_route_with_carrier(monkeypatch, 500)[:2] == (True, [])
+
+
+
+OWNER_ELSEWHERE = {"login": "highlunder", "role": "owner", "binding": "confirm"}
+
+
+@pytest.mark.parametrize("block_id", [100, 600], ids=["before-the-pass", "after-the-pass"])
+def test_the_fixed_owners_block_counts_even_if_the_roster_omits_the_owner(monkeypatch, jit_sources,
+                                                                         block_id):
+    """Both reviews of 91582ab, L2: the roster [highlunder (owner), thirdperson]
+    left TobiasEdman out of the scan from the first comment."""
+    git_backed_rosters(monkeypatch, {BASE: _roster(OWNER_ELSEWHERE, THIRD)}, agents_md=_tier(2))
+    jit_sources["pull_files"] = DOCS
+    jit_sources["comments"] = [[tpl._comment(block_id, "TobiasEdman", PERSON_BLOCK,
+                                             at=tpl.NOW - timedelta(minutes=10))]]
+    with pytest.raises(cp.ProtocolError, match="BLOCK"):
+        _agent_route_with_carrier(monkeypatch, 500)

@@ -362,6 +362,12 @@ MUTANTS = (
         '                not (line[0] == "BLOCK" and line[1] in work_object and line[2] in head),',
         '                not (line[0] == "BLOCK" and line[1] in work_object),',
     ),
+    (
+        'from-first-comment-scan-without-the-owner',
+        'src/agentic_task/comms_protocol.py',
+        '        persons = {login.casefold() for login in (*people["objectors"], *TRUSTED_PRINCIPALS)}\n',
+        '        persons = {login.casefold() for login in people["objectors"]}\n',
+    ),
 )
 
 
