@@ -11,6 +11,36 @@ from types import ModuleType
 import pytest
 
 
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "real_base_roster: read the people roster through the gate's own base reader "
+        "instead of the default empty protected base",
+    )
+
+
+@pytest.fixture(autouse=True)
+def _no_roster_on_the_protected_base(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every test runs against a protected base without a people roster.
+
+    That is the backward-compatible state (phase 1 of the human collaboration
+    plan): without a roster the gate keeps the single-owner rule, so tests
+    written before the roster existed see the gate they were written for and
+    their GitHub fakes are not asked for git objects they never modelled.
+    Tests of the roster itself opt out with ``@pytest.mark.real_base_roster``.
+    """
+    if request.node.get_closest_marker("real_base_roster") is not None:
+        return
+    from agentic_task import comms_protocol
+
+    monkeypatch.setattr(
+        comms_protocol, "protected_base_roster",
+        lambda repo, base_sha=None, *, reader=None, pull=None: None,
+    )
+
+
 @pytest.fixture
 def portable_rollout_runtime(
     request: pytest.FixtureRequest,

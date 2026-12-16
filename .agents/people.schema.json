@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/TobiasEdman/multi-agentic-coordination/.agents/people.schema.json",
+  "title": "People roster",
+  "description": "The people who review and approve in this repository. Read from the protected base commit only; a copy on a pull-request branch has no effect. The number of people (P) selects the review and landing rule: with no file or one person the single-person rule applies; with two or more, the landing approval is a formal GitHub review from a person other than the one who directed the writing agent. The merge gate parses this file with its own strict parser, which enforces the same shape plus three rules a schema cannot state: logins are distinct ignoring case, a fallback names another person on the roster, and at least one person is an owner.",
+  "type": "object",
+  "required": ["schema_version", "people"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "1" },
+    "_note": { "type": "string" },
+    "people": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/person" }
+    }
+  },
+  "$defs": {
+    "login": {
+      "type": "string",
+      "pattern": "^(?!.*--)[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$",
+      "description": "A GitHub login. Compared ignoring case, as GitHub resolves logins."
+    },
+    "person": {
+      "type": "object",
+      "required": ["login", "role", "binding"],
+      "additionalProperties": false,
+      "properties": {
+        "login": { "$ref": "#/$defs/login" },
+        "role": {
+          "enum": ["owner", "member"],
+          "description": "owner: answers for the repository and its roster. member: reviews and approves like any person on the roster."
+        },
+        "binding": {
+          "enum": ["confirm", "claim"],
+          "description": "How this person is bound as the one who directed a pull request (HC-D15). confirm: a pull-request comment from the person's own login whose only line is CONFIRM <owner/repo#number> head=<full head SHA> directed-by=<login>, posted before review of that head starts; a review cannot carry it. claim: an authenticated claim route; not yet supported by the gate, so a pull request directed by such a person cannot land while two or more people are on the roster."
+        },
+        "fallback": {
+          "$ref": "#/$defs/login",
+          "description": "Optional: another person on the roster who stands in when this person is away. Informational in phase 1; it grants no approval."
+        }
+      }
+    }
+  }
+}

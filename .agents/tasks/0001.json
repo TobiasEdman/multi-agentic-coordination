@@ -1,0 +1,65 @@
+{
+  "id": "0001",
+  "subject": "Human collaboration phase 1: roster and the P x V review rule",
+  "description": "Phase 1 of the human-to-human collaboration plan (studies human-collaboration/2026-12, plan section 3 and 8, phase1-brief.md, approved by the owner 2026-12-15). Branch agent/te/claude/hc-phase1-roster-rule. Registered pending, not claimed: the Coordinator App is not yet installed on this repository, so the App-backed claim route is unavailable until the owner adds the repository to the App's access.",
+  "status": "pending",
+  "goal": {
+    "schema_version": "1",
+    "objective": "A second person can review and approve changes in this repository, and the rule for what counts as an independent review and as the landing approval adapts to the number of people (P) on the repository's roster and the number of available agent vendors (V) it declares. With no roster, or a roster of one person, behaviour stays exactly as before.",
+    "scope": [
+      ".agents/README.md",
+      ".agents/people.json",
+      ".agents/people.schema.json",
+      ".agents/review-dispatch.schema.json",
+      ".agents/tasks/0001.json",
+      "docs/conventions-multi-agent.md",
+      "docs/headless-review.md",
+      "docs/people.md",
+      "scripts/people_rule_mutants.py",
+      "src/agentic_task/approval.py",
+      "src/agentic_task/cli.py",
+      "src/agentic_task/comms_protocol.py",
+      "src/agentic_task/doctor.py",
+      "src/agentic_task/people.py",
+      "src/agentic_task/review_dispatch.py",
+      "src/agentic_task/review_gate_reader.py",
+      "src/agentic_task/review_workflow_reads.py",
+      "tests/conftest.py",
+      "tests/test_people.py",
+      "tests/test_people_landing.py",
+      "tests/test_people_review_findings.py",
+      "tests/test_people_rule.py",
+      "tests/test_review_gate_reader.py"
+    ],
+    "acceptance_criteria": [
+      "A roster .agents/people.json with a schema lists each person's GitHub login, role and binding method (confirm or claim) and an optional fallback person; it is read from the protected base only and doctor validates it.",
+      "The trusted people are the base roster's logins; without a roster file the single owner TobiasEdman stays trusted.",
+      "The review-dispatch declaration accepts any runtime id, each entry may be marked unavailable, and V counts the available entries on the protected base.",
+      "The P x V rule of plan section 3 decides review independence and the landing approval; with P=1 or no roster every existing test stays green unchanged.",
+      "With P>=2 the landing approval is a formal GitHub review on the exact head from a roster person other than the directing person, carrying the canonical VERDICT line; an agent's review never lands a change.",
+      "The directing person is bound by an authenticated confirmation from that person's own login before review, never by a Requested-by trailer or a claim string alone; a PR attributed to another person cannot open the landing route.",
+      "A pull request that edits the roster cannot approve or land itself, because the roster is read from the protected base.",
+      "Mutants of the rule are caught by the tests."
+    ],
+    "non_goals": [
+      "Requests, reminders and the digest (phase 2); the board and handovers (phase 3).",
+      "agent-chat, the coordination service on ICE, institutional identity.",
+      "The claim binding method through the claim authority protocol (phase 2 unless it fits unchanged).",
+      "Open findings carried from publication (NOTICE in the wheel, legacy installs, PostgreSQL tests)."
+    ],
+    "constraints": [
+      "Never weaken an existing check in comms_protocol.py or approval.py.",
+      "No claim through the App route until the Coordinator App is installed on this repository.",
+      "comms_protocol.py stays a standalone payload: standard library and markdown_it only."
+    ]
+  },
+  "goal_sha256": "sha256:e428b9a1100f8cd58b8b7e74d63dcfcc0969bcd32e69f9a22c90594728b4ca08",
+  "claimed_by": null,
+  "runtime": null,
+  "claimed_at": null,
+  "completed_at": null,
+  "branch": "agent/te/claude/hc-phase1-roster-rule",
+  "pr": null,
+  "created_at": "2026-12-15T18:53:19Z",
+  "updated_at": "2026-12-15T20:55:36Z"
+}

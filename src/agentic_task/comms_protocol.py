@@ -90,6 +90,7 @@ class GateReader(Protocol):
     def check_runs(self, sha: str) -> list: ...
     def pull_view(self) -> dict: ...
     def rollup(self) -> list: ...
+    def git_object(self, kind: str, sha: str) -> dict: ...
     def live_base(self) -> dict: ...
     def compare(self, reviewed: str, live: str) -> dict: ...
     def files(self) -> list: ...
@@ -156,7 +157,6 @@ MERGE_GATE_CHECKS = (
     "verdict-provenance",
     "jit-freshness",
 )
-
 # A JIT snapshot older than this is not "just in time"; the merging agent
 # re-reads the primary source instead of trusting a stale reading.
 MAX_JIT_AGE_SECONDS = 300
@@ -423,7 +423,9 @@ def _replay_gate_transitions(
     return [gate_id for gate_id, is_open in state.items() if is_open]
 
 
-def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -> list[str]:
+def authenticated_gates(
+    work_object: str, *, reader: GateReader | None = None, base_sha: str | None = None,
+) -> list[str]:
     """Open gates for one work object, derived from the PRIMARY SOURCE.
 
     Gate declarations are published as canonical GATE lines on the work
@@ -461,6 +463,20 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
     """
     repo, number = _split_work_object(work_object)
     transitions: list[tuple[int, str, str, str]] = []
+    # "by human" is authenticated against the people on the protected base
+    # roster and the fixed owner, whose holds a roster never drops; read only
+    # once a carrier needs it.
+    principal_logins: list[tuple[str, ...]] = []
+
+    def principals() -> tuple[str, ...]:
+        if not principal_logins:
+            # Without a named base, the plain path reads the base branch of
+            # this pull request (not the default branch).
+            found = (principals_for(repo, base_sha, reader=reader) if base_sha is not None
+                     or reader is not None else principals_for(repo, pull=number))
+            principal_logins.append(Logins(dict.fromkeys(found + TRUSTED_PRINCIPALS)))
+        return principal_logins[0]
+
     for comment in (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments")):
         body = str(comment.get("body", ""))
         # Broad candidates only identify which authenticated history may be
@@ -506,7 +522,7 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
             (event, gate_id, runtime)
             for event, gate_id, line_object, runtime in matching
             if author
-            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
+            in (principals() if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
         ]
         if not authenticated:
             # Every matching line claims an identity this author does not hold.
@@ -530,7 +546,7 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
             for event, gate_id, line_object, runtime in visible
             if line_object == work_object
             and author
-            in (TRUSTED_PRINCIPALS if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
+            in (principals() if runtime == "human" else (RUNTIME_ACK_AUTHORS.get(runtime),))
         ]
         for view, read_field, pattern in views:
             # A canonical declaration is accounted for under ANY reading of its
@@ -550,7 +566,7 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
                 and line_object in read_field(work_object)
                 and author
                 in (
-                    TRUSTED_PRINCIPALS
+                    principals()
                     if runtime == "human"
                     else (RUNTIME_ACK_AUTHORS.get(runtime),)
                 )
@@ -566,7 +582,7 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
                 if event == "declared"
                 and author
                 in (
-                    TRUSTED_PRINCIPALS
+                    principals()
                     if runtime == "human"
                     else (RUNTIME_ACK_AUTHORS.get(runtime),)
                 )
@@ -590,7 +606,11 @@ def authenticated_gates(work_object: str, *, reader: GateReader | None = None) -
                 "authenticated history contains a hidden GATE declaration; refusing unknown gate state",
             )
         for event, gate_id, runtime in visible_authenticated:
-            transitions.append((comment_id, event, gate_id, runtime))
+            # A human hold belongs to the person who set it, not to the label
+            # "human": with two or more people only that person can clear it.
+            # No one else stands in for them, the owner included.
+            owner = f"human:{author.casefold()}" if runtime == "human" else runtime
+            transitions.append((comment_id, event, gate_id, owner))
     return _replay_gate_transitions(transitions, work_object)
 
 
@@ -1075,6 +1095,463 @@ def claim_status(records: list[dict], work_object: str) -> dict:
 # single canonical machine-readable line — never by substring prose.
 TRUSTED_COMMENT_AUTHORS = ("multi-agentic-coordinator[bot]",)
 TRUSTED_PRINCIPALS = ("TobiasEdman",)
+
+
+# Human collaboration, phase 1 (HC-F7): the people roster. A repository may
+# list the people who work in it in ``.agents/people.json``. Only the copy on
+# the protected base is ever authority; a copy on a pull-request branch is
+# data. This parser is the gate's own: strict, dependency-free (this module
+# is also installed as a standalone payload), and independent of the JSON
+# schema shipped beside the file, which documents the same shape for doctor.
+PEOPLE_PATH = ".agents/people.json"
+PERSON_ROLES = ("owner", "member")
+# HC-D15: how a person is bound as the one who directed a pull request.
+# ``confirm``: an authenticated comment or review from the person's own login
+# before review. ``claim``: an authenticated claim route (phase 2).
+PERSON_BINDINGS = ("confirm", "claim")
+_GITHUB_LOGIN_RE = re.compile(r"(?!.*--)[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\Z")
+_ROSTER_MAX_BYTES = 64 * 1024
+_ROSTER_MAX_PEOPLE = 64
+
+
+class Logins(tuple):
+    """GitHub logins. Membership ignores case, as GitHub resolves logins, so
+    a roster spelling that differs from GitHub's canonical case neither
+    drops that person's objections nor makes them a different person."""
+
+    def __contains__(self, login: object) -> bool:
+        if not isinstance(login, str):
+            return False
+        key = login.casefold()
+        return any(isinstance(known, str) and known.casefold() == key for known in self)
+
+
+@dataclass(frozen=True)
+class Person:
+    login: str
+    role: str
+    binding: str
+    fallback: str | None = None
+
+
+@dataclass(frozen=True)
+class Roster:
+    """A parsed roster. People are distinct GitHub accounts: logins compare
+    case-insensitively, as GitHub resolves them, so one account can never be
+    counted as two people."""
+
+    people: tuple[Person, ...]
+    sha256: str
+
+    @property
+    def size(self) -> int:
+        return len(self.people)
+
+    @property
+    def logins(self) -> Logins:
+        return Logins(person.login for person in self.people)
+
+    def person(self, login: object) -> Person | None:
+        if not isinstance(login, str) or not login:
+            return None
+        key = login.casefold()
+        for person in self.people:
+            if person.login.casefold() == key:
+                return person
+        return None
+
+
+def _reject_duplicate_keys(pairs: list) -> dict:
+    keys = [key for key, _ in pairs]
+    _require(len(keys) == len(set(keys)), "roster repeats a JSON key; refusing an ambiguous roster")
+    return dict(pairs)
+
+
+def parse_roster(data: bytes) -> Roster:
+    """Parse ``.agents/people.json`` bytes strictly, or raise ProtocolError."""
+    _require(isinstance(data, bytes), "roster must be bytes")
+    _require(len(data) <= _ROSTER_MAX_BYTES, "roster exceeds its size limit")
+    try:
+        raw = json.loads(data.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys)
+    except (UnicodeDecodeError, ValueError) as error:
+        if isinstance(error, ProtocolError):
+            raise
+        raise ProtocolError(f"roster is not valid JSON: {error}") from None
+    _require(isinstance(raw, dict), "roster must be a JSON object")
+    _require(
+        set(raw) <= {"schema_version", "_note", "people"} and {"schema_version", "people"} <= set(raw),
+        "roster has missing or unknown top-level keys",
+    )
+    _require(raw["schema_version"] == "1", "roster schema_version must be '1'")
+    _require(raw.get("_note") is None or isinstance(raw["_note"], str), "roster _note must be text")
+    entries = raw["people"]
+    _require(
+        isinstance(entries, list) and 1 <= len(entries) <= _ROSTER_MAX_PEOPLE,
+        f"roster people must be a list of 1 to {_ROSTER_MAX_PEOPLE} entries",
+    )
+    people: list[Person] = []
+    for index, entry in enumerate(entries):
+        _require(isinstance(entry, dict), f"roster person {index} must be an object")
+        _require(
+            set(entry) <= {"login", "role", "binding", "fallback"}
+            and {"login", "role", "binding"} <= set(entry),
+            f"roster person {index} has missing or unknown keys",
+        )
+        login, role, binding = entry["login"], entry["role"], entry["binding"]
+        fallback = entry.get("fallback")
+        _require(
+            isinstance(login, str) and _GITHUB_LOGIN_RE.match(login) is not None,
+            f"roster person {index} login is not a GitHub login",
+        )
+        _require(role in PERSON_ROLES, f"roster person {index} role must be one of {PERSON_ROLES}")
+        _require(
+            binding in PERSON_BINDINGS,
+            f"roster person {index} binding must be one of {PERSON_BINDINGS}",
+        )
+        _require(
+            fallback is None
+            or (isinstance(fallback, str) and _GITHUB_LOGIN_RE.match(fallback) is not None),
+            f"roster person {index} fallback is not a GitHub login",
+        )
+        people.append(Person(login=login, role=role, binding=binding, fallback=fallback))
+    folded = [person.login.casefold() for person in people]
+    _require(len(folded) == len(set(folded)), "roster lists one GitHub login more than once")
+    for person in people:
+        if person.fallback is not None:
+            _require(
+                person.fallback.casefold() in folded
+                and person.fallback.casefold() != person.login.casefold(),
+                f"roster fallback for {person.login} must be another person on the roster",
+            )
+    _require(any(person.role == "owner" for person in people), "roster names no owner")
+    return Roster(people=tuple(people), sha256=hashlib.sha256(data).hexdigest())
+
+
+_GIT_OBJECT_KINDS = ("commits", "trees", "blobs")
+_BASE_FILE_MAX_BYTES = 256 * 1024
+
+
+def _git_object(repo: str, kind: str, sha: str, reader: GateReader | None) -> dict:
+    """One authenticated git object read, bound to the SHA it was asked for."""
+    _require(kind in _GIT_OBJECT_KINDS, f"unsupported git object kind {kind!r}")
+    _require(isinstance(sha, str) and COMMIT_SHA_RE.match(sha) is not None,
+             f"git object id {sha!r} is not a full SHA")
+    data = (reader.git_object(kind, sha) if reader is not None
+            else _gh_json(["api", f"repos/{repo}/git/{kind}/{sha}"]))
+    _require(isinstance(data, dict) and data.get("sha") == sha,
+             f"git {kind} read does not identify {sha}")
+    return data
+
+
+def _tree_entry(tree: dict, name: str) -> dict | None:
+    """The named entry of a complete tree listing, or None when provably absent."""
+    entries = tree.get("tree")
+    _require(tree.get("truncated") is False and isinstance(entries, list),
+             "base tree listing is unreadable or truncated; absence is unprovable")
+    matches = [entry for entry in entries if isinstance(entry, dict) and entry.get("path") == name]
+    _require(len(matches) <= 1, f"base tree lists {name!r} more than once")
+    return matches[0] if matches else None
+
+
+def read_base_file(repo: str, base_sha: str, path: str, *, reader: GateReader | None = None) -> bytes | None:
+    """Bytes of ``path`` in commit ``base_sha``, or None when provably absent.
+
+    Walks the commit's trees through the git database API, so absence is a
+    complete listing that lacks the name, never a swallowed 404. The blob is
+    checked against its own git object id, so the bytes are the committed
+    bytes. Anything else unreadable raises: an unknown roster is not "no
+    roster".
+    """
+    validate_work_object(f"{repo}#1")
+    parts = path.split("/")
+    _require(all(part not in ("", ".", "..") for part in parts), f"unsafe base path {path!r}")
+    commit = _git_object(repo, "commits", base_sha, reader)
+    tree_ref = commit.get("tree")
+    _require(isinstance(tree_ref, dict), "base commit names no tree")
+    tree = _git_object(repo, "trees", str(tree_ref.get("sha")), reader)
+    for part in parts[:-1]:
+        entry = _tree_entry(tree, part)
+        if entry is None:
+            return None
+        _require(entry.get("type") == "tree" and entry.get("mode") == "040000",
+                 f"{part!r} in the base is not a directory")
+        tree = _git_object(repo, "trees", str(entry.get("sha")), reader)
+    entry = _tree_entry(tree, parts[-1])
+    if entry is None:
+        return None
+    _require(entry.get("type") == "blob" and entry.get("mode") in ("100644", "100755"),
+             f"{path} in the base is not a regular file")
+    size = entry.get("size")
+    _require(type(size) is int and 0 <= size <= _BASE_FILE_MAX_BYTES,
+             f"{path} in the base exceeds its size limit")
+    blob = _git_object(repo, "blobs", str(entry.get("sha")), reader)
+    _require(blob.get("encoding") == "base64" and isinstance(blob.get("content"), str),
+             f"{path} blob is not base64 content")
+    import base64
+    import binascii
+
+    try:
+        data = base64.b64decode("".join(blob["content"].split()), validate=True)
+    except (binascii.Error, ValueError):
+        raise ProtocolError(f"{path} blob content is not valid base64") from None
+    object_id = hashlib.sha1(b"blob %d\x00" % len(data) + data, usedforsecurity=False).hexdigest()
+    _require(object_id == entry.get("sha") and len(data) == size,
+             f"{path} blob bytes do not match their git object id")
+    return data
+
+
+def _protected_branch_tip(repo: str) -> str:
+    """The protected (default) branch tip of ``repo``, read from GitHub."""
+    info = _gh_json(["api", f"repos/{repo}"])
+    branch = info.get("default_branch") if isinstance(info, dict) else None
+    _require(isinstance(branch, str) and bool(branch), "repository default branch is unreadable")
+    ref = _gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(branch, safe='')}"])
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    _require(
+        isinstance(ref, dict) and ref.get("ref") == f"refs/heads/{branch}"
+        and isinstance(obj, dict) and obj.get("type") == "commit"
+        and isinstance(obj.get("sha"), str) and COMMIT_SHA_RE.match(obj["sha"]) is not None,
+        "protected branch tip is unreadable",
+    )
+    return obj["sha"]
+
+
+def _pull_base_tip(repo: str, pull: int) -> str:
+    """The tip of the branch pull request ``pull`` targets, read from GitHub."""
+    data = _gh_json(["api", f"repos/{repo}/pulls/{pull}"])
+    base = data.get("base") if isinstance(data, dict) else None
+    branch = base.get("ref") if isinstance(base, dict) else None
+    target = base.get("repo") if isinstance(base, dict) else None
+    _require(
+        isinstance(branch, str) and bool(branch)
+        and isinstance(target, dict) and target.get("full_name") == repo,
+        "pull request base branch is unreadable",
+    )
+    ref = _gh_json(["api", f"repos/{repo}/git/ref/heads/{quote(branch, safe='')}"])
+    obj = ref.get("object") if isinstance(ref, dict) else None
+    _require(
+        isinstance(ref, dict) and ref.get("ref") == f"refs/heads/{branch}"
+        and isinstance(obj, dict) and obj.get("type") == "commit"
+        and isinstance(obj.get("sha"), str) and COMMIT_SHA_RE.match(obj["sha"]) is not None,
+        "pull request base branch tip is unreadable",
+    )
+    return obj["sha"]
+
+
+def protected_base_roster(
+    repo: str, base_sha: str | None = None, *, reader: GateReader | None = None,
+    pull: int | None = None,
+) -> Roster | None:
+    """The roster on the protected base, or None when that base has none.
+
+    ``base_sha`` is the base the decision is about (a verdict's reviewed base,
+    the live base the gate read). Without one, the tip of the branch pull
+    request ``pull`` targets is read, or the default branch's when no pull
+    request is named. A pull request's head is never consulted, so a pull
+    request that edits the roster is judged by the roster it started from.
+    """
+    if base_sha is None:
+        _require(reader is None, "a reader-bound roster read needs an explicit base")
+        base_sha = _protected_branch_tip(repo) if pull is None else _pull_base_tip(repo, pull)
+    data = read_base_file(repo, base_sha, PEOPLE_PATH, reader=reader)
+    return None if data is None else parse_roster(data)
+
+
+def trusted_principals(roster: Roster | None) -> tuple[str, ...]:
+    """The logins whose own comments carry a person's authority: the roster's
+    people, or the single owner when the base has no roster."""
+    return roster.logins if roster is not None else Logins(TRUSTED_PRINCIPALS)
+
+
+def principals_for(
+    repo: str, base_sha: str | None = None, *, reader: GateReader | None = None,
+    pull: int | None = None,
+) -> tuple[str, ...]:
+    if pull is None:
+        return trusted_principals(protected_base_roster(repo, base_sha, reader=reader))
+    return trusted_principals(protected_base_roster(repo, base_sha, reader=reader, pull=pull))
+
+
+# The review and landing rule (plan section 3, HC-D13, no cool-off):
+#
+#   P=1, V=1   review: a fresh session with another model   landing: the one person
+#   P=1, V>=2  review: another vendor's agent                landing: the one person
+#   P>=2, V=1  review: another person's agent, or a fresh    landing: a person other than
+#              session with another model                    the one who directed the agent
+#   P>=2, V>=2 review: another person or another vendor      landing: as above
+#
+# With one person (or no roster) the rule is exactly the rule this module
+# enforced before the roster existed, at every tier. With two or more, T3
+# needs another person's approval for every change, docs-only included; at
+# T2 a change that touches documentation only (documentation_only below)
+# lands on an independent review, the cross-runtime agent PASS, without
+# another person's approval (the owner's answer, 2026-12-15). Otherwise an
+# agent's review never counts as the landing approval, because the landing
+# approval comes from a person (HC-D4). The tier is the repository's own
+# declaration in AGENTS.md on the protected base, never the pull request's.
+@dataclass(frozen=True)
+class PeopleRule:
+    """P people on the protected base roster (0 without one), V available
+    vendors, and the repository's cooperation tier (3 when undeclared)."""
+
+    people: int
+    vendors: int
+    tier: int = 3
+
+    def __post_init__(self) -> None:
+        _require(
+            type(self.people) is int and self.people >= 0
+            and type(self.vendors) is int and self.vendors >= 0,
+            "people rule counts must be non-negative integers",
+        )
+        _require(type(self.tier) is int and 0 <= self.tier <= 3,
+                 "people rule tier must be 0 to 3")
+
+    @property
+    def single_person(self) -> bool:
+        return self.people <= 1
+
+
+def review_counts(
+    rule: PeopleRule,
+    *,
+    other_runtime: bool,
+    other_person: bool,
+    other_vendor: bool,
+    other_model: bool,
+) -> bool:
+    """Whether a review counts as independent of the writing agent.
+
+    ``other_runtime`` is the check that held before the roster: with one
+    person it is the whole rule. ``other_person`` is true only when both
+    sides are bound to distinct people on the roster; an unknown person is
+    never another person.
+    """
+    if rule.single_person:
+        return other_runtime
+    if other_person:
+        return True
+    if rule.vendors >= 2:
+        return other_vendor
+    return other_model
+
+
+def landing_needs_other_person(rule: PeopleRule, *, docs_only: bool) -> bool:
+    """Whether landing needs a person other than the directing one.
+
+    Never with one person (the one-person routes apply). With two or more,
+    always, except a documentation-only change at tier 2, which lands on an
+    independent review. Tiers 0, 1 and 3 and an undeclared tier get no
+    relief."""
+    if rule.single_person:
+        return False
+    return not (rule.tier == 2 and docs_only is True)
+
+
+# Documentation for the T2 relief is an allow-list: prose file types (and
+# images under docs/), never in a dot-directory or dot-file (.claude/,
+# .github/, .agents/, .cursor/, .clinerules, ...), never an agent
+# instruction or ownership file, never under code, test, template, skill,
+# script or governance trees. Anything not allowed is not documentation.
+# Directories that are never documentation, at any depth (a plugin's
+# commands/ and agents/, a package's src/ or templates/), and docs/governance
+# anywhere.
+_NOT_DOCUMENTATION_DIRS = frozenset({
+    "src", "test", "tests", "templates", "skills", "scripts", "tools", "hooks", "deploy",
+    "deployment", "schemas", "migrations", "evals", "commands", "agents", "prompts", "rules",
+    "instructions", "plugins",
+})
+# Files agent runtimes read as instructions, and ownership files, by name at
+# any depth: AGENTS.md (Codex and others), AGENT.md (Amp), CLAUDE.md,
+# GEMINI.md, QWEN.md (Qwen Code), WARP.md (Warp), CRUSH.md (Crush),
+# CONVENTIONS.md (aider), JULES.md, OPENCODE.md, copilot-instructions.md.
+_INSTRUCTION_OR_OWNERSHIP_FILES = (
+    "agents.md", "agents.override.md", "agent.md", "claude.md", "claude.local.md", "codex.md",
+    "gemini.md", "mistral.md", "qwen.md", "warp.md", "crush.md", "conventions.md", "jules.md",
+    "opencode.md", "copilot-instructions.md", "skill.md", "codeowners",
+)
+# Name patterns with the same role (*.local.md; VS Code Copilot's
+# *.instructions.md, *.prompt.md, *.chatmode.md and *.agent.md).
+_INSTRUCTION_SUFFIXES = (".local.md", ".instructions.md", ".prompt.md", ".chatmode.md", ".agent.md")
+# Prose types anywhere outside the excluded trees; images only under docs/.
+# No .txt anywhere: requirements.txt and constraints.txt are configuration a
+# build installs from, at the top level and under docs/ alike.
+_PROSE_SUFFIXES = (".md", ".markdown", ".rst", ".adoc")
+_DOCS_ONLY_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+
+
+def is_documentation_path(path: object) -> bool:
+    """A changed path the T2 relief may treat as documentation."""
+    if not isinstance(path, str) or not path or path.startswith("/") or "\\" in path:
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    if any(part.startswith(".") for part in parts):
+        return False
+    folded = path.casefold()
+    name = parts[-1].casefold()
+    if name in _INSTRUCTION_OR_OWNERSHIP_FILES or name.endswith(_INSTRUCTION_SUFFIXES):
+        return False
+    directories = [part.casefold() for part in parts[:-1]]
+    if any(directory in _NOT_DOCUMENTATION_DIRS for directory in directories) or any(
+        pair == ("docs", "governance") for pair in zip(directories, directories[1:])
+    ):
+        return False
+    if name.endswith(_PROSE_SUFFIXES):
+        return True
+    return folded.startswith("docs/") and name.endswith(_DOCS_ONLY_SUFFIXES)
+
+
+def documentation_only(paths: object) -> bool:
+    """Every changed path is documentation; an empty or unreadable set is not."""
+    return isinstance(paths, list) and bool(paths) and all(map(is_documentation_path, paths))
+
+
+TIER_PATH = "AGENTS.md"
+_COOPERATION_TIER_RE = re.compile(r"^- \*\*Cooperation tier:\*\* ([0-3])\b", re.MULTILINE)
+
+
+def cooperation_tier(agents_md: bytes | None) -> int:
+    """The tier ``AGENTS.md`` declares, or 3 when it declares none or is
+    ambiguous: an undeclared tier gets no relief."""
+    if agents_md is None:
+        return 3
+    try:
+        text = agents_md.decode("utf-8")
+    except UnicodeDecodeError:
+        return 3
+    declared = _COOPERATION_TIER_RE.findall(text)
+    return int(declared[0]) if len(declared) == 1 else 3
+
+
+def landing_approval_counts(
+    rule: PeopleRule,
+    *,
+    roster_logins: object,
+    approver: object,
+    approver_type: object,
+    director: object,
+) -> bool:
+    """Whether a person's approval lands a change under two or more people.
+
+    The approver must be a GitHub user (never an App or bot: an agent's
+    review is never the landing approval) on the roster, the directing
+    person must be bound and on the roster, and they must be different
+    people, ignoring case as GitHub does. With one person this route does
+    not apply and is never satisfied; the single-person route applies.
+    """
+    if rule.single_person or not isinstance(roster_logins, (list, tuple)):
+        return False
+    folded = {login.casefold() for login in roster_logins if isinstance(login, str)}
+    return (
+        approver_type == "User"
+        and isinstance(approver, str)
+        and isinstance(director, str)
+        and approver.casefold() in folded
+        and director.casefold() in folded
+        and approver.casefold() != director.casefold()
+    )
 # Round 7: each runtime has its own authenticated GitHub identity — the
 # task-0007 reviewer Apps. Possession of the App's private key IS the
 # runtime identity; the bot login IS the only author whose "by <runtime>"
@@ -2315,8 +2792,16 @@ def _verify_principal_grant(record: dict) -> None:
     _require(
         comment.get("html_url") == ref, "principal evidence html_url does not exact-match the ref"
     )
+    # A grant scoped to a work object is judged by that repository's roster
+    # (its evidence must live on that object, checked below). An unscoped
+    # grant could live in any repository, whose roster its author may
+    # control, so it keeps the fixed owner, as before the roster.
+    if record.get("work_object") is not None:
+        principals = principals_for(_split_work_object(record["work_object"])[0])
+    else:
+        principals = Logins(TRUSTED_PRINCIPALS)
     _require(
-        comment.get("user", {}).get("login") in TRUSTED_PRINCIPALS,
+        comment.get("user", {}).get("login") in principals,
         f"principal evidence authored by {comment.get('user', {}).get('login')!r}, "
         f"not a trusted principal",
     )
@@ -2369,7 +2854,7 @@ def _verify_principal_grant(record: dict) -> None:
     thread = _gh_json_all(f"{issue_match.group(1)}/comments")
     carrier_id = int(match.group(2))
     for later in thread:
-        if later.get("user", {}).get("login") not in TRUSTED_PRINCIPALS:
+        if later.get("user", {}).get("login") not in principals:
             continue
         later_id = later.get("id")
         _require(type(later_id) is int and later_id > 0, "unreadable principal history comment id")
@@ -2748,7 +3233,61 @@ def evaluate_gate_readings(
         )
     if not independent:
         failures.append("independence")
+    failures.extend(_people_failures(jit, human_approval=human_approval))
     return (not failures, failures)
+
+
+def _people_failures(jit: dict, *, human_approval: bool) -> list[str]:
+    """The roster's part of the gate (plan section 3).
+
+    ``people`` is absent only from snapshots shaped before the roster
+    existed, which read as a base without one. When present it must be the
+    reading ``gh_jit_snapshot`` makes. With one person nothing is added.
+    P is the larger of the reviewed and the live roster. With two or more,
+    a roster change between the reviewed and the live base refuses (whatever
+    was reviewed was reviewed under another roster), an agent's PASS never
+    lands, and the human route needs an approval from a roster person other
+    than the bound directing person. A change between no roster and one
+    person keeps the one-person rule.
+    """
+    if "people" not in jit:
+        return []
+    people = jit["people"]
+    size = people.get("size") if isinstance(people, dict) else None
+    if type(size) is not int or size < 0:
+        return ["people"]
+    rule = PeopleRule(people=size, vendors=0)
+    if rule.single_person:
+        return []
+    failures: list[str] = []
+    if people.get("unchanged") is not True:
+        failures.append("roster-changed")
+    elif people.get("objections") != []:
+        failures.append("review-objection")
+    tier = people.get("tier", 3)
+    if type(tier) is not int or not 0 <= tier <= 3:
+        return failures + ["people"]
+    rule = PeopleRule(people=size, vendors=0, tier=tier)
+    if not human_approval and not landing_needs_other_person(
+        rule, docs_only=people.get("docs_only") is True,
+    ):
+        # T2, documentation only: the independent review (this cross-runtime
+        # PASS, already held to the independence check) lands the change.
+        return failures
+    landing = people.get("landing")
+    if not (
+        human_approval
+        and isinstance(landing, dict)
+        and landing_approval_counts(
+            rule,
+            roster_logins=people.get("logins"),
+            approver=landing.get("approver"),
+            approver_type=landing.get("approver_type"),
+            director=landing.get("director"),
+        )
+    ):
+        failures.append("landing-approval")
+    return failures
 
 
 def _gh_json(args: list[str]):
@@ -3025,6 +3564,298 @@ def _split_work_object(work_object: str) -> tuple[str, int]:
     return repo, int(number)
 
 
+def _review_ref(repo: str, number: int, ref: object) -> int | None:
+    """The review id when ``ref`` is a formal review URL on this exact PR."""
+    match = re.fullmatch(
+        rf"https://github\.com/{re.escape(repo)}/pull/{number}#pullrequestreview-([1-9][0-9]*)",
+        str(ref),
+    )
+    return None if match is None else int(match.group(1))
+
+
+def _verify_review_approval(verdict: dict, people: Roster) -> None:
+    """HC-D10: with two or more people the landing approval is a formal
+    GitHub review, APPROVED, on the exact reviewed head, submitted directly
+    by a person on the base roster, whose body is the canonical VERDICT line
+    naming ``reviewer=human``. Who directed the agent is checked separately
+    (``_landing_reading``): this proves only what the approver said."""
+    repo, number = _split_work_object(verdict["work_object"])
+    review_id = _review_ref(repo, number, verdict["durable_ref"])
+    _require(
+        review_id is not None,
+        "with two or more people on the roster the landing approval must be a formal "
+        "review URL on this exact PR",
+    )
+    review = _gh_json(["api", f"repos/{repo}/pulls/{number}/reviews/{review_id}"])
+    _require(isinstance(review, dict) and review.get("id") == review_id, "unreadable approval review")
+    _require(review.get("html_url") == str(verdict["durable_ref"]),
+             "approval review html_url does not exact-match durable_ref")
+    _require(review.get("pull_request_url") == f"https://api.github.com/repos/{repo}/pulls/{number}",
+             "approval review is not on the work object")
+    user = review.get("user")
+    _require(isinstance(user, dict) and isinstance(user.get("login"), str),
+             "unreadable approval review author identity")
+    _require(
+        verdict["reviewer_runtime"] == "human"
+        and verdict["author_runtime"] != "human"
+        and user["login"] in people.logins
+        and user.get("type") == "User",
+        "the landing approval must be submitted directly by a person on the roster",
+    )
+    _require(review.get("state") == "APPROVED", "the approval review is not an approval")
+    _require(review.get("commit_id") == verdict["head_sha"],
+             "the approval review is not on the reviewed head")
+    body = review.get("body") or ""
+    lines = _verdict_lines(body)
+    _refuse_hidden_block(body, lines, _expected_verdict_key(verdict))
+    _require(len(lines) == 1, "approval review must carry exactly one canonical VERDICT line")
+    decision, work_object, head, base_ref, base, reviewer, author = lines[0]
+    _require(
+        decision == verdict["decision"] and work_object == verdict["work_object"]
+        and head == verdict["head_sha"] and base_ref == verdict["base_ref_name"]
+        and base == verdict["base_sha"],
+        "canonical VERDICT line does not exact-match the claimed verdict",
+    )
+    _require(reviewer == verdict["reviewer_runtime"] and author == verdict["author_runtime"],
+             "canonical VERDICT line binds different reviewer/author roles than claimed")
+    _require(parse_ts(review.get("submitted_at")) == parse_ts(verdict["durable_ts"]),
+             "durable_ts does not match the review's server-side submitted_at")
+
+
+# HC-D15, the ``confirm`` method: the person who directed the writing agent
+# says so from their own login, on the pull request, for one exact head,
+# before review of that head starts. A new push needs a new confirmation.
+CONFIRM_LINE_RE = re.compile(
+    r"^CONFIRM (\S+) head=([0-9a-f]{40}) directed-by=(\S+)$", re.MULTILINE
+)
+# Any spelling of the trailer counts (after NFKC): "Requested by",
+# "Requested‐by" (U+2010), a fullwidth colon. A contradiction cannot be
+# avoided by spelling it differently.
+_REQUESTED_BY_RE = re.compile(r"^\W*requested[\W_]{0,3}by\s*:(.*)$", re.IGNORECASE | re.MULTILINE)
+_LOGIN_TOKEN_RE = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
+_PULL_COMMITS_CAP = 250
+
+
+def _bound_director(
+    work_object: str, head_sha: str, people: Roster, comments: list, review_started: datetime,
+) -> tuple[str | None, str]:
+    """The one person bound as having directed the writing agent, or None.
+
+    Bound only by an unedited issue comment from a roster person whose
+    binding is ``confirm``, posted directly (not through an App) strictly
+    before review of ``head_sha`` started, whose single line is
+    ``CONFIRM <work_object> head=<head_sha> directed-by=<their own login>``.
+    The head binds the confirmation to the content it vouches for: commits
+    pushed after it need a new confirmation, so nobody can approve their
+    own push under someone else's confirmation. A review cannot carry it:
+    the REST API shows no edit time for a review body, so a confirmation
+    added to an old review could not be told from one made in time. Two
+    people confirming is ambiguous and binds no one. Names in trailers,
+    branch prefixes or claim records never bind anyone.
+    """
+    confirmed: dict[str, str] = {}
+    for comment in comments:
+        _require(isinstance(comment, dict), "unreadable comment in confirmation history")
+        user = comment.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        person = people.person(login)
+        if person is None or login not in people.logins:
+            continue
+        body = comment.get("body")
+        _require(isinstance(body, str), "unreadable confirmation body")
+        lines = _decision_lines(body, CONFIRM_LINE_RE, "CONFIRM")
+        if not lines:
+            continue
+        line_object, line_head, directed_by = lines[0]
+        _require(
+            line_object == work_object and directed_by.casefold() == login.casefold(),
+            "a confirmation names another pull request or another person than its author",
+        )
+        _require(
+            parse_ts(comment.get("updated_at")) == parse_ts(comment.get("created_at")),
+            "a confirmation has been edited; who directed the agent is unprovable",
+        )
+        if (user.get("type") != "User" or comment.get("performed_via_github_app") is not None
+                or person.binding != "confirm"):
+            continue
+        if line_head != head_sha:
+            continue  # it vouches for another head: not this one
+        if parse_ts(comment.get("created_at")) >= review_started:
+            continue
+        confirmed[login.casefold()] = person.login
+    if len(confirmed) != 1:
+        return None, "no confirmation" if not confirmed else "more than one person confirmed"
+    return next(iter(confirmed.values())), "confirmed"
+
+
+def _review_objections(
+    verdict: dict, people: Roster, reviews: list, approval_id: int | None,
+) -> list[str]:
+    """Objections people on the roster made with formal reviews.
+
+    Under two or more people approvals are formal reviews, so objections
+    made the same way count: each roster person's latest decisive review
+    (APPROVED or CHANGES_REQUESTED, on any head; a comment-only review
+    decides nothing) must not request changes, and a canonical BLOCK for
+    this tuple in any roster person's review body refuses, as it does in a
+    comment. A dismissed review of someone else decides nothing, so a stale
+    request can be dismissed; but the approver's own latest review, of any
+    state including dismissed, must be the cited approval, so dismissing the
+    approver's withdrawal cannot revive the approval it withdrew. This does
+    not rely on GitHub's reviewDecision, which is empty unless the branch
+    requires reviews.
+    """
+    block = _expected_verdict_key(verdict)
+    latest: dict[str, tuple[datetime, int, dict]] = {}
+    approver: str | None = None
+    for review in reviews:
+        _require(isinstance(review, dict), "unreadable review in review history")
+        user = review.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if approval_id is not None and review.get("id") == approval_id and isinstance(login, str):
+            approver = login.casefold()
+    for review in reviews:
+        user = review.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if login not in people.logins:
+            continue
+        body = review.get("body") or ""
+        _require(isinstance(body, str), "unreadable review body")
+        # Any BLOCK for this tuple from a person on the roster refuses,
+        # including one hidden by formatting.
+        _refuse_hidden_block(body, [], block)
+        _refuse_person_block_on_head(body, verdict)
+        state = review.get("state")
+        if state in ("APPROVED", "CHANGES_REQUESTED") or (
+            state == "DISMISSED" and approver is not None and login.casefold() == approver
+        ):
+            review_id = review.get("id")
+            _require(type(review_id) is int, "unreadable review id")
+            key = (parse_ts(review.get("submitted_at")), review_id, review)
+            if login.casefold() not in latest or key[:2] > latest[login.casefold()][:2]:
+                latest[login.casefold()] = key
+    objections = []
+    for login, (_, review_id, review) in sorted(latest.items()):
+        if review.get("state") == "CHANGES_REQUESTED":
+            objections.append(f"{login} requests changes")
+        elif login == approver and review_id != approval_id and review.get("state") == "DISMISSED":
+            objections.append(f"{login} withdrew after the cited approval (dismissed)")
+        elif login == approver and review_id != approval_id:
+            objections.append(f"{login} approved again after the cited approval")
+    return objections
+
+
+def _refuse_person_block_on_head(body: str, verdict: dict) -> None:
+    """A roster person's BLOCK naming this work object and this head refuses,
+    whatever base or branch it names: the head's content is what they object
+    to, and a re-review on a newer base, or a carry-forward, must not let it
+    expire. A BLOCK on another head does not match, as verdict lines bind a
+    head; only a request for changes survives a push. Scans the same views
+    as the hidden-BLOCK check, with the base fields left open."""
+    for text, read_field, pattern in _refusal_views(body, _VERDICT_PAYLOAD_RE):
+        work_object, head = read_field(verdict["work_object"]), read_field(verdict["head_sha"])
+        for line in pattern.findall(text):
+            _require(
+                not (line[0] == "BLOCK" and line[1] in work_object and line[2] in head),
+                "a person's BLOCK names this head (on any base); refusing",
+            )
+
+
+def _review_started(
+    verdict: dict, people: Roster, reviews: list, comments: list, approved_at: datetime,
+) -> datetime:
+    """When review of the verdict's head started: the earliest of the
+    approval, every formal review of that head by a roster person or a
+    reviewer identity, and every VERDICT carrier for that head from a
+    trusted carrier, a reviewer runtime or a roster person. Reviews and
+    comments by anyone else are ignored, so an outsider cannot move it."""
+    head = verdict["head_sha"]
+    reviewers = set(TRUSTED_COMMENT_AUTHORS) | set(RUNTIME_ACK_AUTHORS.values())
+    started = approved_at
+    for review in reviews:
+        if not isinstance(review, dict) or review.get("commit_id") != head:
+            continue
+        if review.get("state") == "PENDING":
+            # GitHub lists the reading user's own unsubmitted review, without
+            # submitted_at. It is not a review anyone else can see yet.
+            continue
+        user = review.get("user")
+        login = user.get("login") if isinstance(user, dict) else None
+        if login in people.logins or login in reviewers:
+            started = min(started, parse_ts(review.get("submitted_at")))
+    for comment in comments:
+        user = comment.get("user") if isinstance(comment, dict) else None
+        login = user.get("login") if isinstance(user, dict) else None
+        if not (login in people.logins or login in reviewers):
+            continue
+        lines = _verdict_lines(str(comment.get("body") or ""), refuse_malformed=False)
+        if any(_verdict_fields(line)["head_sha"] == head for line in lines):
+            started = min(started, parse_ts(comment.get("created_at")))
+    return started
+
+
+def _attribution_agrees(director: str, people: Roster, commits: list) -> tuple[bool, str]:
+    """Every ``Requested-by:`` trailer in the pull request names the bound
+    directing person, by login, and no other roster person. A trailer is
+    never a binding by itself; it can only contradict one."""
+    _require(isinstance(commits, list), "unreadable pull request commits")
+    if len(commits) >= _PULL_COMMITS_CAP:
+        return False, "commit list may be truncated"
+    roster = {login.casefold() for login in people.logins}
+    for item in commits:
+        commit = item.get("commit") if isinstance(item, dict) else None
+        message = commit.get("message") if isinstance(commit, dict) else None
+        _require(isinstance(message, str), "unreadable pull request commit message")
+        for value in _REQUESTED_BY_RE.findall(unicodedata.normalize("NFKC", message)):
+            named = {token.casefold() for token in _LOGIN_TOKEN_RE.findall(value)} & roster
+            if named != {director.casefold()}:
+                return False, "a Requested-by trailer names someone other than the directing person"
+    return True, "agrees"
+
+
+def _landing_reading(
+    verdict: dict, people: Roster, comments: list, all_reviews: list,
+) -> dict | None:
+    """What the gate scores for a landing under two or more people.
+
+    Read with the plain authenticated GitHub reads only; the bounded reader
+    has no review, confirmation or commit reads yet, so a reader-bound gate
+    records nothing here and refuses the landing.
+    """
+    repo, number = _split_work_object(verdict["work_object"])
+    review_id = _review_ref(repo, number, verdict.get("durable_ref"))
+    if verdict.get("reviewer_runtime") != "human" or review_id is None:
+        return None
+    reviews = [
+        review for review in all_reviews
+        if isinstance(review, dict) and review.get("id") == review_id
+    ]
+    _require(len(reviews) == 1, "the approval review is absent or ambiguous in the review list")
+    review = reviews[0]
+    user = review.get("user") if isinstance(review.get("user"), dict) else {}
+    current = (
+        review.get("state") == "APPROVED"
+        and review.get("commit_id") == verdict["head_sha"]
+        and review.get("html_url") == verdict["durable_ref"]
+    )
+    director, director_evidence = _bound_director(
+        verdict["work_object"], verdict["head_sha"], people, comments,
+        _review_started(verdict, people, all_reviews, comments, parse_ts(review.get("submitted_at"))),
+    )
+    attribution, attribution_evidence = (False, "no directing person")
+    if director is not None:
+        attribution, attribution_evidence = _attribution_agrees(
+            director, people, _gh_json_all(f"repos/{repo}/pulls/{number}/commits"),
+        )
+    return {
+        "approver": user.get("login") if current else None,
+        "approver_type": user.get("type"),
+        "director": director if attribution else None,
+        "director_evidence": director_evidence,
+        "attribution": attribution_evidence,
+    }
+
+
 def verify_durable_verdict(verdict: dict, *, human_approval: bool = False, reader: GateReader | None = None) -> None:
     """Round 4 criterion 2: the durable carrier is fetched from GitHub and
     must be a comment on the verdict's own PR whose body carries the exact
@@ -3034,6 +3865,12 @@ def verify_durable_verdict(verdict: dict, *, human_approval: bool = False, reade
     _require(not (reader is not None and human_approval), "reader does not support human approval")
     validate_verdict(verdict)
     repo, number = _split_work_object(verdict["work_object"])
+    # The people who may approve are those on the reviewed base's roster.
+    # With two or more of them the approval record is a formal review (HC-D10).
+    people = protected_base_roster(repo, verdict["base_sha"]) if human_approval else None
+    if people is not None and people.size >= 2:
+        _verify_review_approval(verdict, people)
+        return
     match = re.match(
         rf"https://github\.com/{re.escape(repo)}/pull/{number}#issuecomment-(\d+)$",
         str(verdict["durable_ref"]),
@@ -3067,7 +3904,7 @@ def verify_durable_verdict(verdict: dict, *, human_approval: bool = False, reade
         _require(
             verdict["reviewer_runtime"] == "human"
             and verdict["author_runtime"] != "human"
-            and author in TRUSTED_PRINCIPALS
+            and author in trusted_principals(people)
             and user.get("type") == "User"
             and comment.get("performed_via_github_app") is None,
             "human approval must be authored directly by a trusted principal",
@@ -3120,6 +3957,20 @@ def human_approval_verdict(work_object: str, durable_ref: str) -> dict:
     This opt-in path needs an unedited principal comment on this exact PR.
     """
     repo, number = _split_work_object(work_object)
+    review = _review_ref(repo, number, durable_ref)
+    if review is not None:
+        # Two or more people: a formal review carries the approval. With one
+        # person verify_durable_verdict refuses it, as the comment URL rule did.
+        data = _gh_json(["api", f"repos/{repo}/pulls/{number}/reviews/{review}"])
+        _require(isinstance(data, dict), "unreadable human approval review")
+        lines = _verdict_lines(data.get("body") or "")
+        _require(len(lines) == 1, "human approval needs exactly one canonical VERDICT line")
+        verdict = _verdict_fields(lines[0])
+        _require(verdict["work_object"] == work_object and verdict["decision"] == "PASS",
+                 "human approval must PASS this exact work object")
+        verdict.update(durable_ref=durable_ref, durable_ts=data.get("submitted_at"))
+        verify_durable_verdict(verdict, human_approval=True)
+        return verdict
     match = re.fullmatch(
         rf"https://github\.com/{re.escape(repo)}/pull/{number}#issuecomment-([1-9][0-9]*)",
         durable_ref,
@@ -3157,7 +4008,7 @@ def _authenticated_comment(ref: str, actor: str, work_object: str, stamp: str) -
     )
     author = comment.get("user", {}).get("login")
     if actor == "human":
-        _require(author in TRUSTED_PRINCIPALS, f"evidence authored by {author!r}, not a principal")
+        _require(author in principals_for(obj_repo), f"evidence authored by {author!r}, not a principal")
     else:
         expected = RUNTIME_ACK_AUTHORS.get(actor)
         _require(
@@ -3250,7 +4101,7 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
     # the task-0007 reviewer App bot (or the principal, for human acks).
     if line_runtime == "human":
         _require(
-            author in TRUSTED_PRINCIPALS,
+            author in principals_for(obj_repo),
             f"human ack authored by {author!r}, not a trusted principal",
         )
     else:
@@ -3266,7 +4117,9 @@ def _verify_durable_ack(ack: dict, intent: dict) -> None:
     )
 
 
-def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
+def _later_block_count(
+    verdict: dict, comments: list, carrier_id: int, extra_objectors: tuple[str, ...] = (),
+) -> int:
     """Count source-bound canonical BLOCKs on the approved tuple.
 
     Counting uses the same carrier contract as verify_durable_verdict.
@@ -3278,7 +4131,11 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
     repo, number = _split_work_object(verdict["work_object"])
     expected = _expected_verdict_key(verdict)
     count = 0
-    objection_authors = set(RUNTIME_ACK_AUTHORS.values()) | set(TRUSTED_PRINCIPALS)
+    # People on a protected-base roster are objectors too. They are only ever
+    # added to the fixed set, so a roster can add vetoes but never remove one.
+    objection_authors = (
+        set(RUNTIME_ACK_AUTHORS.values()) | set(TRUSTED_PRINCIPALS) | set(extra_objectors)
+    )
     for comment in comments:
         _require(isinstance(comment, dict), "unreadable comment in later-verdict history")
         comment_id = comment.get("id")
@@ -3295,7 +4152,8 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
             isinstance(user, dict) and isinstance(user.get("login"), str) and bool(user["login"]),
             "later BLOCK carrier has unreadable author identity",
         )
-        if user["login"] not in set(TRUSTED_COMMENT_AUTHORS) | objection_authors:
+        if (user["login"] not in TRUSTED_COMMENT_AUTHORS
+                and user["login"] not in Logins(objection_authors)):
             continue
         # A trusted later comment may have held a BLOCK before an edit
         # removed the machine line. Check BEFORE parsing or tuple filtering.
@@ -3337,6 +4195,46 @@ def _later_block_count(verdict: dict, comments: list, carrier_id: int) -> int:
     return count
 
 
+def _base_rosters(
+    repo: str, reviewed_base: str, live_base: str, *, reader: GateReader | None = None,
+) -> tuple[Roster | None, Roster | None]:
+    """The rosters on the reviewed and on the live protected base (read once
+    when the base did not move). Never the head's copy."""
+    roster = protected_base_roster(repo, reviewed_base, reader=reader)
+    live = roster if live_base == reviewed_base else protected_base_roster(
+        repo, live_base, reader=reader,
+    )
+    return roster, live
+
+
+def _people_summary(roster: Roster | None, live: Roster | None) -> dict:
+    """What the evaluator scores. ``size`` is P: the larger of the people on
+    the reviewed base's roster and on the live base's roster (0 without
+    one). A change in force when the landing happens therefore applies the
+    two-person rule even to a verdict reviewed under one person."""
+    reviewed_size = 0 if roster is None else roster.size
+    live_size = 0 if live is None else live.size
+    digest = None if roster is None else roster.sha256
+    live_digest = None if live is None else live.sha256
+    return {
+        "size": max(reviewed_size, live_size),
+        "reviewed_size": reviewed_size,
+        "live_size": live_size,
+        "logins": list(trusted_principals(roster)),
+        "roster_sha256": digest,
+        "live_roster_sha256": live_digest,
+        "unchanged": digest == live_digest,
+        "objectors": list(dict.fromkeys(trusted_principals(roster) + trusted_principals(live))),
+    }
+
+
+def _people_reading(
+    repo: str, reviewed_base: str, live_base: str, *, reader: GateReader | None = None,
+) -> dict:
+    """The roster readings the gate scores, from the protected base only."""
+    return _people_summary(*_base_rosters(repo, reviewed_base, live_base, reader=reader))
+
+
 def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: list[str], *, reader: GateReader | None = None) -> dict:
     """Round 4 criterion 1: the JIT snapshot is constructed here, from
     authenticated ``gh`` responses, and stamped with this function's own
@@ -3368,7 +4266,13 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
     # posted in the same second as the PASS carrier is invisible to a
     # created_at comparison. Order by the immutable comment id instead, and
     # exclude the carrier itself rather than everything sharing its second.
-    carrier_id = int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
+    # A formal review carrier (two or more people) has an id from another
+    # sequence than issue comments, so it orders nothing among them: every
+    # comment is "later" and scanned.
+    carrier_id = (
+        0 if _review_ref(repo, number, verdict["durable_ref"]) is not None
+        else int(str(verdict["durable_ref"]).rsplit("-", 1)[-1])
+    )
     # A timestamp API filter can discard same-second records before id ordering
     # ever sees them. Fetch all pages and filter solely by immutable comment id.
     later = (reader.comments() if reader is not None else _gh_json_all(f"repos/{repo}/issues/{number}/comments"))
@@ -3428,9 +4332,63 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         for sha in list(base_carry_forward.get("bases") or []) + [base_object["sha"]]:
             if sha not in spanned:
                 spanned.append(sha)
-    later_blocks = sum(
-        _later_block_count(dict(verdict, base_sha=sha), later, carrier_id) for sha in spanned
+    # The people on the protected base: the roster the verdict's base carries
+    # and, when the base moved, the live one too. Never the head's copy.
+    reviewed_roster, live_roster = _base_rosters(
+        repo, verdict["base_sha"], base_object["sha"], reader=reader,
     )
+    people = _people_summary(reviewed_roster, live_roster)
+    if people["size"] >= 2 and people["unchanged"] and reader is None:
+        # Unchanged and two or more people: the reviewed roster is the one in
+        # force. Across a change the evaluator refuses without this reading.
+        # The bounded reader records none of it, so it never lands here.
+        reviews = _gh_json_all(f"repos/{repo}/pulls/{number}/reviews")
+        _require(isinstance(reviews, list), "unreadable pull request reviews")
+        people["objections"] = _review_objections(
+            verdict, reviewed_roster, reviews, _review_ref(repo, number, verdict["durable_ref"]),
+        )
+        tiers = {
+            cooperation_tier(read_base_file(repo, sha, TIER_PATH))
+            for sha in dict.fromkeys((verdict["base_sha"], base_object["sha"]))
+        }
+        # The relief needs both bases to declare exactly the same tier: a
+        # base at T0, T1 or T3 beside one at T2 gives no relief (scored 3).
+        people["tier"] = next(iter(tiers)) if len(tiers) == 1 else 3
+        # The reviewed head's own diff against the reviewed base, read by
+        # SHA: the pull request's live file list follows whatever head is
+        # pushed between reads, so it could vouch for a head never reviewed.
+        comparison = _gh_json(
+            ["api", f"repos/{repo}/compare/{verdict['base_sha']}...{verdict['head_sha']}"]
+        )
+        people["docs_only"] = documentation_only(_paths_of(
+            comparison.get("files") if isinstance(comparison, dict) else None,
+            cap=_COMPARE_FILE_CAP,
+        ))
+        people["landing"] = _landing_reading(verdict, reviewed_roster, later, reviews)
+    later_blocks = sum(
+        _later_block_count(
+            dict(verdict, base_sha=sha), later, carrier_id, tuple(people["objectors"]),
+        )
+        for sha in spanned
+    )
+    if people["size"] >= 2:
+        # With two or more people a person's BLOCK refuses whenever it was
+        # posted, on every route: an agent PASS published after it (the T2
+        # relief route) must not outrank it. Only people's comments are
+        # scanned from the first one; a Coordinator BLOCK keeps its ordering.
+        # The fixed owner always objects too, as everywhere else: a roster
+        # can add objectors but never removes one.
+        persons = {login.casefold() for login in (*people["objectors"], *TRUSTED_PRINCIPALS)}
+        theirs = [
+            comment for comment in later
+            if isinstance(comment, dict) and isinstance(comment.get("user"), dict)
+            and isinstance(comment["user"].get("login"), str)
+            and comment["user"]["login"].casefold() in persons
+        ]
+        for sha in spanned:
+            _later_block_count(dict(verdict, base_sha=sha), theirs, 0, tuple(people["objectors"]))
+        for comment in theirs:
+            _refuse_person_block_on_head(str(comment.get("body") or ""), verdict)
     if reader is not None:
         # Score the final authenticated observation as well as checking its
         # tuple. Discarding Q01 here could hide a new conflict/change request.
@@ -3450,6 +4408,7 @@ def gh_jit_snapshot(verdict: dict, merger_runtime: str, open_declared_gates: lis
         "open_declared_gates": list(open_declared_gates),
         "checks": checks,
         "merger_runtime": merger_runtime,
+        "people": people,
         "read_at": read_at,
     }
 
@@ -3786,7 +4745,10 @@ def _merge_gate_reading(
             None,
         )
     merger_runtime = runtime_credential["runtime"]
-    declared = (authenticated_gates(verdict["work_object"], reader=reader) if reader is not None
+    # A reader-bound read names the reviewed base; the plain path reads the
+    # tip of this pull request's base branch.
+    declared = (authenticated_gates(verdict["work_object"], reader=reader,
+                                    base_sha=verdict["base_sha"]) if reader is not None
                 else authenticated_gates(verdict["work_object"]))
     jit = (gh_jit_snapshot(verdict, merger_runtime, declared, reader=reader) if reader is not None
            else gh_jit_snapshot(verdict, merger_runtime, declared))
@@ -3799,6 +4761,7 @@ def _merge_gate_reading(
                  "unreadable previously observed BLOCK count")
         history_blocks = _later_block_count(
             verdict, _gh_json_all(f"repos/{repo}/issues/{number}/comments"), 0,
+            tuple(jit.get("people", {}).get("objectors", ())),
         )
         # A comment disappearing between reads cannot erase an observed veto.
         jit["later_blocks"] = max(observed_blocks, history_blocks)
@@ -5614,6 +6577,25 @@ _GATE_REMEDIES = {
     "independence": (
         "Reviewer: route integration to the authenticated reviewer runtime "
         "different from the author."
+    ),
+    "people": (
+        "Maintainer: the roster reading is malformed; read the protected base's "
+        ".agents/people.json again and fix it there through a reviewed change."
+    ),
+    "roster-changed": (
+        "Reviewer: the roster changed between the reviewed and the live base; "
+        "review again against the current base before integration."
+    ),
+    "review-objection": (
+        "People on the roster: a person on the roster requests changes, or the approver "
+        "approved again after the cited approval. Resolve the request, or cite the latest "
+        "approval, before integration."
+    ),
+    "landing-approval": (
+        "People on the roster: with two or more people an agent's review never lands "
+        "a change. The directing person confirms the pull request first; then a person "
+        "other than them approves the exact head with a formal review carrying the "
+        "VERDICT line, and the author runtime integrates with --human-approval."
     ),
     "verdict-provenance": (
         "Reviewer: verify the durable verdict timestamp and read GitHub again "

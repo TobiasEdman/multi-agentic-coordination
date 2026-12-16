@@ -99,6 +99,17 @@ The Claude CLI reports a cost for each run under the subscription too, and
 the journal records it. Claude runs on Opus: the `opus` alias, which follows
 the newest Opus release, unless the declaration names another `model`.
 
+The declaration may name any runtime, so it also records which agent
+vendors the repository works with. An entry with `"available": false` runs
+nothing headless and needs no lenses or caps; an optional `vendor` groups two
+runtimes of one vendor, and an optional `command` names the command looked
+for on the PATH. V in the review rule ([`people.md`](people.md)) is the
+number of distinct declared vendors whose command the reviewing session's
+PATH holds (`shutil.which`, never run); each run records it as
+`vendor_probe` in its journal attempt. Only `claude` and `codex` are
+launched headless; caps of any other entry are never enforced, because it
+never runs here.
+
 This file is the per-repository answer to plan decision 8 (may the other
 vendor review private code) for the headless path. A repository without it
 runs nothing headless.

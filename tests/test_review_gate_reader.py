@@ -293,6 +293,16 @@ class SyntheticGitHub:
             data = deepcopy(self.comparison)
         elif path == PREFIX + "/git/commits/" + MERGE:
             data = {"sha": MERGE, "parents": [{"sha": s} for s in self.parents]}
+        elif path in (PREFIX + "/git/commits/" + BASE, PREFIX + "/git/commits/" + LIVE):
+            # The protected base as git objects, for the gate's roster read: a
+            # tree without .agents/, i.e. a repository with no people roster.
+            # In-process tests never reach this (tests/conftest.py stands in
+            # for the read); the packaged subprocess does.
+            data = {"sha": path.rsplit("/", 1)[1], "tree": {"sha": "5" * 40}}
+        elif path == PREFIX + "/git/trees/" + "5" * 40:
+            data = {"sha": "5" * 40, "truncated": False, "tree": [
+                {"path": "README.md", "mode": "100644", "type": "blob", "sha": "6" * 40, "size": 2},
+            ]}
         elif path.startswith(PREFIX + "/issues/comments/"):
             identifier = int(path.rsplit("/", 1)[1])
             history = self.histories[0]

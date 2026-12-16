@@ -696,6 +696,16 @@ class VerifiedGateReader:
         return data
 
     @_evidence_read
+    def git_object(self, kind: str, sha: str) -> dict:
+        """A commit, tree or blob of the target repository, by full SHA only.
+
+        Used to read the protected base's roster; the caller walks from a base
+        commit it already holds and checks every object id it is given back.
+        """
+        _require(kind in ("commits", "trees", "blobs") and _sha(sha), "invalid git object read")
+        return self._get(self._path(f"/git/{kind}/{sha}"))
+
+    @_evidence_read
     def commit(self, sha: str) -> dict:
         _require(
             self._allowed_merge is not None and sha == self._allowed_merge,

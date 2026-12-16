@@ -440,6 +440,13 @@ def check_channels(repo: Path) -> list[Finding]:
     ]
 
 
+def check_people(repo: Path) -> list[Finding]:
+    """The roster in the checkout parses under the gate's own rules."""
+    from agentic_task.people import roster_problems
+
+    return [Finding(severity, code, message) for severity, code, message in roster_problems(repo)]
+
+
 def run_doctor(repo: Path) -> list[Finding]:
     findings: list[Finding] = []
     findings.extend(check_workflow_pinning(repo))
@@ -447,6 +454,7 @@ def run_doctor(repo: Path) -> list[Finding]:
     findings.extend(check_toolchain_provenance(repo))
     findings.extend(check_branch_and_trailers(repo))
     findings.extend(check_channels(repo))
+    findings.extend(check_people(repo))
     return findings
 
 
