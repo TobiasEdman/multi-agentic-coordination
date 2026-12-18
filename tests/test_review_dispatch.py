@@ -330,6 +330,82 @@ def test_missing_declaration_or_runtime_skips_with_the_reason(repo):
     assert found[0][2] == "declaration unusable: boom"
 
 
+# --- issue #2: why a pull request is not a request ------------------------ #
+
+
+@pytest.mark.parametrize(
+    "row_extra,kwargs,expected",
+    [
+        pytest.param({}, {}, None, id="a-request"),
+        pytest.param({}, {"runtime": "codex"}, "addressed to claude, not codex", id="other-runtime"),
+        pytest.param({"author_runtime": None, "head_ref": "feature/x"}, {},
+                     "the branch name 'feature/x' declares no author runtime; the forms read are "
+                     "agent/<initials>/<runtime>/<slug> and <initials>/<runtime>/<slug>", id="undeclared-author"),
+        pytest.param({"author_runtime": "mistral"}, {},
+                     "the author runtime 'mistral' is not one the dispatcher can address",
+                     id="author-from-a-verdict-outside-the-registry"),
+        pytest.param({"reviewer_runtime": None}, {}, "no reviewer runtime other than codex can be derived",
+                     id="no-reviewer"),
+        pytest.param({"reviewer_runtime": "codex"}, {}, "blockers no_verdict", id="same-runtime-never-a-request"),
+        pytest.param({"reviewer_runtime": "codex", "blockers": ["verdict_unverified", "verdict_not_independent"],
+                      "next_action": "x"}, {},
+                     "blockers verdict_unverified, verdict_not_independent; next: x", id="same-runtime-verdict"),
+        pytest.param({"reviewer_runtime": "codex", "blockers": []}, {},
+                     "codex is named as both reviewer and author; no independent review stands",
+                     id="same-runtime-nothing-else"),
+        pytest.param({"base_tip": None}, {}, "the live base tip could not be read", id="base-tip"),
+        pytest.param({"head_sha": "short"}, {}, "the head SHA is unreadable", id="head-sha"),
+        pytest.param({"blockers": ["protection_unverified", "no_verdict"], "base_protected": None}, {},
+                     "the base branch's protection could not be read; an unreadable reading is never "
+                     "read as unprotected", id="protection-unreadable"),
+        pytest.param({"blockers": ["protection_unverified", "no_verdict"], "base_protected": False}, {},
+                     "the base branch reports no protection, so integrate would refuse this pull request; "
+                     "no review is dispatched", id="unprotected"),
+        pytest.param({"blockers": ["protection_unverified", "no_verdict"], "base_protected": True,
+                      "next_action": "x"}, {},
+                     "blockers protection_unverified, no_verdict; next: x", id="protected-yet-blocked"),
+        pytest.param({"blockers": []}, {},
+                     "nothing blocks it: a verified verdict stands and the next step is to integrate", id="ready"),
+        pytest.param({"blockers": ["no_verdict", "behind_base"], "next_action": "bring main into the branch"}, {},
+                     "blockers no_verdict, behind_base; next: bring main into the branch", id="behind-base"),
+        pytest.param({"blockers": ["verdict_head_stale"]}, {}, "blockers verdict_head_stale", id="no-next-action"),
+    ],
+)
+def test_why_not_a_request_explains_every_silent_skip(repo, row_extra, kwargs, expected):
+    """One sentence per way a row fails to be a request. ``pending_requests``
+    filters through this function, so the two cannot drift apart; the test
+    below checks that they agree on a mixed queue."""
+    row = _row(repo)
+    row.update(row_extra)
+    assert rd.why_not_a_request(row, **kwargs) == expected
+
+
+def test_pending_requests_and_the_explanation_partition_the_queue(repo):
+    """Mutant: a second filter in ``pending_requests`` (the first revision had
+    one) that admits or drops a row the explanation reads the other way."""
+    declaration = rd.load_declaration(repo.root, repo.base)
+    rows = [
+        _row(repo, number=1),
+        _row(repo, number=2, blockers=("no_verdict", "behind_base")),
+        _row(repo, number=3, author=None, head_ref="feature/x"),
+        _row(repo, number=4, base_tip=None),
+        _row(repo, number=5, blockers=("protection_unverified", "no_verdict"), base_protected=False),
+    ]
+    found = {r.number for r, _d, _s in rd.pending_requests(rows, owner="owner", repository="repo",
+                                                           declaration_for=lambda sha: declaration)}
+    explained = {row["number"] for row in rows if rd.why_not_a_request(row) is not None}
+    assert found == {1} and explained == {2, 3, 4, 5}
+
+
+def test_a_request_carries_its_head_branch_name(repo):
+    """Mutant: ``head_ref`` dropped from ``Request`` or from the result row."""
+    declaration = rd.load_declaration(repo.root, repo.base)
+    (request, _d, _s), = rd.pending_requests([_row(repo, head_ref="agent/te/codex/thing")], owner="owner",
+                                             repository="repo", declaration_for=lambda sha: declaration)
+    assert request.head_ref == "agent/te/codex/thing"
+    assert rd._row(request, "pending", None)["head_ref"] == "agent/te/codex/thing"
+
+
 # --- binary resolution and precheck -------------------------------------- #
 
 
@@ -1175,6 +1251,61 @@ def test_cli_text_output_prints_each_row_and_what_a_dry_run_would_run(repo, monk
         f"      quality: {shlex.join(pending['commands']['quality'])}",
         f"#8    claude/quality head={repo.head[:12]} skipped: not allowed",
     ]
+
+
+def test_cli_says_why_each_pull_request_is_not_a_request(repo, monkeypatch):
+    """Issue #2: "no request is waiting for a headless review" was the whole
+    output for a repository with three causes. Mutant: the header alone; the
+    explanations missing from the JSON output."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    rows = [
+        _row(repo, number=11, author=None, reviewer=None, head_ref="te/claude/measure"),
+        _row(repo, number=10, blockers=("protection_unverified", "no_verdict"), base_protected=None),
+        _row(repo, number=6, blockers=("no_verdict", "behind_base"), next_action="bring main into the branch"),
+    ]
+    monkeypatch.setattr(queue_state, "read_queue", lambda owner, repository, repo_root: rows)
+    monkeypatch.setenv("HOME", str(repo.home))
+    arguments = ["dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--dry-run"]
+    result = CliRunner().invoke(cli_module.app, arguments)
+    assert result.exit_code == 0, result.output
+    assert result.output.splitlines() == [
+        "no request is waiting for a headless review",
+        "      #11 te/claude/measure: the branch name 'te/claude/measure' declares no author runtime; "
+        "the forms read are agent/<initials>/<runtime>/<slug> and <initials>/<runtime>/<slug>",
+        "      #10: the base branch's protection could not be read; an unreadable reading is never "
+        "read as unprotected",
+        "      #6: blockers no_verdict, behind_base; next: bring main into the branch",
+    ]
+    as_json = json.loads(CliRunner().invoke(cli_module.app, [*arguments, "--json"]).output)
+    assert [(row["number"], row["state"]) for row in as_json] == [
+        (11, "not-a-request"), (10, "not-a-request"), (6, "not-a-request"),
+    ]
+    assert as_json[0]["head_ref"] == "te/claude/measure" and as_json[2]["reason"].startswith("blockers")
+
+
+def test_cli_explains_the_other_pull_requests_beside_a_request(repo, monkeypatch):
+    """Mutant (the first revision): explanations printed only when no request
+    exists, so one request silenced every other pull request."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    rows = [_row(repo), _row(repo, number=6, blockers=("no_verdict", "behind_base"))]
+    monkeypatch.setattr(queue_state, "read_queue", lambda owner, repository, repo_root: rows)
+    monkeypatch.setattr(rd, "precheck", lambda runtime, config, runner=None, binary=None: rd.RuntimeIdentity(
+        runtime, "/x/" + runtime, "2.1.293"))
+    monkeypatch.delenv("AGENTIC_GITHUB_INSTALLATION_ID", raising=False)
+    monkeypatch.setenv("HOME", str(repo.home))
+    arguments = ["dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--dry-run"]
+    text = CliRunner().invoke(cli_module.app, arguments)
+    assert text.exit_code == 0, text.output
+    lines = text.output.splitlines()
+    assert lines[0].startswith("#7    claude/quality") and "no request is waiting" not in text.output
+    # A header separates the explanations from the dry-run block above them.
+    assert lines[-2:] == ["not a request:", "      #6: blockers no_verdict, behind_base"]
+    pending, other = json.loads(CliRunner().invoke(cli_module.app, [*arguments, "--json"]).output)
+    assert pending["state"] == "pending" and (other["number"], other["state"]) == (6, "not-a-request")
 
 
 def test_an_unreadable_repository_identity_is_a_refusal_not_a_crash(repo, monkeypatch):

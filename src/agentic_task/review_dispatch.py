@@ -146,6 +146,8 @@ class Request:
     # one canonical verdict, never one verdict per lens: the gate takes the
     # latest PASS, so a per-lens PASS after a per-lens BLOCK would win.
     lenses: tuple[str, ...]
+    # The head branch name, for the operator's report and the journal.
+    head_ref: Optional[str] = None
 
     @property
     def slug(self) -> str:
@@ -294,6 +296,61 @@ def load_declaration(
     return Declaration(raw=raw, sha256=_sha256(raw_bytes))
 
 
+def _is_sha(value: object) -> bool:
+    return isinstance(value, str) and _SHA_RE.fullmatch(value) is not None
+
+
+def why_not_a_request(row: Mapping[str, Any], *, runtime: Optional[str] = None) -> Optional[str]:
+    """One line on why ``row`` is not a request, or None when it is one.
+
+    ``pending_requests`` uses this as its filter, so the two cannot disagree:
+    a request is reported by the dispatcher with its own state, and every
+    other open pull request is named here, for the operator who otherwise
+    reads "no request is waiting" and has to find out why in the source
+    (issue #2).
+    """
+    reviewer = row.get("reviewer_runtime")
+    author = row.get("author_runtime")
+    if runtime is not None and reviewer != runtime:
+        return f"addressed to {reviewer or 'nobody'}, not {runtime}"
+    if author is None:
+        return (
+            f"the branch name {str(row.get('head_ref') or '')!r} declares no author runtime; the "
+            "forms read are agent/<initials>/<runtime>/<slug> and <initials>/<runtime>/<slug>"
+        )
+    if author not in RUNTIMES:
+        return f"the author runtime {author!r} is not one the dispatcher can address"
+    if reviewer not in RUNTIMES:
+        return f"no reviewer runtime other than {author} can be derived"
+    if not _is_sha(row.get("base_tip")):
+        return "the live base tip could not be read"
+    if not _is_sha(row.get("head_sha")):
+        return "the head SHA is unreadable"
+    # A trusted verdict can name one runtime in both roles; the blockers then
+    # say so (``verdict_not_independent``), and the row is never a request.
+    independent = reviewer != author
+    blockers = tuple(row.get("blockers") or ())
+    if independent and blockers == ("no_verdict",):
+        return None
+    if blockers == ("protection_unverified", "no_verdict"):
+        if row.get("base_protected") is None:
+            return (
+                "the base branch's protection could not be read; an unreadable reading is never "
+                "read as unprotected"
+            )
+        if row.get("base_protected") is False:
+            return (
+                "the base branch reports no protection, so integrate would refuse this pull "
+                "request; no review is dispatched"
+            )
+    if not blockers:
+        if not independent:
+            return f"{author} is named as both reviewer and author; no independent review stands"
+        return "nothing blocks it: a verified verdict stands and the next step is to integrate"
+    detail = f"; next: {row['next_action']}" if row.get("next_action") else ""
+    return "blockers " + ", ".join(blockers) + detail
+
+
 def pending_requests(
     rows: Sequence[Mapping[str, Any]],
     *,
@@ -308,23 +365,18 @@ def pending_requests(
     head is current, the base is current and nothing else stands in the way.
     A row that is behind its base, or carries a verdict, is not a request;
     reviewing it would bind a verdict to a tuple ``integrate`` cannot use.
+    The filter is :func:`why_not_a_request`, which also explains each row it
+    drops.
     """
     out: list[tuple[Request, Optional[Declaration], Optional[str]]] = []
     for row in rows:
-        reviewer = row.get("reviewer_runtime")
-        author = row.get("author_runtime")
-        if runtime is not None and reviewer != runtime:
+        if why_not_a_request(row, runtime=runtime) is not None:
             continue
-        if reviewer not in RUNTIMES or author not in RUNTIMES or reviewer == author:
-            continue
-        base_sha = row.get("base_tip")
-        head_sha = row.get("head_sha")
-        if not isinstance(base_sha, str) or not _SHA_RE.match(base_sha):
-            continue
-        if not isinstance(head_sha, str) or not _SHA_RE.match(head_sha):
-            continue
-        if list(row.get("blockers") or []) != ["no_verdict"]:
-            continue
+        reviewer = str(row["reviewer_runtime"])
+        author = str(row["author_runtime"])
+        base_sha = str(row["base_tip"])
+        head_sha = str(row["head_sha"])
+        head_ref = row.get("head_ref")
         try:
             declaration = declaration_for(base_sha)
         except DispatchError as exc:
@@ -342,6 +394,7 @@ def pending_requests(
             owner=owner, repository=repository, number=int(row["number"]),
             head_sha=head_sha, base_ref=str(row.get("base_ref") or "main"), base_sha=base_sha,
             runtime=reviewer, author_runtime=author, lenses=lenses,
+            head_ref=head_ref if isinstance(head_ref, str) else None,
         )
         out.append((request, declaration, reason))
     return out
@@ -1035,7 +1088,7 @@ def _gh_pull(slug: str, number: int) -> Mapping[str, Any]:
 def _gh_live_base(slug: str, base_ref: str) -> str:
     value = cp._gh_json(["api", f"repos/{slug}/git/ref/heads/{base_ref}"])
     sha = (value.get("object") or {}).get("sha") if isinstance(value, Mapping) else None
-    if not isinstance(sha, str) or not _SHA_RE.match(sha):
+    if not _is_sha(sha):
         raise DispatchError("unreadable live base")
     return sha
 
@@ -1229,8 +1282,9 @@ class DispatchContext:
 
 def _row(request: Request, state: str, reason: Optional[str], **extra: Any) -> dict[str, Any]:
     value = {
-        "number": request.number, "head_sha": request.head_sha, "base_sha": request.base_sha,
-        "runtime": request.runtime, "lenses": list(request.lenses), "state": state, "reason": reason,
+        "number": request.number, "head_ref": request.head_ref, "head_sha": request.head_sha,
+        "base_sha": request.base_sha, "runtime": request.runtime, "lenses": list(request.lenses),
+        "state": state, "reason": reason,
     }
     value.update(extra)
     return value

@@ -474,7 +474,8 @@ def dispatch_command(
     verdict and whose reviewer runtime the repository's declaration on the
     protected base allows to review headless. Findings and the verdict are
     posted through the Coordinator App; nothing is claimed, edited, pushed
-    or integrated.
+    or integrated. Every open pull request that is not a request is listed
+    with the reason, in text and in JSON.
     """
     from agentic_task import review_dispatch as rd
     from agentic_task.queue_state import QueueReadError, read_queue
@@ -511,8 +512,23 @@ def dispatch_command(
     except rd.DispatchError as error:
         typer.echo(f"dispatch refused: {error}", err=True)
         raise typer.Exit(code=2) from None
+    # Every open pull request that is not a request, and why: the answer used
+    # to need the source (issue #2). Requests carry their own state above.
+    reported = {row["number"] for row in results}
+    explained = []
+    for row in rows:
+        if row.get("number") in reported:
+            continue
+        reason = rd.why_not_a_request(row, runtime=runtime)
+        if reason is None:
+            continue
+        explained.append({
+            "number": row["number"], "head_ref": row.get("head_ref"), "head_sha": row.get("head_sha"),
+            "runtime": row.get("reviewer_runtime"), "lenses": [], "state": "not-a-request",
+            "reason": reason,
+        })
     if as_json:
-        typer.echo(json.dumps(results, indent=2, sort_keys=True))
+        typer.echo(json.dumps([*results, *explained], indent=2, sort_keys=True))
         return
     if not results:
         typer.echo("no request is waiting for a headless review")
@@ -527,6 +543,11 @@ def dispatch_command(
             typer.echo(f"      worktree {row['worktree']}")
             for lens, command in row["commands"].items():
                 typer.echo(f"      {lens}: {shlex.join(command)}")
+    if explained and results:
+        typer.echo("not a request:")
+    for row in explained:
+        ref = f" {row['head_ref']}" if row.get("head_ref") else ""
+        typer.echo(f"      #{row['number']}{ref}: {row['reason']}")
 
 
 @app.command()

@@ -18,7 +18,9 @@ gets a posted verdict without anyone keeping a session open.
    queue`. A request exists only for a row whose sole blocker is
    `no_verdict`: head current, base current, no verdict yet, and a reviewer
    runtime that differs from the author runtime. A PR that is behind its base
-   is not a request; a verdict on it could not be used by `integrate`.
+   is not a request; a verdict on it could not be used by `integrate`. Every
+   open PR that is not a request is listed with the reason, in text and in
+   JSON, so the output says why whenever an open PR yields no run.
 2. Reads `.agents/review-dispatch.json` from the protected base commit, never
    from the working tree or the PR branch. No file, or no entry for the
    runtime, means no run for that runtime, with the reason in the report.
