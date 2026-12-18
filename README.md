@@ -2,6 +2,10 @@
 
 Vendor-neutral toolkit for multi-agent collaborative coding — writer/reviewer pattern, branch-per-agent, file-locks, multi-vendor attribution. Implementation home for the Tier 2 plan; the spec lives at [`docs/specs/tier2_multi_agent.md`](docs/specs/tier2_multi_agent.md).
 
+**Start here.** To get agent reviews in your own repository, read
+[`docs/start.md`](docs/start.md). [`docs/README.md`](docs/README.md) sorts
+every other document by audience, so you can skip what is not for you.
+
 ## Status
 
 **Alpha.** Scaffolded 2026-04-27 in a private repository and published here as
