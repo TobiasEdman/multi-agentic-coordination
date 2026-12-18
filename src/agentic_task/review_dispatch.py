@@ -148,6 +148,10 @@ class Request:
     lenses: tuple[str, ...]
     # The head branch name, for the operator's report and the journal.
     head_ref: Optional[str] = None
+    # The base reported a live ``protected: false``. ``integrate`` refuses the
+    # tuple while that holds, so a review of it is evidence for a person
+    # landing the change; it runs only with ``--review-only`` (issue #2).
+    unprotected_base: bool = False
 
     @property
     def slug(self) -> str:
@@ -296,8 +300,27 @@ def load_declaration(
     return Declaration(raw=raw, sha256=_sha256(raw_bytes))
 
 
+# Review-only runs are for repositories whose base cannot be protected and
+# whose changes a person lands by hand. Tier 3 (production) requires the gate
+# for every change, so an unprotected tier 3 base is a misconfiguration, not a
+# case; an undeclared tier reads as 3 (``comms_protocol.cooperation_tier``).
+REVIEW_ONLY_TIERS = (1, 2)
+UNPROTECTED_BLOCKERS = ("protection_unverified", "no_verdict")
+
+
 def _is_sha(value: object) -> bool:
     return isinstance(value, str) and _SHA_RE.fullmatch(value) is not None
+
+
+def _tiers_text(joiner: str) -> str:
+    return joiner.join(str(tier) for tier in REVIEW_ONLY_TIERS)
+
+
+def _unprotected_request_shape(row: Mapping[str, Any]) -> bool:
+    """The one shape review-only admits: nothing stands in the way but a
+    *live* ``protected: false`` on the default branch. ``None`` (the reading
+    could not be taken) is not that; a different base branch is not that."""
+    return tuple(row.get("blockers") or ()) == UNPROTECTED_BLOCKERS and row.get("base_protected") is False
 
 
 def why_not_a_request(row: Mapping[str, Any], *, runtime: Optional[str] = None) -> Optional[str]:
@@ -330,19 +353,13 @@ def why_not_a_request(row: Mapping[str, Any], *, runtime: Optional[str] = None) 
     # say so (``verdict_not_independent``), and the row is never a request.
     independent = reviewer != author
     blockers = tuple(row.get("blockers") or ())
-    if independent and blockers == ("no_verdict",):
+    if independent and (blockers == ("no_verdict",) or _unprotected_request_shape(row)):
         return None
-    if blockers == ("protection_unverified", "no_verdict"):
-        if row.get("base_protected") is None:
-            return (
-                "the base branch's protection could not be read; an unreadable reading is never "
-                "read as unprotected"
-            )
-        if row.get("base_protected") is False:
-            return (
-                "the base branch reports no protection, so integrate would refuse this pull "
-                "request; no review is dispatched"
-            )
+    if blockers == UNPROTECTED_BLOCKERS and row.get("base_protected") is None:
+        return (
+            "the base branch's protection could not be read; an unreadable reading is never "
+            "read as unprotected"
+        )
     if not blockers:
         if not independent:
             return f"{author} is named as both reviewer and author; no independent review stands"
@@ -358,6 +375,8 @@ def pending_requests(
     repository: str,
     declaration_for: Callable[[str], Optional[Declaration]],
     runtime: Optional[str] = None,
+    review_only: bool = False,
+    tier_for: Optional[Callable[[str], int]] = None,
 ) -> list[tuple[Request, Optional[Declaration], Optional[str]]]:
     """Expand queue rows into (request, declaration, skip reason) triples.
 
@@ -367,6 +386,17 @@ def pending_requests(
     reviewing it would bind a verdict to a tuple ``integrate`` cannot use.
     The filter is :func:`why_not_a_request`, which also explains each row it
     drops.
+
+    One more shape is a request, reported with a skip reason unless
+    ``review_only`` is set: blockers exactly ``protection_unverified`` and
+    ``no_verdict`` with a live ``protected: false`` on the base. ``integrate``
+    refuses that tuple while the base stays unprotected, so the review is
+    evidence for a person landing the change. It runs only where the base
+    commit's ``AGENTS.md`` declares cooperation tier 1 or 2 (``tier_for``;
+    absent, unreadable or undeclared is tier 3 and refuses). An unreadable
+    protection reading is never read as unprotected, and a base other than
+    the default branch is never a request: its verdict would name a base the
+    pull request leaves.
     """
     out: list[tuple[Request, Optional[Declaration], Optional[str]]] = []
     for row in rows:
@@ -377,16 +407,35 @@ def pending_requests(
         base_sha = str(row["base_tip"])
         head_sha = str(row["head_sha"])
         head_ref = row.get("head_ref")
+        unprotected = _unprotected_request_shape(row)
+        reasons: list[str] = []
+        if unprotected and not review_only:
+            reasons.append(
+                "the base branch reports no protection, so integrate would refuse this pull "
+                f"request; pass --review-only to review it anyway in a tier {_tiers_text(' or ')} "
+                "repository"
+            )
+        elif unprotected:
+            try:
+                tier = tier_for(base_sha) if tier_for is not None else 3
+            except DispatchError as exc:
+                reasons.append(f"tier unreadable: {exc}")
+            else:
+                if tier not in REVIEW_ONLY_TIERS:
+                    reasons.append(
+                        f"review-only is for cooperation tiers {_tiers_text(' and ')}; "
+                        f"{cp.TIER_PATH} on the base declares tier {tier} or none"
+                    )
         try:
             declaration = declaration_for(base_sha)
         except DispatchError as exc:
-            declaration, reason = None, f"declaration unusable: {exc}"
+            declaration = None
+            reasons.append(f"declaration unusable: {exc}")
         else:
-            reason = None
             if declaration is None:
-                reason = f"no {DECLARATION_PATH} on the protected base"
+                reasons.append(f"no {DECLARATION_PATH} on the base")
             elif declaration.runtime(reviewer) is None:
-                reason = f"{reviewer} is not allowed to review headless by {DECLARATION_PATH}"
+                reasons.append(f"{reviewer} is not allowed to review headless by {DECLARATION_PATH}")
         lenses: tuple[str, ...] = ("quality",)
         if declaration is not None and declaration.runtime(reviewer) is not None:
             lenses = tuple(declaration.runtime(reviewer)["lenses"])
@@ -394,9 +443,9 @@ def pending_requests(
             owner=owner, repository=repository, number=int(row["number"]),
             head_sha=head_sha, base_ref=str(row.get("base_ref") or "main"), base_sha=base_sha,
             runtime=reviewer, author_runtime=author, lenses=lenses,
-            head_ref=head_ref if isinstance(head_ref, str) else None,
+            head_ref=head_ref if isinstance(head_ref, str) else None, unprotected_base=unprotected,
         )
-        out.append((request, declaration, reason))
+        out.append((request, declaration, reasons[0] if reasons else None))
     return out
 
 
@@ -1164,13 +1213,20 @@ def findings_body(
     if len(text.encode("utf-8")) > MAX_FINDINGS_BYTES:
         text = text.encode("utf-8")[:MAX_FINDINGS_BYTES].decode("utf-8", "ignore") + "\n\n[truncated]"
     verdict = outcome.verdict or "none (no well-formed verdict line)"
+    review_only = (
+        " Review-only: the base branch reports no protection, so `agentic-task integrate` "
+        "refuses this pull request while that holds; this review and its verdict are evidence "
+        "for a person landing it by hand, and become usable by integrate like any other if "
+        "protection is enabled while this base tip stands."
+        if request.unprotected_base else ""
+    )
     return (
         f"**[{request.runtime}/{lens} headless review of `{request.head_sha}` "
         f"(base `{request.base_sha}`)]** Run by `agentic-task dispatch`, journal `{key}`, "
         f"{identity.runtime} {identity.version}, {outcome.elapsed_s:.0f} s"
         + (f", {outcome.num_turns} turns" if outcome.num_turns is not None else "")
         + (f", USD {outcome.usd:.2f} reported" if outcome.usd is not None else "")
-        + f". Reviewer's verdict: {verdict}.\n\n"
+        + f". Reviewer's verdict: {verdict}.{review_only}\n\n"
         + (text or "(the run produced no findings text)")
     )
 
@@ -1284,7 +1340,7 @@ def _row(request: Request, state: str, reason: Optional[str], **extra: Any) -> d
     value = {
         "number": request.number, "head_ref": request.head_ref, "head_sha": request.head_sha,
         "base_sha": request.base_sha, "runtime": request.runtime, "lenses": list(request.lenses),
-        "state": state, "reason": reason,
+        "state": state, "reason": reason, "unprotected_base": request.unprotected_base,
     }
     value.update(extra)
     return value
@@ -1296,8 +1352,14 @@ def dispatch(
     rows: Sequence[Mapping[str, Any]],
     runtime: Optional[str] = None,
     dry_run: bool = False,
+    review_only: bool = False,
 ) -> list[dict[str, Any]]:
-    """One pass over the queue. Returns one row per request with its state."""
+    """One pass over the queue. Returns one row per request with its state.
+
+    ``review_only`` admits pull requests on an unprotected tier 1 or 2 base
+    (see :func:`pending_requests`); the run, the posts and the journal are
+    otherwise the same, and ``integrate`` is untouched.
+    """
     repo_root = context.repo_root
     try:
         identity = continuity.repository_identity(repo_root)
@@ -1314,10 +1376,19 @@ def dispatch(
             cache[base_sha] = load_declaration(repo_root, base_sha, reader=context.reader)
         return cache[base_sha]
 
+    tiers: dict[str, int] = {}
+
+    def tier_for(base_sha: str) -> int:
+        # The base commit's AGENTS.md, never the working tree or the head:
+        # the tier is read exactly as the gate reads it.
+        if base_sha not in tiers:
+            tiers[base_sha] = cp.cooperation_tier(context.reader(repo_root, base_sha, cp.TIER_PATH))
+        return tiers[base_sha]
+
     results = []
     for request, declaration, skip in pending_requests(
         rows, owner=context.owner, repository=context.repository,
-        declaration_for=declaration_for, runtime=runtime,
+        declaration_for=declaration_for, runtime=runtime, review_only=review_only, tier_for=tier_for,
     ):
         if skip is not None or declaration is None:
             results.append(_row(request, "skipped", skip))

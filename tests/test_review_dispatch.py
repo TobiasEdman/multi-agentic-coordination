@@ -359,8 +359,7 @@ def test_missing_declaration_or_runtime_skips_with_the_reason(repo):
                      "the base branch's protection could not be read; an unreadable reading is never "
                      "read as unprotected", id="protection-unreadable"),
         pytest.param({"blockers": ["protection_unverified", "no_verdict"], "base_protected": False}, {},
-                     "the base branch reports no protection, so integrate would refuse this pull request; "
-                     "no review is dispatched", id="unprotected"),
+                     None, id="unprotected-shape-is-a-request-the-dispatcher-reports"),
         pytest.param({"blockers": ["protection_unverified", "no_verdict"], "base_protected": True,
                       "next_action": "x"}, {},
                      "blockers protection_unverified, no_verdict; next: x", id="protected-yet-blocked"),
@@ -394,7 +393,192 @@ def test_pending_requests_and_the_explanation_partition_the_queue(repo):
     found = {r.number for r, _d, _s in rd.pending_requests(rows, owner="owner", repository="repo",
                                                            declaration_for=lambda sha: declaration)}
     explained = {row["number"] for row in rows if rd.why_not_a_request(row) is not None}
-    assert found == {1} and explained == {2, 3, 4, 5}
+    assert found == {1, 5} and explained == {2, 3, 4}
+
+
+# --- issue #2: review-only on an unprotected tier 1 or 2 base ------------- #
+
+
+def _unprotected(repo, **extra):
+    """The row GitHub Free produces for a private repository: the default branch
+    reports a live ``protected: false`` and nothing else stands in the way."""
+    return _row(repo, blockers=("protection_unverified", "no_verdict"), base_protected=False, **extra)
+
+
+def _tier_reader(declared):
+    """``context.reader`` whose AGENTS.md declares, per commit named in
+    ``declared``, that tier; other commits have no AGENTS.md; every other path
+    is read from git, as the dispatcher reads it."""
+    def read(repo_root, commit, path):
+        if path == rd.cp.TIER_PATH:
+            tier = declared.get(commit)
+            return None if tier is None else f"- **Cooperation tier:** {tier} — experiment\n".encode("utf-8")
+        return rd.git_show(repo_root, commit, path)
+    return read
+
+
+def test_an_unprotected_base_is_reported_but_not_run_without_review_only(repo):
+    """Issue #2, cause 2. Mutant: dropping the row silently, which is what the
+    consumer saw ("no request is waiting") and had to explain from the source;
+    mutant: admitting the shape without the flag."""
+    declaration = rd.load_declaration(repo.root, repo.base)
+    (request, _declaration, reason), = rd.pending_requests(
+        [_unprotected(repo)], owner="owner", repository="repo", declaration_for=lambda sha: declaration,
+        tier_for=lambda sha: 2,
+    )
+    assert request.unprotected_base is True
+    assert reason.startswith("the base branch reports no protection")
+    assert "pass --review-only to review it anyway in a tier 1 or 2 repository" in reason
+
+
+@pytest.mark.parametrize("tier,accepted", [(1, True), (2, True), (0, False), (3, False)])
+def test_review_only_runs_on_a_declared_tier_1_or_2_base_only(repo, tier, accepted):
+    """Mutants: ignoring the tier; admitting tier 0 (no remote, no pull requests)
+    or tier 3 (production requires the gate for every change); reading the tier
+    for a commit other than the base (any other SHA answers 3 here)."""
+    declaration = rd.load_declaration(repo.root, repo.base)
+    (request, _declaration, reason), = rd.pending_requests(
+        [_unprotected(repo)], owner="owner", repository="repo", declaration_for=lambda sha: declaration,
+        review_only=True, tier_for=lambda sha: tier if sha == repo.base else 3,
+    )
+    assert request.unprotected_base is True
+    if accepted:
+        assert reason is None
+    else:
+        assert reason == (
+            f"review-only is for cooperation tiers 1 and 2; AGENTS.md on the base declares tier {tier} or none"
+        )
+
+
+def test_review_only_without_a_tier_reader_fails_closed(repo):
+    """Mutant: a missing ``tier_for`` defaulting to an admitted tier."""
+    declaration = rd.load_declaration(repo.root, repo.base)
+    (_request, _declaration, reason), = rd.pending_requests(
+        [_unprotected(repo)], owner="owner", repository="repo",
+        declaration_for=lambda sha: declaration, review_only=True,
+    )
+    assert reason is not None and "declares tier 3 or none" in reason
+
+
+def test_an_unreadable_tier_skips_the_row_and_not_the_pass(repo):
+    """Mutant (the first revision): ``tier_for`` called outside the row's
+    guard, so one unreadable AGENTS.md refused the whole pass."""
+    declaration = rd.load_declaration(repo.root, repo.base)
+
+    def unreadable(sha):
+        raise rd.DispatchError("cannot read AGENTS.md at " + sha[:7])
+
+    found = rd.pending_requests(
+        [_unprotected(repo, number=1), _row(repo, number=2)], owner="owner", repository="repo",
+        declaration_for=lambda sha: declaration, review_only=True, tier_for=unreadable,
+    )
+    assert [(r.number, skip) for r, _d, skip in found] == [
+        (1, f"tier unreadable: cannot read AGENTS.md at {repo.base[:7]}"), (2, None),
+    ]
+    github = FakeGitHub(repo)
+
+    def reader(repo_root, commit, path):
+        if path == rd.cp.TIER_PATH:
+            raise rd.DispatchError("boom")
+        return rd.git_show(repo_root, commit, path)
+
+    results = rd.dispatch(_context(repo, FakeRunner(), github, reader=reader),
+                          rows=[_unprotected(repo)], review_only=True)
+    assert results[0]["state"] == "skipped" and results[0]["reason"] == "tier unreadable: boom"
+    assert github.posts == []
+
+
+@pytest.mark.parametrize(
+    "row_extra",
+    [
+        pytest.param({"base_protected": None}, id="protection-unreadable"),
+        pytest.param({"base_protected": True}, id="protected-yet-blocked"),
+        pytest.param({"blockers": ["base_not_protected", "no_verdict"], "base_protected": False},
+                     id="stacked-on-another-branch"),
+        pytest.param({"blockers": ["protection_unverified", "no_verdict", "behind_base"],
+                      "base_protected": False}, id="also-behind-base"),
+        pytest.param({"blockers": ["protection_unverified", "draft", "no_verdict"], "base_protected": False},
+                     id="draft"),
+        pytest.param({"blockers": ["protection_unverified"], "base_protected": False},
+                     id="verdict-already-stands"),
+    ],
+)
+def test_review_only_admits_exactly_the_live_unprotected_default_branch_shape(repo, row_extra):
+    """Mutants: ``is not True`` instead of ``is False`` (an unreadable reading
+    would be read as unprotected); a subset test on the blockers (a draft or a
+    behind-base pull request would run); accepting ``base_not_protected`` (a
+    stacked pull request's verdict would name a base it leaves)."""
+    declaration = rd.load_declaration(repo.root, repo.base)
+    row = _unprotected(repo)
+    row.update(row_extra)
+    found = rd.pending_requests([row], owner="owner", repository="repo",
+                                declaration_for=lambda sha: declaration, review_only=True,
+                                tier_for=lambda sha: 2)
+    assert found == []
+    # The same row is explained, not dropped, by the operator-facing line.
+    assert rd.why_not_a_request(row) is not None
+
+
+def test_the_default_mode_is_unchanged_by_the_review_only_machinery(repo):
+    """The ordinary shape is a request with or without the flag, with
+    ``unprotected_base`` False, and the tier reader is never consulted for it."""
+    declaration = rd.load_declaration(repo.root, repo.base)
+
+    def never(sha):
+        raise AssertionError("the tier is read for the unprotected shape only")
+
+    for flag in (False, True):
+        (request, _d, reason), = rd.pending_requests(
+            [_row(repo)], owner="owner", repository="repo", declaration_for=lambda sha: declaration,
+            review_only=flag, tier_for=never,
+        )
+        assert reason is None and request.unprotected_base is False
+
+
+def test_a_review_only_run_posts_findings_that_say_so_and_the_same_canonical_line(repo):
+    """End to end on an unprotected tier 2 base: the findings name the mode and
+    that integrate refuses while the base is unprotected, the verdict line is
+    the ordinary canonical carrier, the journal and the result row record the
+    unprotected base. Mutants: the flag not reaching ``pending_requests`` from
+    ``dispatch`` (the row is skipped); the tier read from the working tree
+    (which declares 3 here) instead of the base commit (which declares 2)."""
+    (repo.root / "AGENTS.md").write_text("- **Cooperation tier:** 3 — production\n")
+    github = FakeGitHub(repo)
+    context = _context(repo, FakeRunner(), github, reader=_tier_reader({repo.base: 2}))
+    skipped = rd.dispatch(context, rows=[_unprotected(repo)])
+    assert skipped[0]["state"] == "skipped" and "--review-only" in skipped[0]["reason"]
+    assert skipped[0]["unprotected_base"] is True and github.posts == []
+
+    results = rd.dispatch(context, rows=[_unprotected(repo)], review_only=True)
+    assert results[0]["state"] == "posted" and results[0]["unprotected_base"] is True
+    findings, verdict = [body for _number, body in github.posts]
+    assert "Review-only: the base branch reports no protection" in findings
+    assert "`agentic-task integrate` refuses this pull request while that holds" in findings
+    assert verdict.startswith(f"VERDICT PASS owner/repo#7 head={repo.head} baseRefName=main base={repo.base} ")
+    entry = _journal_for(repo, _request(repo)).load()
+    assert entry["request"]["unprotected_base"] is True and entry["state"] == "posted"
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [
+        pytest.param({}, id="undeclared-everywhere"),
+        pytest.param({"head": 2}, id="head-declares-2-base-none"),
+        pytest.param({"base": 3, "head": 2}, id="base-declares-3-head-2"),
+    ],
+)
+def test_the_tier_comes_from_the_base_commit_not_the_head_or_the_tree(repo, declared):
+    """The working tree declares tier 2 in every case; only the base commit's
+    AGENTS.md may admit the run. Mutant: reading the tier from the head, the
+    working tree, or not at all."""
+    (repo.root / "AGENTS.md").write_text("- **Cooperation tier:** 2 — experiment\n")
+    by_commit = {getattr(repo, name): tier for name, tier in declared.items()}
+    github = FakeGitHub(repo)
+    results = rd.dispatch(_context(repo, FakeRunner(), github, reader=_tier_reader(by_commit)),
+                          rows=[_unprotected(repo)], review_only=True)
+    assert results[0]["state"] == "skipped"
+    assert "review-only is for cooperation tiers 1 and 2" in results[0]["reason"]
+    assert github.posts == []
 
 
 def test_a_request_carries_its_head_branch_name(repo):
@@ -1306,6 +1490,35 @@ def test_cli_explains_the_other_pull_requests_beside_a_request(repo, monkeypatch
     assert lines[-2:] == ["not a request:", "      #6: blockers no_verdict, behind_base"]
     pending, other = json.loads(CliRunner().invoke(cli_module.app, [*arguments, "--json"]).output)
     assert pending["state"] == "pending" and (other["number"], other["state"]) == (6, "not-a-request")
+
+
+def test_cli_review_only_reaches_the_dispatcher_and_marks_the_row(repo, monkeypatch):
+    """Issue #2. Mutant: the option parsed but not passed to ``dispatch``;
+    the marker dropped from the text output."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    # The tier is read from the base commit's AGENTS.md, so declare it there:
+    # a new base commit on main, which the rows then name as their base tip.
+    (repo.root / "AGENTS.md").write_text("# repo\n\n- **Cooperation tier:** 2 — experiment\n")
+    _git(repo.root, "add", "AGENTS.md")
+    _git(repo.root, "commit", "-q", "-m", "declare tier 2")
+    repo.base = _git(repo.root, "rev-parse", "HEAD")
+    monkeypatch.setattr(queue_state, "read_queue", lambda owner, repository, repo_root: [_unprotected(repo)])
+    monkeypatch.setattr(rd, "precheck", lambda runtime, config, runner=None, binary=None: rd.RuntimeIdentity(
+        runtime, "/x/" + runtime, "2.1.293"))
+    monkeypatch.delenv("AGENTIC_GITHUB_INSTALLATION_ID", raising=False)
+    monkeypatch.setenv("HOME", str(repo.home))
+    arguments = ["dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--dry-run"]
+    without = json.loads(CliRunner().invoke(cli_module.app, [*arguments, "--json"]).output)
+    assert without[0]["state"] == "skipped" and "--review-only" in without[0]["reason"]
+    with_flag = json.loads(CliRunner().invoke(cli_module.app, [*arguments, "--review-only", "--json"]).output)
+    assert with_flag[0]["state"] == "pending" and with_flag[0]["unprotected_base"] is True
+    text = CliRunner().invoke(cli_module.app, [*arguments, "--review-only"])
+    assert text.output.splitlines()[0] == (
+        f"#7    claude/quality head={repo.head[:12]} unprotected-base pending: dry run: nothing started, "
+        "nothing posted"
+    )
 
 
 def test_an_unreadable_repository_identity_is_a_refusal_not_a_crash(repo, monkeypatch):

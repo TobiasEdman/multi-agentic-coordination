@@ -18,7 +18,9 @@ gets a posted verdict without anyone keeping a session open.
    queue`. A request exists only for a row whose sole blocker is
    `no_verdict`: head current, base current, no verdict yet, and a reviewer
    runtime that differs from the author runtime. A PR that is behind its base
-   is not a request; a verdict on it could not be used by `integrate`. Every
+   is not a request; a verdict on it could not be used by `integrate`. One
+   more shape is a request with `--review-only`: a PR on an unprotected
+   default branch, see [below](#review-only-on-an-unprotected-base). Every
    open PR that is not a request is listed with the reason, in text and in
    JSON, so the output says why whenever an open PR yields no run.
 2. Reads `.agents/review-dispatch.json` from the protected base commit, never
@@ -159,11 +161,13 @@ not permitted", twice each.
 ## Running it
 
 ```bash
-agentic-task dispatch <repo> --owner <owner> --repo-name <repo> --repo-id <id> [--runtime claude|codex] [--dry-run] [--json]
+agentic-task dispatch <repo> --owner <owner> --repo-name <repo> --repo-id <id> [--runtime claude|codex] [--review-only] [--dry-run] [--json]
 ```
 
 `--dry-run` prints the exact command, worktree and journal path for each
-request and starts nothing. Posting needs the Coordinator App environment
+request and starts nothing. `--review-only` admits pull requests on an
+unprotected tier 1 or 2 base ([below](#review-only-on-an-unprotected-base)).
+Posting needs the Coordinator App environment
 (`AGENTIC_GITHUB_APP_ID`, `AGENTIC_GITHUB_INSTALLATION_ID`,
 `AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE`) in the dispatcher's own environment;
 it is never passed to the child.
@@ -189,6 +193,48 @@ no reviewer and no request. Either form is a declaration: nothing checks
 that the runtime named wrote the commits, which is what the attribution
 trailers are for (`fix/claude/x` declares claude as `agent/fix/claude/x`
 would).
+
+## Review-only on an unprotected base
+
+The ordinary request is a tuple `integrate` could land, and `integrate`
+requires a live `protected: true` on the base; the queue reports
+`protection_unverified` otherwise and the dispatcher does not run. A
+repository whose default branch cannot be protected (a private repository
+on GitHub Free) therefore never gets a headless review, although the review
+is harmless without protection and the human-landing route is documented
+([cross-vendor review](cross-vendor-review.md#supported-review-when-one-model-is-unavailable)).
+
+`--review-only` admits exactly one more shape: a PR whose blockers are
+`protection_unverified` and `no_verdict` and whose base reported a **live
+`protected: false`**. An unreadable protection reading (`None`) is never read
+as unprotected; a PR that targets a branch other than the default
+(`base_not_protected`) is never a request, because its verdict would name a
+base the PR leaves when it is retargeted; a draft or a behind-base PR is not
+a request either. The run, the posts, the journal and the canonical
+`VERDICT` line are the same as for an ordinary request; the findings comment
+says that the base is unprotected and that `integrate` refuses while that
+holds, so the verdict is read as evidence for a person landing the change by
+hand, which the P x V rule for two or more people requires anyway
+([people](people.md)). The line is the ordinary canonical carrier: if
+protection is enabled while the base tip stands, the verdict becomes usable
+by `integrate` like any other. The journal's request and the dispatcher's
+rows record `unprotected_base`. `integrate` is unchanged and keeps refusing
+without protection.
+
+Two explicit declarations gate it, one per party. The **repository** declares
+its tier in `AGENTS.md` on the base commit (`- **Cooperation tier:** 2 —
+experiment`), read exactly as the gate reads it, never from the working tree
+or the PR's head; only tiers 1 and 2 qualify, because tier 3 requires the
+gate for every change and an unprotected tier 3 base is a misconfiguration,
+and an undeclared or unreadable tier counts as 3 and refuses with the
+reason. The **machine owner** passes `--review-only` on each invocation (or
+in the `launchd` command); the repository cannot opt itself in, because on
+an unprotected base the declaration, the caps and the reviewer prompts are
+only as trustworthy as everyone with write access. That residual risk is the
+point of the flag: the person whose subscription runs the review decides,
+per repository, that they trust its collaborators with the declaration.
+Without the flag the PR is reported as skipped with the reason and nothing
+runs.
 
 ## Defaults chosen without a decision
 

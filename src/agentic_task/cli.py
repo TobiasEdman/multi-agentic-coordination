@@ -466,6 +466,14 @@ def dispatch_command(
     dry_run: bool = typer.Option(
         False, "--dry-run", help="Show the command, worktree and journal for each request; start nothing.",
     ),
+    review_only: bool = typer.Option(
+        False, "--review-only",
+        help=(
+            "Also review pull requests whose base reports a live protected: false, in a repository "
+            "whose base commit's AGENTS.md declares cooperation tier 1 or 2. The verdict is "
+            "evidence for a person landing the change; integrate still refuses."
+        ),
+    ),
     as_json: bool = typer.Option(False, "--json", help="Emit the rows as JSON instead of lines."),
 ) -> None:
     """Run headless reviews for every current head awaiting the other runtime (task 0117).
@@ -475,7 +483,8 @@ def dispatch_command(
     protected base allows to review headless. Findings and the verdict are
     posted through the Coordinator App; nothing is claimed, edited, pushed
     or integrated. Every open pull request that is not a request is listed
-    with the reason, in text and in JSON.
+    with the reason, in text and in JSON. With --review-only, a pull request
+    on an unprotected tier 1 or 2 base is reviewed too (docs/headless-review.md).
     """
     from agentic_task import review_dispatch as rd
     from agentic_task.queue_state import QueueReadError, read_queue
@@ -508,7 +517,9 @@ def dispatch_command(
         repo_root=repo, owner=owner, repository=repository, poster=poster, installation_id=installation,
     )
     try:
-        results = rd.dispatch(context, rows=rows, runtime=runtime, dry_run=dry_run)
+        results = rd.dispatch(
+            context, rows=rows, runtime=runtime, dry_run=dry_run, review_only=review_only,
+        )
     except rd.DispatchError as error:
         typer.echo(f"dispatch refused: {error}", err=True)
         raise typer.Exit(code=2) from None
@@ -533,9 +544,10 @@ def dispatch_command(
     if not results:
         typer.echo("no request is waiting for a headless review")
     for row in results:
+        marker = " unprotected-base" if row.get("unprotected_base") else ""
         typer.echo(
             f"#{row['number']:<4} {row['runtime']}/{','.join(row['lenses'])} head={row['head_sha'][:12]}"
-            f" {row['state']}: {row['reason'] or ''}"
+            f"{marker} {row['state']}: {row['reason'] or ''}"
         )
         # A pending dry-run row carries what would run (docs/headless-review.md).
         if "commands" in row:
