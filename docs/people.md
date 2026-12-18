@@ -64,16 +64,10 @@ saw in its journal (`vendor_probe`: per runtime `on-path`, `not-on-path`,
 and codex are launched headless; any other entry declares a vendor that
 reviews through live sessions.
 
-V counts vendors, not models, by design. Vendor independence is an
-authorization input: a model is a label the reviewing session declares about
-itself, and nothing in a verdict authenticates it, so a count of models would
-be a count of claims. The rule's V=1 rows still name "a fresh session with
-another model" as the independent review; that is the working convention for
-a single-vendor repository, and it is a live session today. The headless
-dispatcher launches only the other runtime, so a single-vendor repository
-gets no headless run, and `agentic-task dispatch` reports each pull request
-as skipped with why
-([headless review, One vendor](headless-review.md#one-vendor)).
+V counts vendors, not models, by design: a model is a label the reviewing
+session declares about itself, and nothing authenticates it. With V=1 the
+independent review is a live session with another model; `dispatch` does not
+run it ([headless review](headless-review.md#one-vendor)).
 
 ## The rule
 

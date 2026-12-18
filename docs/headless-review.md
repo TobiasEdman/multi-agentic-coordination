@@ -18,11 +18,10 @@ gets a posted verdict without anyone keeping a session open.
    queue`. A request exists only for a row whose sole blocker is
    `no_verdict`: head current, base current, no verdict yet, and a reviewer
    runtime that differs from the author runtime. A PR that is behind its base
-   is not a request; a verdict on it could not be used by `integrate`. One
-   more shape is a request with `--review-only`: a PR on an unprotected
-   default branch, see [below](#review-only-on-an-unprotected-base). Every
-   open PR that is not a request is listed with the reason, in text and in
-   JSON, so the output says why whenever an open PR yields no run.
+   is not a request; a verdict on it could not be used by `integrate`. With
+   `--review-only`, a PR on an unprotected default branch is also a request
+   ([below](#review-only-on-an-unprotected-base)). Every open PR that is not
+   a request is listed with the reason.
 2. Reads `.agents/review-dispatch.json` from the protected base commit, never
    from the working tree or the PR branch. No file, or no entry for the
    runtime, means no run for that runtime, with the reason in the report.
@@ -179,80 +178,34 @@ out of scope.
 
 ## Branch forms
 
-The author runtime of a pull request comes from its branch name until a
-verdict names it: `agent/<initials>/<runtime>/<slug>`
-([conventions §3](conventions-multi-agent.md#branch-per-agent-extended)) or
-the workshop template's short `<initials>/<runtime>/<slug>`
-(`te/claude/measure`). In both the runtime is the segment after the
-initials; `agent/` is the namespace the Coordinator App's write operations
-are confined to, not evidence, and reading the author does not require it.
-A name with no known runtime in that position (`main`, `feature/x`) declares
-none, and so does a name under a reserved autonomous prefix (`claude/<slug>`,
-`codex/<slug>`, `copilot/<slug>`) whatever its slug contains, so the PR has
-no reviewer and no request. Either form is a declaration: nothing checks
-that the runtime named wrote the commits, which is what the attribution
-trailers are for (`fix/claude/x` declares claude as `agent/fix/claude/x`
-would).
+`queue` and `dispatch` read the author runtime from the segment after the
+initials, in `agent/<initials>/<runtime>/<slug>` or `<initials>/<runtime>/<slug>`.
+Any other name, including the reserved `claude/<slug>`, declares no runtime,
+and the PR gets no review request. The name is a declaration; the
+attribution trailers are the evidence.
 
 ## Review-only on an unprotected base
 
-The ordinary request is a tuple `integrate` could land, and `integrate`
-requires a live `protected: true` on the base; the queue reports
-`protection_unverified` otherwise and the dispatcher does not run. A
-repository whose default branch cannot be protected (a private repository
-on GitHub Free) therefore never gets a headless review, although the review
-is harmless without protection and the human-landing route is documented
-([cross-vendor review](cross-vendor-review.md#supported-review-when-one-model-is-unavailable)).
+`integrate` needs a live `protected: true` on the base, so by default
+`dispatch` skips a PR on an unprotected default branch. `--review-only`
+reviews it anyway when both hold:
 
-`--review-only` admits exactly one more shape: a PR whose blockers are
-`protection_unverified` and `no_verdict` and whose base reported a **live
-`protected: false`**. An unreadable protection reading (`None`) is never read
-as unprotected; a PR that targets a branch other than the default
-(`base_not_protected`) is never a request, because its verdict would name a
-base the PR leaves when it is retargeted; a draft or a behind-base PR is not
-a request either. The run, the posts, the journal and the canonical
-`VERDICT` line are the same as for an ordinary request; the findings comment
-says that the base is unprotected and that `integrate` refuses while that
-holds, so the verdict is read as evidence for a person landing the change by
-hand, which the P x V rule for two or more people requires anyway
-([people](people.md)). The line is the ordinary canonical carrier: if
-protection is enabled while the base tip stands, the verdict becomes usable
-by `integrate` like any other. The journal's request and the dispatcher's
-rows record `unprotected_base`. `integrate` is unchanged and keeps refusing
-without protection.
+- the base reports a live `protected: false` (an unreadable reading does
+  not count) and nothing else blocks the PR;
+- `AGENTS.md` on the base commit declares `- **Cooperation tier:** 1` or `2`.
 
-Two explicit declarations gate it, one per party. The **repository** declares
-its tier in `AGENTS.md` on the base commit (`- **Cooperation tier:** 2 —
-experiment`), read exactly as the gate reads it, never from the working tree
-or the PR's head; only tiers 1 and 2 qualify, because tier 3 requires the
-gate for every change and an unprotected tier 3 base is a misconfiguration,
-and an undeclared or unreadable tier counts as 3 and refuses with the
-reason. The **machine owner** passes `--review-only` on each invocation (or
-in the `launchd` command); the repository cannot opt itself in, because on
-an unprotected base the declaration, the caps and the reviewer prompts are
-only as trustworthy as everyone with write access. That residual risk is the
-point of the flag: the person whose subscription runs the review decides,
-per repository, that they trust its collaborators with the declaration.
-Without the flag the PR is reported as skipped with the reason and nothing
-runs.
+The verdict line is the ordinary one. The findings comment says that
+`integrate` refuses while the base is unprotected, so a person lands the
+change. The flag is the machine owner's choice, not the repository's: on an
+unprotected base the declaration is only as trustworthy as everyone with
+write access.
 
 ## One vendor
 
-V is the number of distinct vendors the declaration names and the session
-can reach ([people](people.md#vendors-v)), and the dispatcher launches only
-the *other* runtime: a request needs a reviewer runtime different from the
-author's. A repository whose people all run one vendor therefore gets no
-headless run, and `dispatch` reports the PR as skipped with why: "`codex` is
-not allowed to review headless by `.agents/review-dispatch.json`; `claude`'s
-vendor (anthropic) is the only available vendor (V=1), and a same-vendor
-review with another model is not dispatched headless yet". The rule's V=1
-rows name a fresh session with another model of the same vendor as the
-independent review; today that is a live session. Launching it headless (the
-declaration naming the review model, the dispatcher verifying through its
-probe that the run used that model, the author model read from the commits'
-attribution trailers, the verdict line carrying both) is a follow-up that
-depends on the verdict provenance fields of task 0002; until it lands,
-single-vendor repositories review live.
+`dispatch` launches only a runtime of another vendor than the author's. With
+one vendor declared (V=1) it never runs, and it says so for each PR. Review
+with another model of the same vendor in a live session; headless
+same-vendor review is not built yet.
 
 ## Defaults chosen without a decision
 
