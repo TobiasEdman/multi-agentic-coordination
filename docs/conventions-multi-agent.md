@@ -69,6 +69,27 @@ Examples:
 
 `<runtime>` is mandatory in this form — `git branch --list 'agent/te/codex/*'` then filters per model. Initials still belong to the human, not the agent.
 
+**What the `agent/` prefix is for.** It is a namespace, not evidence. The
+Coordinator App's write operations are confined to it: `agentic-task author
+pr` opens pull requests only from `agent/<initials>/<runtime>/<slug>` heads
+and `author update-branch` refreshes only `agent/*` heads, so the App can
+never push to a person's branch or to one it cannot attribute. It also lets
+a ruleset, or `git branch --list 'agent/**'`, address every agent branch at
+once. Nothing in it proves who wrote the commits; the attribution trailers
+(§2) are that evidence, in both forms below.
+
+**Reading the author runtime.** `agentic-task queue` and `dispatch` read the
+runtime from the segment after the initials in either form: this one, or the
+short `<initials>/<runtime>/<slug>` of the workshop template
+(`te/claude/measure`). A repository on the short form needs no renaming to
+be dispatched. A name with no known runtime in that position (`main`,
+`feature/x`) declares none, and so does a name under a reserved autonomous
+prefix below whatever its slug contains (`claude/codex/x` is Claude's
+unattended branch, not codex's); the queue then leaves the next owner
+unassigned rather than guess. A wrong name is a wrong declaration in both
+forms: `fix/claude/x` declares claude exactly as `agent/fix/claude/x` would.
+Only the App's write operations above keep requiring the `agent/` form.
+
 Reserved prefixes for **fully autonomous PRs** (cloud sessions, scheduled tasks): `claude/<slug>`, `copilot/<slug>`, `codex/<slug>`. They distinguish "I drove" from "the model ran unattended."
 
 ## <a id="file-locks"></a>4. File locks — `.agents/tasks/`

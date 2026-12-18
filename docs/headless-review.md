@@ -171,6 +171,23 @@ that holds the subscriptions, for example with `launchd` every 15 minutes;
 the journal and lock make overlapping invocations safe. A hosted scheduler is
 out of scope.
 
+## Branch forms
+
+The author runtime of a pull request comes from its branch name until a
+verdict names it: `agent/<initials>/<runtime>/<slug>`
+([conventions §3](conventions-multi-agent.md#branch-per-agent-extended)) or
+the workshop template's short `<initials>/<runtime>/<slug>`
+(`te/claude/measure`). In both the runtime is the segment after the
+initials; `agent/` is the namespace the Coordinator App's write operations
+are confined to, not evidence, and reading the author does not require it.
+A name with no known runtime in that position (`main`, `feature/x`) declares
+none, and so does a name under a reserved autonomous prefix (`claude/<slug>`,
+`codex/<slug>`, `copilot/<slug>`) whatever its slug contains, so the PR has
+no reviewer and no request. Either form is a declaration: nothing checks
+that the runtime named wrote the commits, which is what the attribution
+trailers are for (`fix/claude/x` declares claude as `agent/fix/claude/x`
+would).
+
 ## Defaults chosen without a decision
 
 Three questions were open when this was built (decision record of
@@ -188,3 +205,5 @@ USD 5 per run. Each is changed by editing the declaration, not the code.
 - No runtime of its own: it starts the vendors' CLIs and nothing else.
 - No headless authoring; reviews only.
 - No hosted scheduling.
+- No change to the `agent/` head grammar of `author pr` and `author
+  update-branch`; only reading the author accepts the short form.
