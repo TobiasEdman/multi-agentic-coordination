@@ -316,6 +316,24 @@ def _tiers_text(joiner: str) -> str:
     return joiner.join(str(tier) for tier in REVIEW_ONLY_TIERS)
 
 
+def _vendor_of(declaration: Declaration, runtime: str) -> str:
+    config = declaration.runtime(runtime) or {}
+    return str(config.get("vendor") or RUNTIME_VENDORS.get(runtime, runtime))
+
+
+def _reviewer_unavailable_reason(declaration: Declaration, reviewer: str, author: str) -> str:
+    """Why the declaration yields no run for ``reviewer``; names the one-vendor
+    case (issue #2, cause 3) instead of leaving it to be rediscovered."""
+    reason = f"{reviewer} is not allowed to review headless by {DECLARATION_PATH}"
+    if declaration.runtime(author) is not None and len(declaration.available_vendors()) == 1:
+        reason += (
+            f"; {author}'s vendor ({_vendor_of(declaration, author)}) is the only available vendor "
+            "(V=1), and a same-vendor review with another model is not dispatched headless yet "
+            "(docs/headless-review.md, One vendor)"
+        )
+    return reason
+
+
 def _unprotected_request_shape(row: Mapping[str, Any]) -> bool:
     """The one shape review-only admits: nothing stands in the way but a
     *live* ``protected: false`` on the default branch. ``None`` (the reading
@@ -435,7 +453,7 @@ def pending_requests(
             if declaration is None:
                 reasons.append(f"no {DECLARATION_PATH} on the base")
             elif declaration.runtime(reviewer) is None:
-                reasons.append(f"{reviewer} is not allowed to review headless by {DECLARATION_PATH}")
+                reasons.append(_reviewer_unavailable_reason(declaration, reviewer, author))
         lenses: tuple[str, ...] = ("quality",)
         if declaration is not None and declaration.runtime(reviewer) is not None:
             lenses = tuple(declaration.runtime(reviewer)["lenses"])

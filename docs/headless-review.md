@@ -236,6 +236,24 @@ per repository, that they trust its collaborators with the declaration.
 Without the flag the PR is reported as skipped with the reason and nothing
 runs.
 
+## One vendor
+
+V is the number of distinct vendors the declaration names and the session
+can reach ([people](people.md#vendors-v)), and the dispatcher launches only
+the *other* runtime: a request needs a reviewer runtime different from the
+author's. A repository whose people all run one vendor therefore gets no
+headless run, and `dispatch` reports the PR as skipped with why: "`codex` is
+not allowed to review headless by `.agents/review-dispatch.json`; `claude`'s
+vendor (anthropic) is the only available vendor (V=1), and a same-vendor
+review with another model is not dispatched headless yet". The rule's V=1
+rows name a fresh session with another model of the same vendor as the
+independent review; today that is a live session. Launching it headless (the
+declaration naming the review model, the dispatcher verifying through its
+probe that the run used that model, the author model read from the commits'
+attribution trailers, the verdict line carrying both) is a follow-up that
+depends on the verdict provenance fields of task 0002; until it lands,
+single-vendor repositories review live.
+
 ## Defaults chosen without a decision
 
 Three questions were open when this was built (decision record of
@@ -253,5 +271,6 @@ USD 5 per run. Each is changed by editing the declaration, not the code.
 - No runtime of its own: it starts the vendors' CLIs and nothing else.
 - No headless authoring; reviews only.
 - No hosted scheduling.
+- No same-vendor review headless yet ([One vendor](#one-vendor)).
 - No change to the `agent/` head grammar of `author pr` and `author
   update-branch`; only reading the author accepts the short form.

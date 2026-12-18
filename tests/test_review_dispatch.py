@@ -581,6 +581,44 @@ def test_the_tier_comes_from_the_base_commit_not_the_head_or_the_tree(repo, decl
     assert github.posts == []
 
 
+# --- issue #2: one vendor ------------------------------------------------- #
+
+
+def test_the_one_vendor_case_is_named_in_the_skip_reason(repo):
+    """Issue #2, cause 3: both people run one vendor, so the row asks codex to
+    review claude's work and codex is not declared (or declared unavailable).
+    Mutants: the generic "not allowed" reason alone, which does not say why;
+    dropping the check that the author's runtime is declared and available
+    (a mistral-only declaration would then blame claude's vendor)."""
+    rows = [_row(repo, reviewer="codex", author="claude")]
+    claude_only = rd.Declaration(
+        raw={"schema_version": "1", "runtimes": {"claude": DECLARATION["runtimes"]["claude"]}}, sha256="x",
+    )
+    unavailable = rd.Declaration(
+        raw={"schema_version": "1", "runtimes": {"claude": DECLARATION["runtimes"]["claude"],
+                                                  "codex": {"available": False}}}, sha256="y",
+    )
+    for declaration in (claude_only, unavailable):
+        (_r, _d, reason), = rd.pending_requests(rows, owner="owner", repository="repo",
+                                                declaration_for=lambda sha: declaration)
+        assert reason.startswith("codex is not allowed to review headless")
+        assert "claude's vendor (anthropic) is the only available vendor (V=1)" in reason
+        assert "another model is not dispatched headless yet" in reason
+    generic = "codex is not allowed to review headless by .agents/review-dispatch.json"
+    # Two vendors declared, the reviewer's merely absent: the ordinary reason.
+    two = rd.Declaration(raw={"schema_version": "1", "runtimes": {
+        "claude": DECLARATION["runtimes"]["claude"], "mistral": {"lenses": ["quality"], "max_minutes": 5},
+    }}, sha256="z")
+    # One vendor declared, but not the author's: nothing to say about V=1.
+    mistral_only = rd.Declaration(raw={"schema_version": "1", "runtimes": {
+        "mistral": {"lenses": ["quality"], "max_minutes": 5},
+    }}, sha256="w")
+    for declaration in (two, mistral_only):
+        (_r, _d, reason), = rd.pending_requests(rows, owner="owner", repository="repo",
+                                                declaration_for=lambda sha: declaration)
+        assert reason == generic
+
+
 def test_a_request_carries_its_head_branch_name(repo):
     """Mutant: ``head_ref`` dropped from ``Request`` or from the result row."""
     declaration = rd.load_declaration(repo.root, repo.base)
