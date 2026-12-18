@@ -1,0 +1,41 @@
+{
+  "id": "0005",
+  "subject": "One page to start from, and an index of the documentation by audience",
+  "description": "Follows issue #2: the consumer spent about six hours in the documentation. Branch agent/te/claude/docs-start-here, stacked on agent/te/claude/dispatch-small-repos (task 0004) because the page describes its dispatch behaviour. Registered pending, not claimed: nothing is pushed before the owner says so.",
+  "status": "pending",
+  "goal": {
+    "schema_version": "1",
+    "objective": "A team that wants agent reviews in its own repository finds, from the README, one short page that says what the toolkit gives it today, the limits that decide whether it can use dispatch at all, and the steps to try it, plus an index that sorts every other document by audience so the rest can be skipped (issue #2: about six hours of reading before the consumer found why dispatch never ran).",
+    "scope": [
+      ".agents/tasks/0005.json",
+      "README.md",
+      "docs/README.md",
+      "docs/start.md",
+      "tests/test_docs_index.py"
+    ],
+    "acceptance_criteria": [
+      "docs/start.md states, before any step, that posting needs the maintainer's Coordinator App, that dispatch reviews only with another vendor's runtime, that only a source checkout has dispatch, and that gh must be logged in; each statement matches the code or the document it links.",
+      "docs/start.md lists the files the default branch must carry for dispatch, the commands to run queue and a dry-run dispatch from the consumer's checkout, and how to read the output; it is at most 150 lines.",
+      "docs/README.md sorts every Markdown file under docs/ into using the toolkit, maintaining it, or records and history, and a test fails when a file under docs/ is missing from it or a link in it does not resolve.",
+      "README.md points a new reader at docs/start.md and docs/README.md before anything else."
+    ],
+    "non_goals": [
+      "Rewriting, merging or deleting existing documents; the inventory's duplications and contradictions are listed as follow-ups.",
+      "Making the Coordinator App installable on other accounts, which is the maintainer's decision.",
+      "Any change to code under src/."
+    ],
+    "constraints": [
+      "Every limit stated on the page is checked against the code or a cited document before it is written.",
+      "Local commits only by claude-agent; no push, no pull request, no GitHub post without the owner's go-ahead."
+    ]
+  },
+  "goal_sha256": "sha256:03d2b65a835a9f9868dccfb630c3a7a207ef44cc2d904f472f6bf82bd0b5da91",
+  "claimed_by": null,
+  "runtime": null,
+  "claimed_at": null,
+  "completed_at": null,
+  "branch": "agent/te/claude/docs-start-here",
+  "pr": null,
+  "created_at": "2026-12-18T13:19:25Z",
+  "updated_at": "2026-12-18T13:19:25Z"
+}
