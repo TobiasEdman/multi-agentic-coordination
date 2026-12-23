@@ -39,7 +39,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -1124,18 +1124,25 @@ def findings_body(
 
 def canonical_body(
     request: Request, decision: str, *, installation_id: int, prepare: Callable[..., tuple[dict, str]],
+    posted_apps: Iterable[Any] = (),
 ) -> str:
     """The one-line carrier, built by the publisher and bound to the reviewed tuple.
 
     ``prepare`` reads the live head and base itself. Its body is parsed back
     with the gate's own parser and every field is compared with the request,
     so a base that moved after the run can never be carried by a verdict
-    the model gave for the old base.
+    the model gave for the old base. ``posted_apps`` are the App identities
+    from this attempt's confirmed findings POSTs; ``prepare`` checks each.
     """
     mapped = {"PASS": "PASS", "NEEDS_CHANGES": "BLOCK"}[decision]
+    # Normalised first: an empty iterator is truthy. Passed only when there are some, so a
+    # prepare without the keyword reads the listing as before. Every recorded identity
+    # counts, an explicit null included, and prepare refuses any it cannot use.
+    apps = tuple(posted_apps)
+    extra = {"posted_apps": apps} if apps else {}
     _intent, body = prepare(
         request.slug, request.number, decision=mapped, reviewer=request.runtime,
-        reviewed_head=request.head_sha, installation_id=installation_id,
+        reviewed_head=request.head_sha, installation_id=installation_id, **extra,
     )
     lines = cp._verdict_lines(body)
     if len(lines) != 1:
@@ -1576,8 +1583,17 @@ def _post_verdict(
         from agentic_task.verdict_publication import prepare as prepare_default
 
         prepare = prepare_default
+    # The comment listing can lag behind the findings this attempt just posted
+    # and confirmed; their POST responses already name the App that wrote them.
+    # Every one goes to prepare, which refuses another App, a null or a
+    # disagreement. The kind and status filters are defensive: only a confirmed
+    # findings post records the field.
+    apps = [posted["performed_via_github_app"] for posted in attempt["posted"]
+            if posted.get("kind") == "findings" and _post_status(posted) == "confirmed"
+            and "performed_via_github_app" in posted]
     try:
-        body = canonical_body(request, decision, installation_id=context.installation_id, prepare=prepare)
+        body = canonical_body(request, decision, installation_id=context.installation_id,
+                              prepare=prepare, posted_apps=apps)
     except Exception as exc:  # noqa: BLE001 - the publisher's refusal is the reason, reported verbatim
         return _finish(journal, entry, attempt, request, "failed-verdict", f"carrier refused: {exc}")
     assert context.poster is not None
@@ -1608,6 +1624,7 @@ def _post_one(
         record["lens"] = lens
     attempt["posted"].append(record)
     journal.write(entry)  # the intent to post is durable before the post
+    response: Any = None
     try:
         response = poster(request.number, body)
     except Exception as exc:  # noqa: BLE001 - a lost response can follow a successful POST
@@ -1617,8 +1634,34 @@ def _post_one(
         record["url"] = response.get("html_url") if isinstance(response, Mapping) else None
     journal.write(entry)
     record["status"] = _resolve(record, request, readers)
+    carried, app = _posted_app(response, record)
+    if kind == "findings" and carried:
+        # The verdict carrier reads these back; an explicit null is kept, so it refuses.
+        record["performed_via_github_app"] = app
     journal.write(entry)
     return record["status"]
+
+
+def _posted_app(response: Any, record: Mapping[str, Any]) -> tuple[bool, Any]:
+    """``(True, identity)`` when a confirmed POST response carries ``performed_via_github_app``.
+
+    Only a response describing the comment that was confirmed counts: one
+    resolved by the listing to another comment id says nothing about it. Both
+    ids must be real ints, so ``True`` never stands for comment 1. An explicit
+    null is carried for prepare to refuse; only an absent field gives
+    ``(False, None)``, which means no identity, so the listing is read.
+    """
+    comment_id = record.get("comment_id")
+    if (
+        record.get("status") != "confirmed" or not isinstance(response, Mapping)
+        or type(response.get("id")) is not int or type(comment_id) is not int
+        or response["id"] != comment_id or "performed_via_github_app" not in response
+    ):
+        return False, None
+    app = response["performed_via_github_app"]
+    if isinstance(app, Mapping):
+        return True, {key: app.get(key) for key in ("id", "node_id", "slug")}
+    return True, app
 
 
 def _resolve(record: dict[str, Any], request: Request, readers: Readers) -> str:

@@ -42,6 +42,7 @@ from agentic_task.github_app import (
     OperatorCommentTarget, PullIntegrationTransport,
 )
 from agentic_task.github_integration import GitHubError
+from agentic_task.verdict_publication import github_id_remedy, parse_github_id
 
 _COORDINATOR_SLUG = "multi-agentic-coordinator"
 _BOT_LOGIN = f"{_COORDINATOR_SLUG}[bot]"
@@ -56,16 +57,27 @@ def _require(condition: object, message: str) -> None:
         raise IntegrationRefused(message)
 
 
+def _read_failed(query: str, cause: str) -> IntegrationRefused:
+    """The one refusal for a failed identity read: which query, and why."""
+    return IntegrationRefused(f"read-only GitHub query failed: {query} ({cause})")
+
+
 def _gh_read(args: list[str], *, timeout: int = 30) -> Any:
     """Read-only `gh` for identity plumbing. Never used to decide authority."""
-    result = subprocess.run(
-        ["gh", *args], capture_output=True, text=True, timeout=timeout, check=False
-    )
-    _require(result.returncode == 0, f"read-only GitHub query failed: {' '.join(args)}")
+    query = " ".join(args)
+    try:
+        result = subprocess.run(
+            ["gh", *args], capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError) as error:
+        # A hung or missing gh, or output that is not text (UnicodeDecodeError).
+        raise _read_failed(query, type(error).__name__) from None
+    if result.returncode != 0:
+        raise _read_failed(query, f"exit {result.returncode}")
     try:
         return json.loads(result.stdout)
-    except ValueError:
-        raise IntegrationRefused("read-only GitHub query returned unreadable JSON") from None
+    except ValueError as error:
+        raise _read_failed(query, type(error).__name__) from None
 
 
 def _default_branch(owner: str, repository: str) -> str:
@@ -105,32 +117,47 @@ def _app_identity(home: Path) -> tuple[int, int, bytes]:
     for name in ("AGENTIC_GITHUB_APP_ID", "AGENTIC_GITHUB_INSTALLATION_ID",
                  "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"):
         _require(values.get(name), f"missing App configuration {name}")
+    # The publisher's id parser: int() would also take " 17", "1_001" and non-ASCII digits.
+    app_id = parse_github_id(values["AGENTIC_GITHUB_APP_ID"])
+    _require(app_id is not None, github_id_remedy("AGENTIC_GITHUB_APP_ID"))
+    installation_id = parse_github_id(values["AGENTIC_GITHUB_INSTALLATION_ID"])
+    _require(installation_id is not None, github_id_remedy("AGENTIC_GITHUB_INSTALLATION_ID"))
     key_path = Path(values["AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"]).expanduser()
     _require(key_path.is_file(), "App private key file is not a regular file")
-    return (int(values["AGENTIC_GITHUB_APP_ID"]),
-            int(values["AGENTIC_GITHUB_INSTALLATION_ID"]),
-            key_path.read_bytes())
+    return app_id, installation_id, key_path.read_bytes()
 
 
 def _app_from_comments(slug: str, pull: int, app_id: int) -> dict[str, Any]:
-    """Read the Coordinator App identity from a comment it authored."""
-    comments = _gh_read([
-        "api", f"repos/{slug}/issues/{pull}/comments?per_page=100", "--jq",
-        "[.[] | select(.performed_via_github_app != null) "
-        "| .performed_via_github_app | {id, node_id, slug}]",
-    ])
-    _require(isinstance(comments, list) and comments,
-             f"no App-authored comment on {slug}#{pull} to read the App identity from")
+    """Read the Coordinator App identity from a comment it authored.
+
+    Every page is read: the App's own comment can sit after the first hundred.
+    """
+    path = f"repos/{slug}/issues/{pull}/comments"
+    try:
+        listing = cp._gh_json_all(path)
+    except (ValueError, subprocess.TimeoutExpired, OSError) as error:
+        # A failed read (ProtocolError, which carries gh's stderr), unreadable JSON,
+        # gh's 60 s bound, or no gh at all.
+        cause = type(error).__name__
+        if isinstance(error, cp.ProtocolError):
+            cause = f"{cause}: {str(error).strip()}"
+        # The query as cp._gh_json_all builds it; the exact-message test pins both.
+        raise _read_failed(f"api --paginate --slurp {path}?per_page=100", cause) from None
+    apps = [
+        comment["performed_via_github_app"] for comment in listing
+        if isinstance(comment, dict) and comment.get("performed_via_github_app") is not None
+    ]
+    _require(apps, f"no App-authored comment on {slug}#{pull} to read the App identity from")
     matching = [
-        entry for entry in comments
-        if isinstance(entry, dict) and entry.get("id") == app_id
+        entry for entry in apps
+        if isinstance(entry, dict) and type(entry.get("id")) is int and entry["id"] == app_id
         and entry.get("slug") == _COORDINATOR_SLUG
-        and isinstance(entry.get("node_id"), str) and entry["node_id"]
+        and isinstance(entry.get("node_id"), str) and entry["node_id"].strip()
     ]
     _require(matching, "no comment authored by the configured Coordinator App")
     node_ids = {entry["node_id"] for entry in matching}
     _require(len(node_ids) == 1, "App comments disagree about the App node id")
-    return matching[0]
+    return {key: matching[0][key] for key in ("id", "node_id", "slug")}
 
 
 def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],

@@ -57,7 +57,12 @@ gets a posted verdict without anyone keeping a session open.
    well-formed verdict line. One verdict per lens would be wrong, because the
    gate takes the latest PASS. The carrier is built by
    `verdict_publication.prepare`, parsed back with the gate's own parser and
-   compared field by field with the reviewed tuple. Before each post the
+   compared field by field with the reviewed tuple. The Coordinator App is
+   private, so `prepare` takes the App's identity from the
+   `performed_via_github_app` of this attempt's confirmed findings POST
+   responses that carry it: each must name the configured App, and they must
+   agree. When none carries it (for example after a lost response), it reads
+   the PR's comment listing, as `verdict prepare` does. Before each post the
    dispatcher re-reads the PR and refuses when the head or base moved, when
    required checks are failed, or when the runtime identity, policy digest or
    declaration digest differ from the journalled run; it does so again right
@@ -164,7 +169,12 @@ agentic-task dispatch <repo> --owner <owner> --repo-name <repo> --repo-id <id> [
 request and starts nothing. Posting needs the Coordinator App environment
 (`AGENTIC_GITHUB_APP_ID`, `AGENTIC_GITHUB_INSTALLATION_ID`,
 `AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE`) in the dispatcher's own environment;
-it is never passed to the child.
+it is never passed to the child. A posting run checks all three before it
+reads the queue. It exits 2 with one JSON report: unset or empty variables
+are listed under `missing`, and ids that are set but invalid are listed
+under `invalid` with the reason. The key file is only checked for presence;
+a key file that is set but cannot be read is refused after that, still with
+exit 2 and before the queue is read.
 
 One invocation is one pass. To run it unattended, schedule it on the machine
 that holds the subscriptions, for example with `launchd` every 15 minutes;

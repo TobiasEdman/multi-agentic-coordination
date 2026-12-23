@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 
 import pytest
 from typer.testing import CliRunner
@@ -155,11 +156,32 @@ def test_app_comment_after_the_first_hundred_is_found(github):
     pytest.param([_comment({**COORDINATOR_APP, "node_id": ""})], id="empty-node-id"),
     pytest.param([_comment({**COORDINATOR_APP, "node_id": ["A_kwHOAAAA"]})], id="list-node-id"),
     pytest.param([_comment({**COORDINATOR_APP, "slug": {"slug": "x"}})], id="dict-slug"),
+    pytest.param([_comment({**COORDINATOR_APP, "slug": ""})], id="empty-slug"),
+    pytest.param([_comment({k: v for k, v in COORDINATOR_APP.items() if k != "slug"})],
+                 id="missing-slug"),
+    pytest.param([_comment({**COORDINATOR_APP, "node_id": "  "})], id="whitespace-node-id"),
+    pytest.param([_comment({**COORDINATOR_APP, "slug": " \t"})], id="whitespace-slug"),
 ])
 def test_no_comment_by_the_configured_app_is_refused(github, comments):
+    """Mutant: an unstripped check takes a whitespace-only node id or slug as an identity."""
     github.comments = comments
     with pytest.raises(vp.VerdictError, match="AGENTIC_GITHUB_APP_ID must be.*author comment"):
         _prepare()
+
+
+def test_an_empty_slug_beside_the_app_comment_is_not_a_disagreement(github):
+    """Mutant: counting an empty slug refused this PR as 'disagree'."""
+    github.comments.append(_comment({**COORDINATOR_APP, "slug": ""}))
+    intent, _body = _prepare()
+    assert intent["app_slug"] == vp.COORDINATOR_APP_SLUG
+
+
+def test_the_largest_app_id_is_accepted(github, monkeypatch):
+    """Mutant: a narrower id bound ({0,8}) refuses a real ten-digit App id."""
+    monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", "9999999999")
+    github.comments = [_comment({**COORDINATOR_APP, "id": 9999999999})]
+    intent, _body = _prepare()
+    assert intent["app_id"] == 9999999999
 
 
 def test_boolean_app_id_is_not_app_1(github, monkeypatch):
@@ -183,8 +205,138 @@ def test_comments_disagreeing_about_the_app_are_refused(github):
         _prepare()
 
 
-# "١٠٠١" is 1001 in Arabic-Indic digits, which str.isdecimal() and int() accept.
-@pytest.mark.parametrize("value", [None, "", "0", "-5", "abc", " 1001", "01001", "١٠٠١", "1" * 11])
+def _listing_must_not_be_read(github, monkeypatch):
+    def json_all(path):
+        assert path != f"repos/{REPO}/issues/7/comments", "listing read despite a confirmed post"
+        return github.json_all(path)
+
+    monkeypatch.setattr(cp, "_gh_json_all", json_all)
+
+
+def test_identity_from_confirmed_posts_needs_no_listing(github, monkeypatch):
+    """Dispatch's findings POST responses name the App; the listing may not show them yet."""
+    _listing_must_not_be_read(github, monkeypatch)
+    intent, _body = _prepare(posted_apps=[COORDINATOR_APP.copy(), COORDINATOR_APP.copy()])
+    assert (intent["app_id"], intent["app_node_id"], intent["app_slug"]) == (
+        APP_ID, "A_kwHOAAAA", vp.COORDINATOR_APP_SLUG
+    )
+
+
+def test_identities_given_as_an_iterator_are_all_checked(github, monkeypatch):
+    """Mutant: without materialising posted_apps, the scan for an unusable identity uses up
+    an iterator and the valid identity is then refused as "no confirmed App post"."""
+    _listing_must_not_be_read(github, monkeypatch)
+    intent, _body = _prepare(posted_apps=iter([COORDINATOR_APP.copy(), COORDINATOR_APP.copy()]))
+    assert intent["app_node_id"] == "A_kwHOAAAA"
+
+
+POST_BY_ANOTHER_APP = (
+    "a confirmed App post on acme/widget#7 was written by App 77, not App 1001; refusing, "
+    "AGENTIC_GITHUB_APP_ID must be the Coordinator App's id"
+)
+NO_USABLE_IDENTITY = (
+    "a confirmed App post on acme/widget#7 names no usable identity for App 1001; refusing"
+)
+
+
+def _refusal(**overrides) -> str:
+    with pytest.raises(vp.VerdictError) as raised:
+        _prepare(**overrides)
+    return str(raised.value)
+
+
+@pytest.mark.parametrize("good_first", [False, True])
+def test_a_confirmed_post_by_another_app_names_the_app_id_remedy(github, good_first):
+    """Mutants: falling back to the listing, which holds a valid App comment, accepts it;
+    checking only the first or the last post misses it."""
+    other = {**COORDINATOR_APP, "id": 77}
+    posts = [COORDINATOR_APP.copy(), other] if good_first else [other, COORDINATOR_APP.copy()]
+    assert _refusal(posted_apps=posts) == POST_BY_ANOTHER_APP
+
+
+@pytest.mark.parametrize("posted", [
+    pytest.param({**COORDINATOR_APP, "node_id": ""}, id="empty-node-id"),
+    pytest.param({**COORDINATOR_APP, "node_id": None}, id="null-node-id"),
+    pytest.param({**COORDINATOR_APP, "node_id": "  "}, id="whitespace-node-id"),
+    pytest.param({**COORDINATOR_APP, "slug": ""}, id="empty-slug"),
+    pytest.param({**COORDINATOR_APP, "slug": " \t"}, id="whitespace-slug"),
+    pytest.param(vp.COORDINATOR_APP_SLUG, id="not-an-object"),
+    pytest.param([], id="falsy-empty-list"),
+    pytest.param(None, id="explicit-null"),
+    pytest.param({**COORDINATOR_APP, "id": str(APP_ID)}, id="string-id"),
+    pytest.param({**COORDINATOR_APP, "id": True}, id="boolean-id"),
+])
+@pytest.mark.parametrize("good_first", [False, True])
+def test_a_confirmed_post_without_a_usable_identity_is_refused(github, posted, good_first):
+    """Mutants: falling back to the listing accepts it; checking one post misses it; the
+    App id remedy, which does not apply to a post that names the configured id, is named;
+    an id that is not an int is read as another App ("written by App 1001, not App 1001")."""
+    posts = [COORDINATOR_APP.copy(), posted] if good_first else [posted, COORDINATOR_APP.copy()]
+    assert _refusal(posted_apps=posts) == NO_USABLE_IDENTITY
+
+
+def test_no_confirmed_posts_is_refused_not_read_from_the_listing(github):
+    """Mutant: ``if posted:`` treats an empty list as absent and accepts the listing's App."""
+    assert _refusal(posted_apps=[]) == (
+        "no confirmed App post identity was given for acme/widget#7; refusing"
+    )
+
+
+def test_confirmed_posts_disagreeing_about_the_app_are_refused(github, monkeypatch):
+    """Mutant: keeping one identity of several hides a disagreement between lenses' posts."""
+    _listing_must_not_be_read(github, monkeypatch)
+    posts = [COORDINATOR_APP.copy(), {**COORDINATOR_APP, "node_id": "A_kwHOBBBB"}]
+    assert _refusal(posted_apps=posts) == (
+        "confirmed App posts on acme/widget#7 disagree about App 1001's identity; refusing"
+    )
+
+
+def test_a_confirmed_post_with_a_boolean_id_is_not_app_1(github, monkeypatch):
+    monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", "1")
+    assert _refusal(posted_apps=[{**COORDINATOR_APP, "id": True}]) == (
+        "a confirmed App post on acme/widget#7 names no usable identity for App 1; refusing"
+    )
+
+
+def test_a_confirmed_post_by_an_app_with_another_slug_is_refused(github, monkeypatch):
+    _listing_must_not_be_read(github, monkeypatch)
+    with pytest.raises(
+        vp.VerdictError, match="not 'multi-agentic-coordinator'; AGENTIC_GITHUB_APP_ID"
+    ):
+        _prepare(posted_apps=[{**COORDINATOR_APP, "slug": "multi-agentic-reviewer-codex"}])
+
+
+def test_without_confirmed_posts_the_listing_is_read(github, monkeypatch):
+    read = []
+
+    def json_all(path):
+        read.append(path)
+        return github.json_all(path)
+
+    monkeypatch.setattr(cp, "_gh_json_all", json_all)
+    intent, _body = _prepare(posted_apps=None)
+    assert f"repos/{REPO}/issues/7/comments" in read and intent["app_node_id"] == "A_kwHOAAAA"
+
+
+def test_dispatch_carrier_takes_the_app_from_its_confirmed_posts(github, monkeypatch):
+    """Mutant: canonical_body dropping posted_apps sends the real prepare to a lagging listing."""
+    from agentic_task import review_dispatch as rd
+
+    _listing_must_not_be_read(github, monkeypatch)
+    request = rd.Request(
+        owner="acme", repository="widget", number=7, head_sha=HEAD, base_ref="main",
+        base_sha=BASE, runtime="codex", author_runtime="claude", lenses=("quality",),
+    )
+    body = rd.canonical_body(request, "PASS", installation_id=55, prepare=vp.prepare,
+                             posted_apps=[COORDINATOR_APP.copy()])
+    assert body.startswith(f"VERDICT PASS {REPO}#7 head={HEAD}")
+
+
+# "١٠٠١" is 1001 in Arabic-Indic digits, which str.isdecimal() and int() accept;
+# "1٠٠١" starts with an ASCII 1, so only an ASCII-only tail ([0-9], not \d) refuses it.
+@pytest.mark.parametrize(
+    "value", [None, "", "0", "-5", "abc", " 1001", "01001", "١٠٠١", "1٠٠١", "1" * 11]
+)
 def test_missing_app_id_configuration_is_refused_before_any_read(github, monkeypatch, value):
     if value is None:
         monkeypatch.delenv("AGENTIC_GITHUB_APP_ID")
@@ -196,8 +348,67 @@ def test_missing_app_id_configuration_is_refused_before_any_read(github, monkeyp
 
     monkeypatch.setattr(cp, "_gh_json", no_read)
     monkeypatch.setattr(cp, "_gh_json_all", no_read)
-    with pytest.raises(vp.VerdictError, match="AGENTIC_GITHUB_APP_ID must be"):
+    with pytest.raises(vp.VerdictError) as raised:
         _prepare()
+    assert str(raised.value) == vp.github_id_remedy("AGENTIC_GITHUB_APP_ID")
+
+
+@pytest.mark.parametrize("value,parsed", [
+    ("1", 1), ("9999999999", 9999999999),
+    ("", None), ("0", None), ("01", None), ("-1", None), ("+1", None), (" 17", None),
+    ("17 ", None), ("17\n", None), ("1_001", None), ("١٧", None), ("1٧", None),
+    ("1" * 11, None), (17, None),
+])
+def test_parse_github_id_takes_only_the_publishers_ascii_bound(value, parsed):
+    """Mutants: int() takes " 17", "1_001" and "١٧"; match() instead of fullmatch() takes
+    "17 "; a \\d class takes "1٧"."""
+    assert vp.parse_github_id(value) == parsed
+
+
+def test_both_ids_are_refused_in_the_same_form():
+    assert vp.github_id_remedy("AGENTIC_GITHUB_APP_ID") == (
+        "AGENTIC_GITHUB_APP_ID must be the Coordinator App's id, a positive ASCII decimal "
+        "below 10**10 (set AGENTIC_GITHUB_APP_ID=<id>)"
+    )
+    assert vp.github_id_remedy("AGENTIC_GITHUB_INSTALLATION_ID") == (
+        "AGENTIC_GITHUB_INSTALLATION_ID must be the Coordinator App's installation id, a "
+        "positive ASCII decimal below 10**10 (set AGENTIC_GITHUB_INSTALLATION_ID=<id>)"
+    )
+
+
+GH_FAILURES = [
+    pytest.param(subprocess.TimeoutExpired(["gh"], 60), id="gh-timeout"),
+    pytest.param(FileNotFoundError(2, "No such file or directory", "gh"), id="no-gh"),
+]
+
+
+@pytest.mark.parametrize("error", GH_FAILURES)
+def test_cli_prepare_refuses_a_hung_or_missing_gh_as_json(github, tmp_path, monkeypatch, error):
+    """Mutant: without TimeoutExpired among the caught errors, a hung gh is a traceback."""
+    def failing(_args):
+        raise error
+
+    monkeypatch.setattr(cp, "_gh_json", failing)
+    out = tmp_path / "verdict"
+    result = CliRunner().invoke(app, [
+        "verdict", "prepare", REPO, "7", "--decision", "PASS", "--reviewer", "codex",
+        "--head", HEAD, "--installation-id", "55", "--out-dir", str(out),
+    ])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output) == {"prepared": False, "error": str(error)}
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("error", GH_FAILURES)
+def test_cli_check_refuses_a_hung_or_missing_gh_as_json(monkeypatch, error):
+    """Mutants: without TimeoutExpired or OSError among the caught errors, a traceback."""
+    def failing(_args):
+        raise error
+
+    monkeypatch.setattr(cp, "_gh_json", failing)
+    result = CliRunner().invoke(app, ["verdict", "check", COMMENT_URL])
+    assert result.exit_code == 1, result.output
+    assert json.loads(result.output) == {"carrier": "refused", "error": str(error)}
 
 
 def test_carrier_by_a_reviewer_app_is_refused_by_the_gate(github):

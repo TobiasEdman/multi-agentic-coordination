@@ -188,7 +188,7 @@ def _gh_responses() -> dict[str, Any]:
         },
         "api repos/owner/repo/git/ref/heads/main": {"type": "commit", "sha": BASE},
         "api users/coordinator[bot]": {"id": 29, "node_id": "BOT_029"},
-        "api repos/owner/repo/issues/41/comments": [
+        "app_comments": [
             {"id": 17, "node_id": "APP_017", "slug": "coordinator"},
         ],
     }
@@ -209,12 +209,19 @@ def update_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
     def gh_read(args: list[str], *, timeout: int = 30) -> Any:
         reads.append(args)
         joined = " ".join(args)
+        assert "/comments" not in joined, "comments are read with every page, not here"
         for prefix, value in responses.items():
             if joined.startswith(prefix):
                 return value
         raise AssertionError(f"unexpected gh read: {joined}")
 
+    def comments(path: str) -> list[dict[str, Any]]:
+        assert path == "repos/owner/repo/issues/41/comments", path
+        return [{"performed_via_github_app": entry}
+                for entry in responses["app_comments"]]
+
     monkeypatch.setattr(pull_integration, "_gh_read", gh_read)
+    monkeypatch.setattr(pull_integration.cp, "_gh_json_all", comments)
     sender = Sender()
     clock = PollClock()
     built: list[PullBranchUpdateTransport] = []
@@ -306,7 +313,7 @@ def test_update_branch_discovery_refusal_mints_nothing(update_env, key, field, v
 
 
 def test_update_branch_without_app_comment_refuses(update_env) -> None:
-    update_env["responses"]["api repos/owner/repo/issues/41/comments"] = []
+    update_env["responses"]["app_comments"] = []
     result = runner.invoke(app, _update_args())
     assert result.exit_code == 1
     assert _line(result)["outcome"] == "refused"

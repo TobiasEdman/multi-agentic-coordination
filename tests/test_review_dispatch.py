@@ -156,13 +156,20 @@ class FakeRunner:
         return subprocess.CompletedProcess(argv, self.exit_code, stdout="", stderr="")
 
 
+ABSENT = object()  # a POST response without performed_via_github_app
+
+
 class FakeGitHub:
     """Pull request, live base, checks and the App's comments, all in memory.
 
     Switches: ``readback_unavailable`` (single-comment reads fail),
     ``listing_unavailable`` (the full listing fails), ``lose_response`` (the
     POST creates the comment, then the response is lost), ``on_post`` (a
-    callback run before each POST, used to move the base mid-flight).
+    callback run before each POST, used to move the base mid-flight),
+    ``app_in_response`` (the ``performed_via_github_app`` each POST response
+    carries; ``ABSENT`` leaves the field out, ``None`` is an explicit null),
+    ``app_per_post`` (the same, one entry per POST in order, ahead of
+    ``app_in_response``).
     """
 
     def __init__(self, repo):
@@ -176,6 +183,8 @@ class FakeGitHub:
         self.listing_unavailable = False
         self.lose_response = False
         self.on_post = None
+        self.app_in_response = ABSENT
+        self.app_per_post = []
         self.prepare_base = None  # None: the live base, as the real publisher reads it
 
     def _lookup(self, slug, number, body_sha):
@@ -207,7 +216,11 @@ class FakeGitHub:
             self.comments[cid] = body
             if self.lose_response:
                 raise RuntimeError("connection reset after the request was sent")
-            return {"id": cid, "html_url": f"https://example.invalid/{cid}"}
+            response = {"id": cid, "html_url": f"https://example.invalid/{cid}"}
+            app = self.app_per_post.pop(0) if self.app_per_post else self.app_in_response
+            if app is not ABSENT:
+                response["performed_via_github_app"] = app
+            return response
 
         return post
 
@@ -1002,6 +1015,207 @@ def test_canonical_body_compares_every_field():
             rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare_with(**override))
 
 
+# --- the carrier's App identity comes from the confirmed findings POST ------------ #
+
+APP = {"id": 1, "node_id": "A_kwHOAAAA", "slug": "multi-agentic-coordinator"}
+
+
+def _identity_checked(github, monkeypatch, listing):
+    """github.prepare behind the publisher's real App check; ``listing`` is the PR's comments."""
+    from agentic_task import verdict_publication as vp
+
+    seen, reads = [], []
+
+    def json_all(path):
+        reads.append(path)
+        return listing
+
+    monkeypatch.setattr(rd.cp, "_gh_json_all", json_all)
+
+    def prepare(slug, number, **kwargs):
+        posted_apps = kwargs.pop("posted_apps", "not passed")
+        seen.append(posted_apps)
+        vp._coordinator_app(slug, number, 1, None if posted_apps == "not passed" else posted_apps)
+        return github.prepare(slug, number, **kwargs)
+
+    return prepare, seen, reads
+
+
+def test_the_carrier_takes_the_app_from_the_confirmed_findings_post(repo, monkeypatch):
+    """Mutant: ignoring the POST response sends prepare to a listing that lags behind it."""
+    github = FakeGitHub(repo)
+    github.app_in_response = {**APP, "owner": {"login": "o"}, "permissions": {"issues": "write"}}
+    prepare, seen, reads = _identity_checked(github, monkeypatch, listing=[])
+    context = _context(repo, FakeRunner(PASS_TEXT), github, prepare=prepare)
+    rows = rd.dispatch(context, rows=[_row(repo)])
+    assert rows[0]["state"] == "posted", rows[0]["reason"]
+    assert seen == [(APP,)] and reads == []
+    findings = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]["posted"][0]
+    assert findings["performed_via_github_app"] == APP
+
+
+def test_the_verdict_post_records_no_identity(repo, monkeypatch):
+    """Mutant: recording the identity on every post, where nothing reads the verdict's."""
+    github = FakeGitHub(repo)
+    github.app_in_response = APP
+    prepare, _seen, _reads = _identity_checked(github, monkeypatch, listing=[])
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github, prepare=prepare),
+                       rows=[_row(repo)])
+    findings, verdict = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]["posted"]
+    assert (findings["kind"], verdict["kind"]) == ("findings", "verdict")
+    assert "performed_via_github_app" in findings
+    assert "performed_via_github_app" not in verdict
+
+
+@pytest.mark.parametrize("app,refusal", [
+    pytest.param({**APP, "id": 77}, "was written by App 77, not App", id="another-app"),
+    pytest.param({**APP, "node_id": ""}, "names no usable identity", id="empty-node-id"),
+    pytest.param({**APP, "node_id": 5}, "names no usable identity", id="non-string-node-id"),
+    pytest.param([], "names no usable identity", id="falsy-empty-list"),
+    pytest.param(None, "names no usable identity", id="explicit-null"),
+])
+def test_a_findings_response_without_the_configured_app_refuses_the_carrier(repo, monkeypatch,
+                                                                           app, refusal):
+    """Mutants: falling back to the listing, which shows the App, posts a carrier anyway;
+    so does dropping a falsy identity (``if app:``) before it reaches prepare, or reading
+    an explicit null as an absent field. Each case names its own refusal."""
+    github = FakeGitHub(repo)
+    github.app_in_response = app
+    prepare, _seen, reads = _identity_checked(
+        github, monkeypatch, listing=[{"performed_via_github_app": APP}]
+    )
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github, prepare=prepare),
+                       rows=[_row(repo)])
+    assert rows[0]["state"] == "failed-verdict"
+    assert rows[0]["reason"].startswith("carrier refused: a confirmed App post")
+    assert refusal in rows[0]["reason"]
+    assert len(github.posts) == 1 and reads == []
+
+
+def _two_lens_run(repo, monkeypatch, apps):
+    """Both lenses PASS; each findings POST response carries the next of ``apps``."""
+    github = FakeGitHub(repo)
+    github.app_per_post = list(apps)
+    prepare, seen, reads = _identity_checked(
+        github, monkeypatch, listing=[{"performed_via_github_app": APP}]
+    )
+    runner = FakeRunner(by_lens={"security": (PASS_TEXT.replace("quality", "security"), 0)})
+    context = _context(repo, runner, github, prepare=prepare,
+                       reader=_two_lenses(("quality", "security")))
+    return rd.dispatch(context, rows=[_row(repo)]), github, seen, reads
+
+
+@pytest.mark.parametrize("apps", [
+    pytest.param([{**APP, "id": 77}, APP], id="first-lens-other-app"),
+    pytest.param([APP, {**APP, "id": 77}], id="second-lens-other-app"),
+])
+def test_every_lens_response_is_checked_not_only_the_last(repo, monkeypatch, apps):
+    """Mutants: passing only ``apps[-1]`` (or only the first) lets another App's post through."""
+    rows, github, seen, reads = _two_lens_run(repo, monkeypatch, apps)
+    assert rows[0]["state"] == "failed-verdict"
+    assert "carrier refused: a confirmed App post" in rows[0]["reason"]
+    assert _verdict_posts(github) == [] and len(github.posts) == 2 and reads == []
+    assert len(seen[0]) == 2
+
+
+def test_lens_responses_disagreeing_about_the_node_id_refuse_the_carrier(repo, monkeypatch):
+    """Mutant: keeping one identity of several hides the disagreement."""
+    rows, github, _seen, reads = _two_lens_run(
+        repo, monkeypatch, [APP, {**APP, "node_id": "A_kwHOBBBB"}]
+    )
+    assert rows[0]["state"] == "failed-verdict"
+    assert "carrier refused: confirmed App posts on owner/repo#7 disagree" in rows[0]["reason"]
+    assert _verdict_posts(github) == [] and reads == []
+
+
+@pytest.mark.parametrize("apps", [
+    pytest.param([None, APP], id="null-then-good"),
+    pytest.param([APP, None], id="good-then-null"),
+    pytest.param([None, None], id="all-null"),
+])
+def test_an_explicit_null_identity_refuses_the_carrier(repo, monkeypatch, apps):
+    """Mutant: reading an explicit null like an absent field accepts the good one beside it,
+    or, when every response is null, silently reads the listing."""
+    rows, github, seen, reads = _two_lens_run(repo, monkeypatch, apps)
+    assert rows[0]["state"] == "failed-verdict"
+    assert "carrier refused: a confirmed App post on owner/repo#7 names no usable" in (
+        rows[0]["reason"]
+    )
+    assert _verdict_posts(github) == [] and reads == [] and seen == [tuple(apps)]
+
+
+def test_two_agreeing_lens_responses_carry_the_verdict(repo, monkeypatch):
+    rows, github, seen, reads = _two_lens_run(repo, monkeypatch, [APP, APP])
+    assert rows[0]["state"] == "posted", rows[0]["reason"]
+    assert seen == [(APP, APP)] and reads == [] and len(_verdict_posts(github)) == 1
+
+
+@pytest.mark.parametrize("lose_response", [False, True])
+def test_without_an_app_in_the_post_response_the_listing_is_read(repo, monkeypatch, lose_response):
+    """No field, or a lost response: prepare is called as before and reads the listing."""
+    github = FakeGitHub(repo)
+    github.lose_response = lose_response
+    prepare, seen, reads = _identity_checked(
+        github, monkeypatch, listing=[{"performed_via_github_app": APP}]
+    )
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github, prepare=prepare),
+                       rows=[_row(repo)])
+    assert rows[0]["state"] == "posted", rows[0]["reason"]
+    assert seen == ["not passed"] and reads == ["repos/owner/repo/issues/7/comments"]
+
+
+NOTHING = (False, None)
+
+
+def test_only_a_response_describing_the_confirmed_comment_names_the_app():
+    """Mutants: trusting an unconfirmed post, or a response for another comment; reading
+    an explicit null as an absent field."""
+    full = {**APP, "owner": {"login": "o"}}
+    confirmed = {"status": "confirmed", "comment_id": 100}
+    assert rd._posted_app({"id": 100, "performed_via_github_app": full}, confirmed) == (True, APP)
+    assert rd._posted_app({"id": 101, "performed_via_github_app": full}, confirmed) == NOTHING
+    unconfirmed = {**confirmed, "status": "uncertain"}
+    assert rd._posted_app({"id": 100, "performed_via_github_app": full}, unconfirmed) == NOTHING
+    no_id = {"status": "confirmed", "comment_id": None}
+    assert rd._posted_app({"id": None, "performed_via_github_app": full}, no_id) == NOTHING
+    assert rd._posted_app({"id": 100}, confirmed) == NOTHING  # absent: read the listing
+    assert rd._posted_app(None, confirmed) == NOTHING
+    # An explicit null or a malformed field is carried unchanged, for prepare to refuse.
+    assert rd._posted_app({"id": 100, "performed_via_github_app": None}, confirmed) == (True, None)
+    assert rd._posted_app({"id": 100, "performed_via_github_app": "x"}, confirmed) == (True, "x")
+
+
+def test_canonical_body_does_not_trust_the_truthiness_of_an_iterable():
+    """Mutant: an empty iterator is truthy, so ``if posted_apps`` passed ``()`` to a prepare
+    without the keyword; a non-empty generator must still reach prepare."""
+    request = rd.Request(owner="o", repository="r", number=7, head_sha="a" * 40, base_ref="main",
+                         base_sha="b" * 40, runtime="claude", author_runtime="codex",
+                         lenses=("quality",))
+    seen = []
+
+    def prepare(*args, decision, reviewer, reviewed_head, installation_id, **extra):
+        seen.append(extra)
+        return {}, (f"VERDICT {decision} o/r#7 head={reviewed_head} baseRefName=main "
+                    f"base={'b' * 40} reviewer={reviewer} author=codex\n")
+
+    rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare, posted_apps=iter(()))
+    rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare,
+                      posted_apps=(app for app in [APP]))
+    assert seen == [{}, {"posted_apps": (APP,)}]
+
+
+@pytest.mark.parametrize("response_id,comment_id", [
+    pytest.param(True, 1, id="bool-response-id"),
+    pytest.param(1, True, id="bool-comment-id"),
+    pytest.param(True, True, id="both-bool"),
+])
+def test_a_boolean_id_never_stands_for_comment_1(response_id, comment_id):
+    """Mutant: comparing ids with ``==`` alone, where True == 1."""
+    record = {"status": "confirmed", "comment_id": comment_id}
+    response = {"id": response_id, "performed_via_github_app": APP}
+    assert rd._posted_app(response, record) == NOTHING
+
+
 # --- finding 2: an unknown publication outcome is never success or a reason to repost --- #
 
 
@@ -1145,6 +1359,239 @@ def test_cli_dry_run_reports_without_credentials(repo, monkeypatch):
         "dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--runtime", "mistral", "--dry-run",
     ])
     assert bad_runtime.exit_code == 2
+
+
+DUMMY_KEY = object()
+KEY_FILE = "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"
+
+
+def _posting_run(repo, monkeypatch, *, app_id, installation="2", key_file=DUMMY_KEY,
+                 contexts=None):
+    """A non-dry-run CLI dispatch; records the poster, the queue read and the pass, in order,
+    and the DispatchContext the pass got into ``contexts`` when one is given.
+
+    The default key path names a file that does not exist: the preflight never reads it,
+    and the poster is stubbed.
+    """
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    started = []
+
+    def read_queue(owner, repository, repo_root):
+        started.append("queue")
+        return [_row(repo)]
+
+    monkeypatch.setattr(queue_state, "read_queue", read_queue)
+    monkeypatch.setattr(rd, "app_poster", lambda *args: started.append("poster"))
+    def dispatch(context, **kwargs):
+        started.append("dispatch")
+        if contexts is not None:
+            contexts.append(context)
+        return []
+
+    monkeypatch.setattr(rd, "dispatch", dispatch)
+    if key_file is DUMMY_KEY:
+        key_file = str(repo.home / "no-such-key.pem")
+    for name, value in (("AGENTIC_GITHUB_APP_ID", app_id),
+                        ("AGENTIC_GITHUB_INSTALLATION_ID", installation), (KEY_FILE, key_file)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    result = CliRunner().invoke(cli_module.app, [
+        "dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--repo-id", "4242",
+    ])
+    return result, started
+
+
+CREDENTIAL_ERROR = "missing coordination credential environment"
+APP_ID_REMEDY = (
+    "AGENTIC_GITHUB_APP_ID must be the Coordinator App's id, a positive ASCII decimal below "
+    "10**10 (set AGENTIC_GITHUB_APP_ID=<id>)"
+)
+INSTALLATION_ID_REMEDY = (
+    "AGENTIC_GITHUB_INSTALLATION_ID must be the Coordinator App's installation id, a positive "
+    "ASCII decimal below 10**10 (set AGENTIC_GITHUB_INSTALLATION_ID=<id>)"
+)
+
+
+@pytest.mark.parametrize("app_id", [None, ""])
+def test_cli_dispatch_refuses_an_unset_app_id_before_any_github_read(repo, monkeypatch, app_id):
+    """At fde103d an unset App id already exited 2, from authorship._credentials via
+    rd.app_poster, but only after the queue was read. Mutants: dropping the presence check;
+    running the preflight after read_queue."""
+    result, started = _posting_run(repo, monkeypatch, app_id=app_id)
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output) == {
+        "error": CREDENTIAL_ERROR, "missing": ["AGENTIC_GITHUB_APP_ID"], "invalid": {},
+    }
+    assert started == []
+
+
+@pytest.mark.parametrize("app_id", ["abc", "0", "01", "١٠٠١", "1٠٠١", "1" * 11])
+def test_cli_dispatch_reports_a_set_but_invalid_app_id_with_its_remedy(repo, monkeypatch, app_id):
+    """At fde103d "abc" and "0" crashed with a ValueError traceback from GitHubAppTransport;
+    "01", "١٠٠١", "1٠٠١" and 11 digits passed its str.isdecimal(), so every lens ran
+    before the run failed. Mutants: no preflight bound; a set id reported under
+    "missing"; the remedy lost or not the carrier's own."""
+    from agentic_task import verdict_publication as vp
+
+    result, started = _posting_run(repo, monkeypatch, app_id=app_id)
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output) == {
+        "error": CREDENTIAL_ERROR, "missing": [],
+        "invalid": {"AGENTIC_GITHUB_APP_ID": APP_ID_REMEDY},
+    }
+    assert started == []
+    with pytest.raises(vp.VerdictError) as carrier:
+        vp._configured_app_id()
+    assert str(carrier.value) == APP_ID_REMEDY
+
+
+def test_the_preflight_refuses_an_app_id_the_real_poster_takes(repo, monkeypatch):
+    """The real rd.app_poster, not a stub, builds with "01001": at fde103d that let every
+    lens run before the run failed. Mutant: no preflight bound."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    key = repo.home / "dummy-key.pem"
+    key.write_bytes(b"not a key\n")
+    monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", "01001")
+    monkeypatch.setenv("AGENTIC_GITHUB_INSTALLATION_ID", "2")
+    monkeypatch.setenv(KEY_FILE, str(key))
+    # Building the poster reads the key file and makes no request.
+    assert callable(rd.app_poster("owner", "repo", 4242, "main"))
+    started = []
+    monkeypatch.setattr(queue_state, "read_queue",
+                        lambda owner, repository, repo_root: started.append("queue") or [])
+    monkeypatch.setattr(rd, "dispatch", lambda context, **kwargs: started.append("dispatch") or [])
+    result = CliRunner().invoke(cli_module.app, [
+        "dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--repo-id", "4242",
+    ])
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output)["invalid"] == {"AGENTIC_GITHUB_APP_ID": APP_ID_REMEDY}
+    assert started == []
+
+
+@pytest.mark.parametrize("args,message", [
+    pytest.param(["--owner", "acme/widget", "--repo-name", "repo"],
+                 "invalid GitHub repository owner", id="slug-as-owner"),
+    pytest.param(["--owner", "owner", "--repo-name", "bad name"],
+                 "invalid GitHub repository name", id="bad-name"),
+])
+def test_a_malformed_target_is_a_refusal_before_any_github_read(repo, monkeypatch, args,
+                                                                message):
+    """The real rd.app_poster runs before the queue read now. Mutant: its ValueError for a
+    malformed owner or name escapes as a traceback instead of an exit-2 refusal."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    key = repo.home / "dummy-key.pem"
+    key.write_bytes(b"not a key\n")
+    monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", "1001")
+    monkeypatch.setenv("AGENTIC_GITHUB_INSTALLATION_ID", "2")
+    monkeypatch.setenv(KEY_FILE, str(key))
+    started = []
+    monkeypatch.setattr(queue_state, "read_queue",
+                        lambda owner, repository, repo_root: started.append("queue") or [])
+    result = CliRunner().invoke(cli_module.app, [
+        "dispatch", str(repo.root), *args, "--repo-id", "4242",
+    ])
+    assert result.exit_code == 2, result.output
+    assert f"dispatch refused: {message}" in result.output
+    assert started == []
+
+
+def test_an_unreadable_key_file_is_a_refusal_before_any_github_read(repo, monkeypatch):
+    """The real rd.app_poster reads the key file before the queue read; a key file that is
+    set but cannot be read exits 2 without any GitHub read."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", "1001")
+    monkeypatch.setenv("AGENTIC_GITHUB_INSTALLATION_ID", "2")
+    monkeypatch.setenv(KEY_FILE, str(repo.home / "no-such-key.pem"))
+    started = []
+    monkeypatch.setattr(queue_state, "read_queue",
+                        lambda owner, repository, repo_root: started.append("queue") or [])
+    result = CliRunner().invoke(cli_module.app, [
+        "dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo", "--repo-id", "4242",
+    ])
+    assert result.exit_code == 2, result.output
+    assert "cannot read private key file" in result.output
+    assert started == []
+
+
+@pytest.mark.parametrize("key_file", [None, ""])
+def test_cli_dispatch_refuses_an_unset_key_file_before_any_github_read(repo, monkeypatch,
+                                                                       key_file):
+    """Mutant: without the presence check the key file is not reported with the other
+    variables, in the same JSON, and the run goes on to the poster."""
+    result, started = _posting_run(repo, monkeypatch, app_id="1001", key_file=key_file)
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.output) == {
+        "error": CREDENTIAL_ERROR, "missing": [KEY_FILE], "invalid": {},
+    }
+    assert started == []
+
+
+@pytest.mark.parametrize("installation,missing,invalid", [
+    pytest.param(None, ["AGENTIC_GITHUB_INSTALLATION_ID"], [], id="unset"),
+    pytest.param("", ["AGENTIC_GITHUB_INSTALLATION_ID"], [], id="empty"),
+    pytest.param("x", [], ["AGENTIC_GITHUB_INSTALLATION_ID"], id="not-a-number"),
+    pytest.param("٢٣", [], ["AGENTIC_GITHUB_INSTALLATION_ID"], id="non-ascii-digits"),
+    pytest.param("0", [], ["AGENTIC_GITHUB_INSTALLATION_ID"], id="zero"),
+    pytest.param("1" * 11, [], ["AGENTIC_GITHUB_INSTALLATION_ID"], id="above-the-bound"),
+])
+def test_cli_dispatch_refuses_an_unusable_installation_id(repo, monkeypatch, installation,
+                                                          missing, invalid):
+    """Mutant: str.isdecimal() took Arabic-Indic "٢٣" as installation 23."""
+    result, started = _posting_run(repo, monkeypatch, app_id="1001", installation=installation)
+    assert result.exit_code == 2 and started == [], result.output
+    payload = json.loads(result.output)
+    assert payload["error"] == CREDENTIAL_ERROR and payload["missing"] == missing
+    assert payload["invalid"] == {name: INSTALLATION_ID_REMEDY for name in invalid}
+
+
+@pytest.mark.parametrize("app_id,installation,key_file,missing,invalid", [
+    pytest.param(None, "x", "", ["AGENTIC_GITHUB_APP_ID", KEY_FILE],
+                 {"AGENTIC_GITHUB_INSTALLATION_ID": INSTALLATION_ID_REMEDY},
+                 id="app-unset-installation-invalid-key-empty"),
+    pytest.param("abc", None, None, ["AGENTIC_GITHUB_INSTALLATION_ID", KEY_FILE],
+                 {"AGENTIC_GITHUB_APP_ID": APP_ID_REMEDY},
+                 id="app-invalid-installation-unset-key-unset"),
+    pytest.param("abc", "x", None, [KEY_FILE],
+                 {"AGENTIC_GITHUB_APP_ID": APP_ID_REMEDY,
+                  "AGENTIC_GITHUB_INSTALLATION_ID": INSTALLATION_ID_REMEDY},
+                 id="both-ids-invalid-key-unset"),
+    pytest.param(None, None, None,
+                 ["AGENTIC_GITHUB_APP_ID", "AGENTIC_GITHUB_INSTALLATION_ID", KEY_FILE], {},
+                 id="all-unset"),
+])
+def test_cli_dispatch_reports_every_bad_credential_at_once(repo, monkeypatch, app_id,
+                                                           installation, key_file, missing,
+                                                           invalid):
+    """Mutant: stopping at the first bad variable, or leaving the key file out."""
+    result, started = _posting_run(repo, monkeypatch, app_id=app_id, installation=installation,
+                                   key_file=key_file)
+    assert result.exit_code == 2 and started == []
+    assert json.loads(result.output) == {
+        "error": CREDENTIAL_ERROR, "missing": missing, "invalid": invalid,
+    }
+
+
+@pytest.mark.parametrize("app_id,installation", [("9999999999", "2"), ("1001", "9999999999")])
+def test_cli_dispatch_with_valid_ids_starts(repo, monkeypatch, app_id, installation):
+    """Mutants: a preflight that refuses every id, a narrower bound, or one that reads the
+    key file (its default path here does not exist), stops all posting; one that drops the
+    parsed installation id hands the carrier 0, which it refuses only after every lens."""
+    contexts = []
+    result, started = _posting_run(repo, monkeypatch, app_id=app_id, installation=installation,
+                                   contexts=contexts)
+    assert result.exit_code == 0, result.output
+    assert started == ["poster", "queue", "dispatch"]
+    assert [context.installation_id for context in contexts] == [int(installation)]
 
 
 def test_cli_text_output_prints_each_row_and_what_a_dry_run_would_run(repo, monkeypatch):

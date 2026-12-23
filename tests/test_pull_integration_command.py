@@ -115,8 +115,7 @@ def wired(monkeypatch, tmp_path):
             return state["pr"]
         if "users/" in joined:
             return {"id": 29, "node_id": "BOT_029"}
-        if "/comments" in joined:
-            return state["app_comments"]
+        assert "/comments" not in joined, "comments are read with every page, not here"
         # Two reads share the `repos/{slug}` path and differ only by projection.
         if "default_branch" in joined:
             return state["repo"]
@@ -125,6 +124,12 @@ def wired(monkeypatch, tmp_path):
         return {"id": 123, "node_id": "REPO_123"}
 
     monkeypatch.setattr(command, "_gh_read", gh_read)
+
+    def comments(path):
+        assert path == f"repos/{OWNER}/{REPO}/issues/{PULL}/comments", path
+        return [{"performed_via_github_app": app} for app in state["app_comments"]]
+
+    monkeypatch.setattr(command.cp, "_gh_json_all", comments)
     state["receipt"] = tmp_path / "receipts" / "integrate.json"
     return state
 
