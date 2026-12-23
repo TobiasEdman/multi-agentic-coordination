@@ -45,6 +45,9 @@ VENDOR_DOMAINS = {
 _TRAILER_RE = re.compile(r"^co-authored-by:.*<[^@>\s]+@([^>\s]+)>\s*$", re.IGNORECASE | re.MULTILINE)
 _EMAIL_RE = re.compile(r"@([^>\s]+)$")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
+# The publisher's OperatorCommentTarget bound: a positive id below 10**10.
+_APP_ID_RE = re.compile(r"[1-9][0-9]{0,9}")
+_APP_ID_REMEDY = "AGENTIC_GITHUB_APP_ID must be the Coordinator App's id"
 MAX_PR_COMMITS = 250
 
 verdict_app = typer.Typer(
@@ -167,6 +170,51 @@ def _read_pull(repo: str, number: int) -> dict:
     return pull
 
 
+def _configured_app_id() -> int:
+    """The Coordinator App id from the ``author`` credential environment (not secret)."""
+    value = os.environ.get("AGENTIC_GITHUB_APP_ID", "")
+    # ASCII digits only: str.isdecimal() also admits other scripts' digits.
+    if not _APP_ID_RE.fullmatch(value):
+        raise VerdictError(f"{_APP_ID_REMEDY} (export AGENTIC_GITHUB_APP_ID=<id>)")
+    return int(value)
+
+
+def _coordinator_app(repo: str, number: int, app_id: int) -> dict:
+    """The Coordinator App's id, node id and slug, read from a comment it wrote on the PR.
+
+    ``GET /apps/{slug}`` answers 404 to a user token when the App is private,
+    and this module holds no App key. GitHub records the App on each comment
+    it authored, in ``performed_via_github_app``, as ``integrate`` also reads
+    it. The publisher re-verifies these values against ``GET /app`` with the
+    key before it posts, so they are expected values, not a trust root.
+    """
+    comments = cp._gh_json_all(f"repos/{repo}/issues/{number}/comments")
+    found = {
+        (app["id"], app["node_id"], app["slug"])
+        for comment in comments if isinstance(comment, dict)
+        for app in [comment.get("performed_via_github_app")]
+        if isinstance(app, dict) and type(app.get("id")) is int and app["id"] == app_id
+        and isinstance(app.get("node_id"), str) and app["node_id"]
+        and isinstance(app.get("slug"), str)
+    }
+    if not found:
+        raise VerdictError(
+            f"no comment on {repo}#{number} was written by App {app_id}; {_APP_ID_REMEDY}, "
+            "then post one with `agentic-task author comment`"
+        )
+    if len(found) != 1:
+        raise VerdictError(
+            f"comments on {repo}#{number} disagree about App {app_id}'s identity; refusing, "
+            "check the App's comments on the PR"
+        )
+    (identity,) = found
+    if identity[2] != COORDINATOR_APP_SLUG:
+        raise VerdictError(
+            f"App {app_id} is {identity[2]!r}, not {COORDINATOR_APP_SLUG!r}; {_APP_ID_REMEDY}"
+        )
+    return dict(zip(("id", "node_id", "slug"), identity))
+
+
 def prepare(
     repo: str,
     number: int,
@@ -182,6 +230,7 @@ def prepare(
     work_object = cp.validate_work_object(f"{repo}#{number}")
     if not _SHA_RE.fullmatch(reviewed_head):
         raise VerdictError("--head must be the full 40-hex SHA you reviewed")
+    app_id = _configured_app_id()
     pull = _read_pull(repo, number)
     head, base = pull.get("head") or {}, pull.get("base") or {}
     base_repo = base.get("repo") or {}
@@ -209,7 +258,7 @@ def prepare(
         "reviewer_runtime": reviewer, "author_runtime": author_runtime,
     }
     body = verdict_body(verdict)
-    app = cp._gh_json(["api", f"apps/{COORDINATOR_APP_SLUG}"])
+    app = _coordinator_app(repo, number, app_id)
     bot = cp._gh_json(["api", f"users/{_bot_login(COORDINATOR_APP_SLUG)}"])
     owner, _, name = repo.partition("/")
     intent = {
@@ -283,7 +332,11 @@ def verdict_prepare_command(
     author: str | None = typer.Option(None, "--author", help="Author runtime, if ambiguous."),
     remote: str = typer.Option("origin", "--remote", help="Remote name pinned in the intent."),
 ) -> None:
-    """Build a gate-valid VERDICT body and its publication intent. No GitHub write."""
+    """Build a gate-valid VERDICT body and its publication intent. No GitHub write.
+
+    The Coordinator App id comes from AGENTIC_GITHUB_APP_ID; its node id from
+    a comment the App wrote on the PR.
+    """
     try:
         intent, body = prepare(
             repo, number, decision=decision, reviewer=reviewer, reviewed_head=head,

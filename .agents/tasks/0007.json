@@ -1,0 +1,43 @@
+{
+  "id": "0007",
+  "subject": "Read the private Coordinator App's identity without GET /apps/{slug}",
+  "description": "Every headless dispatch run ends failed-verdict: verdict_publication.prepare reads the Coordinator App from GET /apps/multi-agentic-coordinator, which answers 404 to a user token because the App is private (ImintEngine #203, #204 and #205, 2026-12-22/23; the findings posts succeed, the canonical carrier never builds). integrate had the same defect and was fixed on 2026-10-02 by reading the identity from a comment the App wrote on the pull request; this applies that fix to the verdict carrier. Branch agent/te/claude/verdict-carrier-app-identity from main dc995a9. Registered pending, not claimed, like the other records in this repository.",
+  "status": "pending",
+  "goal": {
+    "schema_version": "1",
+    "objective": "agentic-task dispatch and agentic-task verdict prepare build the canonical VERDICT carrier when the Coordinator App is private: the App's id comes from AGENTIC_GITHUB_APP_ID and its node id and slug from a comment the App wrote on the pull request, so no request goes to GET /apps/{slug}, and verdict_publication still holds no key.",
+    "scope": [
+      ".agents/tasks/0007.json",
+      "docs/cross-vendor-review.md",
+      "src/agentic_task/verdict_publication.py",
+      "tests/test_verdict_publication.py"
+    ],
+    "acceptance_criteria": [
+      "prepare never calls GET /apps/{slug}; with that endpoint answering 404, prepare returns an intent whose app_id, app_node_id and app_slug are those GitHub recorded on the App's own comment.",
+      "dispatch's canonical_body builds the carrier with the default prepare against the same 404, in a test that runs the real prepare rather than an injected fake.",
+      "prepare refuses, naming the AGENTIC_GITHUB_APP_ID remedy: before any GitHub read when the variable is missing or not an ASCII positive integer below 10**10; when no comment on the pull request was written by the configured App (a boolean id never counts as App 1, and a missing, empty or non-string node id or slug never counts); when that App's slug is not multi-agentic-coordinator; and when its comments disagree about its node id.",
+      "The comment listing is read through the paginated helper, so an App comment beyond the first hundred is found.",
+      "With the fix reverted to the slug lookup, the new tests fail with the production 404 message; a read-only run against an open ImintEngine pull request resolves the App where the slug lookup answers 404."
+    ],
+    "non_goals": [
+      "Reading the App key or signing an App JWT in verdict_publication.",
+      "Any change to review_dispatch.py, integrate, the merge gate or the operator publisher's GET /app verification.",
+      "Sharing one comment reader between integrate and verdict_publication.",
+      "Releasing or installing a new toolkit version."
+    ],
+    "constraints": [
+      "No credential is printed, logged or written; only the non-secret App id is read from the environment.",
+      "Never open or run Codex or ChatGPT; nothing in ImintEngine is modified.",
+      "Commits by claude-agent <noreply@anthropic.com>."
+    ]
+  },
+  "goal_sha256": "sha256:48985e40595f6025c4afba982474efec4b2748f37cb874d9557f1943412764e0",
+  "claimed_by": null,
+  "runtime": null,
+  "claimed_at": null,
+  "completed_at": null,
+  "branch": "agent/te/claude/verdict-carrier-app-identity",
+  "pr": null,
+  "created_at": "2026-12-23T13:36:43Z",
+  "updated_at": "2026-12-23T16:00:11Z"
+}
