@@ -29,6 +29,12 @@ CLAUDE_COMMIT = _commit(
 )
 CODEX_COMMIT = _commit("noreply@openai.com")
 HUMAN_COMMIT = _commit("someone@example.org")
+APP_ID = 1001
+COORDINATOR_APP = {"id": APP_ID, "node_id": "A_kwHOAAAA", "slug": vp.COORDINATOR_APP_SLUG}
+
+
+def _comment(app: dict | None) -> dict:
+    return {"body": "intake", "performed_via_github_app": app}
 
 
 class FakeGitHub:
@@ -37,6 +43,8 @@ class FakeGitHub:
         self.head, self.fork, self.state = head, fork, state
         self.count, self.live_base, self.base_ref = len(self.commits), BASE, base_ref
         self.comment: dict | None = None
+        # The App's own findings or intake comment, as dispatch leaves it.
+        self.comments = [_comment(None), _comment(COORDINATOR_APP.copy())]
 
     def json(self, args):
         assert args[0] == "api", args
@@ -53,7 +61,10 @@ class FakeGitHub:
         if path == f"repos/{REPO}/git/ref/heads/main":
             return {"ref": "refs/heads/main", "object": {"type": "commit", "sha": self.live_base}}
         if path == f"apps/{vp.COORDINATOR_APP_SLUG}":
-            return {"id": 1001, "node_id": "A_kwHOAAAA", "slug": vp.COORDINATOR_APP_SLUG}
+            # The Coordinator App is private: a user token cannot see it here.
+            raise cp.ProtocolError(
+                f"primary-source command failed (gh api {path}…): gh: Not Found (HTTP 404)"
+            )
         if path == f"users/{vp.COORDINATOR_APP_SLUG}[bot]":
             return {"id": 2002, "node_id": "BOT_kgDOAAAA"}
         if path == f"repos/{REPO}/issues/comments/99":
@@ -61,6 +72,8 @@ class FakeGitHub:
         raise AssertionError(f"unexpected read {path}")
 
     def json_all(self, path):
+        if path == f"repos/{REPO}/issues/7/comments":
+            return self.comments
         assert path == f"repos/{REPO}/pulls/7/commits", path
         return self.commits
 
@@ -79,6 +92,7 @@ def github(monkeypatch):
     fake = FakeGitHub()
     monkeypatch.setattr(cp, "_gh_json", fake.json)
     monkeypatch.setattr(cp, "_gh_json_all", fake.json_all)
+    monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", str(APP_ID))
     return fake
 
 
@@ -102,6 +116,88 @@ def test_codex_pass_on_claude_pr_is_accepted_by_the_gate_verifier(github):
     assert intent["body_sha256"] == hashlib.sha256(body.encode()).hexdigest()
     assert intent["base_sha"] == BASE and intent["head_sha"] == HEAD
     assert intent["app_slug"] == vp.COORDINATOR_APP_SLUG and intent["installation_id"] == 55
+
+
+def test_private_app_identity_is_read_from_its_own_comment(github):
+    """GET /apps/{slug} is 404 for the private App: every dispatch carrier failed on it."""
+    intent, _body = _prepare()
+    assert (intent["app_id"], intent["app_node_id"], intent["app_slug"]) == (
+        APP_ID, "A_kwHOAAAA", vp.COORDINATOR_APP_SLUG
+    )
+
+
+def test_dispatch_carrier_builds_with_the_real_prepare(github):
+    """The dispatch tests inject a fake prepare; this runs the default one, as dispatch does."""
+    from agentic_task import review_dispatch as rd
+
+    request = rd.Request(
+        owner="acme", repository="widget", number=7, head_sha=HEAD, base_ref="main",
+        base_sha=BASE, runtime="codex", author_runtime="claude", lenses=("quality",),
+    )
+    body = rd.canonical_body(request, "PASS", installation_id=55, prepare=vp.prepare)
+    assert body == (
+        f"VERDICT PASS {REPO}#7 head={HEAD} baseRefName=main base={BASE} "
+        "reviewer=codex author=claude\n"
+    )
+
+
+def test_app_comment_after_the_first_hundred_is_found(github):
+    github.comments = [None, "text"] + [_comment(None)] * 148 + [_comment(COORDINATOR_APP.copy())]
+    intent, _body = _prepare()
+    assert intent["app_node_id"] == "A_kwHOAAAA"
+
+
+@pytest.mark.parametrize("comments", [
+    pytest.param([], id="no-comments"),
+    pytest.param([_comment(None)], id="human-only"),
+    pytest.param([_comment({**COORDINATOR_APP, "id": 77})], id="another-app"),
+    pytest.param([_comment({**COORDINATOR_APP, "node_id": None})], id="null-node-id"),
+    pytest.param([_comment({**COORDINATOR_APP, "node_id": ""})], id="empty-node-id"),
+    pytest.param([_comment({**COORDINATOR_APP, "node_id": ["A_kwHOAAAA"]})], id="list-node-id"),
+    pytest.param([_comment({**COORDINATOR_APP, "slug": {"slug": "x"}})], id="dict-slug"),
+])
+def test_no_comment_by_the_configured_app_is_refused(github, comments):
+    github.comments = comments
+    with pytest.raises(vp.VerdictError, match="AGENTIC_GITHUB_APP_ID must be.*author comment"):
+        _prepare()
+
+
+def test_boolean_app_id_is_not_app_1(github, monkeypatch):
+    monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", "1")
+    github.comments = [_comment({**COORDINATOR_APP, "id": True})]
+    with pytest.raises(vp.VerdictError, match="author comment"):
+        _prepare()
+
+
+def test_configured_id_of_another_app_is_refused(github):
+    github.comments = [_comment({**COORDINATOR_APP, "slug": "multi-agentic-reviewer-codex"})]
+    with pytest.raises(
+        vp.VerdictError, match="not 'multi-agentic-coordinator'; AGENTIC_GITHUB_APP_ID"
+    ):
+        _prepare()
+
+
+def test_comments_disagreeing_about_the_app_are_refused(github):
+    github.comments.append(_comment({**COORDINATOR_APP, "node_id": "A_kwHOBBBB"}))
+    with pytest.raises(vp.VerdictError, match="disagree.*check the App's comments"):
+        _prepare()
+
+
+# "١٠٠١" is 1001 in Arabic-Indic digits, which str.isdecimal() and int() accept.
+@pytest.mark.parametrize("value", [None, "", "0", "-5", "abc", " 1001", "01001", "١٠٠١", "1" * 11])
+def test_missing_app_id_configuration_is_refused_before_any_read(github, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("AGENTIC_GITHUB_APP_ID")
+    else:
+        monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", value)
+
+    def no_read(*_args):
+        raise AssertionError("read GitHub before refusing the configuration")
+
+    monkeypatch.setattr(cp, "_gh_json", no_read)
+    monkeypatch.setattr(cp, "_gh_json_all", no_read)
+    with pytest.raises(vp.VerdictError, match="AGENTIC_GITHUB_APP_ID must be"):
+        _prepare()
 
 
 def test_carrier_by_a_reviewer_app_is_refused_by_the_gate(github):

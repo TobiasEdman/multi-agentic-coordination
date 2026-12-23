@@ -107,7 +107,9 @@ Steps, in order:
 ```bash
 # 1. Reviewer runtime (no key, no GitHub write). Reads the live PR, refuses a
 #    moved head, a fork, or a reviewer whose vendor authored any PR commit,
-#    and checks the line with the gate's own parser.
+#    and checks the line with the gate's own parser. Needs AGENTIC_GITHUB_APP_ID
+#    and a comment the Coordinator App wrote on the PR (the intake comment):
+#    the App is private, so its node id is read there, not from GET /apps/{slug}.
 agentic-task verdict prepare owner/repo 13 --decision PASS --reviewer codex \
   --head <reviewed sha> --installation-id <Coordinator installation id> \
   --out-dir /absolute/operator-data/pr-13-verdict
