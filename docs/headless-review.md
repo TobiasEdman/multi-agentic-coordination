@@ -18,7 +18,10 @@ gets a posted verdict without anyone keeping a session open.
    queue`. A request exists only for a row whose sole blocker is
    `no_verdict`: head current, base current, no verdict yet, and a reviewer
    runtime that differs from the author runtime. A PR that is behind its base
-   is not a request; a verdict on it could not be used by `integrate`.
+   is not a request; a verdict on it could not be used by `integrate`. With
+   `--review-only`, a PR on an unprotected default branch is also a request
+   ([below](#review-only-on-an-unprotected-base)). Every open PR that is not
+   a request is listed with the reason.
 2. Reads `.agents/review-dispatch.json` from the protected base commit, never
    from the working tree or the PR branch. No file, or no entry for the
    runtime, means no run for that runtime, with the reason in the report.
@@ -157,11 +160,13 @@ not permitted", twice each.
 ## Running it
 
 ```bash
-agentic-task dispatch <repo> --owner <owner> --repo-name <repo> --repo-id <id> [--runtime claude|codex] [--dry-run] [--json]
+agentic-task dispatch <repo> --owner <owner> --repo-name <repo> --repo-id <id> [--runtime claude|codex] [--review-only] [--dry-run] [--json]
 ```
 
 `--dry-run` prints the exact command, worktree and journal path for each
-request and starts nothing. Posting needs the Coordinator App environment
+request and starts nothing. `--review-only` admits pull requests on an
+unprotected tier 1 or 2 base ([below](#review-only-on-an-unprotected-base)).
+Posting needs the Coordinator App environment
 (`AGENTIC_GITHUB_APP_ID`, `AGENTIC_GITHUB_INSTALLATION_ID`,
 `AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE`) in the dispatcher's own environment;
 it is never passed to the child.
@@ -170,6 +175,37 @@ One invocation is one pass. To run it unattended, schedule it on the machine
 that holds the subscriptions, for example with `launchd` every 15 minutes;
 the journal and lock make overlapping invocations safe. A hosted scheduler is
 out of scope.
+
+## Branch forms
+
+`queue` and `dispatch` read the author runtime from the segment after the
+initials, in `agent/<initials>/<runtime>/<slug>` or `<initials>/<runtime>/<slug>`.
+Any other name, including the reserved `claude/<slug>`, declares no runtime,
+and the PR gets no review request. The name is a declaration; the
+attribution trailers are the evidence.
+
+## Review-only on an unprotected base
+
+`integrate` needs a live `protected: true` on the base, so by default
+`dispatch` skips a PR on an unprotected default branch. `--review-only`
+reviews it anyway when both hold:
+
+- the base reports a live `protected: false` (an unreadable reading does
+  not count) and nothing else blocks the PR;
+- `AGENTS.md` on the base commit declares `- **Cooperation tier:** 1` or `2`.
+
+The verdict line is the ordinary one. The findings comment says that
+`integrate` refuses while the base is unprotected, so a person lands the
+change. The flag is the machine owner's choice, not the repository's: on an
+unprotected base the declaration is only as trustworthy as everyone with
+write access.
+
+## One vendor
+
+`dispatch` launches only a runtime of another vendor than the author's. With
+one vendor declared (V=1) it never runs, and it says so for each PR. Review
+with another model of the same vendor in a live session; headless
+same-vendor review is not built yet.
 
 ## Defaults chosen without a decision
 
@@ -188,3 +224,6 @@ USD 5 per run. Each is changed by editing the declaration, not the code.
 - No runtime of its own: it starts the vendors' CLIs and nothing else.
 - No headless authoring; reviews only.
 - No hosted scheduling.
+- No same-vendor review headless yet ([One vendor](#one-vendor)).
+- No change to the `agent/` head grammar of `author pr` and `author
+  update-branch`; only reading the author accepts the short form.

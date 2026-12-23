@@ -64,6 +64,11 @@ saw in its journal (`vendor_probe`: per runtime `on-path`, `not-on-path`,
 and codex are launched headless; any other entry declares a vendor that
 reviews through live sessions.
 
+V counts vendors, not models, by design: a model is a label the reviewing
+session declares about itself, and nothing authenticates it. With V=1 the
+independent review is a live session with another model; `dispatch` does not
+run it ([headless review](headless-review.md#one-vendor)).
+
 ## The rule
 
 | Setup | A review counts when it comes from | The approval that lands a change |

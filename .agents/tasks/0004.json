@@ -1,0 +1,49 @@
+{
+  "id": "0004",
+  "subject": "Dispatch for small repositories: branch forms, review-only base, why no request",
+  "description": "Answers issue #2 (dispatch never fires for a single-vendor pair on an unprotected private repository). Branch agent/te/claude/dispatch-small-repos from main dc995a9. Registered pending, not claimed: the claim route pushes a ref, and nothing is pushed before the owner says so. Asks (a) and (b) of the issue are implemented here; ask (c) is answered in the documentation and left to a follow-up after task 0002.",
+  "status": "pending",
+  "goal": {
+    "schema_version": "1",
+    "objective": "agentic-task dispatch fires, or says why it does not, for a small repository whose branches use the short <initials>/<runtime>/<slug> form and whose default branch cannot be protected: both branch forms declare the author runtime, a review-only mode reviews and posts the verdict on an unprotected tier 1 or 2 base while integrate keeps refusing, and every open pull request that yields no request is explained (issue #2).",
+    "scope": [
+      ".agents/tasks/0004.json",
+      "docs/conventions-multi-agent.md",
+      "docs/headless-review.md",
+      "docs/people.md",
+      "src/agentic_task/cli.py",
+      "src/agentic_task/queue_state.py",
+      "src/agentic_task/review_dispatch.py",
+      "tests/test_queue_state.py",
+      "tests/test_review_dispatch.py"
+    ],
+    "acceptance_criteria": [
+      "author_from_branch reads the runtime from agent/<initials>/<runtime>/<slug> and from <initials>/<runtime>/<slug>; a name with no runtime segment in that position declares nothing, and every existing branch test still passes.",
+      "With --review-only, a pull request whose only blockers are protection_unverified and no_verdict, whose base reports protected: false (an unreadable reading never counts) and whose base AGENTS.md declares cooperation tier 1 or 2, is reviewed and its canonical verdict posted; the findings say the base is unprotected and that integrate refuses; integrate is unchanged.",
+      "Without --review-only, and for a tier 3 or undeclared base, such a pull request is reported as skipped with the reason, never run.",
+      "Every open pull request without a run is explained in the output, in text and JSON: a non-request with its reason, a skipped request with its skip reason, including an undeclared author runtime and a declaration whose only available vendor is the author's (V=1).",
+      "The dispatch rows and the journal carry the head branch name and whether the base was unprotected (a review-only run); the queue rows carry the head branch name.",
+      "The documentation states what the agent/ prefix is for, that both forms are read, that V counts vendors by design, and that a one-vendor repository cannot dispatch a same-vendor review until the other-model route exists headless."
+    ],
+    "non_goals": [
+      "Same-vendor, other-model headless dispatch (it depends on the VERDICT provenance fields of task 0002).",
+      "Changing the agent/ head grammar of the Coordinator App's pull-request authorship or update-branch operations.",
+      "Any change to integrate, the merge gate or the verdict format.",
+      "Counting models within one vendor as V."
+    ],
+    "constraints": [
+      "An unreadable protection reading never counts as unprotected; review-only needs a live protected: false.",
+      "Never weaken an existing check in queue_state.py, review_dispatch.py or comms_protocol.py; without --review-only the dispatcher starts and posts exactly as on main.",
+      "Local commits only by claude-agent; no push, no pull request, no GitHub post without the owner's go-ahead."
+    ]
+  },
+  "goal_sha256": "sha256:a3ff6ed37298bfc4ec9f482a6444c04017b76a17c20ff66cefe259dfdafbc697",
+  "claimed_by": null,
+  "runtime": null,
+  "claimed_at": null,
+  "completed_at": null,
+  "branch": "agent/te/claude/dispatch-small-repos",
+  "pr": null,
+  "created_at": "2026-12-18T12:50:07Z",
+  "updated_at": "2026-12-18T12:50:07Z"
+}

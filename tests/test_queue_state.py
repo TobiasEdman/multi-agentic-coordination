@@ -465,10 +465,56 @@ def test_an_unknown_runtime_has_no_derivable_reviewer(runtime):
         ("agent/te/mistral/area", None),
         ("main", None),
         ("agent/te/codex", None),
+        # The short form of the workshop template (issue #2): the runtime is
+        # the segment after the initials, with or without the agent/ namespace.
+        ("te/claude/measure", "claude"),
+        ("jh/codex/check-rules", "codex"),
+        ("te/claude/deeper/path", "claude"),
+        ("te/claude", None),
+        ("te/mistral/area", None),
+        ("some/other/branch", None),
+        ("feature/add-thing", None),
+        # Reserved autonomous prefixes declare nothing whatever the slug holds:
+        # read as the short form, these would declare codex, claude, claude.
+        ("claude/codex/fix", None),
+        ("codex/claude/fix", None),
+        ("copilot/claude/x", None),
+        ("claude/recall-42aa5d", None),
     ],
 )
 def test_a_branch_declares_its_runtime_or_declares_nothing(branch, expected):
+    """Mutants: requiring the ``agent/`` prefix (the short form declares nothing);
+    reading the runtime from a fixed index (``agent/te/claude/x`` and
+    ``te/claude/x`` put it at different depths); accepting a runtime at any
+    depth (``codex/credential-isolation-plan`` would declare codex); reading a
+    reserved prefix's multi-segment slug as the short form."""
     assert qs.author_from_branch(branch) == expected
+
+
+def test_a_misleading_short_name_is_read_as_the_declaration_it_is():
+    """``fix/claude/thing`` declares claude, exactly as ``agent/fix/claude/thing``
+    would. Neither form is checked against who wrote the commits; the branch
+    is a declaration, and the attribution trailers are the evidence. The docs
+    say so rather than the parser guessing at which initials are plausible."""
+    assert qs.author_from_branch("fix/claude/thing") == "claude"
+    assert qs.author_from_branch("agent/fix/claude/thing") == "claude"
+
+
+def test_a_short_form_branch_without_a_verdict_asks_the_other_runtime_to_review():
+    """Issue #2, cause 1: ``te/claude/measure`` yielded no author, so no reviewer,
+    so no request. The row now names the runtime and the head branch."""
+    row = _row(pull=_pull(headRefName="te/claude/measure"), verdicts=[],
+               verdict_verified=None, gate_failures=None)
+    assert row["head_ref"] == "te/claude/measure"
+    assert row["author_declared_by_branch"] == "claude"
+    assert row["blocker"] == "no_verdict"
+    assert row["next_action"] == "review" and row["next_owner"] == "codex"
+
+
+def test_every_row_carries_its_head_branch_name():
+    """Mutant: dropping ``head_ref`` leaves the dispatcher's explanation of a
+    non-request naming a pull request by number only."""
+    assert _row()["head_ref"] == "agent/te/codex/some-area-slug"
 
 
 def test_a_branch_declaring_nothing_leaves_the_owner_unassigned_rather_than_guessed():

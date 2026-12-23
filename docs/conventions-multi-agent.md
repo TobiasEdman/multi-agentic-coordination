@@ -69,6 +69,13 @@ Examples:
 
 `<runtime>` is mandatory in this form — `git branch --list 'agent/te/codex/*'` then filters per model. Initials still belong to the human, not the agent.
 
+**Why `agent/`.** The Coordinator App's write operations (`author pr`,
+`author update-branch`) act only on `agent/*` heads, so the App never pushes
+to a person's branch. The prefix proves nothing about authorship; the
+trailers (§2) do. `queue` and `dispatch` also read the short form
+`<initials>/<runtime>/<slug>`. A name under a reserved prefix below declares
+no runtime.
+
 Reserved prefixes for **fully autonomous PRs** (cloud sessions, scheduled tasks): `claude/<slug>`, `copilot/<slug>`, `codex/<slug>`. They distinguish "I drove" from "the model ran unattended."
 
 ## <a id="file-locks"></a>4. File locks — `.agents/tasks/`
