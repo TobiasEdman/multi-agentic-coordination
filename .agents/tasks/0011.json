@@ -1,0 +1,54 @@
+{
+  "id": "0011",
+  "subject": "Add outside-contribution intake, with an export rule, to the base conventions",
+  "description": "The base conventions say nothing about a pull request that comes from outside the repository's own people and agent sessions. On publishing from an internal repository to a public one, the two convention files say only that publication clearances are never trivial (docs/conventions-multi-agent.md, Trivial lane), so a consumer that keeps a public export of an internal repository has no shared rule for who may make an export and how. This adds the intake process as section 10 of docs/conventions-base.md, generalised from the review of one outside contribution to a public consumer repository, with a rule for repository pairs and for exports. The evidence of that intake and of the owner's decisions is kept outside this repository. Branch agent/te/claude/docs-outside-contributions from main fde103d. Registered pending, not claimed, like the other records in this repository.",
+  "status": "pending",
+  "goal": {
+    "schema_version": "1",
+    "objective": "docs/conventions-base.md has a section 10, Taking in an outside contribution, that states how a repository reviews and splits a pull request from outside its own people and agent sessions and in which order its parts land, how a public repository and the internal repository it is exported from exchange changes, and under which conditions an agent may make an export; Non-goals becomes section 11 and no numeric reference to a base section is left pointing at the wrong section.",
+    "scope": [
+      ".agents/tasks/0011.json",
+      "docs/conventions-base.md",
+      "docs/conventions-multi-agent.md"
+    ],
+    "acceptance_criteria": [
+      "docs/conventions-base.md has the heading 10. Taking in an outside contribution with the anchor id outside-contributions, placed between Shared context and Non-goals; Non-goals is section 11 and keeps the anchor id non-goals; Contents lists both in that order.",
+      "The section defines an outside contribution, the host and the maintainer, and calls the contribution's code and text untrusted until reviewed. It says that it does not define the merge mechanics, that the maintainer decides how the review is posted and how the contribution lands where the host's tooling refuses fork pull requests, and that the repository-pair and export rules also apply without an outside contribution. It carries nine rules: read before running; fresh, parallel lenses including a repository-fit lens; what enters public history; review on the pull request; split by risk; share the work; repository pairs; exports; decisions stay with the maintainer.",
+      "The section implements the three rules the owner chose from options; what the section adds to each is named in the constraints, not here. Chosen: the security lens and the public-history check apply to every outside contribution, a patch within the existing trivial tier (at most 10 lines and 5 files) needs only those, and anything larger gets all three lenses; a sensitive item is named by kind without repeating its content, a live credential or an exploitable flaw in code the host already ships goes to the affected party privately, and the review says only that an item was sent privately; an export is pushed to the public repository only on the maintainer's go, and a later push to the same pull request repeats the leak check and the fresh review without a new go.",
+      "The exports rule states that an export, whatever its size, is its own task with its own review and the go and verdict of the public repository's maintainer; that an agent may make it; that the task is tracked in the internal repository and only an already landed change is exported; that the commit is built in a staging clone of the public repository that never has the internal repository as a remote, from file content or a patch and never from git objects, with a new message; that internal references and everything the public-history rule excludes are removed, with a mechanical check for what a pattern can recognise over the diff, the commit's message, author and committer fields, the branch name and the pull request text, and over later edits of that text and the agent's comments; that the public repository's own build and tests pass; that a fresh-context reviewer reads the export commit itself and looks for what the mechanical check cannot recognise; that the go is recorded with the commit id in the internal task; that the checks are repeated before a later push; that a code change asked for in the public review lands in the internal repository first; that a leak found after a push counts as published; that the commit reaches the public repository as a branch and a pull request, never directly on the default branch; that the maintainer's verdict names the exact head and nothing merges before it; and that the author line follows the public repository's attribution policy.",
+      "docs/conventions-multi-agent.md section 8 says it extends base section 11, and a search of the repository for references to base section 10 finds none that means Non-goals. The search and its result are in the pull request.",
+      "Fresh-context reviews of the exact head with the docs, pragmatic and source-fidelity lenses are kept as evidence; the source-fidelity review checks every rule against the record of the intake it generalises from and against the owner's recorded decisions, and no blocking finding remains.",
+      "No committed file, commit message or pull request text names a private repository, a person outside this repository's roster or a home-directory path, or cites the consumer's internal task ids.",
+      "The review rule states that the maintainer approves the exact review text and the posting account before anything is posted, that a review with nothing to fix is submitted as a comment and not as an approval, that a credential is never tested, and that a review never says that nothing must be fixed while a privately handled item is unsent."
+    ],
+    "non_goals": [
+      "No change to code, tests, templates, AGENTS.md, README.md, the reviewer prompts, the installed review profile or packaged resources. The repository-fit lens gets no prompt file here, and the one-line summaries of the base conventions elsewhere are not updated.",
+      "No release, version bump or release note. The owner chose that 0.8.0 carries this change; the amendment of task 0008 that implements that choice is not part of this task.",
+      "No change in any consumer: no re-copied conventions, no pin bump, no replacement of a consumer's own export sentence.",
+      "No export is made under the new rule by this task.",
+      "No rule for landing a fork pull request through this toolkit's own merge gate, which refuses fork heads.",
+      "No change to docs/governance/ or to the governance export script it names; reconciling that procedure with the new rule is a follow-up.",
+      "No mechanical enforcement: the conditions are convention, and nothing here stops an agent that has push rights from skipping them."
+    ],
+    "constraints": [
+      "Decided by the owner in chat and relayed here by Claude rather than taken from the owner's authenticated record. On 2026-12-23, from options Claude proposed: the intake process becomes a permanent convention as a new section of docs/conventions-base.md. On 2026-12-26: the export rule is written in the toolkit first and an agent may make an export under it; the change lands in this repository and ships in 0.8.0; an export is pushed only on the maintainer's go. On 2026-12-28: sensitive items are named by kind, and a live credential or an exploitable flaw in shipped host code goes to the affected party privately; the lenses scale with the size of the contribution.",
+      "For the clause that an agent may make an export, the original question and option text were not found in the record; it reached this task in the brief that opened the work, and the owner's choice of the go before the first push, recorded with its option text, presupposes it. The pull request names the clause so that the owner's verdict covers it.",
+      "Author's additions to the three chosen rules, for the owner's verdict to cover. Lenses: the exemption counts changed lines and does not cover a patch that adds or changes a binary file; it also spells out path kinds (workflow, build, deployment, script, dependency, agent-configuration, security) that a host's classifier may not list. That the exemption stops at any path the host's own classifier sends to the full tier is part of the existing tier, which the section restates. Sensitive items: they get no line comment and are named with their file; every credential counts as live unless its owner confirms it is revoked, and is never tested; the agent reports to the maintainer, who names the recipient and the private channel; until the item is sent the public review does not mention it, may be posted without it, and never says that nothing must be fixed. Exports: the go covers the branch name and the pull request text as well as the commit and is recorded in the internal task; a later push is checked before it is pushed, also repeats the public build and tests, and is limited to the same change; a change to what the export removes, or one needed only to fit the public repository's tree, may be made in the staging clone alone; the agent's later text edits and comments get the mechanical check only.",
+      "Task 0008 is registered in an open pull request and is not on main. Its first criterion makes unlanded documentation branches wait until 0.8.0 is published, asks for the owner's decision before any other change lands on main while the release source is not frozen, and admits only the integrations of tasks 0008 and 0009 before its release base. The owner's choice of 2026-12-26 is that decision for task 0011. This pull request is integrated only once task 0008's record on main admits task 0011, or after the owner decides otherwise.",
+      "The pull request lists every difference in meaning between the landed section and the draft it was written from, and marks which of them have no source in the intake record or in the owner's decisions.",
+      "Commits by claude-agent <noreply@anthropic.com>. Codex reviews run only headless through agentic-task dispatch."
+    ]
+  },
+  "goal_sha256": "sha256:41e530976e6d154ceb8d07073b2a210456111ef624f6db3166b67da1ae311e19",
+  "escalation_reasons": [
+    "public_publication"
+  ],
+  "claimed_by": null,
+  "runtime": null,
+  "claimed_at": null,
+  "completed_at": null,
+  "branch": "agent/te/claude/docs-outside-contributions",
+  "pr": null,
+  "created_at": "2026-12-26T18:19:02Z",
+  "updated_at": "2026-12-28T15:17:49Z"
+}
