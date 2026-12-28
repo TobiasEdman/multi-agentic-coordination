@@ -38,13 +38,13 @@
       "Changes outside the listed scope, including PR #4's dispatch work."
     ],
     "constraints": [
-      "The owner decided on 2026-12-23 in chat (relayed, not an authenticated record) that the task 0007 Mediums and Lows are fixed and ship in 0.8.0; task 0008's base moves to the commit that lands this task.",
+      "The owner decided on 2026-12-23 in chat (relayed, not an authenticated record) that the task 0007 Mediums and Lows are fixed and ship in 0.8.0, and on 2026-12-26 (relayed the same way, in pull request #7) that task 0011 also ships in 0.8.0. Task 0008's record (pull request #6) implements these by taking as its release base the commit on main that integrates the later of this task and task 0011; that rule is its author's wording, not the owner's.",
       "No credential is printed, logged or written.",
       "Codex reviews run only headless through agentic-task dispatch; no agent opens the Codex or ChatGPT app.",
       "Commits by claude-agent <noreply@anthropic.com>, except the Coordinator App's integration and update-branch commits."
     ]
   },
-  "goal_sha256": "sha256:8a63f23b17d7d955a8dc578c055a4291b677f82777e8ba9b267a6e9167390b59",
+  "goal_sha256": "sha256:cd90d1c9133fe51211f09165536e93487e57d6e2bc2b68e885ba42c43adead99",
   "claimed_by": null,
   "runtime": null,
   "claimed_at": null,
@@ -52,5 +52,5 @@
   "branch": "agent/te/claude/task-0009-verdict-followups",
   "pr": null,
   "created_at": "2026-12-23T22:23:20Z",
-  "updated_at": "2026-12-24T02:05:23Z"
+  "updated_at": "2026-12-28T18:24:42Z"
 }
