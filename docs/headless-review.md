@@ -162,9 +162,11 @@ not permitted", twice each.
 ## Running it
 
 ```bash
-agentic-task dispatch <repo> --owner <owner> --repo-name <repo> --repo-id <id> [--runtime claude|codex] [--dry-run] [--json]
+agentic-task dispatch <repo> --owner <owner> --repo-name <repo> [--repo-id <id>] [--base <branch>] [--runtime claude|codex] [--dry-run] [--json]
 ```
 
+`--repo-id` is needed to post; a dry run does not need it. `--base` names
+the protected base branch and defaults to `main`.
 `--dry-run` prints the exact command, worktree and journal path for each
 request and starts nothing. Every run, dry or posting, checks `--owner`,
 `--repo-name` and `--base` by the App transport's own rules, after the

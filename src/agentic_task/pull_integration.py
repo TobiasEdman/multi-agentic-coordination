@@ -80,11 +80,13 @@ def _diagnostic(text: str | None) -> str:
     """gh's error text made safe to print, on one line of at most 200 characters.
 
     gh puts a flag or field error first, before its usage text, and an API error
-    last, after any GH_DEBUG lines; ``comms_protocol._run`` has already kept only
-    the first 200 characters. So the first line is always kept, at most half the
-    bound with its start kept and a trailing "…" when cut, and the rest is filled
-    with whole lines from the end: ``<first> … <tail>``. A single line too long
-    keeps its start, with a trailing "…".
+    last, after any GH_DEBUG lines; on the ``_app_from_comments`` path,
+    ``comms_protocol._run`` has already kept only the first 200 characters of
+    gh's stderr. So the first line is always kept, at most half the bound with
+    its start kept and a trailing "…" when cut, and the rest is filled with whole
+    lines from the end: ``<first> … <tail>``, or joined by a plain space when
+    every later line fits after a cut first line. A single line too long keeps
+    its start, with a trailing "…".
     """
     lines = [line for line in map(_printable, (text or "").splitlines()) if line]
     whole = " ".join(lines)
@@ -97,6 +99,10 @@ def _diagnostic(text: str | None) -> str:
     head_cap = _MAX_DIAGNOSTIC_CHARS // 2
     if len(first) > head_cap:
         first = first[:head_cap - len("…")] + "…"
+        later = " ".join(rest)
+        if len(first) + len(" ") + len(later) <= _MAX_DIAGNOSTIC_CHARS:
+            # Nothing dropped between: the first line's own "…" marks its cut.
+            return f"{first} {later}"
     room = _MAX_DIAGNOSTIC_CHARS - len(first) - len(_HEAD_TAIL_CUT)
     tail = ""
     for line in reversed(rest):
@@ -104,8 +110,8 @@ def _diagnostic(text: str | None) -> str:
         if len(joined) > room:
             break
         tail = joined
-    # A last line longer than the room keeps its own end.
-    return first + _HEAD_TAIL_CUT + (tail or rest[-1][-room:])
+    # A last line longer than the room keeps its own end, never from a space.
+    return first + _HEAD_TAIL_CUT + (tail or rest[-1][-room:].lstrip())
 
 
 def _with_diagnostic(cause: str, text: str | None) -> str:

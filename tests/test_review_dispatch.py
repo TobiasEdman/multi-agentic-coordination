@@ -1540,6 +1540,26 @@ def test_a_malformed_target_is_reported_ahead_of_repo_id_and_credentials(repo, m
     assert started == []
 
 
+def test_an_unknown_runtime_is_reported_ahead_of_a_malformed_target(repo, monkeypatch):
+    """The target check runs after the --runtime check (docs/headless-review.md). Mutant:
+    moving the target check first answers an unknown runtime with "dispatch refused"."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    started = []
+    monkeypatch.setattr(queue_state, "read_queue",
+                        lambda owner, repository, repo_root: started.append("queue") or [])
+    monkeypatch.setattr(rd, "dispatch", lambda context, **kwargs: started.append("dispatch") or [])
+    result = CliRunner().invoke(cli_module.app, [
+        "dispatch", str(repo.root), "--owner", "acme/widget", "--repo-name", "repo",
+        "--runtime", "mistral", "--dry-run",
+    ])
+    assert result.exit_code == 2, result.output
+    assert result.output.strip().startswith("unknown runtime 'mistral'; expected one of ")
+    assert len(result.output.strip().splitlines()) == 1
+    assert "dispatch refused" not in result.output and started == []
+
+
 @pytest.mark.parametrize("posting", [
     pytest.param(False, id="dry-run"), pytest.param(True, id="posting-stubbed-poster"),
 ])
