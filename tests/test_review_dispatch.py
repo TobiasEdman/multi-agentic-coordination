@@ -1474,29 +1474,107 @@ def test_the_preflight_refuses_an_app_id_the_real_poster_takes(repo, monkeypatch
     assert started == []
 
 
-@pytest.mark.parametrize("args,message", [
-    pytest.param(["--owner", "acme/widget", "--repo-name", "repo"],
-                 "invalid GitHub repository owner", id="slug-as-owner"),
-    pytest.param(["--owner", "owner", "--repo-name", "bad name"],
-                 "invalid GitHub repository name", id="bad-name"),
+@pytest.mark.parametrize("repo_id,key_bytes,message", [
+    pytest.param("0", b"not a key\n", "repository_id must be a positive integer",
+                 id="zero-repo-id"),
+    pytest.param("4242", b"", "private_key_pem is required", id="empty-key-file"),
 ])
-def test_a_malformed_target_is_a_refusal_before_any_github_read(repo, monkeypatch, args,
-                                                                message):
-    """The real rd.app_poster runs before the queue read now. Mutant: its ValueError for a
-    malformed owner or name escapes as a traceback instead of an exit-2 refusal."""
+def test_a_poster_build_error_is_a_refusal_before_any_github_read(repo, monkeypatch, repo_id,
+                                                                  key_bytes, message):
+    """The target is checked before the poster now, so what still reaches the ValueError
+    catch around the real rd.app_poster is a repository id that is not positive and an
+    empty key file. Mutant: without that catch the error escapes as a traceback, exit 1."""
     from agentic_task import cli as cli_module
     from agentic_task import queue_state
 
     key = repo.home / "dummy-key.pem"
-    key.write_bytes(b"not a key\n")
+    key.write_bytes(key_bytes)
     monkeypatch.setenv("AGENTIC_GITHUB_APP_ID", "1001")
     monkeypatch.setenv("AGENTIC_GITHUB_INSTALLATION_ID", "2")
     monkeypatch.setenv(KEY_FILE, str(key))
     started = []
     monkeypatch.setattr(queue_state, "read_queue",
                         lambda owner, repository, repo_root: started.append("queue") or [])
+    monkeypatch.setattr(rd, "dispatch", lambda context, **kwargs: started.append("dispatch") or [])
     result = CliRunner().invoke(cli_module.app, [
-        "dispatch", str(repo.root), *args, "--repo-id", "4242",
+        "dispatch", str(repo.root), "--owner", "owner", "--repo-name", "repo",
+        "--repo-id", repo_id,
+    ])
+    assert result.exit_code == 2, result.output
+    assert f"dispatch refused: {message}" in result.output
+    assert started == []
+
+
+@pytest.mark.parametrize("repo_id", [
+    pytest.param(["--repo-id", "4242"], id="credentials-unset"),
+    pytest.param([], id="repo-id-and-credentials-unset"),
+])
+@pytest.mark.parametrize("override,message", [
+    pytest.param({"--owner": "acme/widget"}, "invalid GitHub repository owner",
+                 id="slug-as-owner"),
+    pytest.param({"--base": "main/"}, "invalid protected branch", id="trailing-slash-base"),
+])
+def test_a_malformed_target_is_reported_ahead_of_repo_id_and_credentials(repo, monkeypatch,
+                                                                          repo_id, override,
+                                                                          message):
+    """A posting run reports a malformed target first, as a plain refusal: not the JSON
+    credential report, not the --repo-id message. Mutants: the target check after the
+    credential block, or after the --repo-id check."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    started = []
+    monkeypatch.setattr(queue_state, "read_queue",
+                        lambda owner, repository, repo_root: started.append("queue") or [])
+    monkeypatch.setattr(rd, "app_poster", lambda *args: started.append("poster"))
+    monkeypatch.setattr(rd, "dispatch", lambda context, **kwargs: started.append("dispatch") or [])
+    for name in ("AGENTIC_GITHUB_APP_ID", "AGENTIC_GITHUB_INSTALLATION_ID", KEY_FILE):
+        monkeypatch.delenv(name, raising=False)
+    options = {"--owner": "owner", "--repo-name": "repo", **override}
+    result = CliRunner().invoke(cli_module.app, [
+        "dispatch", str(repo.root), *[part for pair in options.items() for part in pair], *repo_id,
+    ])
+    assert result.exit_code == 2, result.output
+    assert result.output.strip() == f"dispatch refused: {message}"
+    assert CREDENTIAL_ERROR not in result.output and "--repo-id is required" not in result.output
+    assert started == []
+
+
+@pytest.mark.parametrize("posting", [
+    pytest.param(False, id="dry-run"), pytest.param(True, id="posting-stubbed-poster"),
+])
+@pytest.mark.parametrize("override,message", [
+    pytest.param({"--owner": "acme/widget"}, "invalid GitHub repository owner",
+                 id="slug-as-owner"),
+    pytest.param({"--repo-name": "bad name"}, "invalid GitHub repository name", id="bad-name"),
+    pytest.param({"--base": "main/"}, "invalid protected branch", id="trailing-slash-base"),
+    pytest.param({"--base": "release/../main"}, "invalid protected branch", id="dot-dot-base"),
+    pytest.param({"--base": ""}, "invalid protected branch", id="empty-base"),
+])
+def test_every_run_refuses_a_malformed_target_before_any_github_read(repo, monkeypatch, posting,
+                                                                     override, message):
+    """Codex MINOR on PR #8: only a posting run built the App transport that checks the
+    target, so a dry run read the queue for a malformed one. Mutants: the check left in the
+    posting branch (dry runs reach read_queue); left to the poster (a stubbed poster lets a
+    posting run reach it)."""
+    from agentic_task import cli as cli_module
+    from agentic_task import queue_state
+
+    started = []
+    monkeypatch.setattr(queue_state, "read_queue",
+                        lambda owner, repository, repo_root: started.append("queue") or [])
+    monkeypatch.setattr(rd, "app_poster", lambda *args: started.append("poster"))
+    monkeypatch.setattr(rd, "dispatch", lambda context, **kwargs: started.append("dispatch") or [])
+    for name, value in (("AGENTIC_GITHUB_APP_ID", "1001"), ("AGENTIC_GITHUB_INSTALLATION_ID", "2"),
+                        (KEY_FILE, str(repo.home / "no-such-key.pem"))):
+        if posting:
+            monkeypatch.setenv(name, value)
+        else:
+            monkeypatch.delenv(name, raising=False)
+    options = {"--owner": "owner", "--repo-name": "repo", **override}
+    mode = ["--repo-id", "4242"] if posting else ["--dry-run"]
+    result = CliRunner().invoke(cli_module.app, [
+        "dispatch", str(repo.root), *[part for pair in options.items() for part in pair], *mode,
     ])
     assert result.exit_code == 2, result.output
     assert f"dispatch refused: {message}" in result.output

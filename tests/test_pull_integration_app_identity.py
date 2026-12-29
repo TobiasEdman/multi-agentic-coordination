@@ -8,6 +8,8 @@ Mutants these tests kill are named in the test docstrings.
 from __future__ import annotations
 
 import subprocess
+import sys
+import unicodedata
 
 import pytest
 
@@ -160,6 +162,134 @@ def test_a_failed_gh_read_names_the_query_and_the_cause(monkeypatch, returncode,
     with pytest.raises(command.IntegrationRefused) as raised:
         command._gh_read(["api", "repos/owner/repo"])
     assert str(raised.value) == f"read-only GitHub query failed: api repos/owner/repo ({cause})"
+
+
+BLANKED_CATEGORIES = {"Cc", "Cf", "Zl", "Zp"}
+# Every character of those categories, taken from the Unicode database rather than a list.
+BLANKED = "".join(
+    char for char in map(chr, range(sys.maxunicode + 1))
+    if unicodedata.category(char) in BLANKED_CATEGORIES
+)
+# gh puts a flag or field error first, then its usage text ...
+USAGE_FLAGS = [f"  --opt-{i:02d} string  option {i:02d}" for i in range(60)]
+FLAG_ERROR_THEN_USAGE = (
+    "unknown flag: --bogus-flag\n\nUsage:  gh api <endpoint> [flags]\n\nFlags:\n"
+    + "\n".join(USAGE_FLAGS) + "\n"
+)
+# ... and an API error last, after its GH_DEBUG lines.
+API_ERROR = "HTTP 404: Not Found (https://api.github.com/repos/o/r)"
+DEBUG_THEN_API_ERROR = "\n".join([f"* debug {i:02d}" for i in range(40)] + [API_ERROR]) + "\n"
+
+
+def _blanked_in(text: str) -> list[str]:
+    return [f"U+{ord(char):04X}" for char in text
+            if unicodedata.category(char) in BLANKED_CATEGORIES]
+
+
+@pytest.mark.parametrize("stderr,cause", [
+    pytest.param("gh: Not Found (HTTP 404)\n", "exit 1: gh: Not Found (HTTP 404)", id="one-line"),
+    pytest.param("HTTP 502\n\tBad   Gateway\r\nretry later\n",
+                 "exit 1: HTTP 502 Bad Gateway retry later", id="multi-line-collapsed"),
+    pytest.param("h" * 100 + "t" * 100, "exit 1: " + "h" * 100 + "t" * 100, id="at-the-bound"),
+    pytest.param("h" * 100 + "t" * 101, "exit 1: " + "h" * 100 + "t" * 99 + "…",
+                 id="one-over-the-bound-keeps-the-start"),
+    pytest.param("H" * 120 + "T" * 130, "exit 1: " + "H" * 120 + "T" * 79 + "…",
+                 id="single-long-line-keeps-the-start"),
+    pytest.param("warning: " + "W" * 141 + "w" * 150 + "\ngh: Not Found (HTTP 404)\n",
+                 "exit 1: warning: " + "W" * 90 + "… … gh: Not Found (HTTP 404)",
+                 id="long-first-line-leaves-room-for-the-error"),
+    pytest.param("F" * 100 + "\n" + "m" * 300 + "\nTAIL\n", "exit 1: " + "F" * 100 + " … TAIL",
+                 id="first-line-at-the-cap-kept-whole"),
+    pytest.param(FLAG_ERROR_THEN_USAGE,
+                 "exit 1: unknown flag: --bogus-flag … "
+                 + " ".join(f"--opt-{i:02d} string option {i:02d}" for i in range(54, 60)),
+                 id="flag-error-before-usage-kept"),
+    pytest.param(DEBUG_THEN_API_ERROR,
+                 "exit 1: * debug 00 … "
+                 + " ".join([f"* debug {i:02d}" for i in range(28, 40)] + [API_ERROR]),
+                 id="api-error-after-debug-kept"),
+    pytest.param("\n".join(["HEAD", "a" * 150, "b" * 50, "c" * 50, "TAIL"]),
+                 "exit 1: HEAD … " + "b" * 50 + " " + "c" * 50 + " TAIL",
+                 id="whole-lines-from-the-end"),
+    pytest.param("HEAD\n" + "x" * 150 + "y" * 150, "exit 1: HEAD … " + "x" * 43 + "y" * 150,
+                 id="long-last-line-keeps-its-end"),
+    pytest.param("\x1b[31mHTTP 404\x1b[0m\x07 Not\x7fFound\x9b\x00\n",
+                 "exit 1: [31mHTTP 404 [0m Not Found", id="controls-blanked"),
+    pytest.param(f"Not{BLANKED}Found\n", "exit 1: Not Found",
+                 id="every-control-format-and-separator-blanked"),
+    pytest.param("pre\u2010fix 10\u2070", "exit 1: pre\u2010fix 10\u2070", id="neighbours-kept"),
+    pytest.param(" \n\t ", "exit 1", id="whitespace-only"),
+    pytest.param(BLANKED, "exit 1", id="blanked-only"),
+    pytest.param(None, "exit 1", id="no-stderr"),
+])
+def test_a_failed_gh_read_carries_gh_stderr_without_stdout(monkeypatch, stderr, cause):
+    """Mutants: dropping gh's stderr loses the diagnostic (Codex MINOR, PR #8); echoing it
+    raw puts newlines in the refusal; a tail-only cut drops a flag error gh prints first,
+    a head-only cut an API error it prints last; an uncapped first line crowds out that
+    error; swapping a slice keeps the wrong end of a cut line; no bound lets gh flood it;
+    a control or format character reaching the terminal; echoing stdout leaks it."""
+
+    def run(argv, **_kwargs):
+        return subprocess.CompletedProcess(argv, 1, stdout="STDOUT-NEVER-SHOWN", stderr=stderr)
+
+    monkeypatch.setattr(command.subprocess, "run", run)
+    with pytest.raises(command.IntegrationRefused) as raised:
+        command._gh_read(["api", "repos/owner/repo"])
+    message = str(raised.value)
+    prefix = "read-only GitHub query failed: api repos/owner/repo ("
+    assert message == f"{prefix}{cause})"
+    assert "STDOUT-NEVER-SHOWN" not in message and _blanked_in(message) == []
+    assert len(message[len(prefix):-1].removeprefix("exit 1").removeprefix(": ")) <= 200
+
+
+@pytest.mark.parametrize("error,cause", [
+    pytest.param(cp.ProtocolError("primary-source command failed (gh api --paginate…): "
+                                  "\x1b[31mHTTP 502\x1b[0m\x07\n"),
+                 "ProtocolError: primary-source command failed (gh api --paginate…): "
+                 "[31mHTTP 502 [0m", id="controls-blanked"),
+    pytest.param(cp.ProtocolError("HEAD line\n" + "m" * 300 + "\nTAIL line\n"),
+                 "ProtocolError: HEAD line … TAIL line", id="head-and-tail-kept"),
+    pytest.param(cp.ProtocolError(""), "ProtocolError", id="empty"),
+])
+def test_an_unreadable_listing_cleans_gh_error_text_like_gh_read(listing, error, cause):
+    """One rule for gh's text in the module. Mutant: ``str(error).strip()`` here passes ESC
+    and newlines through and does not bound a long error."""
+    listing["error"] = error
+    with pytest.raises(command.IntegrationRefused) as raised:
+        command._app_from_comments(SLUG, PULL, APP_ID)
+    assert str(raised.value) == (
+        "read-only GitHub query failed: api --paginate --slurp "
+        f"repos/{SLUG}/issues/{PULL}/comments?per_page=100 ({cause})"
+    )
+
+
+def test_a_flag_error_cp_run_reports_reaches_the_refusal(monkeypatch):
+    """Through the real cp._run, which keeps only the first 200 characters of gh's
+    stderr: a gh without --slurp prints the flag error first, then its usage text.
+    cp._run keeps the 65-character header, four 29-character flag lines and 19
+    characters of the fifth. Mutant: a tail-only cut drops "unknown flag: --slurp",
+    which 145abf2 still showed."""
+    stderr = (
+        "unknown flag: --slurp\n\nUsage:  gh api <endpoint> [flags]\n\nFlags:\n"
+        + "\n".join(USAGE_FLAGS) + "\n"
+    )
+    calls = []
+
+    def run(argv, **_kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=stderr.encode())
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(command.IntegrationRefused) as raised:
+        command._app_from_comments(SLUG, PULL, APP_ID)
+    query = f"api --paginate --slurp repos/{SLUG}/issues/{PULL}/comments?per_page=100"
+    assert calls == [["gh", *query.split()]]
+    assert str(raised.value) == (
+        f"read-only GitHub query failed: {query} (ProtocolError: primary-source command "
+        "failed (gh api --paginate…): unknown flag: --slurp … "
+        + " ".join(f"--opt-{i:02d} string option {i:02d}" for i in range(4))
+        + " --opt-04 string)"
+    )
 
 
 @pytest.fixture

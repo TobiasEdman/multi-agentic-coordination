@@ -32,6 +32,7 @@ import errno
 import json
 import os
 import subprocess
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -46,6 +47,12 @@ from agentic_task.verdict_publication import github_id_remedy, parse_github_id
 
 _COORDINATOR_SLUG = "multi-agentic-coordinator"
 _BOT_LOGIN = f"{_COORDINATOR_SLUG}[bot]"
+# A refusal is printed to a terminal: Unicode control and format characters
+# (C0, C1, DEL, bidi, zero-width, BOM, tags, ...) and line and paragraph
+# separators are blanked.
+_BLANKED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_MAX_DIAGNOSTIC_CHARS = 200
+_HEAD_TAIL_CUT = " … "
 
 
 class IntegrationRefused(Exception):
@@ -62,6 +69,51 @@ def _read_failed(query: str, cause: str) -> IntegrationRefused:
     return IntegrationRefused(f"read-only GitHub query failed: {query} ({cause})")
 
 
+def _printable(line: str) -> str:
+    """``line`` with every blanked character a space, whitespace collapsed."""
+    return " ".join("".join(
+        " " if unicodedata.category(char) in _BLANKED_CATEGORIES else char for char in line
+    ).split())
+
+
+def _diagnostic(text: str | None) -> str:
+    """gh's error text made safe to print, on one line of at most 200 characters.
+
+    gh puts a flag or field error first, before its usage text, and an API error
+    last, after any GH_DEBUG lines; ``comms_protocol._run`` has already kept only
+    the first 200 characters. So the first line is always kept, at most half the
+    bound with its start kept and a trailing "…" when cut, and the rest is filled
+    with whole lines from the end: ``<first> … <tail>``. A single line too long
+    keeps its start, with a trailing "…".
+    """
+    lines = [line for line in map(_printable, (text or "").splitlines()) if line]
+    whole = " ".join(lines)
+    if len(whole) <= _MAX_DIAGNOSTIC_CHARS:
+        return whole
+    first, rest = lines[0], lines[1:]
+    if not rest:
+        return first[:_MAX_DIAGNOSTIC_CHARS - len("…")] + "…"
+    # Half the bound at most, so an error gh prints last always has room.
+    head_cap = _MAX_DIAGNOSTIC_CHARS // 2
+    if len(first) > head_cap:
+        first = first[:head_cap - len("…")] + "…"
+    room = _MAX_DIAGNOSTIC_CHARS - len(first) - len(_HEAD_TAIL_CUT)
+    tail = ""
+    for line in reversed(rest):
+        joined = f"{line} {tail}" if tail else line
+        if len(joined) > room:
+            break
+        tail = joined
+    # A last line longer than the room keeps its own end.
+    return first + _HEAD_TAIL_CUT + (tail or rest[-1][-room:])
+
+
+def _with_diagnostic(cause: str, text: str | None) -> str:
+    """``cause``, then gh's cleaned error text when there is any."""
+    detail = _diagnostic(text)
+    return f"{cause}: {detail}" if detail else cause
+
+
 def _gh_read(args: list[str], *, timeout: int = 30) -> Any:
     """Read-only `gh` for identity plumbing. Never used to decide authority."""
     query = " ".join(args)
@@ -73,7 +125,8 @@ def _gh_read(args: list[str], *, timeout: int = 30) -> Any:
         # A hung or missing gh, or output that is not text (UnicodeDecodeError).
         raise _read_failed(query, type(error).__name__) from None
     if result.returncode != 0:
-        raise _read_failed(query, f"exit {result.returncode}")
+        # stderr only: stdout is never echoed.
+        raise _read_failed(query, _with_diagnostic(f"exit {result.returncode}", result.stderr))
     try:
         return json.loads(result.stdout)
     except ValueError as error:
@@ -140,7 +193,7 @@ def _app_from_comments(slug: str, pull: int, app_id: int) -> dict[str, Any]:
         # gh's 60 s bound, or no gh at all.
         cause = type(error).__name__
         if isinstance(error, cp.ProtocolError):
-            cause = f"{cause}: {str(error).strip()}"
+            cause = _with_diagnostic(cause, str(error))
         # The query as cp._gh_json_all builds it; the exact-message test pins both.
         raise _read_failed(f"api --paginate --slurp {path}?per_page=100", cause) from None
     apps = [

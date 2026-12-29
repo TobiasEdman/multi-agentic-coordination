@@ -166,7 +166,13 @@ agentic-task dispatch <repo> --owner <owner> --repo-name <repo> --repo-id <id> [
 ```
 
 `--dry-run` prints the exact command, worktree and journal path for each
-request and starts nothing. Posting needs the Coordinator App environment
+request and starts nothing. Every run, dry or posting, checks `--owner`,
+`--repo-name` and `--base` by the App transport's own rules, after the
+`--runtime` check. A malformed one exits 2 with a plain
+`dispatch refused: <reason>` line, ahead of the `--repo-id` and credential
+checks and before any GitHub read.
+
+Posting needs the Coordinator App environment
 (`AGENTIC_GITHUB_APP_ID`, `AGENTIC_GITHUB_INSTALLATION_ID`,
 `AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE`) in the dispatcher's own environment;
 it is never passed to the child. A posting run checks all three before it

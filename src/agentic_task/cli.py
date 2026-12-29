@@ -477,11 +477,18 @@ def dispatch_command(
     or integrated.
     """
     from agentic_task import review_dispatch as rd
+    from agentic_task.github_app import validate_repository_target
     from agentic_task.queue_state import QueueReadError, read_queue
 
     if runtime is not None and runtime not in rd.RUNTIMES:
         typer.echo(f"unknown runtime {runtime!r}; expected one of {', '.join(rd.RUNTIMES)}", err=True)
         raise typer.Exit(code=2)
+    # The App transport's own target checks, on every run: a dry run reads GitHub too.
+    try:
+        validate_repository_target(owner, repository, base)
+    except ValueError as error:
+        typer.echo(f"dispatch refused: {error}", err=True)
+        raise typer.Exit(code=2) from None
     poster = None
     installation = 0
     if not dry_run:
@@ -515,7 +522,7 @@ def dispatch_command(
         # Builds the App transport from the key file; it makes no GitHub request.
         try:
             poster = rd.app_poster(owner, repository, repository_id, base)
-        except ValueError as error:  # a malformed owner, name, base or repo id, or an empty key
+        except ValueError as error:  # a malformed repo id or an empty key; target checked above
             typer.echo(f"dispatch refused: {error}", err=True)
             raise typer.Exit(code=2) from None
     try:
