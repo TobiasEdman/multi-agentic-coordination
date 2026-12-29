@@ -216,7 +216,7 @@ The rag-repo MCP server (lives in `lessons-repo/`) is the canonical shared knowl
 
 ## <a id="non-goals-extended"></a>8. Non-goals (multi-agent-specific)
 
-Extends base §10. Base lists "no DOCX/PDF in `.agents/`" and "no secrets in commits". Multi-agent-specific non-goals:
+Extends base §11. Base lists "no DOCX/PDF in `.agents/`" and "no secrets in commits". Multi-agent-specific non-goals:
 
 - **No vendor-specific tool names in shared prompts.** If a tool is Claude-only, name the *capability* in the prompt and let the per-runtime adapter map to the actual tool (see [`.agents/prompts/`](../.agents/prompts/) and the `agent-review.yml` workflow).
 - **No "smart" auto-resolving of task claims.** If two agents claim the same
