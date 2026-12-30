@@ -146,11 +146,35 @@ def other_runtime(runtime: str) -> str:
     return next(candidate for candidate in RUNTIMES if candidate != runtime)
 
 
+#: First segments the conventions reserve for fully autonomous runs
+#: (``claude/<slug>``, ``codex/<slug>``, ``copilot/<slug>``). A slug may itself
+#: contain a slash, so ``claude/codex/x`` would otherwise read as the short
+#: form with initials ``claude``; a name under one of these declares nothing.
+AUTONOMOUS_PREFIXES = frozenset({"claude", "codex", "copilot"})
+
+
 def author_from_branch(branch: str) -> Optional[str]:
-    """The runtime a branch name declares, or ``None`` if it declares none."""
+    """The runtime a branch name declares, or ``None`` if it declares none.
+
+    Two forms declare one: ``agent/<initials>/<runtime>/<slug>`` (the
+    runtime-aware form of ``conventions-multi-agent.md`` §3) and
+    ``<initials>/<runtime>/<slug>`` (the short form the workshop template
+    uses). In both the runtime is the segment after the initials. ``agent/``
+    is a namespace the Coordinator App's write operations are confined to,
+    not evidence of authorship, so reading the author does not require it.
+    Either form is a declaration: nothing here checks that the runtime named
+    actually wrote the commits, which is what the attribution trailers are
+    for. A name that puts no known runtime in that position (``main``,
+    ``feature/x``) declares none, and so does a name under a reserved
+    autonomous prefix (``claude/<slug>``), whatever its slug contains.
+    """
     parts = branch.split("/")
-    if len(parts) >= 4 and parts[0] == "agent" and parts[2] in RUNTIMES:
-        return parts[2]
+    if parts and parts[0] == "agent":
+        parts = parts[1:]
+    elif parts and parts[0] in AUTONOMOUS_PREFIXES:
+        return None
+    if len(parts) >= 3 and parts[1] in RUNTIMES:
+        return parts[1]
     return None
 
 
@@ -285,6 +309,7 @@ def derive_row(
     driving = next((name for name in BLOCKER_ORDER if name in blockers), None)
     return {
         "number": int(pull["number"]),
+        "head_ref": str(pull["headRefName"]),
         "head_sha": head_sha,
         "base_ref": base_ref,
         "base_tip": base_tip,
