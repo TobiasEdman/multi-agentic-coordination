@@ -221,11 +221,14 @@ def _coordinator_app(
     it. The publisher re-verifies these values against ``GET /app`` with the
     key before it posts, so they are expected values, not a trust root.
 
-    ``posted`` holds that field from each response to a POST the caller made
-    as the App and confirmed. Every one is checked the same way, they must
-    agree, and the listing, which can lag behind those POSTs, is never read:
-    an empty ``posted`` is refused, not a reason to fall back. Only a post by
-    another App points at the configured id, so only that refusal names it.
+    ``posted`` holds that field for comments the caller posted as the App and
+    confirmed: dispatch gives, for each findings post, GitHub's readback of
+    the comment and, when it carried one, the POST response's. A None is an
+    explicit null on the comment; a post with no field at all is refused by
+    dispatch before this. Every one is checked the same way, they must agree,
+    and the listing, which can lag behind those POSTs, is never read: an empty
+    ``posted`` is refused, not a reason to fall back. Only a post by another
+    App points at the configured id, so only that refusal names it.
     """
     if posted is not None:
         posted = list(posted)

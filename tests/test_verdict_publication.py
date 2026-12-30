@@ -128,17 +128,35 @@ def test_private_app_identity_is_read_from_its_own_comment(github):
 
 
 def test_dispatch_carrier_builds_with_the_real_prepare(github):
-    """The dispatch tests inject a fake prepare; this runs the default one, as dispatch does."""
+    """The dispatch tests inject a fake prepare; this runs the default one, as dispatch does,
+    with the identity of its confirmed findings post."""
     from agentic_task import review_dispatch as rd
 
     request = rd.Request(
         owner="acme", repository="widget", number=7, head_sha=HEAD, base_ref="main",
         base_sha=BASE, runtime="codex", author_runtime="claude", lenses=("quality",),
     )
-    body = rd.canonical_body(request, "PASS", installation_id=55, prepare=vp.prepare)
+    body = rd.canonical_body(request, "PASS", installation_id=55, prepare=vp.prepare,
+                             posted_apps=[COORDINATOR_APP.copy()])
     assert body == (
         f"VERDICT PASS {REPO}#7 head={HEAD} baseRefName=main base={BASE} "
         "reviewer=codex author=claude\n"
+    )
+
+
+def test_a_dispatch_carrier_without_identities_is_refused_by_prepare(github):
+    """The second fail-closed layer behind dispatch's own refusal. Mutant: canonical_body
+    dropping an empty set sends the real prepare to the listing, which shows the App."""
+    from agentic_task import review_dispatch as rd
+
+    request = rd.Request(
+        owner="acme", repository="widget", number=7, head_sha=HEAD, base_ref="main",
+        base_sha=BASE, runtime="codex", author_runtime="claude", lenses=("quality",),
+    )
+    with pytest.raises(vp.VerdictError) as raised:
+        rd.canonical_body(request, "PASS", installation_id=55, prepare=vp.prepare, posted_apps=())
+    assert str(raised.value) == (
+        "no confirmed App post identity was given for acme/widget#7; refusing"
     )
 
 
@@ -330,6 +348,125 @@ def test_dispatch_carrier_takes_the_app_from_its_confirmed_posts(github, monkeyp
     body = rd.canonical_body(request, "PASS", installation_id=55, prepare=vp.prepare,
                              posted_apps=[COORDINATOR_APP.copy()])
     assert body.startswith(f"VERDICT PASS {REPO}#7 head={HEAD}")
+
+
+ABSENT = object()  # a POST response, or a comment read back, without performed_via_github_app
+UNREADABLE = object()  # a comment whose read by id fails
+
+
+def _dispatch_request():
+    from agentic_task import review_dispatch as rd
+
+    return rd.Request(
+        owner="acme", repository="widget", number=7, head_sha=HEAD, base_ref="main",
+        base_sha=BASE, runtime="codex", author_runtime="claude", lenses=("quality", "security"),
+    )
+
+
+def _dispatch_posts(posts):
+    """Each ``(lens, lost, response_app, read_app)`` through dispatch's real _post_one.
+
+    The POST creates comment 100, 101, ...; a lost one raises after that, and the
+    listing lookup finds it by body. ``read_app`` is what a read of the comment by
+    id carries (``UNREADABLE`` fails it). Returns the attempt's journalled records.
+    """
+    from agentic_task import review_dispatch as rd
+
+    comments, readbacks = {}, {}
+
+    def poster(number, body):
+        cid = 100 + len(comments)
+        comments[cid] = body
+        _lens, lost, response_app, readback_app = posts[cid - 100]
+        readbacks[cid] = readback_app
+        if lost:
+            raise RuntimeError("connection reset after the request was sent")
+        response = {"id": cid}
+        if response_app is not ABSENT:
+            response["performed_via_github_app"] = response_app
+        return response
+
+    def lookup(slug, number, body_sha256):
+        for cid, body in comments.items():
+            if rd._sha256(body.encode("utf-8")) == body_sha256:
+                return "found", cid
+        return "absent", None
+
+    def comment(slug, cid):
+        app = readbacks.get(cid, UNREADABLE)
+        if cid not in comments or app is UNREADABLE:
+            return None
+        value = {"id": cid, "body": comments[cid]}
+        if app is not ABSENT:
+            value["performed_via_github_app"] = app
+        return value
+
+    class Journal:
+        def write(self, entry):
+            pass
+
+    readers = rd.Readers(lambda *a: {}, lambda *a: "", lambda *a: False, comment, lookup)
+    attempt = {"posted": []}
+    for lens, *_ in posts:
+        rd._post_one(_dispatch_request(), poster, readers, attempt, "findings",
+                     f"findings for {lens}", Journal(), {}, lens=lens)
+    return attempt["posted"]
+
+
+def _dispatch_carrier(records):
+    """The real canonical_body and prepare, given what dispatch builds from ``records``."""
+    from agentic_task import review_dispatch as rd
+
+    return rd.canonical_body(_dispatch_request(), "PASS", installation_id=55, prepare=vp.prepare,
+                             posted_apps=rd._confirmed_findings_apps(records))
+
+
+GOOD_POST = ("quality", False, COORDINATOR_APP, COORDINATOR_APP)
+
+
+@pytest.mark.parametrize("lost_first", [False, True])
+def test_a_lost_response_beside_a_good_one_publishes_on_its_readback(github, monkeypatch,
+                                                                     lost_first):
+    """The adversarial review of the first cut of this fix, through dispatch's real
+    _post_one and the real prepare: a POST whose response is lost, confirmed by the listing
+    lookup, beside a good one. Mutant: an identity from the response only hands prepare a
+    None, and it refuses."""
+    _listing_must_not_be_read(github, monkeypatch)
+    lost = ("security", True, ABSENT, COORDINATOR_APP)
+    posted = _dispatch_posts([lost, GOOD_POST] if lost_first else [GOOD_POST, lost])
+    assert [p["status"] for p in posted] == ["confirmed", "confirmed"]
+    assert [p["comment_id"] for p in posted] == [100, 101]
+    assert _dispatch_carrier(posted).startswith(f"VERDICT PASS {REPO}#7 head={HEAD}")
+
+
+@pytest.mark.parametrize("read_app,why", [
+    pytest.param(ABSENT, "its read carried no performed_via_github_app", id="no-field"),
+    pytest.param(UNREADABLE, "its read failed", id="read-failed"),
+])
+def test_a_lost_response_whose_read_gives_no_identity_is_refused_by_name(github, monkeypatch,
+                                                                         read_app, why):
+    """Mutants: dropping the post from the evidence lets the good one carry the verdict;
+    one wording for a failed read and a read without the field; the old "names no usable
+    identity" reason hides that the response was lost."""
+    from agentic_task import review_dispatch as rd
+
+    _listing_must_not_be_read(github, monkeypatch)
+    posted = _dispatch_posts([GOOD_POST, ("security", True, ABSENT, read_app)])
+    with pytest.raises(rd.DispatchError) as raised:
+        _dispatch_carrier(posted)
+    assert str(raised.value) == (
+        "the security findings post (comment 101) has no identity recorded "
+        f"(response lost; {why})"
+    )
+
+
+def test_a_readback_with_an_explicit_null_is_refused_by_prepare(github, monkeypatch):
+    """Mutant: prepare skipping a None accepts the good post beside it."""
+    _listing_must_not_be_read(github, monkeypatch)
+    posted = _dispatch_posts([GOOD_POST, ("security", True, ABSENT, None)])
+    with pytest.raises(vp.VerdictError) as raised:
+        _dispatch_carrier(posted)
+    assert str(raised.value) == NO_USABLE_IDENTITY
 
 
 # "١٠٠١" is 1001 in Arabic-Indic digits, which str.isdecimal() and int() accept;

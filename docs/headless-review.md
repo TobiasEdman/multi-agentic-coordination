@@ -59,14 +59,28 @@ gets a posted verdict without anyone keeping a session open.
    `verdict_publication.prepare`, parsed back with the gate's own parser and
    compared field by field with the reviewed tuple. The Coordinator App is
    private, so `prepare` takes the App's identity from the
-   `performed_via_github_app` of this attempt's confirmed findings POST
-   responses that carry it: each must name the configured App, and they must
-   agree. When none carries it (for example after a lost response), it reads
-   the PR's comment listing, as `verdict prepare` does. Before each post the
-   dispatcher re-reads the PR and refuses when the head or base moved, when
-   required checks are failed, or when the runtime identity, policy digest or
-   declaration digest differ from the journalled run; it does so again right
-   before the verdict.
+   `performed_via_github_app` of this attempt's confirmed findings posts. Each
+   post's comment is read once by its id, and that one read both confirms its
+   body and gives its identity; a post confirmed through the listing after a
+   lost POST response is read by id once too. The POST response's field, when
+   the response names the same comment, is kept beside it. Every value must
+   name the configured App and they must agree; an explicit null is refused
+   by `prepare` as naming no usable identity. A post without an identity
+   refuses the carrier, naming the lens and comment and saying whether its
+   read failed, carried no `performed_via_github_app`, or was not made, as
+   when the listing found another comment than the response named. For a
+   failed read the journal keeps a cause on one line of at most 200
+   characters: gh's own stderr without the command it echoes, as much as
+   `comms_protocol._run` passes on (its first 200 characters, so a status gh
+   printed after them is lost), or a fixed text when what
+   `comms_protocol._run` passes on has no printable text; a timeout's bound;
+   another error's type and message, whose end is kept too when it has more
+   than one line; or which check the reply failed. The PR's comment listing,
+   which can lag behind the posts, is not used for the identity. Before each
+   post the dispatcher re-reads the PR and refuses when the head or base
+   moved, when required checks are failed, or when the runtime identity,
+   policy digest or declaration digest differ from the journalled run; it
+   does so again right before the verdict.
 7. Journals every attempt under `~/.agents/continuity/dispatch/<repository
    key>/`, keyed on PR, head, base, runtime, the set of lenses and one policy
    digest over them. The journal is read, reconciled and decided only under

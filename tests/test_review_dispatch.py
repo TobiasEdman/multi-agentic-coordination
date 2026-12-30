@@ -156,7 +156,10 @@ class FakeRunner:
         return subprocess.CompletedProcess(argv, self.exit_code, stdout="", stderr="")
 
 
-ABSENT = object()  # a POST response without performed_via_github_app
+ABSENT = object()  # a POST response, or a comment read back, without performed_via_github_app
+UNREADABLE = object()  # a comment whose read by id fails, as a failing gh call raises
+READ_FAILURE = "HTTP 502: Bad Gateway"
+APP = {"id": 1, "node_id": "A_kwHOAAAA", "slug": "multi-agentic-coordinator"}
 
 
 class FakeGitHub:
@@ -164,12 +167,18 @@ class FakeGitHub:
 
     Switches: ``readback_unavailable`` (single-comment reads fail),
     ``listing_unavailable`` (the full listing fails), ``lose_response`` (the
-    POST creates the comment, then the response is lost), ``on_post`` (a
-    callback run before each POST, used to move the base mid-flight),
-    ``app_in_response`` (the ``performed_via_github_app`` each POST response
-    carries; ``ABSENT`` leaves the field out, ``None`` is an explicit null),
-    ``app_per_post`` (the same, one entry per POST in order, ahead of
-    ``app_in_response``).
+    POST creates the comment, then the response is lost), ``lose_per_post``
+    (the same, one bool per POST in order, ahead of ``lose_response``),
+    ``on_post`` (a callback run before each POST, used to move the base
+    mid-flight), ``app_in_response`` (the ``performed_via_github_app`` each
+    POST response carries; ``ABSENT`` leaves the field out, ``None`` is an
+    explicit null), ``app_per_post`` (the same, one entry per POST in order,
+    ahead of ``app_in_response``), ``response_id_per_post`` (the comment id
+    each POST response names, one entry per POST, ``None`` for the real one),
+    ``readback_app`` (what a comment read by id carries; ``APP`` unless set)
+    and ``readback_app_per_comment`` (the same by comment id, ahead of it;
+    ``UNREADABLE`` makes that read raise). Every read by id is logged in
+    ``comment_reads``.
     """
 
     def __init__(self, repo):
@@ -182,9 +191,14 @@ class FakeGitHub:
         self.readback_unavailable = False
         self.listing_unavailable = False
         self.lose_response = False
+        self.lose_per_post = []
         self.on_post = None
         self.app_in_response = ABSENT
         self.app_per_post = []
+        self.response_id_per_post = []
+        self.readback_app = APP
+        self.readback_app_per_comment = {}
+        self.comment_reads = []
         self.prepare_base = None  # None: the live base, as the real publisher reads it
 
     def _lookup(self, slug, number, body_sha):
@@ -203,9 +217,21 @@ class FakeGitHub:
             },
             lambda slug, ref: self.base,
             lambda slug, head: self.failed,
-            lambda slug, cid: None if self.readback_unavailable else self.comments.get(cid),
+            self._comment,
             self._lookup,
         )
+
+    def _comment(self, slug, cid):
+        self.comment_reads.append(cid)
+        app = self.readback_app_per_comment.get(cid, self.readback_app)
+        if app is UNREADABLE:
+            raise RuntimeError(READ_FAILURE)
+        if self.readback_unavailable or cid not in self.comments:
+            return None
+        comment = {"id": cid, "body": self.comments[cid]}
+        if app is not ABSENT:
+            comment["performed_via_github_app"] = app
+        return comment
 
     def poster(self):
         def post(number, body):
@@ -214,17 +240,21 @@ class FakeGitHub:
             cid = 100 + len(self.posts)
             self.posts.append((number, body))
             self.comments[cid] = body
-            if self.lose_response:
-                raise RuntimeError("connection reset after the request was sent")
-            response = {"id": cid, "html_url": f"https://example.invalid/{cid}"}
             app = self.app_per_post.pop(0) if self.app_per_post else self.app_in_response
+            lost = self.lose_per_post.pop(0) if self.lose_per_post else self.lose_response
+            named = self.response_id_per_post.pop(0) if self.response_id_per_post else None
+            if lost:
+                raise RuntimeError("connection reset after the request was sent")
+            response = {"id": cid if named is None else named,
+                        "html_url": f"https://example.invalid/{cid}"}
             if app is not ABSENT:
                 response["performed_via_github_app"] = app
             return response
 
         return post
 
-    def prepare(self, slug, number, *, decision, reviewer, reviewed_head, installation_id, author=None):
+    def prepare(self, slug, number, *, decision, reviewer, reviewed_head, installation_id,
+                author=None, posted_apps=None):
         """Like verdict_publication.prepare: refuses a moved head, reads the LIVE base."""
         if reviewed_head != self.head:
             raise ValueError("live head differs from the reviewed head")
@@ -1008,16 +1038,16 @@ def test_canonical_body_compares_every_field():
                         f"author={fields['author']}\n")
         return prepare
 
-    assert rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare_with()).startswith("VERDICT PASS")
+    assert rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare_with(),
+                             posted_apps=[APP]).startswith("VERDICT PASS")
     for override, name in [({"author": "claude"}, "author_runtime"), ({"ref": "dev"}, "base_ref_name"),
                            ({"decision": "BLOCK"}, "decision"), ({"work": "o/r#8"}, "work_object")]:
         with pytest.raises(rd.DispatchError, match=name):
-            rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare_with(**override))
+            rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare_with(**override),
+                              posted_apps=[APP])
 
 
-# --- the carrier's App identity comes from the confirmed findings POST ------------ #
-
-APP = {"id": 1, "node_id": "A_kwHOAAAA", "slug": "multi-agentic-coordinator"}
+# --- the carrier's App identity comes from each confirmed findings post ---------- #
 
 
 def _identity_checked(github, monkeypatch, listing):
@@ -1042,16 +1072,19 @@ def _identity_checked(github, monkeypatch, listing):
 
 
 def test_the_carrier_takes_the_app_from_the_confirmed_findings_post(repo, monkeypatch):
-    """Mutant: ignoring the POST response sends prepare to a listing that lags behind it."""
+    """Mutant: ignoring the post's readback and response sends prepare to a listing that
+    lags behind them."""
     github = FakeGitHub(repo)
     github.app_in_response = {**APP, "owner": {"login": "o"}, "permissions": {"issues": "write"}}
+    github.readback_app = {**APP, "owner": {"login": "o"}}
     prepare, seen, reads = _identity_checked(github, monkeypatch, listing=[])
     context = _context(repo, FakeRunner(PASS_TEXT), github, prepare=prepare)
     rows = rd.dispatch(context, rows=[_row(repo)])
     assert rows[0]["state"] == "posted", rows[0]["reason"]
-    assert seen == [(APP,)] and reads == []
+    assert seen == [(APP, APP)] and reads == []
     findings = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]["posted"][0]
     assert findings["performed_via_github_app"] == APP
+    assert findings["readback_performed_via_github_app"] == APP
 
 
 def test_the_verdict_post_records_no_identity(repo, monkeypatch):
@@ -1063,8 +1096,8 @@ def test_the_verdict_post_records_no_identity(repo, monkeypatch):
                        rows=[_row(repo)])
     findings, verdict = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]["posted"]
     assert (findings["kind"], verdict["kind"]) == ("findings", "verdict")
-    assert "performed_via_github_app" in findings
-    assert "performed_via_github_app" not in verdict
+    assert {"performed_via_github_app", "readback_performed_via_github_app"} <= set(findings)
+    assert not {"performed_via_github_app", "readback_performed_via_github_app"} & set(verdict)
 
 
 @pytest.mark.parametrize("app,refusal", [
@@ -1076,9 +1109,10 @@ def test_the_verdict_post_records_no_identity(repo, monkeypatch):
 ])
 def test_a_findings_response_without_the_configured_app_refuses_the_carrier(repo, monkeypatch,
                                                                            app, refusal):
-    """Mutants: falling back to the listing, which shows the App, posts a carrier anyway;
-    so does dropping a falsy identity (``if app:``) before it reaches prepare, or reading
-    an explicit null as an absent field. Each case names its own refusal."""
+    """The readback names the App; the response beside it does not. Mutants: falling back
+    to the listing, which shows the App, posts a carrier anyway; so does dropping a falsy
+    identity (``if app:``) before it reaches prepare, reading an explicit null as an absent
+    field, or trusting the readback over a disagreeing response. Each names its refusal."""
     github = FakeGitHub(repo)
     github.app_in_response = app
     prepare, _seen, reads = _identity_checked(
@@ -1092,10 +1126,18 @@ def test_a_findings_response_without_the_configured_app_refuses_the_carrier(repo
     assert len(github.posts) == 1 and reads == []
 
 
-def _two_lens_run(repo, monkeypatch, apps):
-    """Both lenses PASS; each findings POST response carries the next of ``apps``."""
+def _two_lens_run(repo, monkeypatch, apps, *, lost=(), readbacks=None, response_ids=()):
+    """Both lenses PASS; each findings POST response carries the next of ``apps``.
+
+    ``lost`` loses the responses of those posts (the listing finds them),
+    ``readbacks`` overrides what a comment read back by id carries, and
+    ``response_ids`` the comment id each response names.
+    """
     github = FakeGitHub(repo)
     github.app_per_post = list(apps)
+    github.lose_per_post = [index in lost for index in range(len(apps))]
+    github.readback_app_per_comment = dict(readbacks or {})
+    github.response_id_per_post = list(response_ids)
     prepare, seen, reads = _identity_checked(
         github, monkeypatch, listing=[{"performed_via_github_app": APP}]
     )
@@ -1115,7 +1157,7 @@ def test_every_lens_response_is_checked_not_only_the_last(repo, monkeypatch, app
     assert rows[0]["state"] == "failed-verdict"
     assert "carrier refused: a confirmed App post" in rows[0]["reason"]
     assert _verdict_posts(github) == [] and len(github.posts) == 2 and reads == []
-    assert len(seen[0]) == 2
+    assert len(seen[0]) == 4  # each post's readback and response
 
 
 def test_lens_responses_disagreeing_about_the_node_id_refuse_the_carrier(repo, monkeypatch):
@@ -1134,34 +1176,153 @@ def test_lens_responses_disagreeing_about_the_node_id_refuse_the_carrier(repo, m
     pytest.param([None, None], id="all-null"),
 ])
 def test_an_explicit_null_identity_refuses_the_carrier(repo, monkeypatch, apps):
-    """Mutant: reading an explicit null like an absent field accepts the good one beside it,
-    or, when every response is null, silently reads the listing."""
+    """The readbacks name the App. Mutant: reading an explicit null in a response like an
+    absent field accepts the readback beside it."""
     rows, github, seen, reads = _two_lens_run(repo, monkeypatch, apps)
     assert rows[0]["state"] == "failed-verdict"
     assert "carrier refused: a confirmed App post on owner/repo#7 names no usable" in (
         rows[0]["reason"]
     )
-    assert _verdict_posts(github) == [] and reads == [] and seen == [tuple(apps)]
+    assert _verdict_posts(github) == [] and reads == []
+    assert seen == [tuple(value for app in apps for value in (APP, app))]
+
+
+@pytest.mark.parametrize("apps,lost", [
+    pytest.param([APP, ABSENT], (1,), id="good-then-lost-response"),
+    pytest.param([ABSENT, APP], (0,), id="lost-response-then-good"),
+    pytest.param([ABSENT, ABSENT], (0, 1), id="both-responses-lost"),
+    pytest.param([APP, ABSENT], (), id="good-then-response-without-the-field"),
+])
+def test_a_post_without_an_identity_in_its_response_is_covered_by_its_readback(repo, monkeypatch,
+                                                                              apps, lost):
+    """The adversarial review of the first cut of this fix: a lost response, confirmed by the
+    listing, beside a good one was refused while two lost ones published. Mutant: taking
+    the identity from the response only gives prepare a None for the lost one, and the
+    carrier is refused."""
+    rows, github, seen, reads = _two_lens_run(repo, monkeypatch, apps, lost=lost)
+    assert rows[0]["state"] == "posted", rows[0]["reason"]
+    assert reads == [] and len(_verdict_posts(github)) == 1
+    expected = [value for index, app in enumerate(apps)
+                for value in ((APP,) if app is ABSENT or index in lost else (APP, app))]
+    assert seen == [tuple(expected)]
+    posted = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]["posted"]
+    assert [p["comment_id"] for p in posted[:2]] == [100, 101]
+    assert [p["readback_performed_via_github_app"] for p in posted[:2]] == [APP, APP]
+
+
+NO_FIELD = "its read carried no performed_via_github_app"
+
+
+@pytest.mark.parametrize("lost,read,cause,state,error", [
+    pytest.param((1,), ABSENT, f"response lost; {NO_FIELD}", "no field", None,
+                 id="lost-response-no-field"),
+    pytest.param((1,), UNREADABLE, "response lost; its read failed", "failed",
+                 f"RuntimeError: {READ_FAILURE}", id="lost-response-read-failed"),
+    pytest.param((), ABSENT, NO_FIELD, "no field", None, id="response-kept-no-field"),
+    pytest.param((), UNREADABLE, "its read failed", "failed", f"RuntimeError: {READ_FAILURE}",
+                 id="response-kept-read-failed"),
+])
+def test_a_post_without_an_identity_from_its_read_refuses_by_name(repo, monkeypatch, lost, read,
+                                                                  cause, state, error):
+    """The security lens's comment (101) reads without the field, or its read fails.
+    Mutants: dropping the post from the evidence lets the other one carry the verdict;
+    accepting its response alone; one wording for both states; reading a failed comment
+    a second time; journalling no cause for a failed read."""
+    rows, github, seen, reads = _two_lens_run(repo, monkeypatch, [APP, APP], lost=lost,
+                                              readbacks={101: read})
+    assert rows[0]["state"] == "failed-verdict"
+    assert rows[0]["reason"] == (
+        f"carrier refused: the security findings post (comment 101) has no identity recorded "
+        f"({cause})"
+    )
+    assert seen == [] and reads == [] and _verdict_posts(github) == []
+    assert github.comment_reads == [100, 101]
+    security = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]["posted"][1]
+    assert security["identity_read"] == state
+    assert security.get("identity_read_error") == error
+
+
+def test_a_post_whose_response_names_another_comment_was_not_read(repo, monkeypatch):
+    """The security POST's response names comment 999, which is not ours; the listing
+    finds ours as 101. Mutants: counting the read of 999 as the read of 101 records a
+    failed read; reading 101 again for its identity."""
+    rows, github, seen, reads = _two_lens_run(repo, monkeypatch, [APP, APP],
+                                              response_ids=[None, 999])
+    assert rows[0]["state"] == "failed-verdict"
+    assert rows[0]["reason"] == (
+        "carrier refused: the security findings post (comment 101) has no identity recorded "
+        "(it was not read)"
+    )
+    assert github.comment_reads == [100, 999] and seen == [] and _verdict_posts(github) == []
+    security = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]["posted"][1]
+    assert (security["comment_id"], security["identity_read"]) == (101, "not read")
+    assert "performed_via_github_app" not in security  # the response named another comment
+
+
+@pytest.mark.parametrize("lost", [
+    pytest.param((), id="responses-kept"), pytest.param((1,), id="second-response-lost"),
+])
+def test_each_post_is_read_once_for_its_body_and_identity(repo, monkeypatch, lost):
+    """The adversarial and gate reviews of the per-comment readback: the identity came from
+    a second GET of the comment the body check had just read. Mutant: reading the
+    confirmed comment again for its identity."""
+    rows, github, seen, _reads = _two_lens_run(repo, monkeypatch, [APP, APP], lost=lost)
+    assert rows[0]["state"] == "posted", rows[0]["reason"]
+    assert github.comment_reads == [100, 101, 102]  # the two findings posts, then the verdict
+    posted = json.loads(Path(rows[0]["journal"]).read_text())["attempts"][0]["posted"]
+    assert [p.get("identity_read") for p in posted] == ["read", "read", None]
+
+
+@pytest.mark.parametrize("readback,refusal", [
+    pytest.param({**APP, "id": 77}, "was written by App 77, not App", id="another-app"),
+    pytest.param(None, "names no usable identity", id="explicit-null"),
+])
+def test_the_readback_is_checked_beside_the_response(repo, monkeypatch, readback, refusal):
+    """Mutant: trusting the response over a disagreeing readback posts the carrier."""
+    rows, github, _seen, reads = _two_lens_run(repo, monkeypatch, [APP, APP],
+                                               readbacks={101: readback})
+    assert rows[0]["state"] == "failed-verdict"
+    assert rows[0]["reason"].startswith("carrier refused: a confirmed App post")
+    assert refusal in rows[0]["reason"] and reads == [] and _verdict_posts(github) == []
+
+
+def test_only_confirmed_findings_posts_give_identities():
+    """Mutants: dropping the kind or status filter counts the verdict post, or an
+    unconfirmed findings post, as one without an identity; accepting a response without
+    a readback; an empty list, which would send prepare to the listing."""
+    records = [
+        {"kind": "findings", "status": "confirmed", "performed_via_github_app": APP,
+         "readback_performed_via_github_app": APP},
+        {"kind": "verdict", "status": "confirmed"},
+        {"kind": "findings", "status": "uncertain"},
+    ]
+    assert rd._confirmed_findings_apps(records) == [APP, APP]
+    response_only = {"kind": "findings", "status": "confirmed", "lens": "quality",
+                     "comment_id": 100, "performed_via_github_app": APP}
+    with pytest.raises(rd.DispatchError, match=r"quality findings post \(comment 100\) has no"):
+        rd._confirmed_findings_apps([response_only])
+    with pytest.raises(rd.DispatchError, match="no confirmed findings post"):
+        rd._confirmed_findings_apps(records[1:])
 
 
 def test_two_agreeing_lens_responses_carry_the_verdict(repo, monkeypatch):
     rows, github, seen, reads = _two_lens_run(repo, monkeypatch, [APP, APP])
     assert rows[0]["state"] == "posted", rows[0]["reason"]
-    assert seen == [(APP, APP)] and reads == [] and len(_verdict_posts(github)) == 1
+    assert seen == [(APP,) * 4] and reads == [] and len(_verdict_posts(github)) == 1
 
 
 @pytest.mark.parametrize("lose_response", [False, True])
-def test_without_an_app_in_the_post_response_the_listing_is_read(repo, monkeypatch, lose_response):
-    """No field, or a lost response: prepare is called as before and reads the listing."""
+def test_without_an_app_in_the_post_response_the_readback_names_it(repo, monkeypatch,
+                                                                   lose_response):
+    """No field, or a lost response: the comment read back by id names the App, and the
+    listing is not read. Mutant: falling back to the lagging listing."""
     github = FakeGitHub(repo)
     github.lose_response = lose_response
-    prepare, seen, reads = _identity_checked(
-        github, monkeypatch, listing=[{"performed_via_github_app": APP}]
-    )
+    prepare, seen, reads = _identity_checked(github, monkeypatch, listing=[])
     rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github, prepare=prepare),
                        rows=[_row(repo)])
     assert rows[0]["state"] == "posted", rows[0]["reason"]
-    assert seen == ["not passed"] and reads == ["repos/owner/repo/issues/7/comments"]
+    assert seen == [(APP,)] and reads == []
 
 
 NOTHING = (False, None)
@@ -1178,16 +1339,224 @@ def test_only_a_response_describing_the_confirmed_comment_names_the_app():
     assert rd._posted_app({"id": 100, "performed_via_github_app": full}, unconfirmed) == NOTHING
     no_id = {"status": "confirmed", "comment_id": None}
     assert rd._posted_app({"id": None, "performed_via_github_app": full}, no_id) == NOTHING
-    assert rd._posted_app({"id": 100}, confirmed) == NOTHING  # absent: read the listing
+    assert rd._posted_app({"id": 100}, confirmed) == NOTHING  # absent: none from the response
     assert rd._posted_app(None, confirmed) == NOTHING
     # An explicit null or a malformed field is carried unchanged, for prepare to refuse.
     assert rd._posted_app({"id": 100, "performed_via_github_app": None}, confirmed) == (True, None)
     assert rd._posted_app({"id": 100, "performed_via_github_app": "x"}, confirmed) == (True, "x")
 
 
-def test_canonical_body_does_not_trust_the_truthiness_of_an_iterable():
-    """Mutant: an empty iterator is truthy, so ``if posted_apps`` passed ``()`` to a prepare
-    without the keyword; a non-empty generator must still reach prepare."""
+def test_the_comment_reader_reads_once_by_id_and_lets_a_failure_through(monkeypatch):
+    """The reply is passed on as it came, for _read_comment to judge, and a failure is
+    raised, so its cause can be journalled. Mutant: swallowing the failure loses it."""
+    calls, replies = [], [["not", "an", "object"], RuntimeError(READ_FAILURE)]
+
+    def gh_json(args):
+        calls.append(args)
+        reply = replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+    monkeypatch.setattr(rd.cp, "_gh_json", gh_json)
+    assert rd._gh_comment("o/r", 100) == ["not", "an", "object"]
+    with pytest.raises(RuntimeError, match=READ_FAILURE):
+        rd._gh_comment("o/r", 100)
+    assert calls == [["api", "repos/o/r/issues/comments/100"]] * 2
+    assert rd.default_readers().comment is rd._gh_comment
+
+
+BODY = "the posted body"
+BODY_SHA = rd._sha256(BODY.encode("utf-8"))
+REQUEST = rd.Request(owner="o", repository="r", number=7, head_sha="a" * 40, base_ref="main",
+                     base_sha="b" * 40, runtime="claude", author_runtime="codex",
+                     lenses=("quality",))
+
+
+def _readers_for(comment_by_id, reads=None, lookup=None):
+    def comment(slug, cid):
+        if reads is not None:
+            reads.append(cid)
+        value = comment_by_id.get(cid)  # True looks up 1, as a dict key does
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    return rd.Readers(lambda *a: {}, lambda *a: "", lambda *a: False, comment, lookup)
+
+
+@pytest.mark.parametrize("comment,error", [
+    pytest.param({"id": 1, "body": BODY, "performed_via_github_app": APP}, None,
+                 id="the-comment"),
+    pytest.param({"id": True, "body": BODY}, "another comment id", id="bool-id-for-comment-1"),
+    pytest.param({"id": 2, "body": BODY}, "another comment id", id="another-comment"),
+    pytest.param({"id": 1, "body": "edited"}, "another body", id="another-body"),
+    pytest.param({"id": 1}, "another body", id="no-body"),
+    pytest.param(["not", "a", "comment"], "not a comment object", id="not-an-object"),
+    pytest.param(None, "no comment returned", id="nothing-returned"),
+    pytest.param(RuntimeError(READ_FAILURE), f"RuntimeError: {READ_FAILURE}", id="read-raised"),
+    pytest.param(RuntimeError("first line\nsecond   line " + "w" * 150 + "y" * 150),
+                 "RuntimeError: first line … " + "w" * 23 + "y" * 150,
+                 id="long-failure-head-and-tail-on-one-line"),
+])
+def test_a_read_confirms_only_that_comment_with_its_body(comment, error):
+    """Mutants: dropping the int guard takes ``{"id": true}`` as comment 1; dropping the id
+    or body check confirms another comment, and records its App; a raised read escapes;
+    a cause on several lines, unbounded, or keeping only its start."""
+    read = rd._read_comment(_readers_for({1: comment}), "o/r", 1, BODY_SHA)
+    assert read.comment_id == 1 and read.error == error
+    assert read.comment == (comment if error is None else None)
+
+
+REAL_SLUG, REAL_ID = "TobiasEdman/multi-agentic-coordination", 8218771234
+REAL_COMMAND = ["gh", "api", f"repos/{REAL_SLUG}/issues/comments/{REAL_ID}"]
+
+
+def _gh_failure(stderr: bytes, returncode: int = 1, stdout: bytes = b""):
+    return subprocess.CompletedProcess(REAL_COMMAND, returncode, stdout=stdout, stderr=stderr)
+
+
+# One stderr line longer than the 200 characters cp._run passes on, like GitHub's
+# rate-limit 403: its status is gone before dispatch sees it.
+RATE_LIMITED = (b"gh: API rate limit exceeded for installation ID 12345678. If you reach out to "
+                b"GitHub Support for help, please include the request ID ABCD:1234:5678:9ABC:"
+                b"DEF0 and timestamp 2026-12-30 10:00:00 UTC. (HTTP 403)\n")
+assert len(RATE_LIMITED.decode()) > 200
+
+
+@pytest.mark.parametrize("outcome,cause", [
+    pytest.param(_gh_failure(b"gh: Not Found (HTTP 404)\n"), "gh: Not Found (HTTP 404)",
+                 id="http-404"),
+    pytest.param(_gh_failure(b"gh: Bad Gateway (HTTP 502)\n"), "gh: Bad Gateway (HTTP 502)",
+                 id="http-502"),
+    # Within the first 200 characters of stderr, which are all that cp._run passes on.
+    pytest.param(_gh_failure(b"* Request at 2026-12-30 10:00:00 +0100 CET\n"
+                             b"< HTTP/2.0 502 Bad Gateway\n< Content-Length: 0\n"
+                             b"gh: Bad Gateway (HTTP 502)\n"),
+                 "* Request at 2026-12-30 10:00:00 +0100 CET "
+                 "< HTTP/2.0 502 Bad Gateway < Content-Length: 0 gh: Bad Gateway (HTTP 502)",
+                 id="debug-lines-then-http-502"),
+    pytest.param(_gh_failure(RATE_LIMITED), " ".join(RATE_LIMITED.decode()[:200].split()),
+                 id="one-line-past-what-cp-run-passes-on"),
+    pytest.param(_gh_failure(b"x\x1b[31mred\x1b[0m\r\nretry later\n"),
+                 "x [31mred [0m retry later", id="control-characters"),
+    pytest.param(_gh_failure(b""), "gh exited non-zero with no printable stderr",
+                 id="no-stderr"),
+    pytest.param(_gh_failure(b" \x1b\r\n\t"), "gh exited non-zero with no printable stderr",
+                 id="only-blank-stderr"),
+    pytest.param(subprocess.TimeoutExpired(REAL_COMMAND, 60),
+                 "TimeoutExpired: timed out after 60 seconds", id="timeout"),
+    pytest.param(FileNotFoundError(2, "No such file or directory", "gh"),
+                 "FileNotFoundError: [Errno 2] No such file or directory: 'gh'", id="no-gh"),
+    pytest.param(_gh_failure(b"", returncode=0, stdout=b"<html>oops</html>"),
+                 "JSONDecodeError: Expecting value: line 1 column 1 (char 0)", id="not-json"),
+])
+def test_a_failed_gh_read_journals_gh_own_text_on_one_line(monkeypatch, outcome, cause):
+    """Gate and adversarial reviews of the per-comment readback: a 120-character head cut of
+    comms_protocol._run's ProtocolError, which repeats the command before gh's stderr, ended
+    inside the comment id, before gh's status, and a timeout's before "timed out". Only
+    subprocess.run is patched: the real _gh_comment, cp._gh_json and cp._run run, through
+    default_readers, for a 10-digit id. Mutants: keeping only the start of the cause;
+    keeping the echoed command, which puts the id where a cut can split it; a prefix
+    that pushes the stderr cp._run passed on past the bound, so its end is cut; a
+    timeout's command instead of its bound; control characters kept; an empty cause
+    when gh printed nothing."""
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(subprocess, "run", run)
+    read = rd._read_comment(rd.default_readers(), REAL_SLUG, REAL_ID, BODY_SHA)
+    assert calls == [REAL_COMMAND] and read.comment is None
+    assert read.error == cause and len(read.error) <= 200
+    assert str(REAL_ID)[:4] not in read.error  # no id, so none shown cut short
+
+
+def test_a_record_id_that_is_not_an_int_is_never_read_as_comment_1():
+    """A response that said ``"id": true`` leaves a bool in the record. Mutant: reading any
+    id that is not None (``int(True)`` is 1) confirms comment 1 and takes its App."""
+    reads = []
+    readers = _readers_for({1: {"id": 1, "body": BODY, "performed_via_github_app": APP}}, reads)
+    record = {"body_sha256": BODY_SHA, "comment_id": True}
+    assert rd._resolve(record, REQUEST, readers) == ("uncertain", None)
+    assert reads == []
+
+
+class _NoJournal:
+    def write(self, entry):
+        pass
+
+
+def _post_findings_once(response, readers):
+    """One findings POST through dispatch's real _post_one; returns its journal record."""
+    def poster(number, body):
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    attempt = {"posted": []}
+    rd._post_one(REQUEST, poster, readers, attempt, "findings", BODY, _NoJournal(), {},
+                 lens="quality")
+    return attempt["posted"][0]
+
+
+def test_a_listing_id_that_is_not_an_int_leaves_the_post_not_read():
+    """A lost response; the listing confirms the post under the id "101". Mutants: reading
+    any id the listing gave, or recording a failed read where none was made."""
+    reads = []
+    readers = _readers_for({101: {"id": 101, "body": BODY, "performed_via_github_app": APP}},
+                           reads, lookup=lambda slug, number, sha: ("found", "101"))
+    record = _post_findings_once(RuntimeError("connection reset"), readers)
+    assert record["status"] == "confirmed" and reads == []
+    assert record["identity_read"] == "not read" and "identity_read_error" not in record
+    with pytest.raises(rd.DispatchError, match=r"\(response lost; it was not read\)"):
+        rd._confirmed_findings_apps([record])
+
+
+def test_a_read_of_the_comment_the_response_named_is_no_read_of_the_one_found():
+    """The response names comment 999, whose read finds nothing; the listing confirms ours
+    as 101. Mutants: counting the read of 999 for 101 records a failed read; reading 101
+    again."""
+    reads = []
+    readers = _readers_for({101: {"id": 101, "body": BODY, "performed_via_github_app": APP}},
+                           reads, lookup=lambda slug, number, sha: ("found", 101))
+    record = _post_findings_once({"id": 999, "performed_via_github_app": APP}, readers)
+    assert (record["status"], record["comment_id"], reads) == ("confirmed", 101, [999])
+    assert record["identity_read"] == "not read" and "performed_via_github_app" not in record
+
+
+@pytest.mark.parametrize("response,lookup,read_id", [
+    pytest.param({"id": 100}, None, 100, id="response-names-it"),
+    pytest.param(RuntimeError("connection reset"), ("found", 100), 100, id="lost-response"),
+])
+def test_one_read_per_post_gives_its_body_and_identity(response, lookup, read_id):
+    """Mutants: a second read for the identity; no read after the listing confirms a post
+    whose response was lost."""
+    reads = []
+    readers = _readers_for({100: {"id": 100, "body": BODY, "performed_via_github_app": APP}},
+                           reads, lookup=(lambda slug, number, sha: lookup) if lookup else None)
+    record = _post_findings_once(response, readers)
+    assert record["status"] == "confirmed" and reads == [read_id]
+    assert (record["identity_read"], record["readback_performed_via_github_app"]) == ("read", APP)
+
+
+def test_a_failed_read_of_the_confirmed_comment_journals_its_cause():
+    """The response names comment 100, its read raises and the listing confirms 100.
+    Mutants: no cause journalled; the failed read of 100 called "not read"."""
+    readers = _readers_for({100: RuntimeError(READ_FAILURE)},
+                           lookup=lambda slug, number, sha: ("found", 100))
+    record = _post_findings_once({"id": 100, "performed_via_github_app": APP}, readers)
+    assert record["status"] == "confirmed" and record["identity_read"] == "failed"
+    assert record["identity_read_error"] == f"RuntimeError: {READ_FAILURE}"
+
+
+def test_canonical_body_always_passes_the_identities_materialised():
+    """Mutants: dropping an empty set (``if apps``) sends prepare to the listing instead of
+    its own refusal; forwarding the iterable itself, not a tuple of it."""
     request = rd.Request(owner="o", repository="r", number=7, head_sha="a" * 40, base_ref="main",
                          base_sha="b" * 40, runtime="claude", author_runtime="codex",
                          lenses=("quality",))
@@ -1201,7 +1570,17 @@ def test_canonical_body_does_not_trust_the_truthiness_of_an_iterable():
     rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare, posted_apps=iter(()))
     rd.canonical_body(request, "PASS", installation_id=1, prepare=prepare,
                       posted_apps=(app for app in [APP]))
-    assert seen == [{}, {"posted_apps": (APP,)}]
+    assert seen == [{"posted_apps": ()}, {"posted_apps": (APP,)}]
+
+
+def test_canonical_body_requires_the_identities():
+    """Mutant: a default for posted_apps lets a caller forget them, and prepare refuses
+    only later."""
+    request = rd.Request(owner="o", repository="r", number=7, head_sha="a" * 40, base_ref="main",
+                         base_sha="b" * 40, runtime="claude", author_runtime="codex",
+                         lenses=("quality",))
+    with pytest.raises(TypeError, match="posted_apps"):
+        rd.canonical_body(request, "PASS", installation_id=1, prepare=lambda *a, **k: ({}, ""))
 
 
 @pytest.mark.parametrize("response_id,comment_id", [
@@ -1234,9 +1613,11 @@ def test_an_unverifiable_post_is_uncertain_and_never_reposted(repo):
     second = rd.dispatch(context, rows=[_row(repo)])
     assert second[0]["state"] == "uncertain-post"
     assert len(github.posts) == 1
-    # When the listing works again it establishes that the post exists; the
-    # attempt's verdict was never posted, so one bounded retry follows.
+    # When GitHub's reads work again they establish that the post exists; the
+    # attempt's verdict was never posted, so one bounded retry follows. Its
+    # findings post needs its comment read back for the App identity.
     github.listing_unavailable = False
+    github.readback_unavailable = False
     third = rd.dispatch(context, rows=[_row(repo)])
     entry = json.loads(Path(third[0]["journal"]).read_text())
     assert entry["attempts"][0]["posted"][0]["status"] == "confirmed"
@@ -1265,10 +1646,14 @@ def test_resolve_never_calls_a_post_with_a_response_id_absent():
                          base_sha="b" * 40, runtime="claude", author_runtime="codex", lenses=("quality",))
     readers = rd.Readers(lambda *a: {}, lambda *a: "", lambda *a: False, lambda *a: None,
                          lambda *a: ("absent", None))
-    assert rd._resolve({"body_sha256": "x", "comment_id": 5}, request, readers) == "uncertain"
-    assert rd._resolve({"body_sha256": "x", "comment_id": None}, request, readers) == "absent"
+    assert rd._resolve({"body_sha256": "x", "comment_id": 5}, request, readers)[0] == "uncertain"
+    assert rd._resolve({"body_sha256": "x", "comment_id": None}, request, readers) == (
+        "absent", None
+    )
     no_lookup = rd.Readers(lambda *a: {}, lambda *a: "", lambda *a: False, lambda *a: None)
-    assert rd._resolve({"body_sha256": "x", "comment_id": None}, request, no_lookup) == "uncertain"
+    assert rd._resolve({"body_sha256": "x", "comment_id": None}, request, no_lookup) == (
+        "uncertain", None
+    )
 
 
 # --- finding 3: reconciliation under the lock, journal reloaded under it ---------- #
