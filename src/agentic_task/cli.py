@@ -50,7 +50,7 @@ from agentic_task.claim_state import (
 from agentic_task.coordination import paths_overlap
 from agentic_task.channels import load_inventory, render_inventory
 from agentic_task.comms_cli import comms_app
-from agentic_task.verdict_publication import verdict_app
+from agentic_task.verdict_publication import github_id_remedy, parse_github_id, verdict_app
 from agentic_task.doctor import Finding, findings_as_json, run_doctor
 from agentic_task.dryrun import dry_run
 from agentic_task.github_integration import GitHubError, GitHubTargetMoved
@@ -477,15 +477,17 @@ def dispatch_command(
     or integrated.
     """
     from agentic_task import review_dispatch as rd
+    from agentic_task.github_app import validate_repository_target
     from agentic_task.queue_state import QueueReadError, read_queue
 
     if runtime is not None and runtime not in rd.RUNTIMES:
         typer.echo(f"unknown runtime {runtime!r}; expected one of {', '.join(rd.RUNTIMES)}", err=True)
         raise typer.Exit(code=2)
+    # The App transport's own target checks, on every run: a dry run reads GitHub too.
     try:
-        rows = read_queue(owner, repository, repo_root=str(repo))
-    except QueueReadError as error:
-        typer.echo(f"queue unreadable: {error}", err=True)
+        validate_repository_target(owner, repository, base)
+    except ValueError as error:
+        typer.echo(f"dispatch refused: {error}", err=True)
         raise typer.Exit(code=2) from None
     poster = None
     installation = 0
@@ -493,16 +495,41 @@ def dispatch_command(
         if repository_id is None:
             typer.echo("--repo-id is required to post; use --dry-run to only report", err=True)
             raise typer.Exit(code=2)
-        value = os.environ.get("AGENTIC_GITHUB_INSTALLATION_ID", "")
-        if not value.isdecimal():
+        # Before any GitHub read, so a misconfigured run reports its credentials,
+        # all of them at once. Unset or empty variables are "missing"; set but
+        # unusable ids are "invalid", with the reason. The key file is not read here.
+        missing: list[str] = []
+        invalid: dict[str, str] = {}
+        for name in ("AGENTIC_GITHUB_APP_ID", "AGENTIC_GITHUB_INSTALLATION_ID",
+                     "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"):
+            value = os.environ.get(name, "")
+            if not value:
+                missing.append(name)
+            elif name != "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE":
+                # The verdict carrier's own bound, so no lens runs for an id it refuses.
+                parsed = parse_github_id(value)
+                if parsed is None:
+                    invalid[name] = github_id_remedy(name)
+                elif name == "AGENTIC_GITHUB_INSTALLATION_ID":
+                    installation = parsed
+        if missing or invalid:
             typer.echo(
                 json.dumps({"error": "missing coordination credential environment",
-                            "missing": ["AGENTIC_GITHUB_INSTALLATION_ID"]}),
+                            "missing": missing, "invalid": invalid}),
                 err=True,
             )
             raise typer.Exit(code=2)
-        installation = int(value)
-        poster = rd.app_poster(owner, repository, repository_id, base)
+        # Builds the App transport from the key file; it makes no GitHub request.
+        try:
+            poster = rd.app_poster(owner, repository, repository_id, base)
+        except ValueError as error:  # a malformed repo id or an empty key; target checked above
+            typer.echo(f"dispatch refused: {error}", err=True)
+            raise typer.Exit(code=2) from None
+    try:
+        rows = read_queue(owner, repository, repo_root=str(repo))
+    except QueueReadError as error:
+        typer.echo(f"queue unreadable: {error}", err=True)
+        raise typer.Exit(code=2) from None
     context = rd.DispatchContext(
         repo_root=repo, owner=owner, repository=repository, poster=poster, installation_id=installation,
     )

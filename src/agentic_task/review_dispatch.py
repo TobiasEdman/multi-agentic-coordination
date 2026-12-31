@@ -39,7 +39,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -1016,13 +1016,27 @@ class Readers:
     Coordinator App posted on the pull request for one with exactly that body.
     It returns ``("found", id)``, ``("absent", None)`` only when the full
     listing was read, or ``("unknown", None)``; ``None`` means no lookup.
+
+    ``comment(slug, id)`` reads comment ``id`` once and returns the parsed
+    comment; it raises, or returns ``None``, when the comment cannot be read.
+    The one read that confirms a post's body also gives its
+    ``performed_via_github_app``.
     """
 
     pull: Callable[[str, int], Mapping[str, Any]]
     live_base: Callable[[str, str], str]
     checks_failed: Callable[[str, str], bool]
-    comment_body: Callable[[str, int], Optional[str]]
+    comment: Callable[[str, int], Any]
     lookup: Optional[Callable[[str, int, str], tuple[str, Optional[int]]]] = None
+
+
+@dataclass(frozen=True)
+class CommentRead:
+    """One read of a comment by id: the comment when it showed the posted body, else why not."""
+
+    comment_id: int
+    comment: Optional[Mapping[str, Any]]
+    error: Optional[str] = None
 
 
 def _gh_pull(slug: str, number: int) -> Mapping[str, Any]:
@@ -1051,13 +1065,9 @@ def _gh_checks_failed(slug: str, head_sha: str) -> bool:
     )
 
 
-def _gh_comment_body(slug: str, comment_id: int) -> Optional[str]:
-    try:
-        value = cp._gh_json(["api", f"repos/{slug}/issues/comments/{comment_id}"])
-    except Exception:  # noqa: BLE001 - a failed readback is "unknown", reported as such
-        return None
-    body = value.get("body") if isinstance(value, Mapping) else None
-    return body if isinstance(body, str) else None
+def _gh_comment(slug: str, comment_id: int) -> Any:
+    # A failure raises, so _read_comment can journal its cause.
+    return cp._gh_json(["api", f"repos/{slug}/issues/comments/{comment_id}"])
 
 
 def _gh_lookup(slug: str, number: int, body_sha256: str) -> tuple[str, Optional[int]]:
@@ -1079,7 +1089,7 @@ def _gh_lookup(slug: str, number: int, body_sha256: str) -> tuple[str, Optional[
 
 
 def default_readers() -> Readers:
-    return Readers(_gh_pull, _gh_live_base, _gh_checks_failed, _gh_comment_body, _gh_lookup)
+    return Readers(_gh_pull, _gh_live_base, _gh_checks_failed, _gh_comment, _gh_lookup)
 
 
 Poster = Callable[[int, str], Mapping[str, Any]]
@@ -1124,18 +1134,26 @@ def findings_body(
 
 def canonical_body(
     request: Request, decision: str, *, installation_id: int, prepare: Callable[..., tuple[dict, str]],
+    posted_apps: Iterable[Any],
 ) -> str:
     """The one-line carrier, built by the publisher and bound to the reviewed tuple.
 
     ``prepare`` reads the live head and base itself. Its body is parsed back
     with the gate's own parser and every field is compared with the request,
     so a base that moved after the run can never be carried by a verdict
-    the model gave for the old base.
+    the model gave for the old base. ``posted_apps`` are the App identities
+    of this attempt's confirmed findings posts, each from the read that
+    confirmed the comment and, when present, its POST response; ``prepare``
+    checks each.
     """
     mapped = {"PASS": "PASS", "NEEDS_CHANGES": "BLOCK"}[decision]
+    # Materialised, then always passed: an empty tuple is prepare's own refusal, a second
+    # fail-closed layer behind _confirmed_findings_apps, never a reason to read the listing.
+    # Every recorded identity counts, a None (an explicit null on the comment) included.
+    apps = tuple(posted_apps)
     _intent, body = prepare(
         request.slug, request.number, decision=mapped, reviewer=request.runtime,
-        reviewed_head=request.head_sha, installation_id=installation_id,
+        reviewed_head=request.head_sha, installation_id=installation_id, posted_apps=apps,
     )
     lines = cp._verdict_lines(body)
     if len(lines) != 1:
@@ -1330,7 +1348,7 @@ def _reconcile(entry: dict[str, Any], request: Request, readers: Readers) -> Non
     unknown keeps the whole tuple in ``uncertain-post``.
     """
     for posted in _uncertain_posts(entry):
-        posted["status"] = _resolve(posted, request, readers)  # type: ignore[index]
+        posted["status"] = _resolve(posted, request, readers)[0]  # type: ignore[index]
     if _confirmed_post(entry, "verdict") is not None:
         entry["state"] = "posted"
         return
@@ -1576,8 +1594,12 @@ def _post_verdict(
         from agentic_task.verdict_publication import prepare as prepare_default
 
         prepare = prepare_default
+    # The comment listing can lag behind the findings this attempt just posted
+    # and confirmed; each one's own readback names the App that wrote it.
     try:
-        body = canonical_body(request, decision, installation_id=context.installation_id, prepare=prepare)
+        apps = _confirmed_findings_apps(attempt["posted"])
+        body = canonical_body(request, decision, installation_id=context.installation_id,
+                              prepare=prepare, posted_apps=apps)
     except Exception as exc:  # noqa: BLE001 - the publisher's refusal is the reason, reported verbatim
         return _finish(journal, entry, attempt, request, "failed-verdict", f"carrier refused: {exc}")
     assert context.poster is not None
@@ -1608,6 +1630,7 @@ def _post_one(
         record["lens"] = lens
     attempt["posted"].append(record)
     journal.write(entry)  # the intent to post is durable before the post
+    response: Any = None
     try:
         response = poster(request.number, body)
     except Exception as exc:  # noqa: BLE001 - a lost response can follow a successful POST
@@ -1616,26 +1639,178 @@ def _post_one(
         record["comment_id"] = response.get("id") if isinstance(response, Mapping) else None
         record["url"] = response.get("html_url") if isinstance(response, Mapping) else None
     journal.write(entry)
-    record["status"] = _resolve(record, request, readers)
+    status, read = _resolve(record, request, readers)
+    record["status"] = status
+    if kind == "findings":
+        # The verdict carrier reads these back; an explicit null is kept, so it refuses.
+        carried, app = _posted_app(response, record)
+        if carried:
+            record["performed_via_github_app"] = app
+        if status == "confirmed":
+            comment_id = record.get("comment_id")
+            if read is None and type(comment_id) is int:
+                # Confirmed by the listing and not read yet (a lost response): one read by
+                # id gives both.
+                read = _read_comment(readers, request.slug, comment_id, record["body_sha256"])
+            # A read of another id (the response named one, the listing found another)
+            # says nothing about this comment.
+            _record_read_identity(
+                record, read if read is not None and read.comment_id == comment_id else None
+            )
     journal.write(entry)
-    return record["status"]
+    return status
 
 
-def _resolve(record: dict[str, Any], request: Request, readers: Readers) -> str:
+def _confirmed_findings_apps(posted: Iterable[Mapping[str, Any]]) -> list[Any]:
+    """Every App identity recorded for the confirmed findings posts, for prepare to check.
+
+    Each confirmed findings post needs the identity from the read of its own
+    comment that confirmed it; one without it is refused here, by lens and
+    comment id and by whether the read failed, carried no field or was not
+    made, because nothing else is evidence for that comment. Its POST
+    response's field, when the response described the same comment, goes
+    beside it and must agree. The kind and status filters are defensive: only
+    a confirmed findings post records either field.
+    """
+    apps: list[Any] = []
+    for record in posted:
+        if record.get("kind") != "findings" or _post_status(record) != "confirmed":
+            continue
+        if "readback_performed_via_github_app" not in record:
+            lost = "response lost; " if "error" in record else ""
+            why = {
+                "no field": "its read carried no performed_via_github_app",
+                "not read": "it was not read",
+            }.get(record.get("identity_read"), "its read failed")
+            raise DispatchError(
+                f"the {record.get('lens')} findings post (comment {record.get('comment_id')}) "
+                f"has no identity recorded ({lost}{why})"
+            )
+        apps.append(record["readback_performed_via_github_app"])
+        if "performed_via_github_app" in record:
+            apps.append(record["performed_via_github_app"])
+    if not apps:
+        raise DispatchError("no confirmed findings post to take the App identity from")
+    return apps
+
+
+def _app_identity(app: Any) -> Any:
+    """The fields prepare checks; anything that is not an object is kept for it to refuse."""
+    if isinstance(app, Mapping):
+        return {key: app.get(key) for key in ("id", "node_id", "slug")}
+    return app
+
+
+def _read_failure_cause(error: BaseException) -> str:
+    """Why a comment read failed, on one line of at most 200 characters.
+
+    comms_protocol._run's ProtocolError repeats the command, comment id and
+    all, before gh's stderr, and passes on only the first 200 characters of
+    that stderr, so a status gh printed after them is already gone. Only the
+    stderr is kept, all of what _run passed on, so the echoed command's
+    comment id is never shown cut short (the record names the comment); when
+    what _run passed on has no printable text, a fixed text says so. A
+    timeout keeps its bound, not its command. Anything else keeps its type
+    and message. Control characters are blanked, by integrate's helper for
+    gh's text, which also keeps the end of a longer text when it has more
+    than one line.
+    """
+    from agentic_task.pull_integration import _diagnostic
+
+    if isinstance(error, cp.ProtocolError):
+        _command, cut, stderr = str(error).partition("…): ")
+        if cut:
+            return _diagnostic(stderr) or "gh exited non-zero with no printable stderr"
+        text = f"ProtocolError: {error}"
+    elif isinstance(error, subprocess.TimeoutExpired):
+        text = f"TimeoutExpired: timed out after {error.timeout} seconds"
+    else:
+        text = f"{type(error).__name__}: {error}"
+    return _diagnostic(text)
+
+
+def _read_comment(readers: Readers, slug: str, comment_id: int, body_sha256: Any) -> CommentRead:
+    """One read of comment ``comment_id``; its comment only when it shows exactly our body.
+
+    Its id must be the int asked for, so ``True`` never stands for comment 1. A
+    failed read keeps a short cause for the journal (``_read_failure_cause``),
+    or which check the reply failed.
+    """
+    try:
+        comment = readers.comment(slug, comment_id)
+    except Exception as exc:  # noqa: BLE001 - a failed read is journalled, not raised
+        return CommentRead(comment_id, None, _read_failure_cause(exc))
+    if comment is None:
+        return CommentRead(comment_id, None, "no comment returned")
+    if not isinstance(comment, Mapping):
+        return CommentRead(comment_id, None, "not a comment object")
+    if type(comment.get("id")) is not int or comment["id"] != comment_id:
+        return CommentRead(comment_id, None, "another comment id")
+    body = comment.get("body")
+    if not isinstance(body, str) or _sha256(body.encode("utf-8")) != str(body_sha256):
+        return CommentRead(comment_id, None, "another body")
+    return CommentRead(comment_id, comment)
+
+
+def _record_read_identity(record: dict[str, Any], read: Optional[CommentRead]) -> None:
+    """The confirmed comment's App from the read that confirmed it: read, failed (with its
+    cause), no field, or not read when no read of this comment was made."""
+    if read is None:
+        record["identity_read"] = "not read"
+    elif read.comment is None:
+        record["identity_read"] = "failed"
+        record["identity_read_error"] = read.error
+    elif "performed_via_github_app" not in read.comment:
+        record["identity_read"] = "no field"
+    else:
+        record["identity_read"] = "read"
+        record["readback_performed_via_github_app"] = _app_identity(
+            read.comment["performed_via_github_app"]
+        )
+
+
+def _posted_app(response: Any, record: Mapping[str, Any]) -> tuple[bool, Any]:
+    """``(True, identity)`` when a confirmed POST response carries ``performed_via_github_app``.
+
+    Only a response describing the comment that was confirmed counts: one
+    resolved by the listing to another comment id says nothing about it. Both
+    ids must be real ints, so ``True`` never stands for comment 1. An explicit
+    null is carried for prepare to refuse; an absent field gives ``(False,
+    None)``. Either way the comment's own read (``_record_read_identity``) is
+    still required.
+    """
+    comment_id = record.get("comment_id")
+    if (
+        record.get("status") != "confirmed" or not isinstance(response, Mapping)
+        or type(response.get("id")) is not int or type(comment_id) is not int
+        or response["id"] != comment_id or "performed_via_github_app" not in response
+    ):
+        return False, None
+    return True, _app_identity(response["performed_via_github_app"])
+
+
+def _resolve(
+    record: dict[str, Any], request: Request, readers: Readers,
+) -> tuple[str, Optional[CommentRead]]:
     """confirmed when GitHub shows the exact body; absent only when a full listing shows no such
-    comment and no POST response ever named one; uncertain otherwise."""
+    comment and no POST response ever named one; uncertain otherwise.
+
+    Also returns the one read by id that was made, of a known int comment id, or
+    None when no read was made.
+    """
     body_sha = str(record.get("body_sha256"))
     comment_id = record.get("comment_id")
-    if comment_id is not None:
-        read = readers.comment_body(request.slug, int(comment_id))
-        if read is not None and _sha256(read.encode("utf-8")) == body_sha:
-            return "confirmed"
+    read = None
+    if type(comment_id) is int:
+        read = _read_comment(readers, request.slug, comment_id, body_sha)
+        if read.comment is not None:
+            return "confirmed", read
     if readers.lookup is None:
-        return "uncertain"
+        return "uncertain", read
     found, found_id = readers.lookup(request.slug, request.number, body_sha)
     if found == "found":
         record["comment_id"] = found_id
-        return "confirmed"
+        return "confirmed", read
     if found == "absent" and comment_id is None:
-        return "absent"
-    return "uncertain"
+        return "absent", read
+    return "uncertain", read

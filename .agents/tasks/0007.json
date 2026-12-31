@@ -15,7 +15,7 @@
     "acceptance_criteria": [
       "prepare never calls GET /apps/{slug}; with that endpoint answering 404, prepare returns an intent whose app_id, app_node_id and app_slug are those GitHub recorded on the App's own comment.",
       "dispatch's canonical_body builds the carrier with the default prepare against the same 404, in a test that runs the real prepare rather than an injected fake.",
-      "prepare refuses, naming the AGENTIC_GITHUB_APP_ID remedy: before any GitHub read when the variable is missing or not an ASCII positive integer below 10**10; when no comment on the pull request was written by the configured App (a boolean id never counts as App 1, and a missing, empty or non-string node id or slug never counts); when that App's slug is not multi-agentic-coordinator; and when its comments disagree about its node id.",
+      "prepare refuses, naming the AGENTIC_GITHUB_APP_ID remedy: before any GitHub read when the variable is missing or not an ASCII positive integer below 10**10; when no comment on the pull request was written by the configured App (a boolean id never counts as App 1, and a missing, empty or non-string node id or slug never counts); and when that App's slug is not multi-agentic-coordinator. When its comments disagree about its identity, prepare refuses and names the App's comments on the pull request as the thing to check.",
       "The comment listing is read through the paginated helper, so an App comment beyond the first hundred is found.",
       "With the fix reverted to the slug lookup, the new tests fail with the production 404 message; a read-only run against an open ImintEngine pull request resolves the App where the slug lookup answers 404."
     ],
@@ -31,7 +31,7 @@
       "Commits by claude-agent <noreply@anthropic.com>."
     ]
   },
-  "goal_sha256": "sha256:48985e40595f6025c4afba982474efec4b2748f37cb874d9557f1943412764e0",
+  "goal_sha256": "sha256:f1787e6a2c03b7ae2d73203d8d2fca906562b4178cd37540b779b9ab7c784678",
   "claimed_by": null,
   "runtime": null,
   "claimed_at": null,
@@ -39,5 +39,5 @@
   "branch": "agent/te/claude/verdict-carrier-app-identity",
   "pr": null,
   "created_at": "2026-12-23T13:36:43Z",
-  "updated_at": "2026-12-23T16:00:11Z"
+  "updated_at": "2026-12-24T01:10:47Z"
 }

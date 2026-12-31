@@ -32,6 +32,7 @@ import errno
 import json
 import os
 import subprocess
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
@@ -42,9 +43,16 @@ from agentic_task.github_app import (
     OperatorCommentTarget, PullIntegrationTransport,
 )
 from agentic_task.github_integration import GitHubError
+from agentic_task.verdict_publication import github_id_remedy, parse_github_id
 
 _COORDINATOR_SLUG = "multi-agentic-coordinator"
 _BOT_LOGIN = f"{_COORDINATOR_SLUG}[bot]"
+# A refusal is printed to a terminal: Unicode control and format characters
+# (C0, C1, DEL, bidi, zero-width, BOM, tags, ...) and line and paragraph
+# separators are blanked.
+_BLANKED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+_MAX_DIAGNOSTIC_CHARS = 200
+_HEAD_TAIL_CUT = " … "
 
 
 class IntegrationRefused(Exception):
@@ -56,16 +64,79 @@ def _require(condition: object, message: str) -> None:
         raise IntegrationRefused(message)
 
 
+def _read_failed(query: str, cause: str) -> IntegrationRefused:
+    """The one refusal for a failed identity read: which query, and why."""
+    return IntegrationRefused(f"read-only GitHub query failed: {query} ({cause})")
+
+
+def _printable(line: str) -> str:
+    """``line`` with every blanked character a space, whitespace collapsed."""
+    return " ".join("".join(
+        " " if unicodedata.category(char) in _BLANKED_CATEGORIES else char for char in line
+    ).split())
+
+
+def _diagnostic(text: str | None) -> str:
+    """gh's error text made safe to print, on one line of at most 200 characters.
+
+    gh puts a flag or field error first, before its usage text, and an API error
+    last, after any GH_DEBUG lines; on the ``_app_from_comments`` path,
+    ``comms_protocol._run`` has already kept only the first 200 characters of
+    gh's stderr. So the first line is always kept, at most half the bound with
+    its start kept and a trailing "…" when cut, and the rest is filled with whole
+    lines from the end: ``<first> … <tail>``, or joined by a plain space when
+    every later line fits after a cut first line. A single line too long keeps
+    its start, with a trailing "…".
+    """
+    lines = [line for line in map(_printable, (text or "").splitlines()) if line]
+    whole = " ".join(lines)
+    if len(whole) <= _MAX_DIAGNOSTIC_CHARS:
+        return whole
+    first, rest = lines[0], lines[1:]
+    if not rest:
+        return first[:_MAX_DIAGNOSTIC_CHARS - len("…")] + "…"
+    # Half the bound at most, so an error gh prints last always has room.
+    head_cap = _MAX_DIAGNOSTIC_CHARS // 2
+    if len(first) > head_cap:
+        first = first[:head_cap - len("…")] + "…"
+        later = " ".join(rest)
+        if len(first) + len(" ") + len(later) <= _MAX_DIAGNOSTIC_CHARS:
+            # Nothing dropped between: the first line's own "…" marks its cut.
+            return f"{first} {later}"
+    room = _MAX_DIAGNOSTIC_CHARS - len(first) - len(_HEAD_TAIL_CUT)
+    tail = ""
+    for line in reversed(rest):
+        joined = f"{line} {tail}" if tail else line
+        if len(joined) > room:
+            break
+        tail = joined
+    # A last line longer than the room keeps its own end, never from a space.
+    return first + _HEAD_TAIL_CUT + (tail or rest[-1][-room:].lstrip())
+
+
+def _with_diagnostic(cause: str, text: str | None) -> str:
+    """``cause``, then gh's cleaned error text when there is any."""
+    detail = _diagnostic(text)
+    return f"{cause}: {detail}" if detail else cause
+
+
 def _gh_read(args: list[str], *, timeout: int = 30) -> Any:
     """Read-only `gh` for identity plumbing. Never used to decide authority."""
-    result = subprocess.run(
-        ["gh", *args], capture_output=True, text=True, timeout=timeout, check=False
-    )
-    _require(result.returncode == 0, f"read-only GitHub query failed: {' '.join(args)}")
+    query = " ".join(args)
+    try:
+        result = subprocess.run(
+            ["gh", *args], capture_output=True, text=True, timeout=timeout, check=False
+        )
+    except (subprocess.TimeoutExpired, OSError, ValueError) as error:
+        # A hung or missing gh, or output that is not text (UnicodeDecodeError).
+        raise _read_failed(query, type(error).__name__) from None
+    if result.returncode != 0:
+        # stderr only: stdout is never echoed.
+        raise _read_failed(query, _with_diagnostic(f"exit {result.returncode}", result.stderr))
     try:
         return json.loads(result.stdout)
-    except ValueError:
-        raise IntegrationRefused("read-only GitHub query returned unreadable JSON") from None
+    except ValueError as error:
+        raise _read_failed(query, type(error).__name__) from None
 
 
 def _default_branch(owner: str, repository: str) -> str:
@@ -105,32 +176,47 @@ def _app_identity(home: Path) -> tuple[int, int, bytes]:
     for name in ("AGENTIC_GITHUB_APP_ID", "AGENTIC_GITHUB_INSTALLATION_ID",
                  "AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"):
         _require(values.get(name), f"missing App configuration {name}")
+    # The publisher's id parser: int() would also take " 17", "1_001" and non-ASCII digits.
+    app_id = parse_github_id(values["AGENTIC_GITHUB_APP_ID"])
+    _require(app_id is not None, github_id_remedy("AGENTIC_GITHUB_APP_ID"))
+    installation_id = parse_github_id(values["AGENTIC_GITHUB_INSTALLATION_ID"])
+    _require(installation_id is not None, github_id_remedy("AGENTIC_GITHUB_INSTALLATION_ID"))
     key_path = Path(values["AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE"]).expanduser()
     _require(key_path.is_file(), "App private key file is not a regular file")
-    return (int(values["AGENTIC_GITHUB_APP_ID"]),
-            int(values["AGENTIC_GITHUB_INSTALLATION_ID"]),
-            key_path.read_bytes())
+    return app_id, installation_id, key_path.read_bytes()
 
 
 def _app_from_comments(slug: str, pull: int, app_id: int) -> dict[str, Any]:
-    """Read the Coordinator App identity from a comment it authored."""
-    comments = _gh_read([
-        "api", f"repos/{slug}/issues/{pull}/comments?per_page=100", "--jq",
-        "[.[] | select(.performed_via_github_app != null) "
-        "| .performed_via_github_app | {id, node_id, slug}]",
-    ])
-    _require(isinstance(comments, list) and comments,
-             f"no App-authored comment on {slug}#{pull} to read the App identity from")
+    """Read the Coordinator App identity from a comment it authored.
+
+    Every page is read: the App's own comment can sit after the first hundred.
+    """
+    path = f"repos/{slug}/issues/{pull}/comments"
+    try:
+        listing = cp._gh_json_all(path)
+    except (ValueError, subprocess.TimeoutExpired, OSError) as error:
+        # A failed read (ProtocolError, which carries gh's stderr), unreadable JSON,
+        # gh's 60 s bound, or no gh at all.
+        cause = type(error).__name__
+        if isinstance(error, cp.ProtocolError):
+            cause = _with_diagnostic(cause, str(error))
+        # The query as cp._gh_json_all builds it; the exact-message test pins both.
+        raise _read_failed(f"api --paginate --slurp {path}?per_page=100", cause) from None
+    apps = [
+        comment["performed_via_github_app"] for comment in listing
+        if isinstance(comment, dict) and comment.get("performed_via_github_app") is not None
+    ]
+    _require(apps, f"no App-authored comment on {slug}#{pull} to read the App identity from")
     matching = [
-        entry for entry in comments
-        if isinstance(entry, dict) and entry.get("id") == app_id
+        entry for entry in apps
+        if isinstance(entry, dict) and type(entry.get("id")) is int and entry["id"] == app_id
         and entry.get("slug") == _COORDINATOR_SLUG
-        and isinstance(entry.get("node_id"), str) and entry["node_id"]
+        and isinstance(entry.get("node_id"), str) and entry["node_id"].strip()
     ]
     _require(matching, "no comment authored by the configured Coordinator App")
     node_ids = {entry["node_id"] for entry in matching}
     _require(len(node_ids) == 1, "App comments disagree about the App node id")
-    return matching[0]
+    return {key: matching[0][key] for key in ("id", "node_id", "slug")}
 
 
 def _target(owner: str, repository: str, pull: int, verdict: Mapping[str, Any],

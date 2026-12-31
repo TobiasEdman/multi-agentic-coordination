@@ -129,6 +129,25 @@ _TITLE_PATTERN = re.compile(r"[^\x00-\x1f\x7f]{1,256}")
 _MAX_AUTHOR_BODY_CHARS = 65_536
 
 
+def validate_repository_target(owner: str, repository: str, protected_branch: str) -> None:
+    """Refuse a malformed owner, repository name or protected branch with ``ValueError``.
+
+    The one definition :class:`GitHubAppTransport` builds with, public so a caller
+    that reads GitHub before (or without) building a transport refuses the same way.
+    """
+    if not _REPOSITORY_COMPONENT.fullmatch(owner):
+        raise ValueError("invalid GitHub repository owner")
+    if not _REPOSITORY_COMPONENT.fullmatch(repository):
+        raise ValueError("invalid GitHub repository name")
+    if (
+        not protected_branch
+        or protected_branch.startswith("/")
+        or protected_branch.endswith("/")
+        or ".." in protected_branch
+    ):
+        raise ValueError("invalid protected branch")
+
+
 @dataclass(frozen=True)
 class HTTPResponse:
     """Small response envelope used by the injectable HTTPS sender."""
@@ -309,10 +328,7 @@ class GitHubAppTransport(_GitHubJSONTransport):
         max_response_bytes: int = _DEFAULT_MAX_RESPONSE_BYTES,
         access_profile: str = "integration",
     ) -> None:
-        if not _REPOSITORY_COMPONENT.fullmatch(owner):
-            raise ValueError("invalid GitHub repository owner")
-        if not _REPOSITORY_COMPONENT.fullmatch(repository):
-            raise ValueError("invalid GitHub repository name")
+        validate_repository_target(owner, repository, protected_branch)
         if (
             not isinstance(repository_id, int)
             or isinstance(repository_id, bool)
@@ -330,13 +346,6 @@ class GitHubAppTransport(_GitHubJSONTransport):
             raise ValueError("app_id must be a positive integer")
         if not private_key_pem:
             raise ValueError("private_key_pem is required")
-        if (
-            not protected_branch
-            or protected_branch.startswith("/")
-            or protected_branch.endswith("/")
-            or ".." in protected_branch
-        ):
-            raise ValueError("invalid protected branch")
         if not governance_check or governance_check != governance_check.strip():
             raise ValueError("governance check is required")
         if not 0 < refresh_seconds < _MIN_INSTALLATION_TOKEN_LIFETIME_SECONDS:

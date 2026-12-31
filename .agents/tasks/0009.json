@@ -1,0 +1,58 @@
+{
+  "id": "0009",
+  "subject": "Fix the review findings left on the verdict carrier (task 0007)",
+  "description": "The gate and adversarial reviews of task 0007 (PR #5, landed as fde103d) passed and left one Medium and several Lows, first listed as follow-ups. The owner asked for them to be fixed and to ship in 0.8.0 (task 0008). Branch agent/te/claude/task-0009-verdict-followups from main fde103d. Registered pending, not claimed, like the other records in this repository.",
+  "status": "pending",
+  "goal": {
+    "schema_version": "1",
+    "objective": "The verdict carrier and integrate read the private Coordinator App's identity robustly: an empty slug never counts, integrate reads every page of a pull request's comments, dispatch refuses a bad AGENTIC_GITHUB_APP_ID before any lens runs, dispatch's carrier takes the App identity from each confirmed findings post's read of its comment by id rather than a listing that can lag, the documentation names how to post the comment prepare needs, and task 0007's record states its refusals as the code makes them.",
+    "scope": [
+      ".agents/tasks/0007.json",
+      ".agents/tasks/0009.json",
+      "docs/cross-vendor-review.md",
+      "docs/headless-review.md",
+      "src/agentic_task/cli.py",
+      "src/agentic_task/github_app.py",
+      "src/agentic_task/pull_integration.py",
+      "src/agentic_task/review_dispatch.py",
+      "src/agentic_task/verdict_publication.py",
+      "tests/test_authorship.py",
+      "tests/test_github_app.py",
+      "tests/test_pull_integration_app_identity.py",
+      "tests/test_pull_integration_command.py",
+      "tests/test_review_dispatch.py",
+      "tests/test_verdict_publication.py"
+    ],
+    "acceptance_criteria": [
+      "verdict_publication accepts an App identity only with an int id equal to the configured App id, and a node id and a slug that are non-empty, non-whitespace strings; an empty or missing slug never counts, so an empty-slug comment beside a valid one is not a disagreement and alone gets the no-comment remedy.",
+      "One public parser, verdict_publication.parse_github_id, takes a GitHub App or installation id only as ASCII [1-9][0-9]{0,9}; the configured App id, dispatch's preflight and integrate's App configuration use it and report an unusable id in one form (format and remedy). The largest valid id 9999999999 is accepted, and an ASCII 1 followed by non-ASCII digits is refused before any GitHub read.",
+      "pull_integration._app_from_comments reads every page of the comment listing through the paginated helper and keeps its rules (int id equal to the configured App id, the coordinator slug, a non-empty, non-whitespace node id, agreeing node ids); an App comment after the first hundred is found. An unreadable listing, and any failed _gh_read (a timed-out or missing gh, undecodable output, a non-zero exit or unreadable JSON), is an IntegrationRefused that names the query and the cause. verdict prepare and verdict check report a timed-out or missing gh as their JSON refusal.",
+      "agentic-task dispatch, when it would post, checks its credentials before reading the queue or running any lens, and refuses with exit 2 when AGENTIC_GITHUB_APP_ID, AGENTIC_GITHUB_INSTALLATION_ID or AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE is unusable, all three reported in one run: the error string is unchanged; unset or empty variables are listed under missing; ids that are set but invalid are listed under invalid with the reason. The key file is checked for presence, not read. A malformed --owner or --repo-name is a refusal with exit 2 before any GitHub read, not a traceback.",
+      "Each confirmed findings post's App identity comes from the read of its comment that confirmed it: when the POST response names the comment, one read of that comment by its int id confirms the body and gives its performed_via_github_app; a post confirmed through the listing after a lost response is read by id once, and that read gives both. The performed_via_github_app of a findings POST response, and only of a findings response, is recorded beside it when the response's int id equals the confirmed comment id, and must agree with it. An explicit null is recorded as such. A confirmed findings post without an identity from its read refuses the carrier, naming the lens and comment, whether its POST response was lost, and whether its read failed, carried no performed_via_github_app, or was not made (the listing confirmed another comment than the response named, or gave an id that is not an int); a failed read's cause is journalled on one line of at most 200 characters: gh's own stderr without the command it echoes, as much as comms_protocol._run passes on (its first 200 characters, so a status gh printed after them is lost), or a fixed text when what comms_protocol._run passes on has no printable text; a timeout's bound; another error's type and message, whose end is kept too when it has more than one line; or which check the reply failed. The verdict carrier takes the App identity from every recorded identity of the attempt, each checked exactly as a comment's identity is, and dispatch has no listing fallback. Any identity naming another App refuses the carrier with the AGENTIC_GITHUB_APP_ID remedy; a null or otherwise unusable identity refuses it; identities that disagree are refused; an empty set of identities is refused; each has its own wording distinct from the listing's. The carrier's tuple comparison is unchanged.",
+      "docs/cross-vendor-review.md says that verdict prepare needs a comment written by the Coordinator App on the pull request, and that the author or operator posts one with the App credentials through agentic-task author comment. docs/headless-review.md says where the carrier takes the App identity from and that a posting run checks its credentials before it reads the queue.",
+      "Task 0007's AC3 states that the disagreement refusal names the App's comments to check, as the code does; its goal digest is recomputed.",
+      "Each fix has a test that fails without it, and the mutants are named with their outcome (killed or equivalent); the touched test files pass together and ruff is clean on the touched files.",
+      "Fresh-context gate and adversarial reviews of the exact head, every Medium and Low fixed, then an independent review and landing through agentic-task integrate as the Coordinator App."
+    ],
+    "non_goals": [
+      "Any change to the merge gate, the verdict format, the operator publisher or its GET /app verification.",
+      "Reading an App key or signing an App JWT in verdict_publication.",
+      "Changes outside the listed scope, including PR #4's dispatch work."
+    ],
+    "constraints": [
+      "The owner decided on 2026-12-23 in chat (relayed, not an authenticated record) that the task 0007 Mediums and Lows are fixed and ship in 0.8.0, and on 2026-12-26 (relayed the same way, in pull request #7) that task 0011 also ships in 0.8.0. Task 0008's record (pull request #6) implements these by taking as its release base the commit on main that integrates the later of this task and task 0011; that rule is its author's wording, not the owner's.",
+      "No credential is printed, logged or written.",
+      "Codex reviews run only headless through agentic-task dispatch; no agent opens the Codex or ChatGPT app.",
+      "Commits by claude-agent <noreply@anthropic.com>, except the Coordinator App's integration and update-branch commits."
+    ]
+  },
+  "goal_sha256": "sha256:12a028f3187980c1547e57c30e9d6ab354459747d1018a5ba1198dd25091ccbf",
+  "claimed_by": null,
+  "runtime": null,
+  "claimed_at": null,
+  "completed_at": null,
+  "branch": "agent/te/claude/task-0009-verdict-followups",
+  "pr": null,
+  "created_at": "2026-12-23T22:23:20Z",
+  "updated_at": "2026-12-30T21:25:09Z"
+}

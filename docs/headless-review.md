@@ -57,11 +57,30 @@ gets a posted verdict without anyone keeping a session open.
    well-formed verdict line. One verdict per lens would be wrong, because the
    gate takes the latest PASS. The carrier is built by
    `verdict_publication.prepare`, parsed back with the gate's own parser and
-   compared field by field with the reviewed tuple. Before each post the
-   dispatcher re-reads the PR and refuses when the head or base moved, when
-   required checks are failed, or when the runtime identity, policy digest or
-   declaration digest differ from the journalled run; it does so again right
-   before the verdict.
+   compared field by field with the reviewed tuple. The Coordinator App is
+   private, so `prepare` takes the App's identity from the
+   `performed_via_github_app` of this attempt's confirmed findings posts. Each
+   post's comment is read once by its id, and that one read both confirms its
+   body and gives its identity; a post confirmed through the listing after a
+   lost POST response is read by id once too. The POST response's field, when
+   the response names the same comment, is kept beside it. Every value must
+   name the configured App and they must agree; an explicit null is refused
+   by `prepare` as naming no usable identity. A post without an identity
+   refuses the carrier, naming the lens and comment and saying whether its
+   read failed, carried no `performed_via_github_app`, or was not made, as
+   when the listing found another comment than the response named. For a
+   failed read the journal keeps a cause on one line of at most 200
+   characters: gh's own stderr without the command it echoes, as much as
+   `comms_protocol._run` passes on (its first 200 characters, so a status gh
+   printed after them is lost), or a fixed text when what
+   `comms_protocol._run` passes on has no printable text; a timeout's bound;
+   another error's type and message, whose end is kept too when it has more
+   than one line; or which check the reply failed. The PR's comment listing,
+   which can lag behind the posts, is not used for the identity. Before each
+   post the dispatcher re-reads the PR and refuses when the head or base
+   moved, when required checks are failed, or when the runtime identity,
+   policy digest or declaration digest differ from the journalled run; it
+   does so again right before the verdict.
 7. Journals every attempt under `~/.agents/continuity/dispatch/<repository
    key>/`, keyed on PR, head, base, runtime, the set of lenses and one policy
    digest over them. The journal is read, reconciled and decided only under
@@ -157,14 +176,27 @@ not permitted", twice each.
 ## Running it
 
 ```bash
-agentic-task dispatch <repo> --owner <owner> --repo-name <repo> --repo-id <id> [--runtime claude|codex] [--dry-run] [--json]
+agentic-task dispatch <repo> --owner <owner> --repo-name <repo> [--repo-id <id>] [--base <branch>] [--runtime claude|codex] [--dry-run] [--json]
 ```
 
+`--repo-id` is needed to post; a dry run does not need it. `--base` names
+the protected base branch and defaults to `main`.
 `--dry-run` prints the exact command, worktree and journal path for each
-request and starts nothing. Posting needs the Coordinator App environment
+request and starts nothing. Every run, dry or posting, checks `--owner`,
+`--repo-name` and `--base` by the App transport's own rules, after the
+`--runtime` check. A malformed one exits 2 with a plain
+`dispatch refused: <reason>` line, ahead of the `--repo-id` and credential
+checks and before any GitHub read.
+
+Posting needs the Coordinator App environment
 (`AGENTIC_GITHUB_APP_ID`, `AGENTIC_GITHUB_INSTALLATION_ID`,
 `AGENTIC_GITHUB_APP_PRIVATE_KEY_FILE`) in the dispatcher's own environment;
-it is never passed to the child.
+it is never passed to the child. A posting run checks all three before it
+reads the queue. It exits 2 with one JSON report: unset or empty variables
+are listed under `missing`, and ids that are set but invalid are listed
+under `invalid` with the reason. The key file is only checked for presence;
+a key file that is set but cannot be read is refused after that, still with
+exit 2 and before the queue is read.
 
 One invocation is one pass. To run it unattended, schedule it on the machine
 that holds the subscriptions, for example with `launchd` every 15 minutes;

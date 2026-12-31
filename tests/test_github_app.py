@@ -836,6 +836,36 @@ def test_only_exact_github_https_origin_is_accepted(api_url: str) -> None:
         make_transport(RecordingSender(), api_url=api_url)
 
 
+@pytest.mark.parametrize(
+    "owner,repository,branch,message",
+    [
+        ("acme/widget", "repo", "main", "invalid GitHub repository owner"),
+        ("", "repo", "main", "invalid GitHub repository owner"),
+        ("owner", "bad name", "main", "invalid GitHub repository name"),
+        ("owner", "repo", "", "invalid protected branch"),
+        ("owner", "repo", "/main", "invalid protected branch"),
+        ("owner", "repo", "main/", "invalid protected branch"),
+        ("owner", "repo", "release/../main", "invalid protected branch"),
+    ],
+)
+def test_the_public_target_check_is_the_transports_own(
+    owner: str, repository: str, branch: str, message: str
+) -> None:
+    """``dispatch`` refuses a dry run with the check the transport builds with (PR #8).
+    Mutant: a second copy of the rules drifts from the transport's."""
+    from agentic_task import github_app
+
+    with pytest.raises(ValueError) as public:
+        github_app.validate_repository_target(owner, repository, branch)
+    with pytest.raises(ValueError) as built:
+        GitHubAppTransport(
+            owner=owner, repository=repository, repository_id=1, protected_branch=branch,
+            app_id=17, installation_id=23, private_key_pem="private-key-value",
+        )
+    assert str(public.value) == str(built.value) == message
+    assert github_app.validate_repository_target("owner", "repo", "release/1.0") is None
+
+
 def test_redirect_status_and_effective_url_are_denied() -> None:
     class RedirectSender(RecordingSender):
         def __init__(self, *, effective_url: str | None = None) -> None:

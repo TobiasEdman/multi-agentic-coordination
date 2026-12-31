@@ -26,6 +26,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import subprocess
 from typing import Any, Iterable
 from urllib.parse import quote
 
@@ -45,8 +46,14 @@ VENDOR_DOMAINS = {
 _TRAILER_RE = re.compile(r"^co-authored-by:.*<[^@>\s]+@([^>\s]+)>\s*$", re.IGNORECASE | re.MULTILINE)
 _EMAIL_RE = re.compile(r"@([^>\s]+)$")
 _SHA_RE = re.compile(r"[0-9a-f]{40}")
-# The publisher's OperatorCommentTarget bound: a positive id below 10**10.
-_APP_ID_RE = re.compile(r"[1-9][0-9]{0,9}")
+# The publisher's OperatorCommentTarget bound for every numeric id: positive and
+# below 10**10, in ASCII digits.
+_GITHUB_ID_RE = re.compile(r"[1-9][0-9]{0,9}")
+_GITHUB_ID_FORMAT = "a positive ASCII decimal below 10**10"
+_GITHUB_ID_ROLES = {
+    "AGENTIC_GITHUB_APP_ID": "the Coordinator App's id",
+    "AGENTIC_GITHUB_INSTALLATION_ID": "the Coordinator App's installation id",
+}
 _APP_ID_REMEDY = "AGENTIC_GITHUB_APP_ID must be the Coordinator App's id"
 MAX_PR_COMMITS = 250
 
@@ -170,16 +177,42 @@ def _read_pull(repo: str, number: int) -> dict:
     return pull
 
 
+def parse_github_id(value: str) -> int | None:
+    """A numeric GitHub id (App or installation) within the publisher's bound, else None.
+
+    ASCII digits only: ``str.isdecimal()`` and ``int()`` also take other scripts'
+    digits, and ``int()`` takes ``"1_001"`` and surrounding whitespace.
+    """
+    return int(value) if isinstance(value, str) and _GITHUB_ID_RE.fullmatch(value) else None
+
+
+def github_id_remedy(name: str) -> str:
+    """Why the id in environment variable ``name`` is refused, and what to set instead."""
+    return f"{name} must be {_GITHUB_ID_ROLES[name]}, {_GITHUB_ID_FORMAT} (set {name}=<id>)"
+
+
 def _configured_app_id() -> int:
     """The Coordinator App id from the ``author`` credential environment (not secret)."""
-    value = os.environ.get("AGENTIC_GITHUB_APP_ID", "")
-    # ASCII digits only: str.isdecimal() also admits other scripts' digits.
-    if not _APP_ID_RE.fullmatch(value):
-        raise VerdictError(f"{_APP_ID_REMEDY} (export AGENTIC_GITHUB_APP_ID=<id>)")
-    return int(value)
+    app_id = parse_github_id(os.environ.get("AGENTIC_GITHUB_APP_ID", ""))
+    if app_id is None:
+        raise VerdictError(github_id_remedy("AGENTIC_GITHUB_APP_ID"))
+    return app_id
 
 
-def _coordinator_app(repo: str, number: int, app_id: int) -> dict:
+def _app_of(app: Any, app_id: int) -> tuple[int, str, str] | None:
+    """(id, node_id, slug) when ``performed_via_github_app`` names App ``app_id``, else None."""
+    if (
+        isinstance(app, dict) and type(app.get("id")) is int and app["id"] == app_id
+        and isinstance(app.get("node_id"), str) and app["node_id"].strip()
+        and isinstance(app.get("slug"), str) and app["slug"].strip()
+    ):
+        return app["id"], app["node_id"], app["slug"]
+    return None
+
+
+def _coordinator_app(
+    repo: str, number: int, app_id: int, posted: Iterable[Any] | None = None,
+) -> dict:
     """The Coordinator App's id, node id and slug, read from a comment it wrote on the PR.
 
     ``GET /apps/{slug}`` answers 404 to a user token when the App is private,
@@ -187,26 +220,56 @@ def _coordinator_app(repo: str, number: int, app_id: int) -> dict:
     it authored, in ``performed_via_github_app``, as ``integrate`` also reads
     it. The publisher re-verifies these values against ``GET /app`` with the
     key before it posts, so they are expected values, not a trust root.
+
+    ``posted`` holds that field for comments the caller posted as the App and
+    confirmed: dispatch gives, for each findings post, GitHub's readback of
+    the comment and, when it carried one, the POST response's. A None is an
+    explicit null on the comment; a post with no field at all is refused by
+    dispatch before this. Every one is checked the same way, they must agree,
+    and the listing, which can lag behind those POSTs, is never read: an empty
+    ``posted`` is refused, not a reason to fall back. Only a post by another
+    App points at the configured id, so only that refusal names it.
     """
-    comments = cp._gh_json_all(f"repos/{repo}/issues/{number}/comments")
-    found = {
-        (app["id"], app["node_id"], app["slug"])
-        for comment in comments if isinstance(comment, dict)
-        for app in [comment.get("performed_via_github_app")]
-        if isinstance(app, dict) and type(app.get("id")) is int and app["id"] == app_id
-        and isinstance(app.get("node_id"), str) and app["node_id"]
-        and isinstance(app.get("slug"), str)
-    }
-    if not found:
-        raise VerdictError(
-            f"no comment on {repo}#{number} was written by App {app_id}; {_APP_ID_REMEDY}, "
-            "then post one with `agentic-task author comment`"
-        )
-    if len(found) != 1:
-        raise VerdictError(
-            f"comments on {repo}#{number} disagree about App {app_id}'s identity; refusing, "
-            "check the App's comments on the PR"
-        )
+    if posted is not None:
+        posted = list(posted)
+        where = f"{repo}#{number}"
+        other = next((app["id"] for app in posted if isinstance(app, dict)
+                      and type(app.get("id")) is int and app["id"] != app_id), None)
+        if other is not None:
+            raise VerdictError(
+                f"a confirmed App post on {where} was written by App {other}, not App "
+                f"{app_id}; refusing, {_APP_ID_REMEDY}"
+            )
+        found = {_app_of(app, app_id) for app in posted}
+        if not found:
+            raise VerdictError(f"no confirmed App post identity was given for {where}; refusing")
+        if None in found:
+            raise VerdictError(
+                f"a confirmed App post on {where} names no usable identity for App {app_id}; "
+                "refusing"
+            )
+        if len(found) != 1:
+            raise VerdictError(
+                f"confirmed App posts on {where} disagree about App {app_id}'s identity; refusing"
+            )
+    else:
+        comments = cp._gh_json_all(f"repos/{repo}/issues/{number}/comments")
+        found = {
+            identity
+            for comment in comments if isinstance(comment, dict)
+            for identity in [_app_of(comment.get("performed_via_github_app"), app_id)]
+            if identity is not None
+        }
+        if not found:
+            raise VerdictError(
+                f"no comment on {repo}#{number} was written by App {app_id}; {_APP_ID_REMEDY}, "
+                "then post one with `agentic-task author comment`"
+            )
+        if len(found) != 1:
+            raise VerdictError(
+                f"comments on {repo}#{number} disagree about App {app_id}'s identity; refusing, "
+                "check the App's comments on the PR"
+            )
     (identity,) = found
     if identity[2] != COORDINATOR_APP_SLUG:
         raise VerdictError(
@@ -225,8 +288,15 @@ def prepare(
     installation_id: int,
     author: str | None = None,
     remote: str = "origin",
+    posted_apps: Iterable[Any] | None = None,
 ) -> tuple[dict, str]:
-    """Return (intent, body) for agentic-coordinator-comment, or refuse."""
+    """Return (intent, body) for agentic-coordinator-comment, or refuse.
+
+    ``posted_apps`` are the ``performed_via_github_app`` of comments the
+    caller posted as the App and confirmed (dispatch's findings). The PR's
+    comment listing is read only when ``posted_apps`` is None; an empty list
+    is refused.
+    """
     work_object = cp.validate_work_object(f"{repo}#{number}")
     if not _SHA_RE.fullmatch(reviewed_head):
         raise VerdictError("--head must be the full 40-hex SHA you reviewed")
@@ -258,7 +328,7 @@ def prepare(
         "reviewer_runtime": reviewer, "author_runtime": author_runtime,
     }
     body = verdict_body(verdict)
-    app = _coordinator_app(repo, number, app_id)
+    app = _coordinator_app(repo, number, app_id, posted_apps)
     bot = cp._gh_json(["api", f"users/{_bot_login(COORDINATOR_APP_SLUG)}"])
     owner, _, name = repo.partition("/")
     intent = {
@@ -345,7 +415,9 @@ def verdict_prepare_command(
         # The publisher accepts only absolute normalized paths.
         out_dir = Path(os.path.abspath(out_dir.expanduser()))
         out_dir.mkdir(mode=0o700, parents=True, exist_ok=False)
-    except (VerdictError, cp.ProtocolError, ValueError, OSError) as error:
+    # A hung gh (cp._run's 60 s bound) is a refusal like any other unreadable source.
+    except (VerdictError, cp.ProtocolError, ValueError, OSError,
+            subprocess.TimeoutExpired) as error:
         _emit({"prepared": False, "error": str(error)}, 1)
     intent_bytes = (json.dumps(intent, indent=2, sort_keys=True) + "\n").encode("utf-8")
     (out_dir / "intent.json").write_bytes(intent_bytes)
@@ -373,6 +445,8 @@ def verdict_check_command(
     """Verify a published VERDICT exactly as the merge gate's durable check does."""
     try:
         result = check(comment_url)
-    except (VerdictError, cp.ProtocolError, ValueError) as error:
+    # A hung or missing gh is a refusal, not a traceback.
+    except (VerdictError, cp.ProtocolError, ValueError, OSError,
+            subprocess.TimeoutExpired) as error:
         _emit({"carrier": "refused", "error": str(error)}, 1)
     _emit(result, 0 if result["head_current"] else 3)
