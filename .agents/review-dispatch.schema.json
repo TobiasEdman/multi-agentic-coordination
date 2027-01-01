@@ -60,7 +60,7 @@
         },
         "retries": {
           "type": "integer", "minimum": 0, "maximum": 3, "default": 1,
-          "description": "How many further attempts a failed or uncertain-post run may get for the same tuple, each after a readback shows nothing was posted."
+          "description": "How many further attempts a failed or uncertain-post run may get for the same tuple, each after a readback shows nothing was posted. None follows once an attempt has recorded a NEEDS_CHANGES."
         }
       }
     }

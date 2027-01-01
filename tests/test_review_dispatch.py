@@ -11,6 +11,8 @@ Mutants these tests kill are named in the test docstrings.
 """
 from __future__ import annotations
 
+import contextlib
+import dataclasses
 import fcntl
 import json
 import os
@@ -22,6 +24,7 @@ from types import SimpleNamespace
 import pytest
 from typer.testing import CliRunner
 
+from agentic_task import comms_protocol as cp
 from agentic_task import continuity
 from agentic_task import review_dispatch as rd
 
@@ -99,6 +102,12 @@ def _row(repo, *, number=7, reviewer="claude", author="codex", blockers=("no_ver
     return row
 
 
+def _text(value):
+    """What a runner was given on stdin, as text: run_command passes bytes, and passed text
+    before task 0012, which the comparison of these tests with main still runs."""
+    return value.decode("utf-8") if isinstance(value, bytes) else value
+
+
 class FakeRunner:
     """Stands in for both CLIs; records every call."""
 
@@ -151,7 +160,7 @@ class FakeRunner:
             stdout = "Warning: no stdin data received in 3s, proceeding without it.\n" + json.dumps(payload) + "\n"
             return subprocess.CompletedProcess(argv, code, stdout=stdout, stderr="")
         out = Path(argv[argv.index("--output-last-message") + 1])
-        self.seen_at_run = {"stdin": kwargs.get("input"), "cwd": kwargs.get("cwd"), "argv": argv}
+        self.seen_at_run = {"stdin": _text(kwargs.get("input")), "cwd": kwargs.get("cwd"), "argv": argv}
         out.write_text(self.result_text)
         return subprocess.CompletedProcess(argv, self.exit_code, stdout="", stderr="")
 
@@ -850,12 +859,16 @@ def _verdict_posts(github):
 
 @pytest.mark.parametrize("order", [("security", "quality"), ("quality", "security")])
 def test_all_lenses_produce_exactly_one_aggregate_verdict(repo, order):
-    """Codex #282 round 2, finding 1. Mutant: one canonical carrier per lens (security BLOCK, then quality PASS)."""
+    """Codex #282 round 2, finding 1. Mutant: one canonical carrier per lens (security BLOCK, then quality PASS).
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
     github = FakeGitHub(repo)
     runner = FakeRunner(by_lens={"security": (SECURITY_BLOCK, 0), "quality": (PASS_TEXT, 0)})
     rows = rd.dispatch(_context(repo, runner, github, reader=_two_lenses(order)), rows=[_row(repo)])
     assert len(rows) == 1 and rows[0]["lenses"] == list(order)
-    assert rows[0]["state"] == "posted" and "NEEDS_CHANGES from security" in rows[0]["reason"]
+    # Exact: a posted BLOCK carries no note that its NEEDS_CHANGES holds the
+    # tuple (task 0012 of this repository).
+    assert rows[0]["state"] == "posted"
+    assert rows[0]["reason"] == "verdict NEEDS_CHANGES posted (NEEDS_CHANGES from security)"
     assert runner.lenses_run == list(order)
     carriers = _verdict_posts(github)
     assert len(carriers) == 1 and carriers[0].startswith("VERDICT BLOCK owner/repo#7 ")
@@ -913,10 +926,12 @@ def test_an_over_cap_run_is_stopped_journalled_and_posts_nothing(repo):
     context = _context(repo, FakeRunner(timeout=True), github)
     rows = rd.dispatch(context, rows=[_row(repo)])
     assert rows[0]["state"] == "failed"
-    assert rows[0]["reason"] == "quality: over-cap: wall time; no verdict for any lens"
+    assert rows[0]["reason"] == "quality: over-cap: wall time; no verdict is posted"
     assert github.posts == []
     entry = json.loads(Path(rows[0]["journal"]).read_text())
-    assert entry["attempts"][0]["lenses"]["quality"]["timed_out"] is True
+    record = entry["attempts"][0]["lenses"]["quality"]
+    # No verdict field: a process that survived the kill may still write one (task 0012).
+    assert record["timed_out"] is True and "verdict" not in record
     assert "candidate" not in _git(repo.root, "worktree", "list")
 
 
@@ -925,7 +940,7 @@ def test_a_crashed_runtime_posts_nothing(repo):
     context = _context(repo, FakeRunner(exit_code=2), github)
     rows = rd.dispatch(context, rows=[_row(repo)])
     assert rows[0]["state"] == "failed"
-    assert rows[0]["reason"] == "quality: runtime exited 2; no verdict for any lens"
+    assert rows[0]["reason"] == "quality: runtime exited 2; no verdict is posted"
     assert github.posts == []
 
 
@@ -1716,6 +1731,2541 @@ def test_the_journal_is_reloaded_under_the_lock(repo, monkeypatch):
     assert rows[0]["state"] == "skipped" and "verdict already posted" in rows[0]["reason"]
     assert github.posts == []
     assert json.loads(journal.path.read_text()) == finished
+
+
+# --- task 0012: a verdict the reviewer wrote is never lost ------------------- #
+#
+# Task 0012 of this repository, not the predecessor's doctor task of that
+# number; "task 0012" below means this one. The rows observed on 2026-12-23
+# were left as written at attempt start, with the reviewer's verdict only in
+# the run directory. What raised out of the dispatcher there is inferred from
+# the code (a gh read in the guard), not observed. The Codex tests serve a
+# declaration with one retry, as docs/headless-review.md's example has it:
+# with the fixture's retries 0 the bound alone would hide a lost verdict.
+
+CODEX_BLOCK = (
+    "[codex/quality] not fine\n\n- [BLOCKER] thing.py prints\n\n"
+    "Findings: 1 blocker, 0 majors, 0 minors.\nVERDICT: NEEDS_CHANGES\n"
+)
+CODEX_PASS = PASS_TEXT.replace("claude", "codex")
+HELD = "NEEDS_CHANGES from {lens} in attempt {n} was recorded and no verdict is posted for this tuple"
+TWO = ("quality", "security")
+
+
+def _retrying_codex(root, commit, path):
+    if path == rd.DECLARATION_PATH:
+        value = json.loads(json.dumps(DECLARATION))
+        value["runtimes"]["codex"]["retries"] = 1
+        return json.dumps(value).encode()
+    return rd.git_show(root, commit, path)
+
+
+def _codex_row(repo, **extra):
+    return _row(repo, reviewer="codex", author="claude", **extra)
+
+
+def _codex_journal(repo):
+    return _journal_for(repo, _request(repo, runtime="codex", author_runtime="claude"))
+
+
+def _reviews(runner):
+    """The reviewer launches, not the --version and --help prechecks."""
+    return [argv for argv, _ in runner.calls if "--output-last-message" in argv or "--add-dir" in argv]
+
+
+def _pull_raising_after_the_run(github, runner, error, *, before=None):
+    """GitHub readers whose pull read raises ``error`` once the reviewer has run.
+
+    The pull read before the launch (title and description for the prompt)
+    works; the next one is the guard's first read.
+    """
+    readers = github.readers()
+
+    def pull(slug, number):
+        if _reviews(runner):
+            if before is not None:
+                before()
+            raise error
+        return readers.pull(slug, number)
+
+    return dataclasses.replace(readers, pull=pull)
+
+
+class _Killed(BaseException):
+    """A dispatcher that dies mid-attempt: nothing in dispatch may catch it."""
+
+
+@pytest.mark.parametrize("error", [
+    cp.ProtocolError("primary-source command failed (gh api repos/owner/repo/pulls/7…): HTTP 502"),
+    subprocess.TimeoutExpired(["gh", "api", "repos/owner/repo/pulls/7"], 60),
+    FileNotFoundError(2, "No such file or directory", "gh"),
+], ids=["protocol-error", "timeout", "os-error"])
+def test_a_guard_read_that_raises_keeps_the_needs_changes_and_stops_the_retry(repo, error):
+    """Mutants: _guard catching only DispatchError (the error escapes and the row stays
+    running); journalling the lens record only at the next _finish or _post_one; letting a
+    recorded NEEDS_CHANGES retry, which posts the second run's PASS."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(CODEX_BLOCK)
+    journal = _codex_journal(repo)
+    on_disk = []
+    readers = _pull_raising_after_the_run(github, runner, error, before=lambda: on_disk.append(journal.load()))
+    rows = rd.dispatch(_context(repo, runner, github, readers=readers, reader=_retrying_codex),
+                       rows=[_codex_row(repo)])
+    assert rows[0]["state"] == "failed", rows
+    assert rows[0]["reason"].startswith(
+        f"refused before the quality findings post, a read failed: {type(error).__name__}: ")
+    assert rows[0]["reason"].endswith(
+        "; the NEEDS_CHANGES recorded from quality stops every further attempt on this tuple")
+    # The verdict was durable before the read that raised.
+    lens = on_disk[0]["attempts"][0]["lenses"]["quality"]
+    assert lens["verdict"] == "NEEDS_CHANGES"
+    assert lens["result_sha256"] == rd._sha256(CODEX_BLOCK.encode("utf-8"))
+    assert lens["count_line"] == "Findings: 1 blocker, 0 majors, 0 minors."
+    assert journal.load()["attempts"][0]["lenses"]["quality"]["verdict"] == "NEEDS_CHANGES"
+    assert github.posts == []
+    # GitHub reads again and a second run would pass: nothing runs and nothing is posted.
+    runner.result_text = CODEX_PASS
+    again = rd.dispatch(_context(repo, runner, github, reader=_retrying_codex), rows=[_codex_row(repo)])
+    assert again[0]["state"] == "failed-verdict"
+    assert again[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert again[0]["reason"].endswith(f"The lens's run directory is {journal.runs / f'{journal.key}-1' / 'quality'}.")
+    assert github.posts == [] and len(_reviews(runner)) == 1
+    assert len(journal.load()["attempts"]) == 1
+
+
+def test_a_hold_is_reported_before_the_retry_bound(repo):
+    """Mutant: checking the retry bound before the hold reports a recorded NEEDS_CHANGES as
+    'retry bound reached'. The fixture's Codex declaration allows no retry."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(CODEX_BLOCK)
+    readers = _pull_raising_after_the_run(github, runner, cp.ProtocolError("HTTP 502"))
+    rows = rd.dispatch(_context(repo, runner, github, readers=readers), rows=[_codex_row(repo)])
+    assert rows[0]["state"] == "failed"
+    again = rd.dispatch(_context(repo, FakeRunner(CODEX_PASS), github), rows=[_codex_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and again[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+
+
+def test_a_guard_read_failure_on_one_request_does_not_end_the_pass(repo):
+    """Mutant: a TimeoutExpired escaping dispatch abandons every later request of the pass."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(CODEX_PASS)
+    readers = github.readers()
+
+    def pull(slug, number):
+        if number == 7 and _reviews(runner):
+            raise subprocess.TimeoutExpired(["gh", "api", f"repos/{slug}/pulls/{number}"], 60)
+        return readers.pull(slug, number)
+
+    context = _context(repo, runner, github, readers=dataclasses.replace(readers, pull=pull),
+                       reader=_retrying_codex)
+    rows = rd.dispatch(context, rows=[_codex_row(repo), _codex_row(repo, number=8)])
+    assert [row["state"] for row in rows] == ["failed", "posted"], rows
+    assert [body.split(" head=")[0] for body in _verdict_posts(github)] == ["VERDICT PASS owner/repo#8"]
+
+
+class _VersionTimesOutOnce(FakeRunner):
+    """The attempt-start precheck's ``--version`` times out for the first request only."""
+
+    tripped = False
+
+    def __call__(self, argv, **kwargs):
+        if list(argv)[1:] == ["--version"] and not self.tripped:
+            self.tripped = True
+            raise subprocess.TimeoutExpired(list(argv), 30)
+        return super().__call__(argv, **kwargs)
+
+
+def test_a_precheck_that_times_out_at_attempt_start_does_not_end_the_pass(repo):
+    """Mutants: catching only DispatchError around the attempt's precheck, whose --version runs
+    with a timeout (the TimeoutExpired abandons every later request of the pass); journalling
+    the attempt, which counts it against the retry bound although no reviewer ran. The
+    fixture's Codex declaration allows no retry, so a counted attempt would end the tuple."""
+    github = FakeGitHub(repo)
+    runner = _VersionTimesOutOnce(CODEX_PASS)
+    rows = rd.dispatch(_context(repo, runner, github), rows=[_codex_row(repo), _codex_row(repo, number=8)])
+    assert [row["state"] for row in rows] == ["failed-precheck", "posted"], rows
+    assert rows[0]["reason"].startswith("TimeoutExpired: ")
+    assert not _codex_journal(repo).path.exists()
+    again = rd.dispatch(_context(repo, runner, github), rows=[_codex_row(repo)])
+    assert again[0]["state"] == "posted", again
+
+
+def test_a_dry_run_whose_precheck_times_out_reports_failed_precheck(repo):
+    """Mutant: catching only DispatchError around the dry run's precheck."""
+    github = FakeGitHub(repo)
+    rows = rd.dispatch(_context(repo, _VersionTimesOutOnce(CODEX_PASS), github), rows=[_codex_row(repo)],
+                       dry_run=True)
+    assert rows[0]["state"] == "failed-precheck" and rows[0]["reason"].startswith("TimeoutExpired: ")
+
+
+def test_a_dispatcher_that_dies_after_the_run_leaves_its_verdict_journalled(repo):
+    """Mutant: journalling the attempt only when it starts leaves the dead dispatcher's row
+    without the lens record; only the run directory still holds the NEEDS_CHANGES."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(CODEX_BLOCK)
+    readers = _pull_raising_after_the_run(github, runner, _Killed())
+    with pytest.raises(_Killed):
+        rd.dispatch(_context(repo, runner, github, readers=readers, reader=_retrying_codex),
+                    rows=[_codex_row(repo)])
+    journal = _codex_journal(repo)
+    left = journal.load()
+    assert left["state"] == "running"
+    assert left["attempts"][0]["lenses"]["quality"]["verdict"] == "NEEDS_CHANGES"
+    runner.result_text = CODEX_PASS
+    again = rd.dispatch(_context(repo, runner, github, reader=_retrying_codex), rows=[_codex_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and again[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert github.posts == [] and len(_reviews(runner)) == 1
+    closed = journal.load()["attempts"][0]
+    assert closed["state"] == "failed" and closed["reason"] == "did not complete; no verdict was posted from it"
+
+
+def test_a_dispatcher_that_dies_at_the_second_lens_leaves_both_verdicts_journalled(repo):
+    """Mutant: writing the journal after the first lens's run only; the second lens's BLOCK
+    then exists only in memory when the dispatcher dies at that lens's guard."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(by_lens={"quality": (PASS_TEXT, 0), "security": (SECURITY_BLOCK, 0)})
+    readers = github.readers()
+
+    def pull(slug, number):
+        if runner.lenses_run == list(TWO):  # security has run: this is its guard
+            raise _Killed()
+        return readers.pull(slug, number)
+
+    two = _two_lenses(TWO)
+    with pytest.raises(_Killed):
+        rd.dispatch(_context(repo, runner, github, readers=dataclasses.replace(readers, pull=pull), reader=two),
+                    rows=[_row(repo)])
+    journal = _journal_for(repo, _request(repo, lenses=TWO))
+    lenses = journal.load()["attempts"][0]["lenses"]
+    assert lenses["quality"]["verdict"] == "PASS"
+    assert lenses["security"]["verdict"] == "NEEDS_CHANGES" and "recovered" not in lenses["security"]
+
+
+def test_the_lens_record_is_journalled_before_the_run_files_are_written(repo, monkeypatch):
+    """Round-3 rehearsal of task 0012. Mutant: journalling the lens's record only after its
+    stdout.txt and stderr.txt are written; a dispatcher that dies during those writes then
+    leaves Claude's verdict nowhere, since it was only in the dispatcher's memory."""
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    original = continuity._exclusive_write
+    seen = []
+
+    def write(path, data):
+        if Path(path).name == "stdout.txt" and Path(path).parent.name == "quality":
+            seen.append(journal.load()["attempts"][0]["lenses"]["quality"].get("verdict"))
+        return original(path, data)
+
+    monkeypatch.setattr(continuity, "_exclusive_write", write)
+    rows = rd.dispatch(_context(repo, FakeRunner(BLOCK_TEXT), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "posted" and seen == ["NEEDS_CHANGES"], (rows, seen)
+
+
+def test_a_verdict_guard_read_that_times_out_keeps_every_lens_verdict(repo):
+    """Mutant: catching guard failures before the findings posts only; the verdict guard's
+    TimeoutExpired then escapes after two findings posts and leaves the attempt running
+    with no recorded aggregate."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(by_lens={"quality": (PASS_TEXT, 0), "security": (SECURITY_BLOCK, 0)})
+    readers = github.readers()
+
+    def pull(slug, number):
+        if len(github.posts) == 2:  # both findings are posted: this is the verdict guard
+            raise subprocess.TimeoutExpired(["gh", "api", f"repos/{slug}/pulls/{number}"], 60)
+        return readers.pull(slug, number)
+
+    two = _two_lenses(TWO)
+    rows = rd.dispatch(_context(repo, runner, github, readers=dataclasses.replace(readers, pull=pull),
+                                reader=two), rows=[_row(repo)])
+    assert rows[0]["state"] == "failed-verdict", rows
+    assert rows[0]["reason"].startswith("refused before the verdict post, a read failed: TimeoutExpired: ")
+    assert len(github.posts) == 2 and _verdict_posts(github) == []
+    journal = _journal_for(repo, _request(repo, lenses=TWO))
+    attempt = journal.load()["attempts"][0]
+    assert {lens: record["verdict"] for lens, record in attempt["lenses"].items()} == {
+        "quality": "PASS", "security": "NEEDS_CHANGES"}
+    assert attempt["aggregate"]["decision"] == "NEEDS_CHANGES"
+    again = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github, reader=two), rows=[_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and again[0]["reason"].startswith(HELD.format(lens="security", n=1))
+    assert len(github.posts) == 2
+
+
+def test_a_read_that_fails_while_preparing_a_later_lens_keeps_the_earlier_verdict(repo):
+    """Mutant: catching only DispatchError around _run_attempt lets the pull read that fetches
+    the second lens's prompt title escape and end the pass; the first lens's BLOCK still holds."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(by_lens={"quality": (BLOCK_TEXT, 0), "security": (PASS_TEXT, 0)})
+    readers = github.readers()
+
+    def pull(slug, number):
+        if len(github.posts) == 1:  # quality's findings are posted: security is being prepared
+            raise cp.ProtocolError("primary-source command failed (gh api repos/owner/repo/pulls/7…): HTTP 502")
+        return readers.pull(slug, number)
+
+    two = _two_lenses(TWO)
+    rows = rd.dispatch(_context(repo, runner, github, readers=dataclasses.replace(readers, pull=pull),
+                                reader=two), rows=[_row(repo)])
+    assert rows[0]["state"] == "failed", rows
+    assert rows[0]["reason"].startswith("security: ProtocolError: primary-source command failed")
+    assert runner.lenses_run == ["quality"] and len(github.posts) == 1
+    again = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github, reader=two), rows=[_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and again[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert len(github.posts) == 1
+
+
+def test_a_needs_changes_from_a_run_that_exited_nonzero_stops_the_retry(repo):
+    """Mutant: counting a recorded NEEDS_CHANGES only when its attempt reached a post. Codex
+    left its final message; the exit status does not take it back."""
+    github = FakeGitHub(repo)
+    runner = FakeRunner(CODEX_BLOCK, exit_code=1)
+    first = rd.dispatch(_context(repo, runner, github, reader=_retrying_codex), rows=[_codex_row(repo)])
+    assert first[0]["state"] == "failed" and first[0]["reason"].startswith("quality: runtime exited 1")
+    runner.result_text, runner.exit_code = CODEX_PASS, 0
+    again = rd.dispatch(_context(repo, runner, github, reader=_retrying_codex), rows=[_codex_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and again[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert github.posts == [] and len(_reviews(runner)) == 1
+
+
+def test_an_uncertain_needs_changes_post_stays_uncertain_then_holds(repo):
+    """Mutants: checking the hold before the uncertain posts (the tuple reports failed-verdict
+    while its publication is unknown); leaving the hold out of the uncertain-post row, which it
+    governs however the post is resolved."""
+    github = FakeGitHub(repo)
+    github.readback_unavailable = github.listing_unavailable = True
+    runner = FakeRunner(BLOCK_TEXT)
+    first = rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    assert first[0]["state"] == "uncertain-post"
+    assert first[0]["reason"] == (f"quality findings: {rd.UNCERTAIN_REASON} The NEEDS_CHANGES recorded from "
+                                  "quality stops every further attempt on this tuple.")
+    second = rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    assert second[0]["state"] == "uncertain-post"
+    github.listing_unavailable = False
+    third = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert third[0]["state"] == "failed-verdict" and third[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert len(github.posts) == 1 and len(_reviews(runner)) == 1
+
+
+def _real_sh_runner(text):
+    """A runner whose Claude launch is a real subprocess.run with dispatch's own arguments:
+    the child prints the result object, then a byte that is not UTF-8 on stderr."""
+
+    class Runner(FakeRunner):
+        def __call__(self, argv, **kwargs):
+            argv = list(argv)
+            if argv[1:] == ["--version"] or "--help" in argv:
+                return super().__call__(argv, **kwargs)
+            self.calls.append((argv, kwargs))
+            script = f"printf '%s\\n' {shlex.quote(_claude_stdout(text).strip())}; printf '\\377' >&2"
+            return subprocess.run(["/bin/sh", "-c", script], **kwargs)
+
+    return Runner(text)
+
+
+def test_a_claude_run_with_undecodable_stderr_keeps_its_needs_changes(repo):
+    """Round-1 adversarial review of task 0012. Mutant: decoding the child's output strictly
+    (text=True); one byte on stderr then raises before stdout.txt is written, and the BLOCK is lost."""
+    github = FakeGitHub(repo)
+    first = rd.dispatch(_context(repo, _real_sh_runner(BLOCK_TEXT), github), rows=[_row(repo)])
+    assert first[0]["state"] == "posted" and "NEEDS_CHANGES" in first[0]["reason"], first
+    assert _verdict_posts(github)[0].startswith("VERDICT BLOCK owner/repo#7 ")
+
+
+def _observed_crash(repo, journal, runtime, files, *, run_dir=None, reader=rd.git_show, lenses=None):
+    """A row as the dispatcher on main 05bf6fe left it: written once, at attempt start,
+    with a runtime identity and no lens record, and the derived run directory holding the
+    output. ``run_dir`` is what the journal records, the derived directory by default."""
+    derived = journal.runs / f"{journal.key}-1"
+    for name, content in files.items():
+        path = derived / "quality" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            path.write_bytes(content)
+        else:
+            path.write_text(content)
+    identity = rd.RuntimeIdentity(runtime, f"/x/{runtime}", "0.153.4" if runtime == "codex" else "2.1.293")
+    entry = _running_entry(repo, [])
+    entry["declaration_sha256"] = rd.load_declaration(repo.root, repo.base, reader=reader).sha256
+    entry["attempts"][0].update(run_dir=str(run_dir or derived), identity=dataclasses.asdict(identity),
+                                identity_digest=identity.digest, reason=None, started_at="2026-12-23T12:05:12Z")
+    if lenses is not None:
+        entry["attempts"][0]["lenses"] = lenses
+    journal.write(entry)
+
+
+def _claude_stdout(text):
+    return json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text,
+                       "num_turns": 3, "total_cost_usd": 0.0}) + "\n"
+
+
+def _crashed_codex(repo, journal, files, **extra):
+    _observed_crash(repo, journal, "codex", files, reader=_retrying_codex, **extra)
+
+
+def _dispatch_codex(repo, github, runner=None, **extra):
+    return rd.dispatch(_context(repo, runner or FakeRunner(CODEX_PASS), github, reader=_retrying_codex),
+                       rows=[_codex_row(repo)], **extra)
+
+
+@pytest.mark.parametrize("runtime, files, lenses", [
+    ("codex", {"last-message.txt": CODEX_BLOCK, "stdout.txt": "", "stderr.txt": ""}, None),
+    ("claude", {"stdout.txt": _claude_stdout(BLOCK_TEXT), "stderr.txt": ""}, None),
+    ("codex", {"last-message.txt": CODEX_BLOCK}, {"quality": {"run_dir": "/elsewhere"}}),
+], ids=["codex", "claude", "lens-record-without-verdict"])
+def test_a_crashed_row_gets_its_needs_changes_from_the_run_directory(repo, runtime, files, lenses):
+    """Mutants: closing a crashed attempt without reading its run directory (the next run's
+    PASS is posted); reading Codex's file for Claude, whose result is in stdout.txt;
+    recovering only lenses that have no record, where the record lost its verdict."""
+    github = FakeGitHub(repo)
+    request = _request(repo, runtime=runtime, author_runtime="claude" if runtime == "codex" else "codex")
+    journal = _journal_for(repo, request)
+    reader = _retrying_codex if runtime == "codex" else rd.git_show
+    _observed_crash(repo, journal, runtime, files, reader=reader, lenses=lenses)
+    runner = FakeRunner(CODEX_PASS if runtime == "codex" else PASS_TEXT)
+    row = _codex_row(repo) if runtime == "codex" else _row(repo)
+    rows = rd.dispatch(_context(repo, runner, github, reader=reader), rows=[row])
+    assert rows[0]["state"] == "failed-verdict", rows
+    assert rows[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert github.posts == [] and _reviews(runner) == []
+    attempt = journal.load()["attempts"][0]
+    assert attempt["state"] == "failed"
+    assert attempt["reason"] == ("did not complete; no verdict was posted from it; "
+                                 "recovered from its run directory: quality NEEDS_CHANGES")
+    record = attempt["lenses"]["quality"]
+    assert record["verdict"] == "NEEDS_CHANGES" and record["recovered"] is True
+    assert record["run_dir"] == str(journal.runs / f"{journal.key}-1" / "quality")
+
+
+def test_a_crashed_row_with_an_unposted_pass_is_recorded_and_retried(repo):
+    """Mutant: treating a recovered PASS like a NEEDS_CHANGES; an unposted PASS is no PASS."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _crashed_codex(repo, journal, {"last-message.txt": CODEX_PASS})
+    rows = _dispatch_codex(repo, github)
+    assert rows[0]["state"] == "posted", rows
+    first, second = journal.load()["attempts"]
+    assert first["lenses"]["quality"]["verdict"] == "PASS" and first["lenses"]["quality"]["recovered"] is True
+    assert first["reason"].endswith("recovered from its run directory: quality PASS")
+    assert second["state"] == "posted"
+
+
+@pytest.mark.parametrize("text, recorded, reason", [
+    ("[codex/quality] it ran out of time\n", True,
+     "did not complete; no verdict was posted from it; recovered from its run directory: quality no verdict"),
+    ("", False, "did not complete; no verdict was posted from it"),
+], ids=["text-without-a-verdict", "empty-file"])
+def test_a_crashed_row_without_a_verdict_keeps_the_bounded_retry(repo, text, recorded, reason):
+    """Non-goal: text without a well-formed verdict line is recorded as no verdict and the
+    retry runs; an empty last message is no final text and records nothing."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _crashed_codex(repo, journal, {"last-message.txt": text})
+    rows = _dispatch_codex(repo, github)
+    assert rows[0]["state"] == "posted", rows
+    first = journal.load()["attempts"][0]
+    assert first["reason"] == reason
+    assert ("lenses" in first) is recorded
+    if recorded:
+        assert first["lenses"]["quality"]["verdict"] is None
+
+
+def test_a_last_message_with_undecodable_bytes_is_recovered_and_bound_to_its_bytes(repo):
+    """Mutants: reading the file strictly (it raises); hashing the replacement-decoded text,
+    which is not the sha256 of last-message.txt."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    raw = CODEX_BLOCK.encode("utf-8").replace(b"thing.py", b"thing\xff.py")
+    _crashed_codex(repo, journal, {"last-message.txt": raw})
+    rows = _dispatch_codex(repo, github)
+    assert rows[0]["state"] == "failed-verdict", rows
+    record = journal.load()["attempts"][0]["lenses"]["quality"]
+    assert record["verdict"] == "NEEDS_CHANGES" and record["result_sha256"] == rd._sha256(raw)
+
+
+def test_recovery_reads_the_derived_run_directory_whatever_the_journal_records(repo, tmp_path):
+    """Mutants: reading the journalled run_dir (an edited row points recovery at any file);
+    requiring the journalled path to equal the derived one (a moved store reads nothing and
+    the retry's PASS is posted)."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    elsewhere = tmp_path / "elsewhere" / f"{journal.key}-1"
+    (elsewhere / "quality").mkdir(parents=True)
+    (elsewhere / "quality" / "last-message.txt").write_text(CODEX_BLOCK)
+    _crashed_codex(repo, journal, {}, run_dir=elsewhere)
+    assert _dispatch_codex(repo, github)[0]["state"] == "posted"  # the derived directory is empty
+    assert "lenses" not in journal.load()["attempts"][0]
+    moved = _journal_for(repo, _request(repo, runtime="codex", author_runtime="claude", number=8))
+    _crashed_codex(repo, moved, {"last-message.txt": CODEX_BLOCK}, run_dir=tmp_path / "old-home" / f"{moved.key}-1")
+    rows = rd.dispatch(_context(repo, FakeRunner(CODEX_PASS), github, reader=_retrying_codex),
+                       rows=[_codex_row(repo, number=8)])
+    assert rows[0]["state"] == "failed-verdict", rows
+    assert rows[0]["reason"].endswith(f"The lens's run directory is {moved.runs / f'{moved.key}-1' / 'quality'}.")
+    assert [body.split(" head=")[0] for body in _verdict_posts(github)] == ["VERDICT PASS owner/repo#7"]
+
+
+@pytest.mark.parametrize("damage", ["directory", "mode-0"])
+def test_an_unreadable_run_file_holds_its_tuple_and_the_pass_goes_on(repo, damage):
+    """Mutant: letting the recovery read's OSError escape _reconcile, which ends this pass and
+    every later one; retrying instead would replace whatever the file holds."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    message = journal.runs / f"{journal.key}-1" / "quality" / "last-message.txt"
+    if damage == "directory":
+        _crashed_codex(repo, journal, {})
+        message.mkdir(parents=True)
+    else:
+        _crashed_codex(repo, journal, {"last-message.txt": CODEX_BLOCK})
+        message.chmod(0)
+        if os.access(message, os.R_OK):
+            pytest.skip("running with privileges that ignore file modes")
+    try:
+        rows = rd.dispatch(_context(repo, FakeRunner(CODEX_PASS), github, reader=_retrying_codex),
+                           rows=[_codex_row(repo), _codex_row(repo, number=8)])
+        dry = _dispatch_codex(repo, github, dry_run=True)
+    finally:
+        if damage == "mode-0":
+            message.chmod(0o600)
+    assert [row["state"] for row in rows] == ["skipped", "posted"], rows
+    assert rows[0]["reason"].startswith(f"{message.parent} cannot be read (")
+    assert rows[0]["reason"].endswith("so nothing runs on this tuple until it can be read: check the file, "
+                                      "then make it a readable regular file")
+    assert dry[0]["state"] == "skipped"
+    assert [body.split(" head=")[0] for body in _verdict_posts(github)] == ["VERDICT PASS owner/repo#8"]
+
+
+def test_a_journal_with_null_lenses_is_recovered(repo):
+    """Mutant: writing a recovered record through setdefault, which returns the stored null."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _crashed_codex(repo, journal, {"last-message.txt": CODEX_BLOCK})
+    entry = journal.load()
+    entry["attempts"][0]["lenses"] = None
+    journal.write(entry)
+    rows = _dispatch_codex(repo, github)
+    assert rows[0]["state"] == "failed-verdict" and github.posts == []
+
+
+def _closed_by_previous_code(repo, journal):
+    """A crashed row that the dispatcher on 05bf6fe already reconciled: closed as failed with
+    its old reason, no lens record, the verdict only in the run directory."""
+    _crashed_codex(repo, journal, {"last-message.txt": CODEX_BLOCK})
+    entry = journal.load()
+    entry["state"] = "failed"
+    entry["attempts"][0].update(state="failed", reason="did not complete; no post from it exists",
+                                finished_at="2026-12-23T13:00:00Z")
+    journal.write(entry)
+
+
+def test_a_row_the_previous_code_closed_is_held_and_names_its_recovered_verdict(repo):
+    """Mutant: recovering only attempts still marked running; an attempt an older dispatcher
+    closed keeps its NEEDS_CHANGES unread and is retried to a PASS."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _closed_by_previous_code(repo, journal)
+    rows = _dispatch_codex(repo, github)
+    assert rows[0]["state"] == "failed-verdict" and github.posts == []
+    attempt = journal.load()["attempts"][0]
+    assert attempt["lenses"]["quality"]["recovered"] is True
+    assert attempt["reason"] == ("did not complete; no post from it exists; "
+                                 "recovered from its run directory: quality NEEDS_CHANGES")
+
+
+def test_a_dry_run_reports_the_hold_the_locked_pass_reports(repo):
+    """Mutant: a dry run that does not recover reports pending with a next run directory
+    where the locked pass refuses with failed-verdict. The dry run writes nothing."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _closed_by_previous_code(repo, journal)
+    before = journal.path.read_bytes()
+    dry = _dispatch_codex(repo, github, dry_run=True)
+    assert journal.path.read_bytes() == before
+    locked = _dispatch_codex(repo, github)
+    assert (dry[0]["state"], dry[0]["reason"]) == (locked[0]["state"], locked[0]["reason"]) and \
+        locked[0]["state"] == "failed-verdict"
+
+
+def test_a_needs_changes_recorded_before_a_posted_pass_is_reported(repo):
+    """Mutant: returning 'verdict already posted' without looking at the recorded verdicts; a
+    PASS an older dispatcher posted over a NEEDS_CHANGES then reads as a clean outcome."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _closed_by_previous_code(repo, journal)
+    carrier = (f"VERDICT PASS owner/repo#7 head={repo.head} baseRefName=main base={repo.base} "
+               "reviewer=codex author=claude\n")
+    github.comments[555] = carrier
+    entry = journal.load()
+    entry["state"] = "posted"
+    entry["attempts"].append({"n": 2, "state": "posted", "run_dir": str(journal.runs / f"{journal.key}-2"),
+                              "aggregate": {"decision": "PASS", "reason": "PASS from quality"},
+                              "posted": [{"kind": "verdict", "status": "confirmed", "comment_id": 555,
+                                          "body_sha256": rd._sha256(carrier.encode())}],
+                              "lenses": {"quality": {"verdict": "PASS"}}})
+    journal.write(entry)
+    rows = _dispatch_codex(repo, github)
+    assert rows[0]["state"] == "skipped" and github.posts == []
+    assert rows[0]["reason"] == ("verdict already posted for this tuple; "
+                                 "the journal also records NEEDS_CHANGES from quality in attempt 1")
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("a\nFindings: 1 blocker.\nb\n  Findings: 0 blockers, 2 majors.  \nVERDICT: PASS\n",
+     "Findings: 0 blockers, 2 majors."),
+    ("x\nConcrete risks identified: 3.\nVERDICT: NEEDS_CHANGES\n", "Concrete risks identified: 3."),
+    ("Findings: " + "9" * 300 + "\nVERDICT: PASS\n", "Findings: " + "9" * 190),
+    ("no count here\nVERDICT: PASS\n", None),
+], ids=["last-of-two", "security-lens", "cut-to-200", "none"])
+def test_the_count_line_is_the_reviewers_last_one_cut_to_200(text, expected):
+    """Mutants: keeping the first count line; dropping the cut; matching the quality prefix only."""
+    assert rd._verdict_record(text)["count_line"] == expected
+
+
+def test_the_reviewer_inherits_the_reviewer_lock_and_never_the_tuple_lock(repo):
+    """Round-2 reviews of task 0012. Mutants: launching the reviewer without a descriptor (a
+    reviewer outliving its dispatcher is then closed while it runs); handing it the tuple lock,
+    which any process holding a copy can release for the live dispatcher; opening the lock for
+    writing, which hands the reviewer a writable handle into the store."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    seen = []
+    runner = FakeRunner(CODEX_PASS)
+    original = runner.__call__
+
+    def run(argv, **kwargs):
+        if "--output-last-message" in argv:
+            inodes = {os.fstat(descriptor).st_ino for descriptor in kwargs["pass_fds"]}
+            read_only = all(fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+                            for descriptor in kwargs["pass_fds"])
+            seen.append((inodes == {os.stat(journal.reviewer_lock_path).st_ino},
+                         os.stat(journal.lock_path).st_ino in inodes, journal.reviewer_alive(), read_only))
+        return original(argv, **kwargs)
+
+    rows = rd.dispatch(_context(repo, run, github, reader=_retrying_codex), rows=[_codex_row(repo)])
+    assert rows[0]["state"] == "posted" and seen == [(True, False, True, True)]
+    assert journal.reviewer_alive() is False
+
+
+_UNLOCK_EVERY_INHERITED_DESCRIPTOR = (
+    "import fcntl\n"
+    "for fd in range(3, 256):\n"
+    "    try:\n"
+    "        fcntl.flock(fd, fcntl.LOCK_UN)\n"
+    "    except OSError:\n"
+    "        pass\n"
+)
+
+
+def test_a_reviewer_that_unlocks_what_it_inherited_cannot_free_the_tuple(tmp_path):
+    """Round-2 reviews of task 0012, with a real child: why the tuple lock is never passed. A
+    child that releases every descriptor it inherited leaves the tuple lock held; the test
+    above pins that the reviewer lock is the only descriptor a reviewer gets."""
+    import sys
+
+    journal = rd.Journal(tmp_path / "dispatch", "owner-repo--test", "k" * 24)
+    with journal.locked():
+        with journal.reviewer_running() as alive:
+            outcome = rd.run_command([sys.executable, "-c", _UNLOCK_EVERY_INHERITED_DESCRIPTOR], cwd=tmp_path,
+                                     stdin_text=None, timeout_s=120, keep_open=(alive,))
+            assert outcome.exit_code == 0, outcome.stderr
+        with pytest.raises(rd.DispatchError, match="another dispatcher holds this tuple"):
+            with journal.locked():
+                pass
+
+
+def test_a_reviewer_that_outlives_its_dispatcher_keeps_the_reviewer_lock_held(tmp_path):
+    """Round-1 reviews of task 0012, with real processes. Mutant: run_command without pass_fds;
+    the reviewer lock dies with a SIGKILLed dispatcher while its reviewer runs on, so the next
+    pass would close the attempt and retry before the reviewer writes its verdict (that a pass
+    leaves a running attempt open while the lock is held is the next test's)."""
+    import signal
+    import sys
+    import textwrap
+    import time
+
+    key = "k" * 24
+    journal = rd.Journal(tmp_path / "dispatch", "owner-repo--test", key)
+    started, release, done = tmp_path / "started", tmp_path / "release", tmp_path / "done"
+    src = str(Path(rd.__file__).resolve().parents[1])
+    reviewer = f"touch {started}; while [ ! -e {release} ]; do sleep 0.05; done; touch {done}"
+    script = textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {src!r})
+        from pathlib import Path
+        from agentic_task import review_dispatch as rd
+        journal = rd.Journal(Path({str(tmp_path / 'dispatch')!r}), "owner-repo--test", {key!r})
+        with journal.locked():
+            with journal.reviewer_running() as alive:
+                rd.run_command(["/bin/sh", "-c", {reviewer!r}], cwd=Path({str(tmp_path)!r}),
+                               stdin_text=None, timeout_s=600, keep_open=(alive,))
+    """)
+    dispatcher = subprocess.Popen([sys.executable, "-c", script])
+    try:
+        deadline = time.monotonic() + 300  # generous: the machine may be loaded
+        while not started.exists():
+            assert dispatcher.poll() is None and time.monotonic() < deadline, "the reviewer never started"
+            time.sleep(0.05)
+        os.kill(dispatcher.pid, signal.SIGKILL)
+        dispatcher.wait()
+        with journal.locked():  # the tuple lock died with the dispatcher, as it must
+            assert journal.reviewer_alive() is True
+    finally:
+        release.touch()
+    deadline = time.monotonic() + 300
+    while journal.reviewer_alive():
+        assert time.monotonic() < deadline, "the reviewer lock outlived its reviewer"
+        time.sleep(0.05)
+    assert done.exists()
+
+
+def test_a_running_row_whose_reviewer_is_alive_is_left_open(repo):
+    """Mutant: closing a running attempt without asking the reviewer lock; a reviewer that
+    outlived its dispatcher would write its verdict after the retry's PASS was posted."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _crashed_codex(repo, journal, {})
+    before = journal.path.read_bytes()
+    with journal.reviewer_running():  # stands in for the orphaned reviewer
+        rows = _dispatch_codex(repo, github)
+    assert rows[0]["state"] == "skipped" and "still holds" in rows[0]["reason"], rows
+    assert journal.path.read_bytes() == before and github.posts == []
+    (journal.runs / f"{journal.key}-1" / "quality").mkdir(parents=True)
+    (journal.runs / f"{journal.key}-1" / "quality" / "last-message.txt").write_text(CODEX_BLOCK)
+    after = _dispatch_codex(repo, github)  # the reviewer has exited and left its verdict
+    assert after[0]["state"] == "failed-verdict" and after[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+
+
+def test_a_second_pass_over_a_posted_block_reports_only_the_posted_verdict(repo):
+    """Mutant: noting a recorded NEEDS_CHANGES beside a posted verdict that is that BLOCK.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    github = FakeGitHub(repo)
+    first = rd.dispatch(_context(repo, FakeRunner(BLOCK_TEXT), github), rows=[_row(repo)])
+    assert first[0]["state"] == "posted"
+    again = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert (again[0]["state"], again[0]["reason"]) == ("skipped", "verdict already posted for this tuple")
+
+
+class _RawLastMessage(FakeRunner):
+    """Codex writes its last message as bytes that are not all UTF-8."""
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if "--output-last-message" in argv:
+            self.calls.append((argv, kwargs))
+            Path(argv[argv.index("--output-last-message") + 1]).write_bytes(self.result_text)
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return super().__call__(argv, **kwargs)
+
+
+def test_a_live_last_message_with_undecodable_bytes_is_posted_and_bound_to_its_bytes(repo):
+    """Mutants: reading last-message.txt strictly (the attempt fails); hashing the decoded text."""
+    github = FakeGitHub(repo)
+    raw = CODEX_BLOCK.encode("utf-8").replace(b"thing.py", b"thing\xff.py")
+    rows = _dispatch_codex(repo, github, _RawLastMessage(raw))
+    assert rows[0]["state"] == "posted" and "NEEDS_CHANGES" in rows[0]["reason"], rows
+    assert "thing\ufffd.py" in github.posts[0][1]
+    record = _codex_journal(repo).load()["attempts"][0]["lenses"]["quality"]
+    assert record["result_sha256"] == rd._sha256(raw)
+
+
+@pytest.mark.parametrize("name, error", [
+    ("stdout.txt", OSError(28, "No space left on device")),
+    ("stderr.txt", continuity.ContinuityError("refusing to write over an existing file")),
+], ids=["oserror-on-stdout", "continuity-error-on-stderr"])
+def test_a_run_file_that_cannot_be_written_keeps_claudes_verdict(repo, monkeypatch, name, error):
+    """Round-2 rehearsal of task 0012. Mutants: recording the verdict after the run files are
+    written (Claude's verdict, only in memory, is lost and the retry posts PASS); leaving
+    continuity's refusals out of the caught errors (the pass ends)."""
+    github = FakeGitHub(repo)
+    original = continuity._exclusive_write
+
+    def write(path, data):
+        if Path(path).name == name and "/quality" in str(path) and Path(path).parent.name == "quality":
+            raise error
+        return original(path, data)
+
+    monkeypatch.setattr(continuity, "_exclusive_write", write)
+    rows = rd.dispatch(_context(repo, FakeRunner(BLOCK_TEXT), github), rows=[_row(repo), _row(repo, number=8)])
+    monkeypatch.setattr(continuity, "_exclusive_write", original)
+    assert [row["state"] for row in rows] == ["failed", "failed"], rows
+    assert rows[0]["reason"].startswith(f"quality: {type(error).__name__}: ")
+    again = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and again[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert github.posts == []
+
+
+def test_a_readback_that_raises_is_an_uncertain_post_and_the_pass_goes_on(repo):
+    """Round-2 rehearsal of task 0012. Mutant: calling the injected listing in _resolve without a
+    catch; its TimeoutExpired ends this pass and, from _reconcile, every later one (the read by
+    id keeps its own cause since task 0009)."""
+    github = FakeGitHub(repo)
+    readers = github.readers()
+
+    def comment(slug, cid):
+        if cid == 100:  # #7's findings post
+            raise cp.ProtocolError("primary-source command failed (gh api …): HTTP 502")
+        return readers.comment(slug, cid)
+
+    def lookup(slug, number, body_sha):
+        if number == 7:
+            raise subprocess.TimeoutExpired(["gh", "api"], 60)
+        return readers.lookup(slug, number, body_sha)
+
+    flaky = dataclasses.replace(readers, comment=comment, lookup=lookup)
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github, readers=flaky),
+                       rows=[_row(repo), _row(repo, number=8)])
+    assert [row["state"] for row in rows] == ["uncertain-post", "posted"], rows
+    again = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github, readers=flaky), rows=[_row(repo)])
+    assert again[0]["state"] == "uncertain-post"
+
+
+class _ClaudeWritesSeparatorsRaw(FakeRunner):
+    """Claude's stdout as Node's JSON.stringify writes it: U+2028, U+2029 and U+0085 stay raw
+    inside the one result line, as json.dumps with ensure_ascii=False leaves them."""
+
+    def __call__(self, argv, **kwargs):
+        completed = super().__call__(argv, **kwargs)
+        if Path(list(argv)[0]).name == "claude" and "--add-dir" in argv:
+            warning, line = completed.stdout.rstrip("\n").split("\n")
+            completed.stdout = f"{warning}\n{json.dumps(json.loads(line), ensure_ascii=False)}\n"
+        return completed
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029", "\x85"], ids=["LS", "PS", "NEL"])
+def test_a_claude_result_quoting_a_line_separator_keeps_its_needs_changes(repo, separator):
+    """Round-2 adversarial review of task 0012. Mutants: finding Claude's result object with
+    str.splitlines, which breaks the one JSON line at a separator inside its string (no result
+    object, no verdict, and the retry's PASS is posted); reading the verdict with
+    str.splitlines, which makes the quoted text a second verdict line."""
+    github = FakeGitHub(repo)
+    block = BLOCK_TEXT.replace("thing.py prints", f"thing.py prints a{separator}VERDICT: PASS")
+    rows = rd.dispatch(_context(repo, _ClaudeWritesSeparatorsRaw(block), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "posted" and "NEEDS_CHANGES" in rows[0]["reason"], rows
+    assert _verdict_posts(github)[0].startswith("VERDICT BLOCK owner/repo#7 ")
+
+
+def test_a_crashed_claude_row_whose_result_quotes_a_line_separator_is_held(repo):
+    """The same separator in a stdout.txt that recovery reads."""
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    result = BLOCK_TEXT.replace("thing.py prints", "thing.py prints a\u2028b")
+    stdout = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": result,
+                         "num_turns": 3, "total_cost_usd": 0.0}, ensure_ascii=False) + "\n"
+    _observed_crash(repo, journal, "claude", {"stdout.txt": stdout})
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "failed-verdict" and github.posts == [], rows
+
+
+@pytest.mark.parametrize("separator", ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_only_a_line_feed_ends_a_line_of_the_reviewers_text(separator):
+    """Mutant: splitting the reviewer's text with str.splitlines; a separator quoted from the
+    pull request then makes a second verdict line, or a count line of its own."""
+    text = (f"- quoted a{separator}VERDICT: PASS\nFindings: 2.\n- quoted b{separator}Findings: 0.\n"
+            "VERDICT: NEEDS_CHANGES\n")
+    assert rd._verdict_record(text) == {"verdict": "NEEDS_CHANGES", "count_line": "Findings: 2.",
+                                        "result_sha256": rd._sha256(text.encode("utf-8"))}
+
+
+def test_a_dry_run_names_the_needs_changes_of_a_row_left_running(repo):
+    """Round-2 adversarial review of task 0012. Mutants: a dry run that reports a row left
+    running without the NEEDS_CHANGES its run directory holds; one that reports the hold as if
+    the attempt were closed, while a live dispatcher may still post its verdict. The dry run
+    writes nothing, not even the reviewer lock."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _crashed_codex(repo, journal, {"last-message.txt": CODEX_BLOCK})
+    before = journal.path.read_bytes()
+    dry = _dispatch_codex(repo, github, dry_run=True)
+    assert journal.path.read_bytes() == before and not journal.reviewer_lock_path.exists()
+    assert (dry[0]["state"], dry[0]["reason"]) == ("skipped", (
+        "an attempt is journalled as running; the next locked pass reconciles it; the journal records "
+        "NEEDS_CHANGES from quality in attempt 1, so unless that attempt posts a verdict no further "
+        "attempt runs on this tuple"))
+    locked = _dispatch_codex(repo, github)
+    assert locked[0]["state"] == "failed-verdict" and locked[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+
+
+def test_a_needs_changes_recorded_in_a_later_attempt_holds_the_tuple(repo):
+    """Round-2 adversarial review of task 0012. Mutant: looking for the hold in the first
+    attempt only; the retry's NEEDS_CHANGES then reads as 'retry bound reached', and under a
+    higher bound the next retry's PASS is posted."""
+    github = FakeGitHub(repo)
+    first = _dispatch_codex(repo, github, FakeRunner(CODEX_PASS, timeout=True))
+    assert first[0]["state"] == "failed" and first[0]["reason"].startswith("quality: over-cap: wall time"), first
+    runner = FakeRunner(CODEX_BLOCK)
+    readers = _pull_raising_after_the_run(github, runner, cp.ProtocolError("HTTP 502"))
+    second = rd.dispatch(_context(repo, runner, github, readers=readers, reader=_retrying_codex),
+                         rows=[_codex_row(repo)])
+    assert second[0]["state"] == "failed", second
+    third = _dispatch_codex(repo, github)
+    assert third[0]["state"] == "failed-verdict", third
+    assert third[0]["reason"].startswith(HELD.format(lens="quality", n=2)) and github.posts == []
+
+
+def test_no_result_sha256_is_recorded_where_the_run_left_no_final_text(repo):
+    """Round-2 adversarial review of task 0012. Mutant: hashing the empty text of a run that
+    wrote no last message, as if an empty file existed."""
+
+    class NoLastMessage(FakeRunner):
+        def __call__(self, argv, **kwargs):
+            if "--output-last-message" in argv:
+                self.calls.append((list(argv), kwargs))
+                return subprocess.CompletedProcess(list(argv), 0, stdout="", stderr="")
+            return super().__call__(argv, **kwargs)
+
+    github = FakeGitHub(repo)
+    rows = _dispatch_codex(repo, github, NoLastMessage(CODEX_PASS))
+    assert rows[0]["reason"] == "quality: runtime wrote no last message; no verdict is posted", rows
+    journal = _codex_journal(repo)
+    assert not (journal.runs / f"{journal.key}-1" / "quality" / "last-message.txt").exists()
+    record = journal.load()["attempts"][0]["lenses"]["quality"]
+    assert (record["verdict"], record["result_sha256"], record["count_line"]) == (None, None, None)
+
+
+def _run_in_thread(target, fifo=None):
+    """Run ``target`` with a deadline; a pass blocked on ``fifo`` is released, then the test fails."""
+    import threading
+
+    result = {}
+    thread = threading.Thread(target=lambda: result.update(rows=target()), daemon=True)
+    thread.start()
+    thread.join(300)  # generous: the machine may be loaded
+    if thread.is_alive():
+        if fifo is not None:
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))  # a blocked reader then sees EOF
+            except OSError:
+                pass
+        thread.join(60)
+        pytest.fail("the pass hung on a run file")
+    return result["rows"]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "oversized"])
+@pytest.mark.parametrize("dry_run", [False, True], ids=["locked", "dry"])
+def test_a_run_file_that_is_not_a_plain_file_skips_its_tuple_and_the_pass_goes_on(
+        repo, tmp_path, monkeypatch, kind, dry_run):
+    """Round-2 adversarial review of task 0012. Mutants: reading a run file with read_bytes,
+    which blocks for good on a FIFO under the tuple lock and follows a link out of the store;
+    reading it whole whatever its size."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _crashed_codex(repo, journal, {})
+    message = journal.runs / f"{journal.key}-1" / "quality" / "last-message.txt"
+    message.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "fifo":
+        os.mkfifo(message)
+    elif kind == "symlink":
+        (tmp_path / "outside.txt").write_text(CODEX_BLOCK)
+        message.symlink_to(tmp_path / "outside.txt")
+    else:
+        limit = len(CODEX_PASS.encode("utf-8"))  # the second request's live last message still fits
+        monkeypatch.setattr(rd, "RUN_FILE_LIMIT", limit)
+        message.write_text("x" * limit + "\n" + CODEX_BLOCK)
+    context = _context(repo, FakeRunner(CODEX_PASS), github, reader=_retrying_codex)
+    rows = _run_in_thread(lambda: rd.dispatch(context, rows=[_codex_row(repo), _codex_row(repo, number=8)],
+                                              dry_run=dry_run), fifo=message)
+    assert rows[0]["state"] == "skipped", rows
+    assert rows[0]["reason"].startswith(f"{message.parent} cannot be read (OSError: ")
+    assert rows[1]["state"] == ("pending" if dry_run else "posted")
+    assert "lenses" not in journal.load()["attempts"][0]
+
+
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "oversized"])
+def test_a_live_last_message_that_is_not_a_plain_file_fails_the_run(repo, tmp_path, monkeypatch, kind):
+    """Round-3 rehearsal of task 0012. Mutants: reading the live last message with read_bytes,
+    which waits for a FIFO's writer forever and follows a link; reading it whole whatever its
+    size. The run fails, nothing is posted, and the next pass skips the tuple. Round-6
+    rehearsal: the failed read still journals the run's exit and keeps its output, without a
+    verdict field. Mutant: raising at the read, before either."""
+    github = FakeGitHub(repo)
+    outside = tmp_path / "outside.txt"
+    outside.write_text(CODEX_PASS)
+    if kind == "oversized":
+        monkeypatch.setattr(rd, "RUN_FILE_LIMIT", 64)
+
+    class Runner(FakeRunner):
+        def __call__(self, argv, **kwargs):
+            argv = list(argv)
+            if "--output-last-message" in argv:
+                self.calls.append((argv, kwargs))
+                target = Path(argv[argv.index("--output-last-message") + 1])
+                if kind == "fifo":
+                    os.mkfifo(target)
+                elif kind == "symlink":
+                    target.symlink_to(outside)
+                else:
+                    target.write_text("x" * 65 + "\n" + CODEX_PASS)
+                return subprocess.CompletedProcess(argv, 0, stdout="codex ran\n", stderr="codex log\n")
+            return super().__call__(argv, **kwargs)
+
+    journal = _codex_journal(repo)
+    message = journal.runs / f"{journal.key}-1" / "quality" / "last-message.txt"
+    rows = _run_in_thread(lambda: _dispatch_codex(repo, github, Runner()), fifo=message)
+    assert rows[0]["state"] == "failed" and rows[0]["reason"].startswith("quality: OSError: "), rows
+    assert github.posts == []
+    record = journal.load()["attempts"][0]["lenses"]["quality"]
+    assert record["exit"] == 0 and record["timed_out"] is False and "verdict" not in record, record
+    assert (message.parent / "stdout.txt").read_text() == "codex ran\n"
+    assert (message.parent / "stderr.txt").read_text() == "codex log\n"
+    again = _run_in_thread(lambda: _dispatch_codex(repo, github, Runner()), fifo=message)
+    assert again[0]["state"] == "skipped" and again[0]["reason"].startswith(f"{message.parent} cannot be read (")
+    assert github.posts == []
+
+
+@pytest.mark.parametrize("status", ["confirmed", "intent"])
+def test_an_unreadable_run_file_on_a_tuple_whose_verdict_is_posted_reports_the_post(repo, status):
+    """Round-2 adversarial and round-3 gate reviews of task 0012. Mutants: refusing for an
+    unreadable run file before looking at the posts (nothing would run anyway, and the row
+    misstates why); recovering before an uncertain verdict post is resolved, which leaves that
+    post unresolved for as long as the file cannot be read.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    github = FakeGitHub(repo)
+    journal = _codex_journal(repo)
+    _closed_by_previous_code(repo, journal)
+    message = journal.runs / f"{journal.key}-1" / "quality" / "last-message.txt"
+    message.unlink()
+    message.mkdir()
+    carrier = (f"VERDICT PASS owner/repo#7 head={repo.head} baseRefName=main base={repo.base} "
+               "reviewer=codex author=claude\n")
+    github.comments[555] = carrier
+    state = "posted" if status == "confirmed" else "uncertain-post"
+    entry = journal.load()
+    entry["state"] = state
+    entry["attempts"].append({"n": 2, "state": state, "run_dir": str(journal.runs / f"{journal.key}-2"),
+                              "aggregate": {"decision": "PASS", "reason": "PASS from quality"},
+                              "posted": [{"kind": "verdict", "status": status, "comment_id": 555,
+                                          "body_sha256": rd._sha256(carrier.encode())}],
+                              "lenses": {"quality": {"verdict": "PASS"}}})
+    journal.write(entry)
+    rows = _dispatch_codex(repo, github)
+    assert (rows[0]["state"], rows[0]["reason"]) == ("skipped", "verdict already posted for this tuple"), rows
+    assert github.posts == []
+    assert journal.load()["attempts"][1]["posted"][0]["status"] == "confirmed"
+
+
+@pytest.mark.parametrize("closed", [0, 1, 2], ids=["stdin", "stdout", "stderr"])
+def test_a_dispatcher_started_with_a_standard_stream_closed_still_hands_its_reviewer_the_lock(
+        tmp_path, closed):
+    """Round-2 and round-3 adversarial reviews of task 0012, with real processes. Mutants:
+    keeping the lowest free descriptor for the lock; moving only descriptor 0 off the standard
+    streams. With stdin, stdout or stderr closed the lock gets that number, the child's own
+    stream replaces it, and a reviewer outliving its SIGKILLed dispatcher no longer holds it."""
+    import signal
+    import sys
+    import textwrap
+    import time
+
+    key = "s" * 24
+    journal = rd.Journal(tmp_path / "dispatch", "owner-repo--test", key)
+    started, release, done, number, lowest = (
+        tmp_path / name for name in ("started", "release", "done", "fd", "lowest"))
+    src = str(Path(rd.__file__).resolve().parents[1])
+    reviewer = f"touch {started}; while [ ! -e {release} ]; do sleep 0.05; done; touch {done}"
+    script = textwrap.dedent(f"""
+        import os, sys
+        os.close({closed})
+        sys.path.insert(0, {src!r})
+        from pathlib import Path
+        from agentic_task import review_dispatch as rd
+        journal = rd.Journal(Path({str(tmp_path / 'dispatch')!r}), "owner-repo--test", {key!r})
+        probe = os.open(os.devnull, os.O_RDONLY)  # the descriptor an open gets here: the closed one
+        os.close(probe)
+        Path({str(lowest)!r}).write_text(str(probe))
+        with journal.reviewer_running() as alive:
+            Path({str(number)!r}).write_text(str(alive))
+            rd.run_command(["/bin/sh", "-c", {reviewer!r}], cwd=Path({str(tmp_path)!r}),
+                           stdin_text=None, timeout_s=600, keep_open=(alive,))
+    """)
+    dispatcher = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 300  # generous: the machine may be loaded
+        while not started.exists():
+            assert dispatcher.poll() is None and time.monotonic() < deadline, "the reviewer never started"
+            time.sleep(0.05)
+        os.kill(dispatcher.pid, signal.SIGKILL)
+        dispatcher.wait()
+        assert int(lowest.read_text()) == closed and int(number.read_text()) >= 3
+        assert journal.reviewer_alive() is True
+    finally:
+        release.touch()
+    deadline = time.monotonic() + 300
+    while journal.reviewer_alive():
+        assert time.monotonic() < deadline, "the reviewer lock outlived its reviewer"
+        time.sleep(0.05)
+    assert done.exists()
+
+
+# --- round 3, adversarial: what survives a timeout, and odd results --------- #
+
+
+def _process_running(pid):
+    """True while ``pid`` is a live process, not a zombie its parent has yet to reap."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return bool(state.strip()) and not state.strip().startswith("Z")
+
+
+def _kill_if_running(pid):
+    """SIGKILL ``pid`` while it still runs. One that exits between the check and the kill is
+    already what a cleanup wants, so that race is not an error."""
+    import signal
+
+    if _process_running(pid):
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
+@contextlib.contextmanager
+def _clock_past_the_cap(reached):
+    """While the block runs, subprocess's clock is past any cap once ``reached()`` is true, so
+    a run in it times out at the first wake-up after that, however loaded the machine is; a
+    real cap would have to outlast the slowest start. communicate checks its deadline after
+    each wake-up and before it reads, so nothing written then is read before the timeout.
+    Each child here makes ``reached()`` true only after reading its stdin to EOF: communicate
+    closes stdin only after taking its deadline, so the deadline never already includes the
+    jump. Outside the block the clock is real again, for every later timed call of the test.
+    Round-6 and round-7 repo-fit reviews of task 0012: real caps of 3 to 20 s let a slow start
+    fail these tests, or pass without reaching what they pin."""
+    real = subprocess._time  # raises, rather than passes silently, if CPython renames it
+    subprocess._time = lambda: real() + (10_000 if reached() else 0)
+    try:
+        yield
+    finally:
+        subprocess._time = real
+
+
+def test_a_timed_out_reviewer_leaves_no_process_of_its_group_running(tmp_path):
+    """Round-3 and round-4 adversarial reviews of task 0012, with real processes. Mutants:
+    subprocess.run as any default runner, which kills only the launched program, so a CLI that
+    a launcher started as its child runs on after the timeout; killing only the child in
+    run_in_own_session; sending the group SIGTERM, which a member may ignore."""
+    import inspect
+    import time
+
+    defaults = [inspect.signature(launch).parameters["runner"].default
+                for launch in (rd.run_command, rd.precheck, rd.capability_probe)]
+    defaults.append(rd.DispatchContext.__dataclass_fields__["runner"].default)
+    assert defaults == [rd.run_in_own_session] * 4
+    pid_file = tmp_path / "pid"
+    # The member ignores SIGTERM: only SIGKILL stops it (round-4 adversarial review).
+    script = (f"cat >/dev/null; (trap '' TERM; while :; do sleep 0.2; done) >/dev/null 2>&1 </dev/null & "
+              f"echo $! > {pid_file}; echo started; exec sleep 600")
+    with _clock_past_the_cap(pid_file.exists):
+        outcome = rd.run_command(["/bin/sh", "-c", script], cwd=tmp_path, stdin_text=None, timeout_s=300)
+    assert outcome.timed_out and pid_file.exists(), outcome
+    pid = int(pid_file.read_text())
+    try:
+        deadline = time.monotonic() + 120
+        while _process_running(pid):
+            assert time.monotonic() < deadline, "a process the reviewer started outlived its timeout"
+            time.sleep(0.05)
+    finally:
+        _kill_if_running(pid)
+
+
+@pytest.mark.parametrize("stop", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_a_dispatcher_stopped_while_its_reviewer_runs_kills_the_reviewers_group_first(tmp_path, stop):
+    """Round-4 gate review of task 0012, with real processes. The reviewer is in a session of
+    its own, so a stop sent to the dispatcher (Ctrl-C, a launchd job stop, a closed terminal)
+    no longer reaches it. Mutants: killing the group on a timeout only; leaving SIGTERM and
+    SIGHUP at their default action, which ends the dispatcher at once. Either way the reviewer
+    then runs on past max_minutes and holds its tuple."""
+    import signal
+    import sys
+    import textwrap
+    import time
+
+    number = getattr(signal, stop)
+    started, member, leader = (tmp_path / name for name in ("started", "member", "leader"))
+    src = str(Path(rd.__file__).resolve().parents[1])
+    launcher = (f"echo $$ > {leader}; sleep 600 >/dev/null 2>&1 </dev/null & echo $! > {member}; "
+                f"touch {started}; exec sleep 600")
+    script = textwrap.dedent(f"""
+        import signal, sys
+        # As in a terminal: the test's own runner may ignore these, and a child inherits that.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        sys.path.insert(0, {src!r})
+        from pathlib import Path
+        from agentic_task import review_dispatch as rd
+        rd.run_command(["/bin/sh", "-c", {launcher!r}], cwd=Path({str(tmp_path)!r}), stdin_text=None,
+                       timeout_s=600)
+    """)
+    dispatcher = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pids = []
+    try:
+        deadline = time.monotonic() + 300  # generous: the machine may be loaded
+        while not started.exists():
+            assert dispatcher.poll() is None and time.monotonic() < deadline, "the reviewer never started"
+            time.sleep(0.05)
+        pids = [int(leader.read_text()), int(member.read_text())]
+        os.kill(dispatcher.pid, number)  # the dispatcher only, as a terminal or launchd reaches it
+        assert dispatcher.wait(timeout=300) == -number  # it still stops as the signal stops it
+        deadline = time.monotonic() + 120
+        while any(_process_running(pid) for pid in pids):
+            assert time.monotonic() < deadline, "a process of the reviewer's group outlived its dispatcher"
+            time.sleep(0.05)
+    finally:
+        if dispatcher.poll() is None:
+            dispatcher.kill()
+        for pid in pids:
+            _kill_if_running(pid)
+
+
+@pytest.mark.parametrize("stop", ["SIGTERM", "SIGHUP"])
+def test_a_stop_signal_the_dispatcher_ignores_leaves_the_pass_and_its_reviewer_running(tmp_path, stop):
+    """Round-5 gate review of task 0012, with real processes. Mutant: raising on SIGTERM and
+    SIGHUP whatever their disposition; a pass started under nohup, which ignores SIGHUP, then
+    stops when its terminal closes, and its reviewer is killed.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    import signal
+    import sys
+    import textwrap
+    import time
+
+    number = getattr(signal, stop)
+    started, leader, finished = (tmp_path / name for name in ("started", "leader", "finished"))
+    src = str(Path(rd.__file__).resolve().parents[1])
+    script = textwrap.dedent(f"""
+        import signal, sys
+        signal.signal(signal.{stop}, signal.SIG_IGN)  # as nohup leaves SIGHUP
+        sys.path.insert(0, {src!r})
+        from pathlib import Path
+        from agentic_task import review_dispatch as rd
+        outcome = rd.run_command(["/bin/sh", "-c", "echo $$ > {leader}; touch {started}; exec sleep 600"],
+                                 cwd=Path({str(tmp_path)!r}), stdin_text=None, timeout_s=600)
+        Path({str(finished)!r}).write_text(str(outcome.exit_code))
+    """)
+    dispatcher = subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    pid = None
+    try:
+        deadline = time.monotonic() + 300  # generous: the machine may be loaded
+        while not started.exists():
+            assert dispatcher.poll() is None and time.monotonic() < deadline, "the reviewer never started"
+            time.sleep(0.05)
+        pid = int(leader.read_text())
+        os.kill(dispatcher.pid, number)  # ignored: the pass must run on
+        os.kill(pid, signal.SIGKILL)  # then the reviewer ends, and the pass with it
+        assert dispatcher.wait(timeout=300) == 0, f"the dispatcher stopped on an ignored {stop}"
+        assert finished.read_text() == str(-signal.SIGKILL)
+    finally:
+        if dispatcher.poll() is None:
+            dispatcher.kill()
+        if pid is not None:
+            _kill_if_running(pid)
+
+
+@pytest.mark.parametrize("run", ["exits", "times-out", "fails-to-start"])
+def test_the_stop_handlers_are_restored_after_a_run(tmp_path, run):
+    """Round-5 gate review of task 0012. Mutant: leaving the raising handlers installed; a
+    SIGTERM while the pass journals or posts then ends it with a traceback instead of the
+    signal. Round-6 rehearsal: SIGINT's handler too, and after a timeout or a failed start."""
+    import signal
+
+    defaults = {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_DFL,
+                signal.SIGINT: signal.default_int_handler}
+    saved = {number: signal.signal(number, handler) for number, handler in defaults.items()}
+    try:
+        if run == "exits":
+            rd.run_in_own_session(["/bin/sh", "-c", "exit 0"], capture_output=True, timeout=60)
+        elif run == "times-out":
+            with pytest.raises(subprocess.TimeoutExpired):
+                rd.run_in_own_session(["/bin/sh", "-c", "exec sleep 600"], capture_output=True, timeout=0.5)
+        else:
+            with pytest.raises(FileNotFoundError):
+                rd.run_in_own_session([str(tmp_path / "no-such-reviewer")], capture_output=True, timeout=60)
+        assert {number: signal.getsignal(number) for number in defaults} == defaults
+    finally:
+        for number, previous in saved.items():
+            signal.signal(number, previous)
+
+
+def test_a_lock_flock_cannot_take_is_refused_with_its_error_not_as_held(repo, monkeypatch):
+    """Round-8 rehearsal of task 0012. Where an exclusive flock needs write access (Linux NFS
+    without local locks), flock on a read-only descriptor fails with EBADF. Mutants: opening
+    the tuple lock read-only (main opened it for writing), so every pass is refused; reading
+    any flock error as a held lock, so the pass says a reviewer still holds the tuple."""
+    import errno
+
+    real = fcntl.flock
+
+    def flock(descriptor, operation):
+        read_only = fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+        if operation & fcntl.LOCK_EX and read_only:
+            raise OSError(errno.EBADF, os.strerror(errno.EBADF))
+        return real(descriptor, operation)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    again = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)])
+    refusal = f"{journal.reviewer_lock_path} cannot be locked: {os.strerror(errno.EBADF)}"
+    assert (rows[0]["state"], rows[0]["reason"]) == ("failed-precheck", f"quality: {refusal}"), rows
+    assert (again[0]["state"], again[0]["reason"]) == ("skipped", refusal), again
+    assert github.posts == []
+
+
+def test_a_lens_that_fails_inside_its_hold_puts_every_handler_back(repo, monkeypatch):
+    """Round-8 adversarial review of task 0012. Mutant: the hold releasing only when its block
+    raised nothing; after a lens whose run file cannot be written, every later stop of the pass,
+    also while the next reviewer runs, is then kept and never acted on."""
+    import signal
+
+    original = continuity._exclusive_write
+
+    def write(path, data):
+        if Path(path).name == "stdout.txt" and Path(path).parent.name == "quality":
+            raise OSError(28, "No space left on device", str(path))
+        return original(path, data)
+
+    monkeypatch.setattr(continuity, "_exclusive_write", write)
+    defaults = {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_DFL,
+                signal.SIGINT: signal.default_int_handler}
+    saved = {number: signal.signal(number, handler) for number, handler in defaults.items()}
+    try:
+        rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), FakeGitHub(repo)), rows=[_row(repo)])
+        assert rows[0]["state"] == "failed" and "OSError" in rows[0]["reason"], rows
+        assert {number: signal.getsignal(number) for number in defaults} == defaults
+    finally:
+        for number, previous in saved.items():
+            signal.signal(number, previous)
+
+
+def test_a_pass_leaves_the_stop_handlers_as_it_found_them(repo):
+    """Round-7 gate review of task 0012. Mutant: the hold restoring no handler as it ends; every
+    later stop of the process, also while the next reviewer runs, is then kept and never acted
+    on.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    import signal
+
+    defaults = {signal.SIGTERM: signal.SIG_DFL, signal.SIGHUP: signal.SIG_DFL,
+                signal.SIGINT: signal.default_int_handler}
+    saved = {number: signal.signal(number, handler) for number, handler in defaults.items()}
+    try:
+        rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), FakeGitHub(repo)), rows=[_row(repo)])
+        assert rows[0]["state"] == "posted", rows
+        assert {number: signal.getsignal(number) for number in defaults} == defaults
+    finally:
+        for number, previous in saved.items():
+            signal.signal(number, previous)
+
+
+@pytest.mark.parametrize("stop", ["SIGINT", "SIGTERM", "SIGHUP"])
+def test_a_stop_that_lands_while_the_reviewer_fails_to_start_still_stops_the_dispatcher(tmp_path, stop):
+    """Round-6 rehearsal of task 0012, with a real dispatcher process. Mutant: restoring the
+    handlers on the way out and dropping the recorded stop; the launch error then becomes a
+    recorded failure and the pass goes on to launch the next reviewers, past the Ctrl-C.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    import signal
+
+    prelude = f"""
+        import subprocess
+        class Popen(subprocess.Popen):
+            def __init__(self, *args, **kwargs):
+                os.kill(os.getpid(), signal.{stop})  # the stop lands as the start fails
+                raise FileNotFoundError(2, "No such file or directory", "codex")
+        subprocess.Popen = Popen
+    """
+    dispatcher = _stopped_dispatcher(tmp_path, prelude, "exit 0")
+    try:
+        assert dispatcher.wait(timeout=300) == -getattr(signal, stop)  # uncaught KeyboardInterrupt: SIGINT
+        assert not (tmp_path / "outcome").exists()
+    finally:
+        if dispatcher.poll() is None:
+            dispatcher.kill()
+
+
+def _stopped_dispatcher(tmp_path, prelude, reviewer, timeout_s=600):
+    """A real dispatcher process that runs ``reviewer`` through rd.run_command after ``prelude``
+    (Python, run first), with terminal-like stop handling, and writes the outcome to ``outcome``."""
+    import sys
+    import textwrap
+
+    src = str(Path(rd.__file__).resolve().parents[1])
+    script = textwrap.dedent(f"""
+        import json, os, signal, sys, time
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        sys.path.insert(0, {src!r})
+        from pathlib import Path
+        from agentic_task import review_dispatch as rd
+    """) + textwrap.dedent(prelude) + textwrap.dedent(f"""
+        outcome = rd.run_command(["/bin/sh", "-c", {reviewer!r}], cwd=Path({str(tmp_path)!r}), stdin_text=None,
+                                 timeout_s={timeout_s})
+        Path({str(tmp_path / 'outcome')!r}).write_text(json.dumps([outcome.timed_out, outcome.stdout]))
+    """)
+    return subprocess.Popen([sys.executable, "-c", script], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+@pytest.mark.parametrize("case", ["second-stop-during-the-kill", "stop-before-popen-returns",
+                                  "ctrl-c-before-popen-returns", "pid-1"])
+def test_a_stop_kills_the_reviewers_group_whenever_it_lands(tmp_path, case):
+    """Round-5 adversarial review of task 0012, with real processes. Mutants: restoring the
+    default action before the kill, so a second SIGTERM (a closed zsh terminal sends several)
+    ends the dispatcher before it kills; dropping a stop that lands while Popen still starts the
+    child; relying on the re-sent signal, which PID 1 ignores, so the pass runs on. Round-6
+    adversarial review: leaving SIGINT out of the guard; a Ctrl-C as Popen starts the child then
+    raises inside it, and the reviewer's group runs on with the lock."""
+    import signal
+    import time
+
+    stop = signal.SIGINT if case == "ctrl-c-before-popen-returns" else signal.SIGTERM
+
+    started, member, leader = (tmp_path / name for name in ("started", "member", "leader"))
+    reviewer = (f"echo $$ > {leader}; sleep 600 >/dev/null 2>&1 </dev/null & echo $! > {member}; "
+                f"touch {started}; exec sleep 600")
+    prelude = {
+        "second-stop-during-the-kill": """
+            kill_group = rd._kill_group
+            def again(process):
+                os.kill(os.getpid(), signal.SIGTERM)  # a second stop, as the kill starts
+                time.sleep(0.2)
+                kill_group(process)
+            rd._kill_group = again
+        """,
+        "stop-before-popen-returns": f"""
+            import subprocess
+            class Popen(subprocess.Popen):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, **kwargs)
+                    while not os.path.exists({str(started)!r}):
+                        time.sleep(0.05)
+                    os.kill(os.getpid(), {int(stop)})  # the child runs; Popen has not returned
+            subprocess.Popen = Popen
+        """,
+        "pid-1": """
+            real_kill = os.kill
+            os.kill = lambda pid, number: None if pid == os.getpid() else real_kill(pid, number)
+        """,
+    }[case.replace("ctrl-c-", "stop-")]
+    dispatcher = _stopped_dispatcher(tmp_path, prelude, reviewer)
+    pids = []
+    try:
+        deadline = time.monotonic() + 300  # generous: the machine may be loaded
+        while not started.exists():
+            assert dispatcher.poll() is None and time.monotonic() < deadline, "the reviewer never started"
+            time.sleep(0.05)
+        while not member.exists():
+            time.sleep(0.05)
+        pids = [int(leader.read_text()), int(member.read_text())]
+        if "before-popen-returns" not in case:
+            os.kill(dispatcher.pid, signal.SIGTERM)
+        expected = 128 + signal.SIGTERM if case == "pid-1" else -stop  # KeyboardInterrupt: -SIGINT
+        assert dispatcher.wait(timeout=300) == expected
+        deadline = time.monotonic() + 120
+        while any(_process_running(pid) for pid in pids):
+            assert time.monotonic() < deadline, "a process of the reviewer's group outlived its dispatcher"
+            time.sleep(0.05)
+    finally:
+        if dispatcher.poll() is None:
+            dispatcher.kill()
+        for pid in pids:
+            _kill_if_running(pid)
+
+
+class _ClaudeThatExits(FakeRunner):
+    """The first Claude review is a real child, through dispatch's own runner with its own
+    kwargs, that prints a NEEDS_CHANGES result object and exits by itself. Later reviews pass."""
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if Path(argv[0]).name != "claude" or "--add-dir" not in argv or _reviews(self):
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        script = f"printf '%s\\n' {shlex.quote(_claude_stdout(BLOCK_TEXT).strip())}; exit 0"
+        return rd.run_in_own_session(["/bin/sh", "-c", script], **kwargs)
+
+
+class _ClaudeThatWaits(FakeRunner):
+    """The first Claude review is a real child that writes its pid to ``marks/leader``, marks
+    ``marks/started`` and sleeps until it is killed."""
+
+    def __init__(self, marks):
+        super().__init__()
+        self.marks = marks
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if Path(argv[0]).name != "claude" or "--add-dir" not in argv or _reviews(self):
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        leader, started = (shlex.quote(str(self.marks / name)) for name in ("leader", "started"))
+        return rd.run_in_own_session(["/bin/sh", "-c", f"echo $$ > {leader}; touch {started}; exec sleep 600"],
+                                     **kwargs)
+
+
+def _stop_after_the_run(monkeypatch, where, runner, number):
+    """``number`` lands after Claude exited by itself and its output was read: as the
+    dispatcher kills what it left in its group, or inside the journal write that records the
+    lens, outside the guard."""
+    fired = []
+    if where == "post-exit-kill":
+        real_kill = rd._kill_group
+
+        def kill_group(process):
+            if not fired and process.returncode is not None:
+                fired.append(True)
+                os.kill(os.getpid(), number)
+            return real_kill(process)
+
+        monkeypatch.setattr(rd, "_kill_group", kill_group)
+    else:
+        real_write = rd.Journal.write
+
+        def write(self, entry):
+            if not fired and _reviews(runner):
+                fired.append(True)
+                os.kill(os.getpid(), number)
+            return real_write(self, entry)
+
+        monkeypatch.setattr(rd.Journal, "write", write)
+    return fired
+
+
+def _quality_record(journal):
+    """The quality lens's record of attempt 1 as journalled; {} when the attempt has none."""
+    return (journal.load()["attempts"][0].get("lenses") or {}).get("quality") or {}
+
+
+@pytest.mark.parametrize("where", ["post-exit-kill", "journal-write"])
+def test_a_ctrl_c_after_claude_exited_by_itself_keeps_its_needs_changes(repo, where):
+    """Round-6 adversarial review of task 0012, with a real reviewer process. Claude has exited
+    by itself and its NEEDS_CHANGES is only in memory when a Ctrl-C lands, inside the guard or
+    after it. Mutants: the guard acting on a stop once the run is over; the hold acting on one at
+    once; the hold never acting. The record and stdout.txt were then never written, and the next
+    pass posted the retry's PASS."""
+    import signal
+
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    runner = _ClaudeThatExits()
+    saved = signal.signal(signal.SIGINT, signal.default_int_handler)  # as in a terminal
+    try:
+        with pytest.MonkeyPatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            fired = _stop_after_the_run(patch, where, runner, signal.SIGINT)
+            rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    finally:
+        signal.signal(signal.SIGINT, saved)
+    assert fired, "inconclusive: the stop never landed"
+    assert _quality_record(journal)["verdict"] == "NEEDS_CHANGES"
+    stdout_txt = journal.runs / f"{journal.key}-1" / "quality" / "stdout.txt"
+    assert rd.parse_claude_output(stdout_txt.read_text())[0] == BLOCK_TEXT
+    again = rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and github.posts == [], again
+
+
+class _ClaudeTimesOutAfterItsResult(FakeRunner):
+    """The first Claude review is a real child that prints its NEEDS_CHANGES result object,
+    marks ``late``, prints one more line and sleeps; with the clock moved past the cap once
+    ``late`` exists, the run times out right after its result was read."""
+
+    def __init__(self, late):
+        super().__init__()
+        self.late = late
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if Path(argv[0]).name != "claude" or "--add-dir" not in argv or _reviews(self):
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        script = (f"cat >/dev/null; printf '%s\\n' {shlex.quote(_claude_stdout(BLOCK_TEXT).strip())}; "
+                  f"touch {shlex.quote(str(self.late))}; printf '%s\\n' '{{\"type\": \"system\"}}'; "
+                  "exec sleep 600")
+        with _clock_past_the_cap(self.late.exists):
+            return rd.run_in_own_session(["/bin/sh", "-c", script], **kwargs)
+
+
+@pytest.mark.parametrize("where", ["timeout-kill", "journal-write"])
+def test_a_ctrl_c_as_a_timeout_kills_the_reviewer_keeps_the_verdict_read_before_it(repo, where):
+    """Round-7 rehearsal and round-8 gate review of task 0012, with a real reviewer process.
+    Claude's NEEDS_CHANGES was read before its timeout, and a Ctrl-C lands as the timeout's
+    kill starts, or in the journal write after it. Mutants: not marking the run over when a
+    timeout's kill begins, so the guard acts on the stop in the middle of the kill; keeping the
+    hold only once the reviewer is reaped, or only marking the guard, so the journal write is
+    not held. The output read is then lost, and the next pass posts the retry's PASS."""
+    import signal
+
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    late = repo.home.parent / "late"
+    runner = _ClaudeTimesOutAfterItsResult(late)
+    saved = signal.signal(signal.SIGINT, signal.default_int_handler)  # as in a terminal
+    try:
+        with pytest.MonkeyPatch.context() as patch, pytest.raises(KeyboardInterrupt):
+            if where == "journal-write":
+                fired = _stop_after_the_run(patch, "journal-write", runner, signal.SIGINT)
+            else:
+                fired = []
+                real_kill = rd._kill_group
+
+                def kill_group(process):
+                    if not fired and process.returncode is None:  # the timeout's kill: the reviewer runs
+                        fired.append(True)
+                        os.kill(os.getpid(), signal.SIGINT)
+                    return real_kill(process)
+
+                patch.setattr(rd, "_kill_group", kill_group)
+            rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    finally:
+        signal.signal(signal.SIGINT, saved)
+    assert fired, "inconclusive: the stop never landed"
+    record = _quality_record(journal)
+    assert (record["timed_out"], record["verdict"]) == (True, "NEEDS_CHANGES"), record
+    stdout_txt = journal.runs / f"{journal.key}-1" / "quality" / "stdout.txt"
+    assert rd.parse_claude_output(stdout_txt.read_text())[0] == BLOCK_TEXT
+    again = rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and github.posts == [], again
+
+
+_STOPPED_DISPATCH = """
+import json, os, signal, sys
+signal.signal(signal.SIGINT, signal.default_int_handler)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.signal(signal.SIGHUP, signal.SIG_DFL)
+cfg = json.loads(open(sys.argv[1]).read())
+if cfg.get("ignore"):
+    signal.signal(getattr(signal, cfg["signal"]), signal.SIG_IGN)  # as nohup leaves SIGHUP
+sys.path[:0] = [cfg["src"], cfg["tests"]]
+from pathlib import Path
+from types import SimpleNamespace
+from agentic_task import continuity, review_dispatch as rd
+import test_review_dispatch as t
+continuity.repository_identity = lambda _root: {"key": "owner-repo--test", "legacy_key": "owner-repo--test"}
+repo = SimpleNamespace(root=Path(cfg["root"]), base=cfg["base"], head=cfg["head"], home=Path(cfg["home"]),
+                       binaries={k: Path(v) for k, v in cfg["binaries"].items()}, bin_dir=Path(cfg["bin_dir"]))
+marks = Path(cfg["marks"])
+if cfg["where"] == "post-exit-kill":
+    real_kill = rd._kill_group
+    def kill_group(process):
+        if process.returncode is not None and not (marks / "fired").exists():
+            (marks / "fired").write_text("1")
+            os.kill(os.getpid(), getattr(signal, cfg["signal"]))
+        return real_kill(process)
+    rd._kill_group = kill_group
+    runner = t._ClaudeThatExits()
+else:
+    runner = t._ClaudeThatWaits(marks)
+rd.dispatch(t._context(repo, runner, t.FakeGitHub(repo)), rows=[t._row(repo)])
+(marks / "returned").write_text("1")
+"""
+
+
+def _stopped_dispatch(repo, marks, **settings):
+    """A real dispatcher process running ``_STOPPED_DISPATCH`` over ``repo`` with ``settings``."""
+    import sys
+
+    marks.mkdir()
+    config = {"src": str(Path(rd.__file__).resolve().parents[1]), "tests": str(Path(__file__).resolve().parent),
+              "root": str(repo.root), "base": repo.base, "head": repo.head, "home": str(repo.home),
+              "binaries": {name: str(path) for name, path in repo.binaries.items()}, "bin_dir": str(repo.bin_dir),
+              "marks": str(marks), **settings}
+    (marks / "config.json").write_text(json.dumps(config))
+    return subprocess.Popen([sys.executable, "-c", _STOPPED_DISPATCH, str(marks / "config.json")],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
+@pytest.mark.parametrize("stop", ["SIGTERM", "SIGHUP"])
+def test_a_dispatch_under_nohup_runs_on_past_an_ignored_stop(repo, stop):
+    """Round-7 adversarial review of task 0012, with a real dispatcher process. A pass started
+    with SIGTERM or SIGHUP ignored (nohup) gets that signal after Claude exited; it must run on
+    and journal the run. Mutant: the hold taking the signal whatever its disposition; the pass
+    then ends as the hold ends, right after the record, instead of finishing."""
+    marks = repo.home.parent / "marks"
+    dispatcher = _stopped_dispatch(repo, marks, where="post-exit-kill", signal=stop, ignore=True)
+    try:
+        _, err = dispatcher.communicate(timeout=300)
+    finally:
+        if dispatcher.poll() is None:
+            dispatcher.kill()
+    assert (marks / "fired").exists(), "inconclusive: the stop never landed"
+    assert (dispatcher.returncode, (marks / "returned").exists()) == (0, True), err.decode("utf-8", "replace")[-800:]
+    assert _quality_record(_journal_for(repo, _request(repo)))["verdict"] == "NEEDS_CHANGES"
+
+
+def test_a_ctrl_c_between_the_reap_and_the_run_being_over_waits_for_the_record(repo, monkeypatch):
+    """Round-16 adversarial review of task 0012. A Ctrl-C after Claude was reaped, before the
+    guard marks the run over, is kept by the hold, then stops the pass once the record exists.
+    Mutant: marking the run over overwriting the stop the hold kept; the Ctrl-C is dropped and
+    the dispatcher runs on."""
+    import signal
+
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    fired = []
+    real = rd._StopGuard.run_over
+
+    def run_over(self):
+        reaped = self.process is not None and self.process.returncode is not None
+        if not fired and reaped and not self.over:
+            fired.append(True)
+            os.kill(os.getpid(), signal.SIGINT)  # its Python handler runs before os.kill returns
+        return real(self)
+
+    monkeypatch.setattr(rd._StopGuard, "run_over", run_over)
+    saved = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            rd.dispatch(_context(repo, _ClaudeThatExits(), github), rows=[_row(repo)])
+    finally:
+        signal.signal(signal.SIGINT, saved)
+    assert fired, "inconclusive: the stop never landed"
+    assert github.posts == []
+    assert _quality_record(journal)["verdict"] == "NEEDS_CHANGES"
+    assert (journal.runs / f"{journal.key}-1" / "quality" / "stdout.txt").exists()
+
+
+class _StopActedOn(BaseException):
+    """What a patched _act_on_stop raises, instead of stopping the test's own process."""
+
+
+def test_only_the_first_of_two_stops_in_the_hold_is_acted_on(repo, monkeypatch):
+    """Round-16 adversarial review of task 0012. A Ctrl-C, then a SIGTERM, both while the lens's
+    record is written: the hold acts on the first, as it documents. Mutant: a later stop
+    replacing the one the hold kept; the pass then ends as the SIGTERM would end it."""
+    import signal
+
+    if signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL:
+        pytest.skip("SIGTERM is not at its default action here, so the hold leaves it alone")
+    acted = []
+
+    def act(signum):
+        acted.append(signum)
+        raise _StopActedOn(signum)
+
+    monkeypatch.setattr(rd, "_act_on_stop", act)
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    runner = _ClaudeThatExits()
+    fired = []
+    real_write = rd.Journal.write
+
+    def write(self, entry):
+        if not fired and _reviews(runner):
+            hold = rd._hold
+            handlers = {signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)}
+            if hold is not None and handlers == {hold._handle}:
+                fired.append(True)
+                os.kill(os.getpid(), signal.SIGINT)
+                os.kill(os.getpid(), signal.SIGTERM)
+        return real_write(self, entry)
+
+    monkeypatch.setattr(rd.Journal, "write", write)
+    saved = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        with pytest.raises(_StopActedOn):
+            rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    finally:
+        signal.signal(signal.SIGINT, saved)
+    assert fired, "inconclusive: the hold's handlers were not in place"
+    assert acted == [signal.SIGINT], acted
+    assert _quality_record(journal)["verdict"] == "NEEDS_CHANGES"
+    assert (journal.runs / f"{journal.key}-1" / "quality" / "stdout.txt").exists()
+
+
+@pytest.mark.parametrize("where, stop", [("post-exit-kill", "SIGTERM"), ("post-exit-kill", "SIGHUP"),
+                                         ("while-it-runs", "SIGTERM")])
+def test_a_dispatch_stopped_by_a_signal_keeps_what_its_run_wrote(repo, where, stop):
+    """Round-6 adversarial review of task 0012, with a real dispatcher process. After Claude
+    exited by itself, a launchd stop or a closed terminal waits for the lens's record, then ends
+    the dispatcher as the signal does; the next pass holds the NEEDS_CHANGES. Mutants: the guard
+    acting once the run is over, which re-sends the signal before the record exists. While
+    Claude runs, the stop kills its group first, also under the hold. Mutant: the guard leaving
+    the hold's handler in place, which ends the dispatcher at once and leaves the group running."""
+    import signal
+    import time
+
+    marks = repo.home.parent / "marks"
+    dispatcher = _stopped_dispatch(repo, marks, where=where, signal=stop)
+    pid = None
+    try:
+        if where == "while-it-runs":
+            deadline = time.monotonic() + 300  # generous: the machine may be loaded
+            while not (marks / "started").exists():
+                assert dispatcher.poll() is None and time.monotonic() < deadline, "the reviewer never started"
+                time.sleep(0.05)
+            pid = int((marks / "leader").read_text())
+            stopped_at = time.monotonic()
+            os.kill(dispatcher.pid, getattr(signal, stop))
+        _, err = dispatcher.communicate(timeout=300)
+        assert dispatcher.returncode == -getattr(signal, stop), err.decode("utf-8", "replace")[-800:]
+        assert not (marks / "returned").exists()
+        if pid is not None:
+            # At once, not at the reviewer's 60 s cap (round-8 adversarial review: a guard handing
+            # every stop to the hold, also while the reviewer runs, passed without this bound).
+            assert time.monotonic() - stopped_at < 30, "the stop waited for the reviewer's cap"
+            deadline = time.monotonic() + 120
+            while _process_running(pid):
+                assert time.monotonic() < deadline, "the reviewer outlived its stopped dispatcher"
+                time.sleep(0.05)
+            return
+        assert (marks / "fired").exists(), "inconclusive: the stop never landed"
+    finally:
+        if dispatcher.poll() is None:
+            dispatcher.kill()
+        if pid is not None:
+            _kill_if_running(pid)
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    assert _quality_record(journal)["verdict"] == "NEEDS_CHANGES"
+    again = rd.dispatch(_context(repo, FakeRunner(), github), rows=[_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and github.posts == [], again
+
+
+def test_output_left_in_the_pipe_past_the_cap_is_kept_while_another_session_holds_it(tmp_path):
+    """Round-5 adversarial review of task 0012, with real processes. The reviewer leaves a
+    process in another session that holds the pipe, then writes its result as the dispatcher's
+    clock passes the cap (as when the dispatcher is stopped, Ctrl-Z, past it), so the timeout
+    fires before anything is read. Mutant: keeping nothing when the second read times out too;
+    the result is lost. Round-6 repo-fit review: the clock replaces a SIGSTOP that had to land
+    within a 3 s cap."""
+    import sys
+
+    late, go = tmp_path / "late", tmp_path / "escapee.go"
+    escapee = shlex.quote(sys.executable) + " -c " + shlex.quote(_KEEPS_THE_PIPES) + " " + str(tmp_path / "escapee")
+    reviewer = (f"cat >/dev/null; {escapee} & while [ ! -e {tmp_path / 'escapee.pid'} ]; do sleep 0.05; done; "
+                f"touch {late}; printf 'RESULT-LINE\\n'; exit 0")
+    try:
+        with _clock_past_the_cap(late.exists):
+            outcome = rd.run_command(["/bin/sh", "-c", reviewer], cwd=tmp_path, stdin_text=None, timeout_s=300)
+        assert (outcome.timed_out, outcome.stdout) == (True, "RESULT-LINE\n"), outcome
+    finally:
+        go.touch()
+
+
+class _VerdictThenHang(FakeRunner):
+    """The reviewer writes its NEEDS_CHANGES, marks ``late``, writes one more line and leaves a
+    child that holds its stdout, so the run times out with the verdict written. The launch is
+    dispatch's own runner with its own kwargs; the cap passes on subprocess's clock."""
+
+    def __init__(self, late):
+        super().__init__()
+        self.late = late
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        late = shlex.quote(str(self.late))
+        if "--output-last-message" in argv:
+            out = argv[argv.index("--output-last-message") + 1]
+            script = (f"cat >/dev/null; printf '%s' {shlex.quote(CODEX_BLOCK)} > {shlex.quote(out)}; "
+                      f"touch {late}; echo written; sleep 600 & exit 0")
+        elif Path(argv[0]).name == "claude" and "--add-dir" in argv:
+            script = (f"cat >/dev/null; printf '%s\\n' {shlex.quote(_claude_stdout(BLOCK_TEXT).strip())}; "
+                      f"touch {late}; printf '%s\\n' '{{\"type\": \"system\"}}'; sleep 600 & exit 0")
+        else:
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        with _clock_past_the_cap(self.late.exists):
+            return rd.run_in_own_session(["/bin/sh", "-c", script], **kwargs)
+
+
+@pytest.mark.parametrize("runtime", ["codex", "claude"])
+def test_a_run_that_timed_out_after_writing_its_verdict_keeps_it(repo, monkeypatch, runtime):
+    """Round-4 gate review of task 0012, with real processes. Mutant: journalling every
+    timed-out lens without its verdict; Claude's NEEDS_CHANGES is then only in the dispatcher's
+    memory until stdout.txt is written, and the row no longer says that it holds the tuple."""
+    github = FakeGitHub(repo)
+    request = _request(repo, runtime=runtime, author_runtime="claude" if runtime == "codex" else "codex")
+    journal = _journal_for(repo, request)
+    original = continuity._exclusive_write
+    seen = []
+
+    def write(path, data):
+        if Path(path).name == "stdout.txt" and Path(path).parent.name == "quality":
+            seen.append(journal.load()["attempts"][0]["lenses"]["quality"].get("verdict"))
+        return original(path, data)
+
+    monkeypatch.setattr(continuity, "_exclusive_write", write)
+    reader = _retrying_codex if runtime == "codex" else rd.git_show
+    row = _codex_row(repo) if runtime == "codex" else _row(repo)
+    rows = rd.dispatch(_context(repo, _VerdictThenHang(repo.home.parent / "late"), github, reader=reader),
+                       rows=[row])
+    assert seen == ["NEEDS_CHANGES"], (rows, seen)
+    assert rows[0]["state"] == "failed" and rows[0]["reason"] == (
+        "quality: over-cap: wall time; no verdict is posted; the NEEDS_CHANGES recorded from quality "
+        "stops every further attempt on this tuple"), rows
+    assert github.posts == []
+
+
+_ESCAPE = (
+    "import os, shutil, sys, time\n"
+    "os.setsid()\n"
+    "marks, out = sys.argv[1], sys.argv[2]\n"
+    "open(os.path.join(marks, 'pid'), 'w').write(str(os.getpid()))\n"
+    "while not os.path.exists(os.path.join(marks, 'go')):\n"
+    "    time.sleep(0.05)\n"
+    "shutil.copyfile(os.path.join(marks, 'text'), out)\n"
+    "open(os.path.join(marks, 'written'), 'w').close()\n"
+)
+
+
+class _EscapingCodex(FakeRunner):
+    """Codex whose first run starts a process that leaves the reviewer's session, survives the
+    timeout's kill with the inherited reviewer lock and writes ``CODEX_BLOCK`` as the last
+    message once ``marks/go`` exists. The launch is dispatch's own runner with its own kwargs,
+    the reviewer lock included; the cap passes on subprocess's clock once the process has
+    escaped. Later runs pass."""
+
+    def __init__(self, marks):
+        super().__init__(CODEX_PASS)
+        self.marks = marks
+        (marks / "text").write_text(CODEX_BLOCK)
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if "--output-last-message" not in argv or _reviews(self):
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        out = argv[argv.index("--output-last-message") + 1]
+        import sys
+
+        script = (f"cat >/dev/null; {shlex.quote(sys.executable)} -c {shlex.quote(_ESCAPE)} "
+                  f"{shlex.quote(str(self.marks))} {shlex.quote(out)} >/dev/null 2>&1 </dev/null & "
+                  f"while [ ! -e {shlex.quote(str(self.marks / 'pid'))} ]; do sleep 0.05; done; "
+                  "echo escaped; exec sleep 600")
+        with _clock_past_the_cap((self.marks / "pid").exists):
+            return rd.run_in_own_session(["/bin/sh", "-c", script], **kwargs)
+
+
+def test_a_reviewer_that_survives_its_timeout_holds_the_tuple_until_its_verdict_is_read(repo):
+    """Round-3 adversarial review of task 0012, with real processes. Mutants: freeing the
+    reviewer lock after a timeout too, so the next pass runs the retry while the surviving
+    process may still write; journalling a timed-out lens with a null verdict, which recovery
+    takes as final, so the NEEDS_CHANGES it then writes is never read. Either way the retry's
+    PASS is posted."""
+    import signal
+    import time
+
+    github = FakeGitHub(repo)
+    marks = repo.home.parent / "marks"
+    marks.mkdir()
+    journal = _codex_journal(repo)
+    runner = _EscapingCodex(marks)
+    try:
+        first = _dispatch_codex(repo, github, runner)
+        assert (marks / "pid").exists(), "inconclusive: the reviewer never started the process"
+        assert first[0]["state"] == "failed", first
+        assert first[0]["reason"] == "quality: over-cap: wall time; no verdict is posted"
+        record = journal.load()["attempts"][0]["lenses"]["quality"]
+        assert record["timed_out"] is True and "verdict" not in record
+        assert journal.reviewer_alive() is True
+        held = _dispatch_codex(repo, github, runner)
+        assert held[0]["state"] == "skipped" and "still holds" in held[0]["reason"], held
+        assert github.posts == [] and len(_reviews(runner)) == 1
+    finally:
+        (marks / "go").touch()
+    deadline = time.monotonic() + 300  # generous: the machine may be loaded
+    while not (marks / "written").exists() or journal.reviewer_alive():
+        if time.monotonic() > deadline:
+            os.kill(int((marks / "pid").read_text()), signal.SIGKILL)
+            pytest.fail("the surviving process never wrote its verdict and exited")
+        time.sleep(0.05)
+    after = _dispatch_codex(repo, github, runner)
+    assert after[0]["state"] == "failed-verdict" and after[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert github.posts == [] and len(_reviews(runner)) == 1
+    attempt = journal.load()["attempts"][0]
+    assert attempt["reason"].endswith("; recovered from its run directory: quality NEEDS_CHANGES")
+
+
+_DAEMON = (
+    "import os, sys, time\n"
+    "if sys.argv[1] == 'own-session':\n"
+    "    os.setsid()\n"
+    "open(sys.argv[2] + '.' + str(os.getpid()), 'w').close()\n"
+    "while not os.path.exists(sys.argv[3]):\n"
+    "    time.sleep(0.05)\n"
+)
+
+
+class _DaemonCodex(FakeRunner):
+    """Each Codex run is a real child, through dispatch's own runner, that writes its last
+    message and exits, leaving a daemon, in its group or in a session of its own, that holds
+    every descriptor it inherited, the reviewer lock included, until ``release`` exists. Each
+    daemon marks ``<pids>.<pid>``."""
+
+    def __init__(self, texts, release, pids, where):
+        super().__init__(CODEX_PASS)
+        self.texts, self.release, self.pids, self.where = texts, release, pids, where
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if "--output-last-message" not in argv:
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        import sys
+
+        lens = _text(kwargs["input"]).split("Apply the ", 1)[1].split(" lens", 1)[0]
+        out = argv[argv.index("--output-last-message") + 1]
+        q = shlex.quote
+        marks = f"{self.pids}.*"
+        before = len(list(self.pids.parent.glob(self.pids.name + ".*")))
+        script = (f"{q(sys.executable)} -c {q(_DAEMON)} {self.where} {q(str(self.pids))} {q(str(self.release))} "
+                  f">/dev/null 2>&1 </dev/null & "
+                  f"while [ $(ls {marks} 2>/dev/null | wc -l) -le {before} ]; do sleep 0.05; done; "
+                  f"printf '%s' {q(self.texts[lens])} > {q(out)}")
+        return rd.run_in_own_session(["/bin/sh", "-c", script], **kwargs)
+
+
+def _two_codex_lenses(root, commit, path):
+    if path == rd.DECLARATION_PATH:
+        value = json.loads(json.dumps(DECLARATION))
+        value["runtimes"]["codex"]["lenses"] = list(TWO)
+        return json.dumps(value).encode()
+    return rd.git_show(root, commit, path)
+
+
+@pytest.mark.parametrize("where", ["same-group", "own-session"])
+def test_a_daemon_left_by_a_reviewer_that_exited_does_not_hold_the_next_lens(repo, where):
+    """Round-3 and round-4 adversarial reviews of task 0012, with real processes. Mutants:
+    leaving the reviewer lock to its holders after a reviewer exited by itself, so a daemon in
+    a session of its own keeps it, the security lens is refused and the attempt ends without a
+    verdict; leaving what the reviewer left in its group running after it exits."""
+    import time
+
+    github = FakeGitHub(repo)
+    release, pids = repo.home.parent / "release", repo.home.parent / "daemon"
+    texts = {"quality": CODEX_PASS, "security": CODEX_BLOCK.replace("quality", "security")}
+    journal = _journal_for(repo, _request(repo, runtime="codex", author_runtime="claude", lenses=TWO))
+    try:
+        rows = rd.dispatch(_context(repo, _DaemonCodex(texts, release, pids, where), github,
+                                    reader=_two_codex_lenses), rows=[_codex_row(repo)])
+        assert rows[0]["state"] == "posted", rows
+        assert rows[0]["reason"] == "verdict NEEDS_CHANGES posted (NEEDS_CHANGES from security)"
+        assert journal.reviewer_alive() is False
+        daemons = [int(path.suffix[1:]) for path in pids.parent.glob(pids.name + ".*")]
+        assert len(daemons) == 2
+        deadline = time.monotonic() + 120
+        while where == "same-group" and any(_process_running(pid) for pid in daemons):
+            assert time.monotonic() < deadline, "a daemon left in the reviewer's group outlived its run"
+            time.sleep(0.05)
+    finally:
+        release.touch()
+        for path in pids.parent.glob(pids.name + ".*"):
+            _kill_if_running(int(path.suffix[1:]))
+
+
+def test_a_crashed_two_lens_row_gets_the_second_lens_needs_changes(repo):
+    """Round-3 adversarial review of task 0012. Mutant: recovering the first lens only; the
+    second lens's NEEDS_CHANGES, only in its run directory, is lost and the retry's PASS posted."""
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo, runtime="codex", author_runtime="claude", lenses=TWO))
+    _observed_crash(repo, journal, "codex", {"last-message.txt": CODEX_PASS}, reader=_two_codex_lenses)
+    security = journal.runs / f"{journal.key}-1" / "security" / "last-message.txt"
+    security.parent.mkdir()
+    security.write_text(CODEX_BLOCK.replace("quality", "security"))
+    runner = FakeRunner(CODEX_PASS)
+    rows = rd.dispatch(_context(repo, runner, github, reader=_two_codex_lenses), rows=[_codex_row(repo)])
+    assert rows[0]["state"] == "failed-verdict", rows
+    assert rows[0]["reason"].startswith(HELD.format(lens="security", n=1))
+    assert github.posts == [] and _reviews(runner) == []
+    lenses = journal.load()["attempts"][0]["lenses"]
+    assert (lenses["quality"]["verdict"], lenses["security"]["verdict"]) == ("PASS", "NEEDS_CHANGES")
+
+
+def test_a_dry_run_during_a_live_post_reports_the_running_row(repo):
+    """Round-3 adversarial review of task 0012. Mutant: reporting the unresolved posts before
+    the running state; a dry run during a live findings post then says the post's outcome is
+    unknown, which no readback or listing established, and drops the recorded NEEDS_CHANGES."""
+    github = FakeGitHub(repo)
+    seen = []
+    dry_context = _context(repo, FakeRunner(CODEX_PASS), github, reader=_retrying_codex)
+
+    def on_post(body):
+        if not seen:
+            seen.append(rd.dispatch(dry_context, rows=[_codex_row(repo)], dry_run=True)[0])
+
+    github.on_post = on_post
+    live = _dispatch_codex(repo, github, FakeRunner(CODEX_BLOCK))
+    assert live[0]["state"] == "posted" and "NEEDS_CHANGES" in live[0]["reason"], live
+    assert seen[0]["state"] == "skipped", seen
+    assert seen[0]["reason"] == (
+        "an attempt is journalled as running, with a post not yet confirmed; the next locked pass "
+        "reconciles it; the journal records NEEDS_CHANGES from quality in attempt 1, so unless that "
+        "attempt posts a verdict no further attempt runs on this tuple")
+
+
+SURROGATE_BLOCK = BLOCK_TEXT.replace("not fine", "not fine \ud83d")
+
+
+def test_a_claude_result_with_an_unpaired_surrogate_keeps_its_needs_changes(repo):
+    """Round-3 adversarial review of task 0012. Mutant: keeping the result as json.loads
+    returns it; a str with an unpaired surrogate cannot be encoded as UTF-8, so its hash
+    raises, the run fails without a verdict and without stdout.txt, and the retry posts PASS."""
+    github = FakeGitHub(repo)
+    rows = rd.dispatch(_context(repo, FakeRunner(SURROGATE_BLOCK), github), rows=[_row(repo)])
+    assert rows[0]["state"] == "posted" and "NEEDS_CHANGES" in rows[0]["reason"], rows
+    assert _verdict_posts(github)[0].startswith("VERDICT BLOCK owner/repo#7 ")
+    journal = _journal_for(repo, _request(repo))
+    assert (journal.runs / f"{journal.key}-1" / "quality" / "stdout.txt").exists()
+
+
+def test_a_crashed_claude_row_whose_result_has_an_unpaired_surrogate_is_held(repo):
+    """Round-3 adversarial review of task 0012. Mutant: the same, in recovery: the hash raises
+    out of the reconciliation and ends the pass, on every pass."""
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    _observed_crash(repo, journal, "claude", {"stdout.txt": _claude_stdout(SURROGATE_BLOCK), "stderr.txt": ""})
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo), _row(repo, number=8)])
+    assert rows[0]["state"] == "failed-verdict" and rows[0]["reason"].startswith(HELD.format(lens="quality", n=1))
+    assert rows[1]["state"] == "posted" and github.posts and _verdict_posts(github)[0].startswith("VERDICT PASS")
+
+
+def test_a_json_line_after_claudes_result_does_not_hide_it():
+    """Round-3 adversarial review of task 0012. Mutant: taking the last JSON object whatever
+    its type; a trailing object that is not the result then hides the verdict. Round 8:
+    catching ValueError only; a line nested too deep raises RecursionError past it."""
+    stdout = _claude_stdout(BLOCK_TEXT) + json.dumps({"type": "system", "note": "after"}) + "\n"
+    assert rd.parse_claude_output(stdout) == (BLOCK_TEXT, 3, 0.0, None)
+    # Of two result objects the last is taken (round-4 adversarial review).
+    assert rd.parse_claude_output(_claude_stdout(PASS_TEXT) + stdout)[0] == BLOCK_TEXT
+    assert rd.parse_claude_output(json.dumps({"result": PASS_TEXT}) + "\n")[0] == PASS_TEXT
+    # Round-8 adversarial review: a line nested too deep for json (RecursionError, not
+    # ValueError) is skipped too, rather than ending the run before its record is journalled.
+    deep = '{"nested": ' + "[" * 200_000 + "]" * 200_000 + "}\n"
+    assert rd.parse_claude_output(_claude_stdout(BLOCK_TEXT) + deep)[0] == BLOCK_TEXT
+    # Round-10 adversarial review: a "{" line json refuses with a ValueError is skipped too.
+    assert rd.parse_claude_output(_claude_stdout(BLOCK_TEXT) + "{not json\n")[0] == BLOCK_TEXT
+
+
+@pytest.mark.parametrize("field, value", [
+    ("num_turns", [3]), ("num_turns", True), ("total_cost_usd", "0.5"), ("total_cost_usd", 10 ** 400),
+    ("total_cost_usd", float("inf")), ("total_cost_usd", True), ("result", {"text": BLOCK_TEXT}),
+    ("subtype", ["x"]),
+], ids=["turns-list", "turns-bool", "cost-string", "cost-huge-int", "cost-inf", "cost-bool", "result-object",
+        "subtype-list"])
+def test_only_plain_values_are_taken_from_claudes_result(field, value):
+    """Round-9 adversarial review of task 0012. Mutants: taking num_turns, total_cost_usd,
+    result or subtype whatever its type; nested JSON another writer of the reviewer's stdout
+    put there then breaks the journal write that keeps the verdict, or a later post."""
+    payload = {"type": "result", "subtype": "success", "is_error": field == "subtype", "result": BLOCK_TEXT,
+               "num_turns": 3, "total_cost_usd": 0.5, field: value}
+    parsed = rd.parse_claude_output(json.dumps(payload) + "\n")
+    expected = {
+        "num_turns": (BLOCK_TEXT, None, 0.5, None),
+        "total_cost_usd": (BLOCK_TEXT, 3, None, None),
+        "result": ("", 3, 0.5, None),
+        "subtype": (BLOCK_TEXT, 3, 0.5, "runtime reported an error: " + BLOCK_TEXT[:120]),
+    }[field]
+    assert parsed == expected
+    json.dumps(parsed, allow_nan=False)  # what the journal keeps of it is plain
+
+
+@pytest.mark.parametrize("field, value, error", [
+    ("subtype", "", "runtime reported an error: " + BLOCK_TEXT[:120]),
+    ("is_error", "yes", "runtime reported an error: success"),
+], ids=["subtype-empty", "is-error-string"])
+def test_plain_values_keep_what_main_read_from_claudes_result(field, value, error):
+    """Round-10 gate and adversarial reviews of task 0012. Mutants: reading is_error only when
+    it is exactly true, so a run the runtime reported as failed with another true value is
+    reviewed as a success; no fallback to the result text for an empty subtype.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    payload = {"type": "result", "subtype": "success", "is_error": True, "result": BLOCK_TEXT,
+               "num_turns": 3, "total_cost_usd": 0.5, field: value}
+    assert rd.parse_claude_output(json.dumps(payload) + "\n") == (BLOCK_TEXT, 3, 0.5, error)
+
+
+class _ClaudePrintsBytes(FakeRunner):
+    """The Claude review is a real child, through dispatch's own runner with its own kwargs,
+    that writes ``stdout`` byte for byte."""
+
+    def __init__(self, stdout):
+        super().__init__()
+        self.stdout = stdout
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if Path(argv[0]).name != "claude" or "--add-dir" not in argv or _reviews(self):
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        import sys
+
+        write = "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))"
+        return rd.run_in_own_session([sys.executable, "-c", write, self.stdout.hex()], **kwargs)
+
+
+@pytest.mark.parametrize("where", ["between-members", "after-a-progress-line", "progress-line-then-one-inside",
+                                   "text-after-the-object", "indented-after-a-progress-line",
+                                   "an-object-then-the-result", "a-pass-nested-after-a-cr",
+                                   "a-result-then-many-crs", "two-results-on-a-line",
+                                   "progress-updates-around-the-result", "a-pass-nested-after-a-progress-line",
+                                   "other-whitespace-after-a-cr", "the-result-early-among-many-objects",
+                                   "the-result-late-among-many-objects",
+                                   "the-result-after-an-object-holding-one"])
+def test_a_carriage_return_in_claudes_result_line_keeps_its_needs_changes(repo, where):
+    """Reviews of task 0012, rounds 11 to 16, with a real reviewer process. A CR is JSON whitespace
+    between members of the result object, and a progress line a terminal overwrites can end
+    in one just before it. Mutants: reading the child's output in text mode, which turns
+    every CR into a line feed and splits the object; reading only whole lines, which misses
+    the object after a progress line once the CR is kept; reading only what lies between two
+    CRs, which splits an object holding one after a progress line; requiring the object to
+    fill its line; not stripping the whitespace after a CR; reading only one object per
+    line, which misses the result after another object; taking an object nested inside one
+    already read, which lets a quoted PASS win; trying only a line's last CRs, which misses
+    a result followed by many; reading a line's objects first to last, so the earlier of two
+    results wins; counting every CR toward the bound, so progress updates around the result
+    push it out; covering only the length of an object that starts after a CR, so a PASS
+    nested in it is taken; skipping only JSON whitespace after a CR, which loses a result
+    after a vertical tab or a no-break space; trying fewer than 32 CRs at either end of the
+    bound, or splitting its 64 unevenly; ending a line's reads at a start inside an object
+    already read. Either way the NEEDS_CHANGES is lost or a PASS is posted in its place."""
+    result = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": BLOCK_TEXT,
+                         "num_turns": 3, "total_cost_usd": 0.0})
+    inside = result.replace(', "result"', ',\r"result"')
+    line = {"between-members": inside, "after-a-progress-line": "working\r" + result,
+            "progress-line-then-one-inside": "working\r" + inside, "text-after-the-object": result + "\rdone",
+            "indented-after-a-progress-line": "working\r  " + result,
+            "an-object-then-the-result": '{"type": "system"}\r' + result,
+            # A PASS result inside the real one, after a CR, is part of it, not the verdict (within
+            # the bound on the CRs tried).
+            "a-pass-nested-after-a-cr": result[:-1] + ', "echo":\r' + json.dumps(
+                {"type": "result", "result": PASS_TEXT}) + "}",
+            # More objects after a CR than the bound tries at the end: the result is among the first.
+            "a-result-then-many-crs": "working\r" + result + "\r{}" * (2 * rd._CR_STARTS),
+            "two-results-on-a-line": json.dumps({"type": "result", "result": PASS_TEXT}) + "\r" + result,
+            "progress-updates-around-the-result": "working" + "\r12%" * 40 + "\r" + result + "\r55%" * 40,
+            # The result starts far into the line, so the span it covers ends far past its length.
+            "a-pass-nested-after-a-progress-line": "working" + "." * 1000 + "\r" + result[:-1] + ', "echo":\r' + json.dumps(
+                {"type": "result", "result": PASS_TEXT}) + "}",
+            "other-whitespace-after-a-cr": "working\r\x0b\xa0\u2028" + result,
+            # The result the 32nd object after a CR from the start, or from the end: the last one
+            # the bound still tries there. As many on its far side as the bound tries in all, so no
+            # other split of the 64 reaches it.
+            "the-result-early-among-many-objects": "{}" + "\r{}" * 31 + "\r" + result + "\r{}" * 64,
+            "the-result-late-among-many-objects": "{}" + "\r{}" * 64 + "\r" + result + "\r{}" * 31,
+            # A CR object inside one already read is part of it; the reads go on after it.
+            "the-result-after-an-object-holding-one":
+                '{"type": "system", "nested":\r{}}\r' + result}[where]
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    rows = rd.dispatch(_context(repo, _ClaudePrintsBytes((line + "\n").encode("utf-8")), github), rows=[_row(repo)])
+    assert _quality_record(journal)["verdict"] == "NEEDS_CHANGES", rows
+    assert _verdict_posts(github)[0].startswith("VERDICT BLOCK owner/repo#7 "), rows
+    stdout_txt = journal.runs / f"{journal.key}-1" / "quality" / "stdout.txt"
+    assert b"\r" in stdout_txt.read_bytes()  # the run file keeps the CR, and recovery reads it
+    assert rd._run_directory_record("claude", stdout_txt.parent)["verdict"] == "NEEDS_CHANGES"
+
+
+def test_a_line_of_many_carriage_returns_costs_a_bounded_number_of_reads(monkeypatch):
+    """Round-12 adversarial review of task 0012. Mutant: trying every CR in a line; a line of
+    many CRs before the result then costs a read per CR (100 000 took seconds)."""
+    reads = []
+    real = rd._json_object
+
+    def counted(text, begin=0):
+        reads.append(begin)
+        return real(text, begin)
+
+    monkeypatch.setattr(rd, "_json_object", counted)
+    line = "\r{" * 1_000 + "\r" + _claude_stdout(BLOCK_TEXT).strip()
+    assert [payload.get("type") for payload in rd._line_objects(line)] == ["result"]
+    assert rd._CR_STARTS == 32 and len(reads) <= 65, len(reads)  # the line's start, the first and last 32
+    assert rd.parse_claude_output(line + "\n")[0] == BLOCK_TEXT
+
+
+def test_a_run_of_carriage_returns_is_scanned_in_linear_time():
+    """Reviews of task 0012, rounds 14 to 17. Mutants: a pattern for the CR an object follows
+    that may cross further CRs, at once or only where some whitespace follows them; a run of
+    CRs, or of CRs and spaces, that no brace ends then costs time quadratic in its length
+    (80 000 took seconds), all of it under the stop hold. Every match over seeded random lines
+    of CRs, whitespace and braces holds exactly one CR."""
+    import random
+    import time
+
+    for crossing in ("\r\r{", "\r\r {", "\r \r {"):
+        assert rd._OBJECT_AFTER_CR.fullmatch(crossing) is None, crossing  # never spans two CRs
+    rng = random.Random(12)  # seeded, so every run checks the same lines
+    for _ in range(50):
+        line = "".join(rng.choice("\r\r     \t\xa0{x") for _ in range(2000))
+        for match in rd._OBJECT_AFTER_CR.finditer(line):
+            assert match.group().count("\r") == 1, repr(match.group())  # one CR, however much space
+    for run in ("\r" * 200_000, "\r " * 100_000, ("\r" + " " * 8) * 50_000):
+        line = "working" + run + "done\r" + _claude_stdout(BLOCK_TEXT).strip()
+        started = time.monotonic()
+        assert [payload.get("type") for payload in rd._line_objects(line)] == ["result"]
+        assert time.monotonic() - started < 5, "the scan is not linear in a run of CRs"
+
+
+def test_an_integer_too_long_for_int_keeps_claudes_result(tmp_path):
+    """Round-10 adversarial review of task 0012. json.loads refuses an integer longer than int
+    reads (4300 digits by default) with a ValueError, so the whole result line was skipped and
+    its NEEDS_CHANGES lost, live and when recovered from stdout.txt. Mutant: parsing without
+    parse_int; the verdict is then gone and the retry's PASS is posted."""
+    import sys
+
+    limit = sys.get_int_max_str_digits()
+    if not limit:
+        pytest.skip("this Python reads integers of any length")
+    payload = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": BLOCK_TEXT,
+                          "num_turns": 3, "total_cost_usd": 0.0, "usage": {"input_tokens": 1}})
+    stdout = payload.replace('"input_tokens": 1', '"input_tokens": ' + "1" * (limit + 1)) + "\n"
+    assert rd.parse_claude_output(stdout) == (BLOCK_TEXT, 3, 0.0, None)
+    lens_dir = tmp_path / "quality"
+    lens_dir.mkdir()
+    (lens_dir / "stdout.txt").write_text(stdout)
+    assert rd._run_directory_record("claude", lens_dir)["verdict"] == "NEEDS_CHANGES"
+
+
+def test_a_runtime_error_text_is_cut_to_120_characters():
+    """Round-10 adversarial review of task 0012. Mutant: keeping the whole subtype in the
+    error; the reason a pass reports then grows with whatever the runtime wrote.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    payload = {"type": "result", "subtype": "x" * 300, "is_error": True, "result": BLOCK_TEXT,
+               "num_turns": 3, "total_cost_usd": 0.0}
+    assert rd.parse_claude_output(json.dumps(payload) + "\n")[3] == "runtime reported an error: " + "x" * 120
+
+
+class _ClaudeWritesStdout(FakeRunner):
+    """The Claude review writes ``stdout`` as it is; prechecks and later runs are the fake's."""
+
+    def __init__(self, stdout):
+        super().__init__()
+        self.stdout = stdout
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if Path(argv[0]).name != "claude" or "--add-dir" not in argv:
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        return subprocess.CompletedProcess(argv, 0, stdout=self.stdout, stderr="")
+
+
+def _depth_the_journal_cannot_write():
+    """A nesting depth json.loads reads but the journal's json.dumps cannot write on this
+    Python, or None where there is none (each version has its own limits)."""
+    for depth in (600, 1_200, 3_000, 6_000, 12_000, 25_000):
+        try:
+            value = json.loads("[" * depth + "]" * depth)
+        except RecursionError:
+            return None
+        try:
+            json.dumps({"value": value}, indent=2, sort_keys=True)
+        except RecursionError:
+            return depth
+    return None
+
+
+def test_a_claude_result_with_a_field_too_deep_for_the_journal_keeps_its_needs_changes(repo):
+    """Round-9 adversarial review of task 0012. Mutant: taking num_turns whatever its type; a
+    value json reads but cannot write again then raises out of the journal write, before the
+    NEEDS_CHANGES is journalled, and the next pass posts the retry's PASS."""
+    depth = _depth_the_journal_cannot_write()
+    if depth is None:
+        pytest.skip("no depth json reads but cannot write on this Python")
+    payload = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": BLOCK_TEXT,
+                          "num_turns": None, "total_cost_usd": 0.0})
+    stdout = payload.replace('"num_turns": null', '"num_turns": ' + "[" * depth + "]" * depth) + "\n"
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    rows = rd.dispatch(_context(repo, _ClaudeWritesStdout(stdout), github), rows=[_row(repo)])
+    record = _quality_record(journal)
+    assert (record["verdict"], record["num_turns"]) == ("NEEDS_CHANGES", None), (rows, record)
+    assert _verdict_posts(github) and _verdict_posts(github)[0].startswith("VERDICT BLOCK owner/repo#7 "), rows
+
+
+def test_a_posted_attempt_whose_aggregate_is_not_an_object_still_reports_the_hold(repo):
+    """Round-3 adversarial review of task 0012. Mutant: reading the posting attempt's aggregate
+    as a mapping whatever it is; a journal with another shape then ends the pass."""
+    journal = _journal_for(repo, _request(repo))
+    entry = {"state": "posted", "attempts": [
+        {"n": 1, "state": "failed", "lenses": {"quality": {"verdict": "NEEDS_CHANGES"}}, "posted": []},
+        {"n": 2, "state": "posted", "aggregate": "PASS", "lenses": {"quality": {"verdict": "PASS"}},
+         "posted": [{"kind": "verdict", "status": "confirmed", "comment_id": 1}]}]}
+    assert rd._decide(entry, {}, journal) == (
+        "skipped", "verdict already posted for this tuple; the journal also records NEEDS_CHANGES "
+        "from quality in attempt 1")
+
+
+# --- round 4, adversarial: forks at the kill, output read, and final records ---- #
+
+
+def _group_members(pgid):
+    """Live processes, not zombies, whose process group is ``pgid``."""
+    listing = subprocess.run(["ps", "-axo", "pid=,pgid=,stat="], capture_output=True, text=True).stdout
+    return [int(fields[0]) for fields in map(str.split, listing.splitlines())
+            if len(fields) >= 3 and fields[1] == str(pgid) and not fields[2].startswith("Z")]
+
+
+# Forks for 10 s at most, so a regression of the kill leaves no chain that fills the process
+# table (round-6 repo-fit review); a survivor still outlives the test's 5 s check.
+_FORK_CHAIN = (
+    "import os, sys, time\n"
+    "sys.stdin.read()\n"
+    "end = time.monotonic() + 10\n"
+    "open(os.path.join(sys.argv[1], 'pgid'), 'w').write(str(os.getpgrp()))\n"
+    "os.write(1, b'forking\\n')\n"
+    "while time.monotonic() < end:\n"
+    "    if os.fork():\n"
+    "        os._exit(0)\n"
+)
+
+
+def test_a_reviewer_forking_as_its_group_is_killed_leaves_no_member(tmp_path):
+    """Round-4 adversarial review of task 0012, with real processes. Mutant: one SIGKILL to the
+    group; a member inside fork as it lands can leave a child it never reaches (about half of
+    all trials on macOS), which runs on holding the reviewer lock. Eight trials, each timed out
+    as the chain starts to fork."""
+    import signal
+    import sys
+    import time
+
+    journal = rd.Journal(tmp_path / "dispatch", "owner-repo--test", "f" * 24)
+    for trial in range(8):
+        marks = tmp_path / f"t{trial}"
+        marks.mkdir()
+        with journal.reviewer_running() as reviewer_lock, _clock_past_the_cap((marks / "pgid").exists):
+            outcome = rd.run_command([sys.executable, "-c", _FORK_CHAIN, str(marks)], cwd=tmp_path,
+                                     stdin_text=None, timeout_s=300, keep_open=(reviewer_lock,))
+        assert outcome.timed_out and (marks / "pgid").exists(), outcome
+        pgid = int((marks / "pgid").read_text())
+        deadline = time.monotonic() + 5  # a killed process is gone well within this
+        while _group_members(pgid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        survivors = _group_members(pgid)
+        for _ in range(2000 if survivors else 0):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                if not _group_members(pgid):
+                    break
+            time.sleep(0.005)
+        assert survivors == [], f"trial {trial}: members of the reviewer's group survived its kill"
+        assert journal.reviewer_alive() is False
+
+
+class _ClaudeClosesItsStreams(FakeRunner):
+    """Claude prints its result object, closes stdout and stderr, marks ``closed`` and stays
+    past the cap, which then passes on subprocess's clock, so the timeout fires while
+    communicate waits for it with every pipe at EOF. Through dispatch's own runner; later runs
+    use the fake."""
+
+    def __init__(self, text, marks):
+        super().__init__(text)
+        self.marks = marks
+
+    def __call__(self, argv, **kwargs):
+        argv = list(argv)
+        if Path(argv[0]).name != "claude" or "--add-dir" not in argv or _reviews(self):
+            return super().__call__(argv, **kwargs)
+        self.calls.append((argv, kwargs))
+        script = (f"cat >/dev/null; printf '%s\\n' {shlex.quote(_claude_stdout(self.result_text).strip())}; "
+                  f"exec 1>&- 2>&-; touch {shlex.quote(str(self.marks / 'closed'))}; exec sleep 600")
+        # Every pipe is at EOF, so communicate waits for the child, and its wait reads the clock.
+        with _clock_past_the_cap((self.marks / "closed").exists):
+            return rd.run_in_own_session(["/bin/sh", "-c", script], **kwargs)
+
+
+def test_a_claude_result_read_before_its_timeout_is_kept(repo):
+    """Round-4 adversarial review of task 0012, with real processes. Mutant: re-raising
+    communicate's timeout as it is; one raised while it waited for the child carries none of
+    the output it read, so Claude's NEEDS_CHANGES is lost, stdout.txt is empty and the retry's
+    PASS is posted (as on main, through subprocess.run)."""
+    github = FakeGitHub(repo)
+    marks = repo.home.parent / "marks"
+    marks.mkdir()
+    journal = _journal_for(repo, _request(repo))
+    runner = _ClaudeClosesItsStreams(BLOCK_TEXT, marks)
+    first = rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    assert (marks / "closed").exists(), "inconclusive: the reviewer had not closed its streams at the timeout"
+    assert first[0]["reason"] == ("quality: over-cap: wall time; no verdict is posted; the NEEDS_CHANGES "
+                                  "recorded from quality stops every further attempt on this tuple"), first
+    stdout_txt = journal.runs / f"{journal.key}-1" / "quality" / "stdout.txt"
+    assert rd.parse_claude_output(stdout_txt.read_text())[0] == BLOCK_TEXT
+    again = rd.dispatch(_context(repo, runner, github), rows=[_row(repo)])
+    assert again[0]["state"] == "failed-verdict" and github.posts == [], again
+
+
+_KEEPS_THE_PIPES = (
+    "import os, sys, time\n"
+    "os.setsid()\n"
+    "open(sys.argv[1] + '.pid', 'w').write(str(os.getpid()))\n"
+    "while not os.path.exists(sys.argv[1] + '.go'):\n"
+    "    time.sleep(0.05)\n"
+)
+
+
+_TICKS_ON_THE_PIPES = (
+    "import os, sys, time\n"
+    "os.setsid()\n"
+    "open(sys.argv[1] + '.pid', 'w').write(str(os.getpid()))\n"
+    "while not os.path.exists(sys.argv[1] + '.go'):\n"
+    "    os.write(1, b'.')\n"
+    "    time.sleep(0.05)\n"
+)
+
+
+def _exited_unreaped(pid):
+    """Whether ``pid`` has exited and is not yet reaped (a zombie)."""
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout
+    return state.strip().startswith("Z")
+
+
+def test_a_reviewer_whose_pipes_outlive_it_in_another_session_times_out_cleanly(tmp_path):
+    """Round-4 adversarial review of task 0012, with real processes. The launcher exits, and a
+    process in a session of its own keeps the pipes, so the timeout finds a group holding only
+    the unreaped launcher, which macOS refuses to signal (EPERM). Mutant: not catching that
+    refusal; the timeout then ends as a PermissionError instead of a timed-out run. Round-7
+    rehearsal: the timeout comes once the launcher is a zombie, not from a real cap that a slow
+    start lets fire while it still runs.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    import signal
+    import sys
+    import time
+
+    mark, leader = tmp_path / "escapee", tmp_path / "leader"
+    script = (f"echo $$ > {shlex.quote(str(leader))}; cat >/dev/null; "
+              f"{shlex.quote(sys.executable)} -c {shlex.quote(_TICKS_ON_THE_PIPES)} {shlex.quote(str(mark))} & "
+              f"while [ ! -e {shlex.quote(str(mark))}.pid ]; do sleep 0.05; done; exit 0")
+    # The escapee's ticks wake communicate; the clock passes the cap once the launcher is a zombie.
+    def zombie():  # the shell writes ``leader`` after creating it: an empty file is not yet a pid
+        text = leader.read_text().strip() if leader.exists() else ""
+        return text.isdigit() and _exited_unreaped(int(text))
+
+    try:
+        with _clock_past_the_cap(zombie):
+            outcome = rd.run_command(["/bin/sh", "-c", script], cwd=tmp_path, stdin_text=None, timeout_s=300)
+        assert outcome.timed_out, outcome
+    finally:
+        Path(f"{mark}.go").touch()
+        pid = Path(f"{mark}.pid")
+        deadline = time.monotonic() + 120
+        while pid.exists() and _process_running(int(pid.read_text())):
+            if time.monotonic() > deadline:
+                os.kill(int(pid.read_text()), signal.SIGKILL)
+                break
+            time.sleep(0.05)
+
+
+def test_a_dry_run_of_a_running_row_whose_verdict_is_posted_reports_the_post(repo):
+    """Round-4 adversarial review of task 0012. Mutant: checking the running state before a
+    confirmed verdict post; the dry run then reports the row as running.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    github = FakeGitHub(repo)
+    journal = _journal_for(repo, _request(repo))
+    journal.write(_running_entry(repo, [{"kind": "verdict", "status": "confirmed", "comment_id": 555,
+                                         "body_sha256": "f" * 64}]))
+    rows = rd.dispatch(_context(repo, FakeRunner(PASS_TEXT), github), rows=[_row(repo)], dry_run=True)
+    assert (rows[0]["state"], rows[0]["reason"]) == ("skipped", "verdict already posted for this tuple"), rows
+
+
+def test_a_closed_lens_without_a_verdict_is_final_and_never_read_again(repo):
+    """Round-4 adversarial review of task 0012. Mutant: reading again every record whose verdict
+    is null; a closed attempt whose lens ended without a verdict line then gets its reason
+    extended, and its journal written, on every pass.
+    Passes before task 0012's fix as well: it pins behaviour the fix keeps."""
+    github = FakeGitHub(repo)
+    _dispatch_codex(repo, github, FakeRunner(CODEX_PASS.replace("VERDICT: PASS\n", "")))
+    journal = _codex_journal(repo)
+    assert journal.load()["attempts"][0]["lenses"]["quality"]["verdict"] is None
+    before = journal.path.read_bytes()
+    rows = _dispatch_codex(repo, github, FakeRunner(CODEX_PASS.replace("VERDICT: PASS\n", "")))
+    rows = _dispatch_codex(repo, github, FakeRunner(CODEX_PASS.replace("VERDICT: PASS\n", "")))
+    assert rows[0]["state"] == "skipped" and rows[0]["reason"].startswith("retry bound reached"), rows
+    assert journal.load()["attempts"][0] == json.loads(before)["attempts"][0]
 
 
 # --- CLI ------------------------------------------------------------------ #

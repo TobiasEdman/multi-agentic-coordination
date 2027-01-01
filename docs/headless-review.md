@@ -80,7 +80,21 @@ gets a posted verdict without anyone keeping a session open.
    post the dispatcher re-reads the PR and refuses when the head or base
    moved, when required checks are failed, or when the runtime identity,
    policy digest or declaration digest differ from the journalled run; it
-   does so again right before the verdict.
+   does so again right before the verdict. The verdict line and the
+   reviewer's count line (item 7) are read from lines that end only at a
+   line feed, and so is Claude's JSON result: a Unicode line or paragraph
+   separator the reviewer quotes from the pull request ends neither and does
+   not split the result. The output is read as bytes, so a CR stays where it
+   was written: inside an object it is whitespace, and it may end a progress
+   line a terminal overwrites. Every object that starts a line or follows a
+   CR in it is read up to its end, whatever follows it, unless it lies
+   inside one already read; a line is read at its start and after the first
+   and last 32 CRs an object's brace follows, at most, however many other
+   CRs (progress updates, say) it holds. Only plain values are taken from
+   that result object (`result` and `subtype` as strings, `num_turns` as an
+   int, `total_cost_usd` as a finite number); anything else counts as
+   absent, an integer too long for `int` to read included, and a line `json`
+   cannot read is skipped.
 7. Journals every attempt under `~/.agents/continuity/dispatch/<repository
    key>/`, keyed on PR, head, base, runtime, the set of lenses and one policy
    digest over them. The journal is read, reconciled and decided only under
@@ -89,10 +103,64 @@ gets a posted verdict without anyone keeping a session open.
    `absent` (the full listing was read and no POST response named a
    comment) or `uncertain`. An uncertain tuple is reported as
    `uncertain-post` and never posted to again until a later pass
-   establishes the outcome. An entry still marked running under the lock
-   belongs to a run that died: its posts are resolved and the attempt is
-   closed. Failed attempts get a bounded retry. A new head or base is a new
-   tuple.
+   establishes the outcome. Each lens's record, with its verdict, the
+   sha256 of the reviewer's final text (none when it left none) and the
+   reviewer's own count line (`Findings:`, or `Concrete risks identified:`
+   for security; none when it wrote none), is journalled as soon as the
+   lens's run ends, before the dispatcher writes the run's files or reads
+   GitHub again. A read that fails or times out before a post, or a read or
+   run-file write that fails during a lens's run, ends the attempt as a
+   recorded failure, and the pass goes on; a precheck that times out or
+   cannot start journals nothing and counts no attempt.
+
+   The reviewer inherits a reviewer lock, never the tuple lock, and runs in
+   a process group of its own. The dispatcher kills that group, signalling
+   it again until no member is left (in a bounded number of rounds), when
+   the run overruns `max_minutes`, keeping the output it has read, and
+   before it stops on Ctrl-C, or on a SIGTERM or SIGHUP left at its default
+   action, while its main thread runs the reviewer. A stop acts also when it
+   lands as the child starts or fails to start; the first stop acts and a
+   later one during the kill is ignored, and a dispatcher that is PID 1 then
+   exits with 128 plus the signal. A stop that lands once the dispatcher has
+   read the reviewer's pipes to the end and reaped it, or once the kill
+   after its timeout has begun, waits until the lens's record is journalled
+   and its run files are written, so the output read is kept. A stop before
+   then keeps none of it, also in the moment between the reviewer's exit and
+   its reaping or while a process it left holds its pipes, since holding a
+   stop until such a run ends could delay it until `max_minutes`: Codex's
+   last message stays in the run directory, but Claude's result reaches the
+   dispatcher through a pipe, so a dispatcher stopped or killed before then
+   leaves none to recover. If the dispatcher dies otherwise (SIGKILL, say),
+   or a process that moved to a session or process group of its own survives
+   the kill, the reviewer and every process that inherited the descriptor
+   from it keep that lock, and no pass runs on the tuple or closes its
+   attempt until they exit; such a reviewer is no longer held to
+   `max_minutes`, Codex's only cap. Once the reviewer exits by itself, what
+   it left in its group is killed and the lock is freed; a process that
+   moved out of the group runs on, and nothing it writes after that is read.
+   A lens that timed out without a verdict, or whose last message cannot be
+   read, is journalled without one, with the run's exit and output kept.
+
+   Under the tuple lock, and in memory for a dry run, a lens whose record
+   has no verdict field gets the one in the run directory the dispatcher
+   derives from the journal key and the attempt number (Codex's
+   `last-message.txt`, the result in Claude's `stdout.txt`); a run file
+   there that is not a regular file (a symbolic link at the file itself or a
+   FIFO, say), is larger than 16 MiB or cannot be read keeps the tuple
+   skipped, unless a verdict is already posted for it. An entry still marked
+   running belongs to a dispatcher that died: its posts are resolved and the
+   attempt is closed. A dry run takes no lock, so it reports such an entry
+   as skipped: as posted when a verdict is posted for the tuple, otherwise
+   saying it is journalled as running, also while one of its posts is in
+   flight, and naming any `NEEDS_CHANGES` recorded for it; it cannot see a
+   reviewer lock still held. Failed attempts get a bounded retry, except
+   that while no verdict is posted for the tuple, a `NEEDS_CHANGES` recorded
+   for any lens of any attempt, whatever ended it, stops every further
+   attempt: the pass reports `failed-verdict` with that lens's run
+   directory, and no retry can post a PASS in its place. Where the lens's
+   findings post was never confirmed, the pull request shows nothing of it.
+   Another pull request, head, base, runtime, lens set or policy is a new
+   tuple, which the hold does not reach.
 
 The dispatcher never claims, edits, pushes or integrates. A headless verdict
 authorises exactly what a live one does; the gate, `integrate` and the
@@ -163,6 +231,24 @@ deleting files:
   security-session variable the keychain needs). The Coordinator App
   variables, API keys and the desktop app's `CLAUDE_CODE_*` host-session
   variables are never passed.
+- Descriptors: besides its stdin, stdout and stderr the child inherits only
+  the tuple's reviewer lock, opened read-only and never as descriptor 0, 1
+  or 2, which the child's own streams would replace. Any process holding a
+  copy of a lock's descriptor can release it, so the tuple lock is never
+  passed; a reviewer that releases its reviewer lock only gives up the
+  protection of its own run against a later pass. The tuple lock is opened
+  for writing, which an exclusive flock needs on some file systems (Linux
+  NFS without local locks, say); there the read-only reviewer lock cannot be
+  taken, so no reviewer runs, and a lock that flock refuses for any reason
+  other than its being held refuses the tuple with flock's own error.
+- Processes: the child starts a session, and so a process group, of its own.
+  On a timeout the dispatcher kills the whole group, and on Ctrl-C, or a
+  SIGTERM or SIGHUP left at its default action, it does so before it stops,
+  so a CLI started through a launcher does not run on; when the child exits
+  by itself, what it left in the group is killed too. A process that moved
+  to a session or process group of its own survives; after a timeout or a
+  stop it keeps the reviewer lock until it exits, and after a reviewer that
+  exited by itself the lock is freed and nothing it writes later is read.
 
 The prompt states that the PR, the diff and the candidate tree are untrusted
 evidence. A test shows that an instruction embedded in the diff does not
@@ -210,7 +296,9 @@ Three questions were open when this was built (decision record of
 review of private code per repository, and a spending cap. The defaults are:
 runs on the user's machine with the subscription CLIs, never in CI; no
 repository allowed until its declaration says so; 25 turns, 30 minutes and
-USD 5 per run. Each is changed by editing the declaration, not the code.
+USD 5 per run. Each is changed by editing the declaration, not the code. The
+dispatcher enforces the minutes, so a reviewer whose dispatcher was killed
+outright (SIGKILL, say) runs past them; see item 7 above.
 
 ## What it does not do
 
