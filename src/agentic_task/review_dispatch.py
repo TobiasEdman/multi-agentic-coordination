@@ -16,9 +16,13 @@ by the same route.
 
 Every attempt is journalled under ``~/.agents/continuity/dispatch/`` keyed on
 pull request, head, base, runtime, lens and policy digest, with an exclusive
-lock while a run or a post is in progress, a readback of what was posted, and
-a bounded retry. The dispatcher never claims, edits, pushes or integrates,
-and it never forwards the Coordinator credentials to the child process.
+tuple lock while a run or a post is in progress, a reviewer lock the run's
+child holds, the child in a process group of its own that a timeout or a
+stop kills whole, each lens's verdict journalled as soon as its run ends,
+a readback of what was posted, and a bounded retry, which a recorded
+NEEDS_CHANGES stops. The dispatcher never claims, edits, pushes or
+integrates, and it never forwards the Coordinator credentials to the child
+process.
 
 What this does NOT establish: that the posted verdict is right. A headless
 verdict authorises exactly what a live one does, nothing more; the gate,
@@ -26,20 +30,26 @@ verdict authorises exactly what a live one does, nothing more; the gate,
 """
 from __future__ import annotations
 
+import collections
+import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Iterator, Mapping, NoReturn, Optional, Sequence
 
 from jsonschema import Draft202012Validator, ValidationError
 
@@ -230,6 +240,255 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+# The stop signals a dispatcher acts on, each with the disposition it leaves alone
+# unless it is still this default: a handler someone else set (SIG_IGN under
+# nohup, say) is theirs.
+_STOP_DEFAULTS = ((signal.SIGTERM, signal.SIG_DFL), (signal.SIGHUP, signal.SIG_DFL),
+                  (signal.SIGINT, signal.default_int_handler))
+
+
+def _act_on_stop(signum: int) -> NoReturn:
+    """Stop the dispatcher as ``signum`` at its default would have: SIGINT raises
+    KeyboardInterrupt; SIGTERM and SIGHUP are sent again at their default action, and
+    end it with 128 plus the signal where that does nothing, as for PID 1 in a container."""
+    if signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+    os._exit(128 + signum)
+
+
+class _StopHold:
+    """While a lens's output is only in this process's memory, a stop waits for its record.
+
+    ``_run_attempt`` holds stops from before a lens's run until the lens's
+    record is journalled and its run files are written. Until the run is over,
+    a stop acts at once: through the run's ``_StopGuard`` while the reviewer
+    runs, which kills its group first, and as it would have otherwise. Once the
+    dispatcher has read the reviewer's pipes to the end and reaped it, or the
+    kill after its timeout has begun (the guard says so), a stop is kept, and
+    acted on as the hold ends, so Claude's result, read from a pipe, is
+    journalled first. A stop before then, also between the reviewer's exit
+    and its reaping or while a process it left holds its pipes, keeps none of
+    the output. Only the first stop counts. Off the main thread, where no
+    handler can be set, nothing changes.
+    """
+
+    def __init__(self) -> None:
+        self.signum: Optional[int] = None
+        self.holding = False
+        self.replaced: dict[int, Any] = {}
+
+    def __enter__(self) -> "_StopHold":
+        global _hold
+        if threading.current_thread() is threading.main_thread():
+            for number, default in _STOP_DEFAULTS:
+                if signal.getsignal(number) == default:
+                    self.replaced[number] = signal.signal(number, self._handle)
+            _hold = self
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._release()
+
+    def keep(self, signum: Optional[int] = None) -> None:
+        """The run is over: from now on a stop waits, and ``signum``, if given, is one."""
+        self.holding = True
+        if self.signum is None:
+            self.signum = signum
+
+    def _handle(self, signum: int, _frame: Any) -> None:
+        if self.signum is not None:
+            return
+        self.signum = signum
+        if not self.holding:
+            self._release()
+
+    def _release(self) -> None:
+        global _hold
+        if _hold is self:
+            _hold = None
+        replaced, self.replaced = self.replaced, {}
+        for number, previous in replaced.items():
+            signal.signal(number, previous)
+        signum, self.signum = self.signum, None
+        if signum is not None:
+            _act_on_stop(signum)
+
+
+# The main thread's hold, while ``_run_attempt`` runs a lens.
+_hold: Optional[_StopHold] = None
+
+
+class _StopGuard:
+    """While the main thread runs a child, a stop signal kills the child's group first.
+
+    SIGTERM and SIGHUP left at their default action, and SIGINT left to
+    Python's default handler, would end the dispatcher, or raise, while a
+    child in a session of its own runs on (a launchd job stop, a closed
+    terminal or Ctrl-C reaches the dispatcher's group only). Here the
+    handler kills the child's group, then stops the dispatcher as the
+    signal would have (``_act_on_stop``). Only the first signal acts; a
+    later one, during the kill, is ignored. A signal that lands while Popen
+    is still starting the child acts once it has, and one that lands while
+    Popen fails to start it acts as the guard exits, with nothing to kill.
+    Under a ``_StopHold``, a stop that lands once the run is over (the
+    dispatcher has read the child's pipes to the end and reaped it, or the
+    kill after a timeout began) is handed to the hold instead. The handler
+    never waits for the child: Popen's wait lock is not reentrant. A handler
+    someone else installed (SIG_IGN under nohup, say) is left alone, and off
+    the main thread, where no handler can be set, nothing changes.
+    """
+
+    def __init__(self) -> None:
+        self.process: Optional[subprocess.Popen] = None
+        self.signum: Optional[int] = None
+        self.over = False
+        self.replaced: dict[int, Any] = {}
+
+    def __enter__(self) -> "_StopGuard":
+        if threading.current_thread() is threading.main_thread():
+            hold = _hold
+            for number, default in _STOP_DEFAULTS:
+                current = signal.getsignal(number)
+                if current == default or (hold is not None and current == hold._handle):
+                    self.replaced[number] = signal.signal(number, self._handle)
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._restore()
+        if self.signum is not None and self.process is None:
+            _act_on_stop(self.signum)  # the stop landed while Popen failed: no child to kill
+
+    def _restore(self) -> None:
+        replaced, self.replaced = self.replaced, {}
+        for number, previous in replaced.items():
+            signal.signal(number, previous)
+
+    def started(self, process: subprocess.Popen) -> None:
+        self.process = process
+        if self.signum is not None:
+            self._stop()
+
+    def run_over(self) -> None:
+        """The child was reaped, or the kill after its timeout began: its output is what is left."""
+        self.over = True
+        if _hold is not None and threading.current_thread() is threading.main_thread():
+            _hold.keep()
+
+    def _handle(self, signum: int, _frame: Any) -> None:
+        if self.signum is not None:
+            return
+        hold = _hold
+        if hold is not None and self.process is not None and (self.over or self.process.returncode is not None):
+            hold.keep(signum)  # the output is read: it is journalled before the stop acts
+            return
+        self.signum = signum
+        if self.process is not None:
+            self._stop()
+
+    def _stop(self) -> None:
+        assert self.process is not None and self.signum is not None
+        _kill_group(self.process)
+        self._restore()
+        _act_on_stop(self.signum)
+
+
+# Rounds of SIGKILL, 10 ms apart, that _kill_group sends at most.
+_KILL_ROUNDS = 100
+
+
+def _kill_group(process: subprocess.Popen) -> None:
+    """SIGKILL every process left in the group ``process`` leads, ``process`` included.
+
+    The group's id stays reserved while any member lives, so ``killpg``
+    reaches every process still in it, also once the leader is reaped. One
+    signal can miss a member that is inside ``fork`` as it lands (measured on
+    macOS), so the group is signalled again, and the leader reaped once it is
+    dead, until ``killpg`` finds no group or, on macOS, refuses one that holds
+    only zombies; on Linux a zombie still takes the signal, so the reap is
+    what ends the rounds. They are bounded: a member that escaped every one
+    stays in the group, and after a timeout or a stop it keeps the reviewer
+    lock, so its tuple stays skipped until it exits.
+    """
+    for _ in range(_KILL_ROUNDS):
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            process.kill()  # the leader directly, should it still run
+            return
+        time.sleep(0.01)
+        process.poll()
+
+
+def _output_read(process: subprocess.Popen) -> tuple[Any, Any]:
+    """What ``communicate`` read before it timed out, once the group is dead.
+
+    A timeout raised while communicate waited for the child, its pipes at
+    EOF, carries none of the output it read: Claude's whole result can be in
+    it. A second communicate returns everything read so far, and what the
+    dead group left in the pipes. A process outside the group that still
+    holds a pipe bounds it at a second; a text-mode runner's output that does
+    not decode keeps nothing (``run_command`` reads bytes and decodes them
+    itself).
+    """
+    try:
+        return process.communicate(timeout=1)
+    except subprocess.TimeoutExpired as again:
+        return again.stdout, again.stderr
+    except ValueError:
+        return None, None
+
+
+def run_in_own_session(
+    args: Sequence[str], *, input: Any = None, capture_output: bool = False, timeout: Optional[float] = None,
+    check: bool = False, **kwargs: Any,
+) -> subprocess.CompletedProcess:
+    """``subprocess.run`` with the child in a session, and so a process group, of its own.
+
+    When the run times out, or a stop signal reaches the dispatcher while it
+    runs (``_StopGuard``), the whole group is killed, not only the child: a
+    reviewer started through a launcher that runs the CLI as its own child
+    must not go on, and write a verdict, after the dispatcher gave up on it.
+    A stop signal then stops the dispatcher as it would have, and the output
+    a timeout cut off is kept. What the child leaves in its group when it
+    exits by itself is killed too. A process that moves to a session or
+    process group of its own leaves the group and survives; after a timeout
+    or a stop ``Journal.reviewer_running`` keeps the reviewer lock held for
+    it.
+    """
+    if capture_output:
+        if "stdout" in kwargs or "stderr" in kwargs:
+            raise ValueError("stdout and stderr arguments may not be used with capture_output.")
+        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    if input is not None:
+        if "stdin" in kwargs:
+            raise ValueError("stdin and input arguments may not both be used.")
+        kwargs["stdin"] = subprocess.PIPE
+    # The guard is set before the child starts and restored only after it is reaped.
+    with _StopGuard() as guard, subprocess.Popen(args, start_new_session=True, **kwargs) as process:
+        guard.started(process)
+        try:
+            stdout, stderr = process.communicate(input, timeout=timeout)
+        except BaseException as exc:
+            guard.run_over()
+            _kill_group(process)
+            process.wait()
+            if isinstance(exc, subprocess.TimeoutExpired):
+                stdout, stderr = _output_read(process)
+                exc.stdout = stdout if stdout is not None else exc.stdout
+                exc.stderr = stderr if stderr is not None else exc.stderr
+            raise
+        guard.run_over()
+        returncode = process.poll()
+        _kill_group(process)  # what it left in its group: nothing it started outlives its run
+    if check and returncode:
+        raise subprocess.CalledProcessError(returncode, process.args, output=stdout, stderr=stderr)
+    return subprocess.CompletedProcess(process.args, returncode, stdout, stderr)
+
+
 def _git(repo_root: Path, *args: str, check: bool = True) -> str:
     completed = subprocess.run(
         ["git", "-C", str(repo_root), *args], capture_output=True, text=True, check=False,
@@ -369,6 +628,10 @@ def tuple_key(request: Request, policy_sha256: str) -> str:
     return _sha256(material.encode("utf-8"))[:24]
 
 
+class _LockHeld(DispatchError):
+    """Another process holds the lock: the one refusal ``reviewer_alive`` reads as a live holder."""
+
+
 class Journal:
     """Durable per-tuple record with an exclusive lock across invocations."""
 
@@ -376,6 +639,7 @@ class Journal:
         self.directory = root / repository_key
         self.path = self.directory / f"{key}.json"
         self.lock_path = self.directory / f"{key}.lock"
+        self.reviewer_lock_path = self.directory / f"{key}.reviewer.lock"
         self.runs = self.directory / "runs"
         self.key = key
 
@@ -398,15 +662,81 @@ class Journal:
 
     @contextmanager
     def locked(self) -> Iterator[None]:
+        """Hold the tuple's flock. Its descriptor never reaches a reviewer: any
+        process holding a copy could release the lock for the live dispatcher."""
+        with self._flock(self.lock_path, "another dispatcher holds this tuple"):
+            yield
+
+    @contextmanager
+    def reviewer_running(self) -> Iterator[int]:
+        """Hold the tuple's reviewer lock around one reviewer run; yields the descriptor it inherits.
+
+        The reviewer, and every process that inherits the descriptor from it,
+        holds the lock through that descriptor. Leaving this context closes
+        only the dispatcher's copy, so while any such process lives the lock
+        stays held and ``reviewer_alive`` keeps later passes off the tuple:
+        after a dispatcher that died mid-run, and after a timeout, where a
+        process that left the reviewer's process group survives the kill and
+        may still write a verdict. Once the reviewer has exited by itself,
+        ``release_reviewer`` frees the lock, so a daemon it left does not hold
+        the tuple. A reviewer that releases the lock itself only loses that
+        protection for its own run.
+        """
+        with self._flock(self.reviewer_lock_path, "a reviewer an earlier pass started for this tuple, or a "
+                         f"process that inherited its lock, still holds {self.reviewer_lock_path}",
+                         unlock=False, writable=False) as descriptor:
+            yield descriptor
+
+    @staticmethod
+    def release_reviewer(descriptor: int) -> None:
+        """Free the reviewer lock for every holder: the reviewer exited by itself."""
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+    def reviewer_alive(self) -> bool:
+        """True while some process holds the reviewer lock: a reviewer that outlived its
+        dispatcher or its timeout, or a process that inherited the lock from it. A flock
+        error other than a held lock raises, as a DispatchError that names it."""
+        try:
+            with self._flock(self.reviewer_lock_path, "", writable=False):
+                return False
+        except _LockHeld:
+            return True
+
+    @contextmanager
+    def _flock(
+        self, path: Path, refusal: str, *, unlock: bool = True, writable: bool = True,
+    ) -> Iterator[int]:
         self.directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        descriptor = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        # The tuple lock is opened for writing: an exclusive flock needs that on
+        # some file systems (Linux NFS without local locks, say). The reviewer
+        # lock, which the reviewer inherits, is read-only, so the descriptor it
+        # inherits writes nothing (on Linux it can still reopen that one empty
+        # file for writing through /proc/self/fd); where flock needs write access
+        # it cannot be taken, and the pass is refused with flock's own error.
+        descriptor = os.open(path, (os.O_RDWR if writable else os.O_RDONLY) | os.O_CREAT, 0o600)
+        if descriptor < 3:
+            # A dispatcher started with stdin, stdout or stderr closed gets that
+            # number here; the child's own stdin, stdout or stderr would replace
+            # it, and the reviewer would never hold the lock.
+            try:
+                moved = fcntl.fcntl(descriptor, fcntl.F_DUPFD_CLOEXEC, 3)
+            finally:
+                os.close(descriptor)
+            descriptor = moved
         try:
             try:
                 fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise DispatchError("another dispatcher holds this tuple") from None
-            yield
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            except BlockingIOError:
+                raise _LockHeld(refusal) from None
+            except OSError as exc:
+                raise DispatchError(f"{path} cannot be locked: {exc.strerror or exc}") from None
+            try:
+                yield descriptor
+            finally:
+                # Closing alone keeps the lock while a process that inherited
+                # the descriptor lives; only the reviewer lock is meant to.
+                if unlock:
+                    fcntl.flock(descriptor, fcntl.LOCK_UN)
         finally:
             os.close(descriptor)
 
@@ -436,11 +766,12 @@ def _post_status(record: Mapping[str, Any]) -> str:
     return "confirmed" if record.get("readback") is True else "uncertain"
 
 
-def _confirmed_post(entry: Mapping[str, Any], kind: str) -> Optional[Mapping[str, Any]]:
+def _attempt_with_confirmed(entry: Mapping[str, Any], kind: str) -> Optional[Mapping[str, Any]]:
+    """The attempt that holds a confirmed post of ``kind``, or None."""
     for attempt in entry.get("attempts", []):
         for posted in attempt.get("posted", []):
             if posted.get("kind") == kind and _post_status(posted) == "confirmed":
-                return posted
+                return attempt
     return None
 
 
@@ -496,7 +827,7 @@ def precheck(
     runtime: str,
     config: Mapping[str, Any],
     *,
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess] = run_in_own_session,
     binary: Optional[Path] = None,
 ) -> RuntimeIdentity:
     """Refuse before launch whenever a promised control cannot be verified."""
@@ -805,7 +1136,7 @@ def capability_probe(
     config: Mapping[str, Any],
     *,
     cache_root: Path,
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess] = run_in_own_session,
     environment: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """Run the exact launcher flag set once and verify what it promises.
@@ -941,38 +1272,216 @@ class RunOutcome:
     parse_error: Optional[str] = None
 
 
+def _text_lines(text: str) -> list[str]:
+    """A reviewer's text split at line feeds only, each line stripped.
+
+    ``str.splitlines`` also breaks at U+2028, U+2029 and U+0085, which JSON
+    leaves raw inside a string, and at other separators a reviewer may quote
+    from a pull request; a quoted one must not end a line.
+    """
+    return [line.strip() for line in text.split("\n")]
+
+
+def _int_or_none(digits: str) -> Optional[int]:
+    """A JSON integer, or None for one longer than ``int`` reads (4300 digits by default),
+    so the line that holds it, Claude's result object say, is still read."""
+    try:
+        return int(digits)
+    except ValueError:
+        return None
+
+
 def claude_payload(stdout: str) -> Optional[dict[str, Any]]:
-    """The final result object of ``--output-format json``, skipping warnings."""
-    for line in reversed(stdout.splitlines()):
-        line = line.strip()
-        if line.startswith("{"):
-            try:
-                payload = json.loads(line)
-            except ValueError:
-                continue
-            return payload if isinstance(payload, dict) else None
-    return None
+    """The final result object of ``--output-format json``, skipping warnings.
+
+    That is the last JSON object whose ``type`` is ``result``; without one,
+    the last JSON object, whatever its type (``_line_objects`` says which
+    objects a line holds).
+    """
+    last = None
+    for line in reversed(_text_lines(stdout)):
+        for payload in reversed(_line_objects(line)):
+            if payload.get("type") == "result":
+                return payload
+            if last is None:
+                last = payload
+    return last
+
+
+# Reads Claude's JSON lines; an integer too long for int reads as None.
+_CLAUDE_JSON = json.JSONDecoder(parse_int=_int_or_none)
+
+# The CRs an object follows that _line_objects tries at a line's start and at its end, at most.
+_CR_STARTS = 32
+
+# A CR an object follows, after any whitespace but another CR: its match ends at the
+# object's brace. Never crossing a CR keeps the scan linear in a run of CRs.
+_OBJECT_AFTER_CR = re.compile(r"\r[^\S\r]*\{")
+
+
+def _line_objects(line: str) -> list[dict[str, Any]]:
+    """The JSON objects one line holds, in order.
+
+    A CR is JSON whitespace inside an object, or ends a progress line that a
+    terminal overwrites, so an object may start the line or follow any CR in
+    it, after whitespace. Each is read up to its end, whatever follows it, and
+    one that starts inside an object already read is part of that one, not
+    another. Only CRs an object's brace follows count: besides the line's own
+    start, the first and the last ``_CR_STARTS`` of them are tried, so a line
+    costs a bounded number of reads, each read in place, however many CRs
+    (progress updates, say) it holds.
+    """
+    first: list[int] = []
+    last: collections.deque[int] = collections.deque(maxlen=_CR_STARTS)
+    for match in _OBJECT_AFTER_CR.finditer(line):
+        if len(first) < _CR_STARTS:
+            first.append(match.end() - 1)
+        else:
+            last.append(match.end() - 1)
+    objects: list[dict[str, Any]] = []
+    covered = 0
+    for begin in [0, *first, *last]:
+        if begin < covered:
+            continue
+        payload, end = _json_object(line, begin)
+        if payload is not None:
+            objects.append(payload)
+            covered = end
+    return objects
+
+
+def _json_object(text: str, begin: int = 0) -> tuple[Optional[dict[str, Any]], int]:
+    """The JSON object that starts at ``begin`` in ``text`` and where it ends; (None, begin)
+    when none starts there."""
+    if not text.startswith("{", begin):
+        return None, begin
+    try:
+        payload, end = _CLAUDE_JSON.raw_decode(text, begin)
+    except (ValueError, RecursionError):  # not JSON, or nested too deep to parse: skipped
+        return None, begin
+    return (payload, end) if isinstance(payload, dict) else (None, begin)
+
+
+def _encodable(text: str) -> str:
+    """``text`` with every unpaired surrogate replaced.
+
+    A JSON string can escape one (``\\ud83d``) and ``json.loads`` keeps it,
+    but a str holding one cannot be encoded as UTF-8, as the result's hash,
+    its run file and its post all are.
+    """
+    return text.encode("utf-8", "surrogatepass").decode("utf-8", "replace")
 
 
 def parse_claude_output(stdout: str) -> tuple[str, Optional[int], Optional[float], Optional[str]]:
-    """(result text, turns, cost, error) from ``--output-format json``."""
+    """(result text, turns, cost, error) from ``--output-format json``.
+
+    Only plain values are taken from the result object: ``result`` and
+    ``subtype`` as strings, ``num_turns`` as an int and ``total_cost_usd`` as
+    a finite number. Anything else, nested JSON another writer of the
+    reviewer's stdout put there included, counts as absent, so it can neither
+    break the journal write that keeps the verdict nor a later post.
+    """
     payload = claude_payload(stdout)
     if not isinstance(payload, dict):
         return "", None, None, "no JSON result object in output"
+    raw_result = payload.get("result")
+    result = _encodable(raw_result) if isinstance(raw_result, str) else ""
+    turns = payload.get("num_turns")
+    turns = turns if type(turns) is int else None
+    usd = _finite(payload.get("total_cost_usd"))
     if payload.get("is_error"):
-        return str(payload.get("result") or ""), payload.get("num_turns"), payload.get("total_cost_usd"), (
-            f"runtime reported an error: {str(payload.get('subtype') or payload.get('result'))[:120]}"
-        )
-    return str(payload.get("result") or ""), payload.get("num_turns"), payload.get("total_cost_usd"), None
+        subtype = payload.get("subtype")
+        why = subtype if isinstance(subtype, str) and subtype else result
+        return result, turns, usd, _encodable(f"runtime reported an error: {why[:120]}")
+    return result, turns, usd, None
+
+
+def _finite(value: Any) -> Optional[float]:
+    """``value`` as a float when it is a plain int or float that is finite, else None."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an int too large for a float
+        return None
+    return number if math.isfinite(number) else None
 
 
 def final_verdict(text: str) -> Optional[str]:
     """PASS or NEEDS_CHANGES only when the last non-empty line is the one verdict line."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    lines = [line for line in _text_lines(text) if line]
     matches = [line for line in lines if _VERDICT_FINAL_RE.match(line)]
     if len(matches) != 1 or not lines or lines[-1] != matches[0]:
         return None
     return _VERDICT_FINAL_RE.match(matches[0]).group(1)  # type: ignore[union-attr]
+
+
+# The count line each lens prompt asks the reviewer to end its summary with:
+# quality and docs write "Findings: ...", security "Concrete risks identified: ...".
+_COUNT_LINE_PREFIXES = ("Findings:", "Concrete risks identified:")
+
+
+def _verdict_record(text: str, raw: Optional[bytes] = None) -> dict[str, Any]:
+    """What a lens record keeps of the reviewer's final text, read live or from its run directory.
+
+    ``count_line`` is the reviewer's own count, the last line that starts as a
+    lens prompt's count line does, stripped and cut to 200 characters; the
+    lenses count differently, so it is kept as written, not parsed.
+    ``result_sha256`` is the sha256 of ``raw`` when given (the bytes of Codex's
+    ``last-message.txt``) and otherwise of the text as UTF-8 (Claude's result),
+    and None when those bytes are empty or absent: there is no final text to bind.
+    """
+    counts = [line for line in _text_lines(text) if line.startswith(_COUNT_LINE_PREFIXES)]
+    source = raw if raw is not None else text.encode("utf-8")
+    return {
+        "verdict": final_verdict(text),
+        "result_sha256": _sha256(source) if source else None,
+        "count_line": counts[-1][:200] if counts else None,
+    }
+
+
+# A reviewer's final text is a few kilobytes; a run file far larger than any is
+# not read whole.
+RUN_FILE_LIMIT = 16 * 1024 * 1024
+
+
+def _read_run_file(path: Path) -> Optional[bytes]:
+    """A run file's bytes, or None when it does not exist. Any other OSError is raised.
+
+    The file must be a regular file of at most ``RUN_FILE_LIMIT`` bytes, opened
+    without following a symbolic link and without blocking: a link, a FIFO, a
+    device or a larger file raises, so it can neither point the read at
+    another file nor hang the pass.
+    """
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        chunks, size = [], 0
+        while size <= RUN_FILE_LIMIT:
+            chunk = os.read(descriptor, min(1 << 20, RUN_FILE_LIMIT + 1 - size))
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            size += len(chunk)
+        raise OSError(errno.EFBIG, f"larger than {RUN_FILE_LIMIT} bytes", str(path))
+    finally:
+        os.close(descriptor)
+
+
+def _run_directory_record(runtime: str, lens_dir: Path) -> Optional[dict[str, Any]]:
+    """``_verdict_record`` of the reviewer's final text in a lens's run directory, or None
+    when the directory holds none (no file, an empty one, or no Claude result object)."""
+    if runtime == "claude":
+        stdout = _read_run_file(lens_dir / "stdout.txt")
+        text = parse_claude_output(stdout.decode("utf-8", "replace"))[0] if stdout is not None else ""
+        return _verdict_record(text) if text else None
+    raw = _read_run_file(lens_dir / "last-message.txt")
+    return _verdict_record(raw.decode("utf-8", "replace"), raw) if raw else None
 
 
 def run_command(
@@ -981,26 +1490,37 @@ def run_command(
     cwd: Path,
     stdin_text: Optional[str],
     timeout_s: float,
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+    runner: Callable[..., subprocess.CompletedProcess] = run_in_own_session,
     environment: Optional[Mapping[str, str]] = None,
+    keep_open: Sequence[int] = (),
 ) -> RunOutcome:
+    """Run the child once. ``keep_open`` are descriptors the child inherits (the reviewer lock)."""
     started = time.monotonic()
     try:
         # stdin is always given explicitly (empty when there is no prompt on it)
-        # so the child never inherits the dispatcher's stdin.
+        # so the child never inherits the dispatcher's stdin. Output is read as
+        # bytes and decoded here with replacement (``_decoded``): one undecodable
+        # byte on stderr must not discard the stdout that holds Claude's verdict,
+        # and text mode would turn a CR inside Claude's JSON line into a line feed.
+        stdin = (stdin_text if stdin_text is not None else "").encode("utf-8", "replace")
         completed = runner(
-            list(argv), cwd=str(cwd), input=stdin_text if stdin_text is not None else "",
-            capture_output=True, text=True,
+            list(argv), cwd=str(cwd), input=stdin, capture_output=True, pass_fds=tuple(keep_open),
             timeout=timeout_s, check=False, env=child_environment(environment or os.environ),
         )
     except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout.decode("utf-8", "replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr = exc.stderr.decode("utf-8", "replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        return RunOutcome(None, stdout, stderr, time.monotonic() - started, True)
+        return RunOutcome(None, _decoded(exc.stdout), _decoded(exc.stderr), time.monotonic() - started, True)
     return RunOutcome(
-        completed.returncode, completed.stdout or "", completed.stderr or "",
+        completed.returncode, _decoded(completed.stdout), _decoded(completed.stderr),
         time.monotonic() - started, False,
     )
+
+
+def _decoded(output: Any) -> str:
+    """A child's output as text: bytes as UTF-8 with replacement and every CR kept; the text
+    an injected runner returns, as it is."""
+    if isinstance(output, bytes):
+        return output.decode("utf-8", "replace")
+    return output or ""
 
 
 # --------------------------------------------------------------------------- #
@@ -1216,7 +1736,7 @@ class DispatchContext:
     owner: str
     repository: str
     home: Optional[Path] = None
-    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run
+    runner: Callable[..., subprocess.CompletedProcess] = run_in_own_session
     readers: Optional[Readers] = None
     poster: Optional[Poster] = None
     prepare: Optional[Callable[..., tuple[dict, str]]] = None
@@ -1296,14 +1816,20 @@ def dispatch(
         journal = Journal(root, identity["key"], key)
         config = declaration.runtime(request.runtime) or {}
         if dry_run:
-            # A dry run takes no lock and writes nothing; it reports what the
-            # journal says now, without reconciling.
+            # A dry run takes no lock and writes nothing. It resolves no post and
+            # closes no attempt, but recovers verdicts from the run directories in
+            # memory, a local read, so for attempts already closed it reports the
+            # hold a locked pass would report; a row still marked running it
+            # reports as skipped, saying so and naming any NEEDS_CHANGES
+            # recorded for it.
             try:
                 existing = journal.load()
+                if existing is not None:
+                    _recover_verdicts(existing, request, journal)
             except DispatchError as exc:
                 results.append(_row(request, "skipped", str(exc), journal=str(journal.path)))
                 continue
-            decision = _decide(existing, config)
+            decision = _decide(existing, config, journal)
             if decision is not None:
                 results.append(_row(request, decision[0], decision[1], journal=str(journal.path)))
                 continue
@@ -1322,16 +1848,42 @@ UNCERTAIN_REASON = (
 )
 
 
-def _decide(existing: Optional[Mapping[str, Any]], config: Mapping[str, Any]) -> Optional[tuple[str, str]]:
+def _decide(
+    existing: Optional[Mapping[str, Any]], config: Mapping[str, Any], journal: Journal,
+) -> Optional[tuple[str, str]]:
     """Skip reason from a (reconciled) journal, or None when a (re)run is allowed."""
     if existing is None:
         return None
-    if _confirmed_post(existing, "verdict") is not None:
-        return "skipped", "verdict already posted for this tuple"
+    held = _held_needs_changes(existing)
+    posted_by = _attempt_with_confirmed(existing, "verdict")
+    if posted_by is not None:
+        reason = "verdict already posted for this tuple"
+        aggregate = posted_by.get("aggregate")
+        decision = aggregate.get("decision") if isinstance(aggregate, Mapping) else None
+        if held is not None and decision != "NEEDS_CHANGES":
+            reason += f"; the journal also records NEEDS_CHANGES from {held[1]} in attempt {held[0]}"
+        return "skipped", reason
+    if existing.get("state") == "running":
+        # Only a dry run sees this (a locked pass has reconciled the entry): it
+        # takes no lock, so it cannot tell a live dispatcher from a dead one,
+        # nor a post in flight from one whose outcome is unknown.
+        reason = "an attempt is journalled as running" + (
+            ", with a post not yet confirmed" if _uncertain_posts(existing) else ""
+        ) + "; the next locked pass reconciles it"
+        if held is not None:
+            reason += (f"; the journal records NEEDS_CHANGES from {held[1]} in attempt {held[0]}, so "
+                       "unless that attempt posts a verdict no further attempt runs on this tuple")
+        return "skipped", reason
     if _uncertain_posts(existing):
         return "uncertain-post", UNCERTAIN_REASON
-    if existing.get("state") == "running":
-        return "skipped", "an attempt is journalled as running; the next locked pass reconciles it"
+    if held is not None:
+        n, lens = held
+        return "failed-verdict", (
+            f"NEEDS_CHANGES from {lens} in attempt {n} was recorded and no verdict is posted for this "
+            "tuple; no further attempt runs on it, so no retry can post a PASS in its place. The hold "
+            "is this tuple's: another pull request, head, base, runtime, lens set or policy is a new "
+            f"tuple. The lens's run directory is {journal.runs / f'{journal.key}-{n}' / lens}."
+        )
     attempts = existing.get("attempts", [])
     allowed = 1 + int(config.get("retries", 1))
     if len(attempts) >= allowed:
@@ -1339,17 +1891,105 @@ def _decide(existing: Optional[Mapping[str, Any]], config: Mapping[str, Any]) ->
     return None
 
 
-def _reconcile(entry: dict[str, Any], request: Request, readers: Readers) -> None:
-    """Resolve every unresolved post and close a crashed attempt. Runs under the tuple lock.
+def _held_needs_changes(entry: Mapping[str, Any]) -> Optional[tuple[Any, str]]:
+    """``(attempt n, lens)`` of the first recorded NEEDS_CHANGES on the tuple, or None.
 
-    Holding the lock means no other dispatcher is inside this tuple, so an
-    entry still marked ``running`` belongs to a run that died. Each post it
-    left behind is resolved by readback or by a full listing; one that stays
-    unknown keeps the whole tuple in ``uncertain-post``.
+    The reviewer's verdict counts whether or not it was posted and whatever
+    ended its attempt, so while no verdict for the tuple is posted a held
+    NEEDS_CHANGES is one a retry could replace.
     """
+    for attempt in entry.get("attempts", []):
+        lenses = attempt.get("lenses")
+        for lens, record in (lenses.items() if isinstance(lenses, Mapping) else ()):
+            if isinstance(record, Mapping) and record.get("verdict") == "NEEDS_CHANGES":
+                return attempt.get("n"), lens
+    return None
+
+
+def _recovered_clause(lenses: Mapping[str, Any]) -> str:
+    names = [f"{lens} {record.get('verdict') or 'no verdict'}" for lens, record in lenses.items()
+             if isinstance(record, Mapping) and record.get("recovered")]
+    return "; recovered from its run directory: " + ", ".join(names) if names else ""
+
+
+def _recover_verdicts(entry: dict[str, Any], request: Request, journal: Journal) -> None:
+    """Record from its run directory the verdict of every lens whose record has none.
+
+    A dispatcher that died after the reviewer finished, or one older than the
+    journalling of each lens's verdict, leaves the reviewer's final text only
+    in the run directory. A run that timed out without a verdict is journalled
+    without the field, since a process that survived the kill may still write
+    one; a locked pass reads it only once the reviewer lock is free. The
+    directory read is always the one this dispatcher derives from the
+    journal's key and the attempt's number, never the journalled path: a
+    moved store is still read, and a journal that names another path never
+    points recovery there. A run file that exists but cannot be read
+    (``_read_run_file`` also refuses a symbolic link at the file itself, a
+    FIFO or another file that is not regular) may hold a NEEDS_CHANGES, so it
+    is a refusal for the whole tuple, never a retry; once a verdict is posted
+    for the tuple nothing runs on it anyway, and such a file is left unread.
+    """
+    posted = _attempt_with_confirmed(entry, "verdict") is not None
+    for attempt in entry.get("attempts", []):
+        n = attempt.get("n")
+        if type(n) is not int:
+            continue
+        run_dir = journal.runs / f"{journal.key}-{n}"
+        lenses = attempt.get("lenses")
+        newly: dict[str, Any] = {}
+        for lens in request.lenses:
+            record = lenses.get(lens) if isinstance(lenses, Mapping) else None
+            if isinstance(record, Mapping) and "verdict" in record:
+                continue
+            lens_dir = run_dir / lens
+            try:
+                # The tuple key carries the runtime, so it is the one every attempt launched.
+                fields = _run_directory_record(request.runtime, lens_dir)
+            except OSError as exc:
+                if posted:
+                    continue
+                raise DispatchError(
+                    f"{lens_dir} cannot be read ({_failed_read(exc)}); a verdict it may hold cannot "
+                    "be recovered, so nothing runs on this tuple until it can be read: check the file, "
+                    "then make it a readable regular file"
+                ) from None
+            if fields is None:
+                continue
+            if not isinstance(lenses, dict):
+                lenses = attempt["lenses"] = {}
+            recovered = lenses.get(lens)
+            if not isinstance(recovered, dict):
+                recovered = lenses[lens] = {}
+            recovered.update({"run_dir": str(lens_dir), **fields, "recovered": True})
+            newly[lens] = recovered
+        if newly and attempt.get("state") not in ("running", "uncertain-post"):
+            # Already closed, by this dispatcher or an older one: say what it held.
+            attempt["reason"] = str(attempt.get("reason") or "closed") + _recovered_clause(newly)
+
+
+def _reconcile(entry: dict[str, Any], request: Request, readers: Readers, journal: Journal) -> None:
+    """Resolve every unresolved post, recover unrecorded verdicts and close a crashed attempt.
+
+    Runs under the tuple lock. Holding it means no other dispatcher is inside
+    this tuple, so an entry still marked ``running`` belongs to a dispatcher
+    that died. While a reviewer an earlier attempt started, or a process that
+    inherited its lock, still holds the reviewer lock, the tuple is refused,
+    whatever the entry's state: that process may still write a verdict, the
+    reviewer of a dead dispatcher's attempt or one that survived a timeout.
+    Each post a dead run left behind is resolved by readback or by a full
+    listing; one that stays unknown keeps the whole tuple in ``uncertain-post``.
+    """
+    if journal.reviewer_alive():
+        raise DispatchError(
+            f"a reviewer an earlier attempt started, or a process that inherited its lock, still holds "
+            f"{journal.reviewer_lock_path}; nothing runs on this tuple, and no attempt is closed, until it exits"
+        )
+    # Posts first: whether a verdict is posted decides whether an unreadable run
+    # file still refuses the tuple.
     for posted in _uncertain_posts(entry):
         posted["status"] = _resolve(posted, request, readers)[0]  # type: ignore[index]
-    if _confirmed_post(entry, "verdict") is not None:
+    _recover_verdicts(entry, request, journal)
+    if _attempt_with_confirmed(entry, "verdict") is not None:
         entry["state"] = "posted"
         return
     if _uncertain_posts(entry):
@@ -1359,7 +1999,9 @@ def _reconcile(entry: dict[str, Any], request: Request, readers: Readers) -> Non
         for attempt in entry.get("attempts", []):
             if attempt.get("state") in ("running", "uncertain-post"):
                 attempt["state"] = "failed"
-                attempt["reason"] = "did not complete; no post from it exists"
+                lenses = attempt.get("lenses")
+                attempt["reason"] = "did not complete; no verdict was posted from it" + (
+                    _recovered_clause(lenses) if isinstance(lenses, Mapping) else "")
                 attempt.setdefault("finished_at", _now())
         entry["state"] = "failed"
 
@@ -1372,6 +2014,8 @@ def _dry_row(
         identity = context.identity(request.runtime, config, probe=False)
     except DispatchError as exc:
         return _row(request, "failed-precheck", str(exc), journal=str(journal.path), run_dir=str(run_dir))
+    except _READ_FAILURES as exc:  # a --version or --help that times out or cannot start
+        return _row(request, "failed-precheck", _failed_read(exc), journal=str(journal.path), run_dir=str(run_dir))
     commands = {}
     for lens in request.lenses:
         lens_dir = run_dir / lens
@@ -1402,11 +2046,11 @@ def _execute(
             existing = journal.load()
             if existing is not None:
                 before = json.dumps(existing, sort_keys=True)
-                _reconcile(existing, request, readers)
+                _reconcile(existing, request, readers, journal)
                 if json.dumps(existing, sort_keys=True) != before:
                     existing["updated_at"] = _now()
                     journal.write(existing)
-            decision = _decide(existing, config)
+            decision = _decide(existing, config, journal)
             if decision is not None:
                 return _row(request, decision[0], decision[1], journal=str(journal.path))
             entry = existing or new_entry(
@@ -1427,6 +2071,10 @@ def _execute(
                 identity = context.identity(request.runtime, config)
             except DispatchError as exc:
                 return _finish(journal, entry, attempt, request, "failed-precheck", str(exc))
+            except _READ_FAILURES as exc:
+                # A --version, --help or probe that times out or cannot start: no reviewer
+                # ran, so nothing is journalled and the attempt is not counted.
+                return _row(request, "failed-precheck", _failed_read(exc), journal=str(journal.path))
             attempt["identity_digest"] = identity.digest
             attempt["identity"] = asdict(identity)
             entry["state"] = "running"
@@ -1440,9 +2088,18 @@ def _execute(
                 lens_dir = run_dir / lens
                 worktree = lens_dir / "candidate"
                 try:
-                    outcome = _run_attempt(context, request, lens, config, identity, lens_dir, worktree, attempt)
+                    # Journals the lens's record, verdict included, before it writes
+                    # the run's files and before anything reads GitHub again.
+                    outcome = _run_attempt(context, request, lens, config, identity, lens_dir, worktree, attempt,
+                                           journal=journal, entry=entry)
                 except DispatchError as exc:
                     return _finish(journal, entry, attempt, request, "failed-precheck", f"{lens}: {exc}")
+                except (*_READ_FAILURES, continuity.ContinuityError) as exc:
+                    # A lens's run reads GitHub (the title and description) and git, starts
+                    # the runtime and writes its files. Its verdict is in its record before
+                    # any file is written, so _finish journals it; one left only in the run
+                    # directory is recovered by the next locked pass.
+                    return _finish(journal, entry, attempt, request, "failed", f"{lens}: {_failed_read(exc)}")
                 finally:
                     remove_worktree(context.repo_root, worktree)
                 failure = None
@@ -1454,7 +2111,7 @@ def _execute(
                     failure = f"runtime exited {outcome.exit_code}"
                 if failure is not None:
                     return _finish(journal, entry, attempt, request, "failed",
-                                   f"{lens}: {failure}; no verdict for any lens")
+                                   f"{lens}: {failure}; no verdict is posted")
                 stopped = _post_findings(context, request, lens, entry, attempt, identity, outcome, journal)
                 if stopped is not None:
                     return stopped
@@ -1468,6 +2125,12 @@ def _finish(
     journal: Journal, entry: dict[str, Any], attempt: dict[str, Any], request: Request,
     state: str, reason: str,
 ) -> dict[str, Any]:
+    # Also for an uncertain post: once it is resolved the verdict is either
+    # posted, and nothing runs again, or not, and the hold applies.
+    held = _held_needs_changes(entry) if state != "posted" else None
+    if held is not None:
+        note = f"the NEEDS_CHANGES recorded from {held[1]} stops every further attempt on this tuple"
+        reason += f" {note[0].upper()}{note[1:]}." if reason.endswith(".") else f"; {note}"
     attempt["state"] = state
     attempt["reason"] = reason
     attempt["finished_at"] = _now()
@@ -1481,9 +2144,14 @@ def _finish(
 
 def _run_attempt(
     context: DispatchContext, request: Request, lens: str, config: Mapping[str, Any],
-    identity: RuntimeIdentity, run_dir: Path, worktree: Path, attempt: dict[str, Any],
+    identity: RuntimeIdentity, run_dir: Path, worktree: Path, attempt: dict[str, Any], *, journal: Journal,
+    entry: dict[str, Any],
 ) -> RunOutcome:
-    """Run one lens in its own directory, worktree and evidence copy."""
+    """Run one lens in its own directory, worktree and evidence copy, under the tuple's reviewer lock.
+
+    ``entry`` is journalled with the lens's record as soon as the run's verdict
+    is known, before the run's files are written.
+    """
     record: dict[str, Any] = {"run_dir": str(run_dir)}
     attempt.setdefault("lenses", {})[lens] = record
     run_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
@@ -1510,40 +2178,84 @@ def _run_attempt(
     stdin_text = None
     if identity.runtime == "codex":
         stdin_text = policy_text + "\n\n----\n\n" + prompt
-    outcome = run_command(
-        argv, cwd=cwd, stdin_text=stdin_text, timeout_s=float(config["max_minutes"]) * 60,
-        runner=context.runner, environment=context.environment,
-    )
-    continuity._exclusive_write(run_dir / "stdout.txt", outcome.stdout.encode("utf-8"))
-    continuity._exclusive_write(run_dir / "stderr.txt", outcome.stderr.encode("utf-8"))
-    if identity.runtime == "claude":
-        outcome.result_text, outcome.num_turns, outcome.usd, outcome.parse_error = parse_claude_output(outcome.stdout)
-    else:
-        outcome.result_text = last_message.read_text(encoding="utf-8") if last_message.exists() else ""
-        if not outcome.result_text and not outcome.timed_out:
-            outcome.parse_error = "runtime wrote no last message"
-    outcome.verdict = final_verdict(outcome.result_text)
-    record.update({
-        "exit": outcome.exit_code, "elapsed_s": round(outcome.elapsed_s, 1), "timed_out": outcome.timed_out,
-        "num_turns": outcome.num_turns, "usd": outcome.usd, "verdict": outcome.verdict,
-    })
-    return outcome
+    # A stop that lands once the run is over (the reviewer reaped, or its timeout's
+    # kill begun) waits until the lens's record and run files are written: until then
+    # Claude's result is only in this process's memory.
+    with _StopHold():
+        with journal.reviewer_running() as reviewer_lock:
+            outcome = run_command(
+                argv, cwd=cwd, stdin_text=stdin_text, timeout_s=float(config["max_minutes"]) * 60,
+                runner=context.runner, environment=context.environment, keep_open=(reviewer_lock,),
+            )
+            if not outcome.timed_out:
+                journal.release_reviewer(reviewer_lock)
+        raw = None
+        unreadable: Optional[OSError] = None
+        if identity.runtime == "claude":
+            (outcome.result_text, outcome.num_turns, outcome.usd,
+             outcome.parse_error) = parse_claude_output(outcome.stdout)
+        else:
+            try:
+                raw = _read_run_file(last_message)
+            except OSError as exc:
+                unreadable = exc
+            outcome.result_text = raw.decode("utf-8", "replace") if raw is not None else ""
+            if not outcome.result_text and not outcome.timed_out and unreadable is None:
+                outcome.parse_error = "runtime wrote no last message"
+        fields = _verdict_record(outcome.result_text, raw)
+        outcome.verdict = fields["verdict"]
+        if unreadable is not None or (outcome.timed_out and outcome.verdict is None):
+            # Not final: a last message that cannot be read is read again, and refused
+            # again, by every locked pass; and after a timeout a process that left the
+            # reviewer's group survived the kill and may still write it. Without a
+            # verdict field the record is read again from the run directory by the
+            # first locked pass that finds the reviewer lock free.
+            fields = {}
+        # Journalled before any run file is written: Claude's verdict is only in this
+        # process's memory until stdout.txt exists, and neither a failed write nor a
+        # dispatcher that dies during one may lose it.
+        record.update({
+            "exit": outcome.exit_code, "elapsed_s": round(outcome.elapsed_s, 1), "timed_out": outcome.timed_out,
+            "num_turns": outcome.num_turns, "usd": outcome.usd, **fields,
+        })
+        entry["updated_at"] = _now()
+        journal.write(entry)
+        continuity._exclusive_write(run_dir / "stdout.txt", outcome.stdout.encode("utf-8"))
+        continuity._exclusive_write(run_dir / "stderr.txt", outcome.stderr.encode("utf-8"))
+        if unreadable is not None:
+            raise unreadable  # the attempt fails, with the run's record and output kept
+        return outcome
+
+
+# What a read before a post raises besides a named refusal: gh's non-zero exit
+# (ProtocolError, a ValueError) and output it cannot decode (ValueError), a
+# timeout (subprocess.TimeoutExpired) and a missing or unreadable executable
+# or file (OSError). Each ends the attempt as a recorded failure, never a crash.
+_READ_FAILURES = (ValueError, subprocess.SubprocessError, OSError)
+
+
+def _failed_read(exc: BaseException) -> str:
+    return f"{type(exc).__name__}: {str(exc)[:300]}"
 
 
 def _guard(
     context: DispatchContext, request: Request, entry: dict[str, Any], attempt: dict[str, Any],
     journal: Journal, stage: str,
 ) -> Optional[dict[str, Any]]:
-    """Run guard_before_post; on refusal finish the attempt and return its row."""
+    """Run guard_before_post; on refusal or a failed read finish the attempt and return its row."""
     try:
         guard_before_post(
             request, entry, attempt, readers=context.readers or default_readers(), repo_root=context.repo_root,
             identity_for=context.identity, reader=context.reader,
         )
     except DispatchError as exc:
-        state = "failed-verdict" if stage == "verdict" else "failed"
-        return _finish(journal, entry, attempt, request, state, f"refused before the {stage} post: {exc}")
-    return None
+        why = f"refused before the {stage} post: {exc}"
+    except _READ_FAILURES as exc:
+        why = f"refused before the {stage} post, a read failed: {_failed_read(exc)}"
+    else:
+        return None
+    state = "failed-verdict" if stage == "verdict" else "failed"
+    return _finish(journal, entry, attempt, request, state, why)
 
 
 def _post_findings(
@@ -1796,7 +2508,9 @@ def _resolve(
     comment and no POST response ever named one; uncertain otherwise.
 
     Also returns the one read by id that was made, of a known int comment id, or
-    None when no read was made.
+    None when no read was made. A read that raises establishes nothing: the
+    read by id keeps its cause, and a listing that raises leaves the post
+    uncertain.
     """
     body_sha = str(record.get("body_sha256"))
     comment_id = record.get("comment_id")
@@ -1807,7 +2521,10 @@ def _resolve(
             return "confirmed", read
     if readers.lookup is None:
         return "uncertain", read
-    found, found_id = readers.lookup(request.slug, request.number, body_sha)
+    try:
+        found, found_id = readers.lookup(request.slug, request.number, body_sha)
+    except _READ_FAILURES:
+        return "uncertain", read  # a listing that raises establishes nothing
     if found == "found":
         record["comment_id"] = found_id
         return "confirmed", read
